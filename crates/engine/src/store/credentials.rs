@@ -16,9 +16,6 @@ pub(super) fn enroll(
     connection: &mut Connection,
     enrollment: VerifiedEnrollment,
 ) -> Result<EnrollmentReceipt, CoreError> {
-    if cfg!(windows) && enrollment.grant_policy == GrantPolicy::ExecutionV1 {
-        return Err(CoreError::Busy);
-    }
     if current_owner_identity().map_err(CoreError::Platform)? != enrollment.owner {
         return Err(CoreError::Unauthorized);
     }

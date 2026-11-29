@@ -278,10 +278,7 @@ fn process_request(
             bootstrap_version,
             instance_id,
         } => {
-            if cfg!(windows)
-                || bootstrap_version != BOOTSTRAP_VERSION
-                || instance_id != identity.instance_id
-            {
+            if bootstrap_version != BOOTSTRAP_VERSION || instance_id != identity.instance_id {
                 return Err(RequestError::Invalid);
             }
             Ok(Response::ExecutionCapabilities(
@@ -308,9 +305,7 @@ fn process_request(
             client_kind,
             secret_hex,
         } => {
-            if cfg!(windows)
-                || execution_contract != dissect3d_api::EXECUTION_AUTHORIZATION_CONTRACT
-            {
+            if execution_contract != dissect3d_api::EXECUTION_AUTHORIZATION_CONTRACT {
                 return Err(RequestError::Invalid);
             }
             process_enrollment(
@@ -336,8 +331,7 @@ fn process_request(
             authorization_id,
             secret_hex,
         } => {
-            if cfg!(windows)
-                || bootstrap_version != BOOTSTRAP_VERSION
+            if bootstrap_version != BOOTSTRAP_VERSION
                 || execution_contract != dissect3d_api::EXECUTION_AUTHORIZATION_CONTRACT
                 || installation_id != identity.installation_id
                 || instance_id != identity.instance_id

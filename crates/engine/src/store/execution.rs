@@ -229,7 +229,7 @@ impl LiveAttempts {
                 self.1 = Some((entered, release));
             }
             ExecutionCommand::Dispatch(request, reply) => {
-                let result = if stopping || cfg!(windows) {
+                let result = if stopping {
                     Err(CoreError::Busy)
                 } else {
                     dispatch(connection, self, request)
@@ -238,7 +238,7 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             ExecutionCommand::Cancel(auth, job, reply) => {
-                let result = if stopping || cfg!(windows) {
+                let result = if stopping {
                     Err(CoreError::Busy)
                 } else {
                     cancel(connection, &auth, &job)
@@ -248,25 +248,17 @@ impl LiveAttempts {
             // Cleanup facts are recorded even while stopping: shutdown and
             // recovery must be able to establish them (WE-005).
             ExecutionCommand::Cleanup(report, reply) => {
-                let result = if cfg!(windows) {
-                    Err(CoreError::Busy)
-                } else {
-                    super::cleanup::record_cleanup(connection, self, report)
-                };
+                let result = super::cleanup::record_cleanup(connection, self, report);
                 let _ = reply.send(result);
             }
             // Shutdown records `interrupted` outcomes, so finalization also
             // runs while stopping (WE-005).
             ExecutionCommand::Finalize(finalization, reply) => {
-                let result = if cfg!(windows) {
-                    Err(CoreError::Busy)
-                } else {
-                    super::finalize::finalize(connection, self, finalization)
-                };
+                let result = super::finalize::finalize(connection, self, finalization);
                 let _ = reply.send(result);
             }
             ExecutionCommand::Observe(observation, reply) => {
-                let result = if stopping || cfg!(windows) {
+                let result = if stopping {
                     Err(CoreError::Busy)
                 } else {
                     super::finalize::observe(connection, observation)
@@ -276,21 +268,14 @@ impl LiveAttempts {
             // A launch that completes during shutdown is still recorded, so
             // restart recovery can identify the worker (WE-005).
             ExecutionCommand::Launch(record, reply) => {
-                let result = if cfg!(windows) {
-                    Err(CoreError::Busy)
-                } else {
-                    super::launch_identity::record_launch(connection, self, record)
-                };
+                let result = super::launch_identity::record_launch(connection, self, record);
                 let _ = reply.send(result);
             }
             // The shutdown barrier refuses inside the transaction, so its
             // ordering against publication is decided by the actor (RP-P03/1).
             ExecutionCommand::CommitPublication(commit, reply) => {
-                let result = if cfg!(windows) {
-                    Err(CoreError::Busy)
-                } else {
-                    super::results_commit::commit_publication(connection, self, *commit, stopping)
-                };
+                let result =
+                    super::results_commit::commit_publication(connection, self, *commit, stopping);
                 let _ = reply.send(result);
             }
             ExecutionCommand::Candidates(after, limit, reply) => {

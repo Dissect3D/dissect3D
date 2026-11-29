@@ -246,6 +246,28 @@ impl OwnedRoot {
         Ok(())
     }
 
+    /// Remove an abandoned publication on Windows. Windows `finish_input` moves
+    /// the staged file atomically with `MoveFileExW` without a temporary
+    /// two-link state, so both names must be distinct and each existing entry
+    /// remains subject to `remove_durable`'s single-link and reparse checks.
+    #[cfg(windows)]
+    pub fn remove_input_publication(
+        &self,
+        staged: &RelativePath,
+        published: &RelativePath,
+    ) -> Result<(), PlatformError> {
+        if staged == published {
+            return Err(PlatformError::InvalidPath);
+        }
+        for path in [staged, published] {
+            match self.remove_durable(path) {
+                Ok(()) | Err(PlatformError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub fn scan_owned_inputs(
         &self,
         relative: &RelativePath,
@@ -842,5 +864,113 @@ mod tests {
         assert!(writer.finish(&final_name).is_err());
         assert!(root.file_metadata(&final_name).is_err());
         assert_eq!(root.read_file(&staged, 32).unwrap(), b"firstse");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_input_publication_rejects_identical_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root =
+            OwnedRoot::create_private(&temp.path().join("root"), RootPurpose::EngineData).unwrap();
+        let path = RelativePath::parse("inputs/incomplete/same.part").unwrap();
+        assert_eq!(
+            root.remove_input_publication(&path, &path),
+            Err(PlatformError::InvalidPath)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_input_publication_handles_absent_single_and_both_single_link_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root =
+            OwnedRoot::create_private(&temp.path().join("root"), RootPurpose::EngineData).unwrap();
+        let staged = RelativePath::parse("inputs/incomplete/item.part").unwrap();
+        let published = RelativePath::parse("inputs/content/item.bin").unwrap();
+
+        // Both absent.
+        root.remove_input_publication(&staged, &published).unwrap();
+
+        // Only staged present.
+        let mut writer = root.begin_input(&staged).unwrap();
+        writer.write_chunk(b"staged-only").unwrap();
+        drop(writer);
+        root.remove_input_publication(&staged, &published).unwrap();
+        assert!(!root.path_for_native_vfs(&staged).exists());
+
+        // Only published present.
+        let mut writer = root.begin_input(&staged).unwrap();
+        writer.write_chunk(b"published-only").unwrap();
+        writer.finish(&published).unwrap();
+        root.remove_input_publication(&staged, &published).unwrap();
+        assert!(!root.path_for_native_vfs(&published).exists());
+
+        // Both staged and published present as distinct single-link files.
+        let mut writer = root.begin_input(&staged).unwrap();
+        writer.write_chunk(b"published-copy").unwrap();
+        writer.finish(&published).unwrap();
+        let mut staged_writer = root.begin_input(&staged).unwrap();
+        staged_writer.write_chunk(b"staged-copy").unwrap();
+        drop(staged_writer);
+        root.remove_input_publication(&staged, &published).unwrap();
+        assert!(!root.path_for_native_vfs(&staged).exists());
+        assert!(!root.path_for_native_vfs(&published).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_input_publication_fails_closed_on_hard_link_and_reparse_point() {
+        let temp = tempfile::tempdir().unwrap();
+        let root =
+            OwnedRoot::create_private(&temp.path().join("root"), RootPurpose::EngineData).unwrap();
+        let staged = RelativePath::parse("inputs/incomplete/alias.part").unwrap();
+        let published = RelativePath::parse("inputs/content/alias.bin").unwrap();
+
+        // Hard-linked target (nlink > 1) must fail closed.
+        let mut writer = root.begin_input(&staged).unwrap();
+        writer.write_chunk(b"aliased").unwrap();
+        drop(writer);
+        let staged_path = root.path_for_native_vfs(&staged);
+        let alias = temp.path().join("external-alias.bin");
+        std::fs::hard_link(&staged_path, &alias).unwrap();
+        assert_eq!(
+            root.remove_input_publication(&staged, &published),
+            Err(PlatformError::InvalidFile)
+        );
+        assert!(staged_path.exists());
+        assert!(alias.exists());
+        std::fs::remove_file(&alias).unwrap();
+        root.remove_input_publication(&staged, &published).unwrap();
+
+        // Reparse point (unprivileged NTFS directory junction) must fail closed.
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let junction_path = root.path().join("inputs").join("incomplete").join("escape");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_path)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let escaped_staged = RelativePath::parse("inputs/incomplete/escape/victim.txt").unwrap();
+        assert!(
+            root.remove_input_publication(&escaped_staged, &published)
+                .is_err()
+        );
+        let junction_staged = RelativePath::parse("inputs/incomplete/escape").unwrap();
+        assert!(
+            root.remove_input_publication(&junction_staged, &published)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        std::fs::remove_dir(&junction_path).unwrap();
     }
 }

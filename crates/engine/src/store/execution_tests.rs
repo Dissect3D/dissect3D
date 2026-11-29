@@ -505,7 +505,6 @@ fn cancellation_is_creator_scoped_repeat_safe_and_holds_active_resources() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn dropped_dispatch_reply_retains_store_owned_timing() {
     use super::execution::*;

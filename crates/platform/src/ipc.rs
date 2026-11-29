@@ -479,13 +479,21 @@ impl BootstrapListener {
                             std::ptr::null_mut(),
                         )
                     } != 0;
+                    let code = if connected {
+                        None
+                    } else {
+                        std::io::Error::last_os_error().raw_os_error()
+                    };
                     if connected
-                        || std::io::Error::last_os_error().raw_os_error()
-                            == Some(windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED as i32)
+                        || code == Some(windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED as i32)
+                        || code == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32)
                     {
+                        // ERROR_NO_DATA means the client connected, may have
+                        // buffered a complete request frame, and closed its
+                        // handle before this poll; peer identity and buffered
+                        // bytes remain attached to the server pipe handle.
                         break;
                     }
-                    let code = std::io::Error::last_os_error().raw_os_error();
                     if code != Some(windows_sys::Win32::Foundation::ERROR_PIPE_LISTENING as i32) {
                         return Err(PlatformError::Io);
                     }
@@ -782,15 +790,17 @@ fn windows_write_all(
         };
         if success != 0 && written > 0 {
             offset += written as usize;
-        } else {
-            let code = std::io::Error::last_os_error().raw_os_error();
-            if code != Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
-                return Err(PlatformError::Io);
-            }
+        } else if success != 0 {
+            // On a PIPE_NOWAIT handle, a full buffer succeeds with 0 bytes
+            // written; retry until the frame deadline.
             if Instant::now() >= deadline {
                 return Err(PlatformError::Busy);
             }
             std::thread::sleep(Duration::from_millis(2));
+        } else {
+            // A failed WriteFile (including ERROR_NO_DATA on a closing pipe)
+            // means the peer closed or broke the pipe.
+            return Err(PlatformError::Io);
         }
     }
     Ok(())
@@ -891,6 +901,31 @@ mod pipe_accept_boundary_tests {
         let mut client = connect(&endpoint, &owner, Duration::from_secs(3)).unwrap();
         client.write_frame(b"ready peer").unwrap();
         assert_eq!(client.read_frame().unwrap(), b"confirmed");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_frame_written_before_immediate_close_remains_readable_after_accept() {
+        let parent = tempfile::tempdir().unwrap();
+        let root =
+            OwnedRoot::create_private(&parent.path().join("engine"), RootPurpose::EngineData)
+                .unwrap();
+        let listener =
+            BootstrapListener::bind(&root, "eng_abcdef0123456789abcdef0123456789").unwrap();
+        let endpoint = listener.endpoint().clone();
+        let owner = current_owner_identity().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut channel = listener
+                .accept_with_frame_timeout(Duration::from_secs(3), Duration::from_secs(3))
+                .expect("client frame written before immediate close must still accept");
+            assert_eq!(channel.read_frame().unwrap(), b"abandoned request");
+            let write_started = Instant::now();
+            assert_eq!(channel.write_frame(b"lost ack"), Err(PlatformError::Io));
+            assert!(write_started.elapsed() < Duration::from_secs(1));
+        });
+        let mut client = connect(&endpoint, &owner, Duration::from_secs(3)).unwrap();
+        client.write_frame(b"abandoned request").unwrap();
+        drop(client);
         server.join().unwrap();
     }
 }

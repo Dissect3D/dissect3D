@@ -284,7 +284,7 @@ pub(super) fn actor(
             Command::Execution(command) => live_attempts.handle(&mut connection, command, stopping),
             Command::Results(command) => results::handle(&mut connection, command, stopping),
             Command::AuthorizeExecution(request, reply) => {
-                let result = if stopping || cfg!(windows) {
+                let result = if stopping {
                     Err(CoreError::Busy)
                 } else {
                     reauthorization::authorize(&mut connection, request)

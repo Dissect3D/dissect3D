@@ -17,7 +17,6 @@ fn add_temporary_migration_table(transaction: &Transaction<'_>) -> Result<(), Co
         .map_err(|_| CoreError::StoreUnavailable)
 }
 
-#[cfg(unix)]
 #[test]
 fn migrations_execute_under_required_connection_safety_policy() {
     fn checked_migration(transaction: &Transaction<'_>) -> Result<(), CoreError> {

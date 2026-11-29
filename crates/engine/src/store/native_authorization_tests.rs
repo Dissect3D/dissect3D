@@ -23,7 +23,6 @@ fn enrollment(db: &Connection, policy: GrantPolicy) -> VerifiedEnrollment {
         grant_policy: policy,
     }
 }
-#[cfg(unix)]
 #[test]
 fn execution_enrollment_rolls_back_credentials_and_grants_when_authorization_cannot_commit() {
     let mut db = database();

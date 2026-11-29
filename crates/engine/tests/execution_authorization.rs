@@ -12,7 +12,6 @@ use dissect3d_platform::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc, time::Duration};
-#[cfg(unix)]
 const EXPECTED_EXECUTION_GRANTS: [&str; 15] = [
     "artifacts.read",
     "auth.revoke_self",
@@ -85,7 +84,6 @@ fn exchange(path: &Path, store: &Arc<Store>, message: Value, abandon: bool) -> O
     store.identity().unwrap();
     result
 }
-#[cfg(unix)]
 fn context(store: &Store) -> dissect3d_engine::AuthContext {
     store
         .authenticate(
@@ -95,7 +93,6 @@ fn context(store: &Store) -> dissect3d_engine::AuthContext {
         .unwrap()
 }
 
-#[cfg(unix)]
 #[test]
 fn execution_enrollment_is_atomic_repeat_safe_after_restart_and_preserves_old_receipt_policy() {
     let dir = tempfile::tempdir().unwrap();
@@ -131,7 +128,6 @@ fn execution_enrollment_is_atomic_repeat_safe_after_restart_and_preserves_old_re
     let denied = exchange(&path, &store, message(&store, "enroll_execution"), false).unwrap();
     assert_eq!(denied["error"], "unauthorized");
 }
-#[cfg(unix)]
 #[test]
 fn same_client_authorization_recovers_lost_ack_without_secret_rotation_or_revoked_revival() {
     let dir = tempfile::tempdir().unwrap();
@@ -165,31 +161,7 @@ fn same_client_authorization_recovers_lost_ack_without_secret_rotation_or_revoke
         "unauthorized"
     );
 }
-#[cfg(windows)]
-#[test]
-fn windows_execution_capability_and_both_mutations_remain_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("engine");
-    let store = start(&path);
-    for kind in [
-        "execution_capabilities",
-        "enroll_execution",
-        "authorize_execution",
-    ] {
-        let reply = exchange(&path, &store, message(&store, kind), false).unwrap();
-        assert!(reply.get("error").is_some(), "{kind}");
-    }
-    assert!(
-        store
-            .authenticate(
-                ClientId::parse(CLIENT).unwrap(),
-                TokenDigest::new(Sha256::digest([0x35; 32]).into())
-            )
-            .is_err()
-    );
-}
 
-#[cfg(unix)]
 #[test]
 fn unknown_execution_contract_or_members_reject_before_enrollment() {
     let dir = tempfile::tempdir().unwrap();
