@@ -76,18 +76,11 @@ fn run_write_provider_fixture(mut rest: std::slice::Iter<'_, std::ffi::OsString>
         usage();
         std::process::exit(2);
     };
-    #[cfg(unix)]
     if let Err(error) =
         dissect3d_engine::write_execution_provider_fixture(root, config_a, config_b, cli, output)
     {
         eprintln!("execution fixture tool failed: {}", error.safe_code());
         std::process::exit(1);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (root, config_a, config_b, cli, output);
-        eprintln!("write-provider-fixture is supported only on Unix/WSL2");
-        std::process::exit(2);
     }
 }
 
@@ -125,7 +118,6 @@ fn run_enroll_and_export(mut rest: std::slice::Iter<'_, std::ffi::OsString>) {
     let cancel_wait_root = values
         .get("--cancel-wait-hold-data-root")
         .map(PathBuf::as_path);
-    #[cfg(unix)]
     if let Err(error) = dissect3d_engine::enroll_and_export_execution_fixture(
         root,
         pre_receipt_root,
@@ -135,12 +127,6 @@ fn run_enroll_and_export(mut rest: std::slice::Iter<'_, std::ffi::OsString>) {
     ) {
         eprintln!("execution fixture tool failed: {}", error.safe_code());
         std::process::exit(1);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (root, pre_receipt_root, cancel_wait_root, cli, output);
-        eprintln!("enroll-and-export is supported only on Unix");
-        std::process::exit(2);
     }
 }
 

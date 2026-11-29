@@ -1,12 +1,9 @@
 //! Isolated execution host for the explicitly prepared r2 package (WE-P06,
 //! WE-P09). Prepare its data root first with `execution_fixture_tool`.
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 const PRE_RECEIPT_HOLD_MAX_MS: u64 = 4_500;
-#[cfg(unix)]
 const CANCEL_WAIT_HOLD_MAX_MS: u64 = 10_000;
 
 #[tokio::main]
@@ -75,7 +72,6 @@ fn parse_bound_ms(value: &std::ffi::OsStr, max: u64) -> Option<u64> {
     (1..=max).contains(&ms).then_some(ms)
 }
 
-#[cfg(unix)]
 async fn run(path: PathBuf, pre_receipt_hold_ms: Option<u64>, cancel_wait_hold_ms: Option<u64>) {
     let holds = dissect3d_engine::ExecutionTestHolds {
         pre_receipt_hold: pre_receipt_hold_ms
@@ -90,13 +86,6 @@ async fn run(path: PathBuf, pre_receipt_hold_ms: Option<u64>, cancel_wait_hold_m
         );
         std::process::exit(1);
     }
-}
-
-/// Windows execution services are not wired yet (B-WINDOWS); refuse plainly.
-#[cfg(not(unix))]
-async fn run(_path: PathBuf, _pre_receipt_hold_ms: Option<u64>, _cancel_wait_hold_ms: Option<u64>) {
-    eprintln!("execution test host is not available on this platform yet");
-    std::process::exit(1);
 }
 
 fn usage() {

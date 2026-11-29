@@ -11,7 +11,7 @@
 #[path = "provider_export_tests.rs"]
 mod tests;
 
-use crate::submission_fixture::FixtureError;
+use crate::submission_fixture::{FixtureError, strip_windows_verbatim_disk_prefix};
 use dissect3d_api::{ClientId, EnrollmentId, InstallationId, InstanceId};
 use dissect3d_platform::{OwnedRoot, PlatformError, RelativePath, RootPurpose};
 use serde::Deserialize;
@@ -95,8 +95,9 @@ pub fn write_execution_provider_fixture(
     }
     let engine_root = OwnedRoot::open(data_root, RootPurpose::EngineData)
         .map_err(|_| FixtureError::InvalidRoot)?;
-    let canonical_data_root =
-        std::fs::canonicalize(data_root).map_err(|_| FixtureError::InvalidRoot)?;
+    let canonical_data_root = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(data_root).map_err(|_| FixtureError::InvalidRoot)?,
+    );
     let verified = dissect3d_connection::verify_engine(&engine_root, Duration::from_secs(5))
         .map_err(|_| FixtureError::Provider)?;
     let discovery = verified.discovery;
@@ -128,8 +129,9 @@ pub fn write_execution_provider_fixture(
         OwnedRoot::create_private(output_parent, RootPurpose::ClientConfig)
     }
     .map_err(|_| FixtureError::Storage)?;
-    let canonical_out_dir =
-        std::fs::canonicalize(output_parent).map_err(|_| FixtureError::Storage)?;
+    let canonical_out_dir = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(output_parent).map_err(|_| FixtureError::Storage)?,
+    );
 
     let paths = [
         output_name,
@@ -221,8 +223,9 @@ pub fn enroll_and_export_execution_fixture(
 
     let engine_root = OwnedRoot::open(data_root, RootPurpose::EngineData)
         .map_err(|_| FixtureError::InvalidRoot)?;
-    let canonical_data_root =
-        std::fs::canonicalize(data_root).map_err(|_| FixtureError::InvalidRoot)?;
+    let canonical_data_root = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(data_root).map_err(|_| FixtureError::InvalidRoot)?,
+    );
     let primary_discovery =
         dissect3d_connection::verify_engine(&engine_root, Duration::from_secs(5))
             .map_err(|_| FixtureError::Provider)?
@@ -230,8 +233,9 @@ pub fn enroll_and_export_execution_fixture(
 
     let pre_receipt_root = OwnedRoot::open(pre_receipt_hold_data_root, RootPurpose::EngineData)
         .map_err(|_| FixtureError::InvalidRoot)?;
-    let canonical_pre_receipt_root =
-        std::fs::canonicalize(pre_receipt_hold_data_root).map_err(|_| FixtureError::InvalidRoot)?;
+    let canonical_pre_receipt_root = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(pre_receipt_hold_data_root).map_err(|_| FixtureError::InvalidRoot)?,
+    );
     if canonical_pre_receipt_root == canonical_data_root {
         return Err(FixtureError::InvalidRoot);
     }
@@ -244,8 +248,9 @@ pub fn enroll_and_export_execution_fixture(
         Some(cancel_root_path) => {
             let cancel_root = OwnedRoot::open(cancel_root_path, RootPurpose::EngineData)
                 .map_err(|_| FixtureError::InvalidRoot)?;
-            let canonical_cancel_root =
-                std::fs::canonicalize(cancel_root_path).map_err(|_| FixtureError::InvalidRoot)?;
+            let canonical_cancel_root = strip_windows_verbatim_disk_prefix(
+                std::fs::canonicalize(cancel_root_path).map_err(|_| FixtureError::InvalidRoot)?,
+            );
             let discovery =
                 dissect3d_connection::verify_engine(&cancel_root, Duration::from_secs(5))
                     .map_err(|_| FixtureError::Provider)?
@@ -282,8 +287,9 @@ pub fn enroll_and_export_execution_fixture(
         OwnedRoot::create_private(output_parent, RootPurpose::ClientConfig)
     }
     .map_err(|_| FixtureError::Storage)?;
-    let canonical_out_dir =
-        std::fs::canonicalize(output_parent).map_err(|_| FixtureError::Storage)?;
+    let canonical_out_dir = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(output_parent).map_err(|_| FixtureError::Storage)?,
+    );
 
     let mut reserved_files = vec![
         output_name,
@@ -502,7 +508,9 @@ fn canonical_regular_file(path: &Path) -> Result<PathBuf, FixtureError> {
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(FixtureError::Credential);
     }
-    std::fs::canonicalize(path).map_err(|_| FixtureError::Credential)
+    std::fs::canonicalize(path)
+        .map(strip_windows_verbatim_disk_prefix)
+        .map_err(|_| FixtureError::Credential)
 }
 
 fn load_profile_credential(
@@ -528,8 +536,9 @@ fn load_profile_credential(
         return Err(FixtureError::Credential);
     }
     let _ = connection.engine_binary;
-    let configured_root =
-        std::fs::canonicalize(configured_root).map_err(|_| FixtureError::Credential)?;
+    let configured_root = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(configured_root).map_err(|_| FixtureError::Credential)?,
+    );
     if configured_root != canonical_data_root {
         return Err(FixtureError::Credential);
     }

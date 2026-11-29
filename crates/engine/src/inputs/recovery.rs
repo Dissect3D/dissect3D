@@ -388,6 +388,7 @@ mod publication_recovery_tests {
     use dissect3d_api::{ClientId, EnrollmentId, TokenDigest};
     use sha2::{Digest, Sha256};
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn interrupted_two_link_publication_must_release_reservation_after_recovery() {
         let (_parent, root_path, state) = super::tests::fixture();
@@ -475,5 +476,108 @@ mod publication_recovery_tests {
             ),
             Err(crate::CoreError::CapacityExceeded("upload_concurrency_max"))
         ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn interrupted_single_link_publication_releases_reservation_while_hard_link_fails_closed()
+    {
+        let (_parent, root_path, state) = super::tests::fixture();
+        let identity = state.store.identity().unwrap();
+        let client_id = ClientId::parse("cli_0123456789abcdef0123456789abcdef").unwrap();
+        let digest = TokenDigest::new(Sha256::digest([42; 32]).into());
+        state
+            .store
+            .enroll(VerifiedEnrollment::new_submission_access(
+                dissect3d_platform::current_owner_identity().unwrap(),
+                identity.installation_id,
+                identity.instance_id,
+                EnrollmentId::parse("enr_0123456789abcdef0123456789abcdef").unwrap(),
+                client_id.clone(),
+                digest.clone(),
+            ))
+            .unwrap();
+        let context = state.store.authenticate(client_id, digest).unwrap();
+
+        // 1. Single-link abandoned staged + published files release the reservation.
+        let reservation = state
+            .store
+            .reserve_upload(
+                context.clone(),
+                8,
+                "application/octet-stream".to_owned(),
+                state.root.available_space_bytes().unwrap(),
+            )
+            .unwrap();
+        let stage = RelativePath::parse(format!(
+            "inputs/staging/{}.part",
+            reservation.input_id.as_str()
+        ))
+        .unwrap();
+        let data =
+            RelativePath::parse(format!("inputs/data/{}.bin", reservation.input_id.as_str()))
+                .unwrap();
+        let mut writer = state.root.begin_input(&stage).unwrap();
+        writer.write_chunk(b"snapshot").unwrap();
+        writer.finish(&data).unwrap();
+        let mut stage_writer = state.root.begin_input(&stage).unwrap();
+        stage_writer.write_chunk(b"leftover").unwrap();
+        drop(stage_writer);
+        drop(reservation);
+
+        let mut scans = RecoveryScans::new();
+        reconcile(&state, &mut scans).await.unwrap();
+        reconcile(&state, &mut scans).await.unwrap();
+        let db = rusqlite::Connection::open(root_path.join("metadata.sqlite3")).unwrap();
+        let remaining: i64 = db
+            .query_row("SELECT count(*) FROM input_upload_reservations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(!state.root.path_for_native_vfs(&stage).exists());
+        assert!(!state.root.path_for_native_vfs(&data).exists());
+
+        // 2. Unexpected hard-link (nlink > 1) fails closed and retains the reservation.
+        let aliased_reservation = state
+            .store
+            .reserve_upload(
+                context,
+                8,
+                "application/octet-stream".to_owned(),
+                state.root.available_space_bytes().unwrap(),
+            )
+            .unwrap();
+        let aliased_stage = RelativePath::parse(format!(
+            "inputs/staging/{}.part",
+            aliased_reservation.input_id.as_str()
+        ))
+        .unwrap();
+        let mut writer = state.root.begin_input(&aliased_stage).unwrap();
+        writer.write_chunk(b"aliased!").unwrap();
+        drop(writer);
+        let external_alias = _parent.path().join("external-alias.part");
+        std::fs::hard_link(
+            state.root.path_for_native_vfs(&aliased_stage),
+            &external_alias,
+        )
+        .unwrap();
+        drop(aliased_reservation);
+
+        assert!(
+            reconcile(&state, &mut scans).await.is_err(),
+            "hard-linked staged file must fail closed during recovery"
+        );
+        let still_charged: i64 = db
+            .query_row("SELECT count(*) FROM input_upload_reservations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            still_charged, 1,
+            "hard-linked staged file must fail closed and retain its reservation"
+        );
+        assert!(state.root.path_for_native_vfs(&aliased_stage).exists());
+        std::fs::remove_file(&external_alias).unwrap();
     }
 }

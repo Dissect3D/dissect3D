@@ -41,16 +41,16 @@ use dissect3d_platform::{AttemptRoot, OwnedRoot, PrivateInputReader};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
 /// Host-side test-support hold options for `execution_test_host` (`WE-P09`).
 ///
-/// Strictly compiled behind `cfg(all(unix, feature = "test-support"))`; never
+/// Strictly compiled behind `cfg(feature = "test-support")`; never
 /// exposed via production engine builds, CLI flags, config files, or env vars.
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecutionTestHolds {
     /// Delay returning the `POST /v1/jobs` acceptance reply on negotiated
@@ -191,7 +191,7 @@ impl StopRegistry {
             });
         }
     }
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     fn has_job(&self, job_id: &JobId) -> bool {
         let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         map.values().any(|(job, _)| job == job_id)
@@ -224,9 +224,9 @@ struct Owned {
     stopping: AtomicBool,
     /// Attempts dispatched and not yet routed to an outcome.
     active: watch::Sender<usize>,
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     holds: ExecutionTestHolds,
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     shutdown_signal: watch::Sender<bool>,
 }
 
@@ -238,7 +238,7 @@ impl ExecutionHandle {
     }
     /// Wait out the host-side `pre_receipt_hold`, if configured (`WE-P09`).
     /// Aborts immediately if engine shutdown begins.
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) async fn wait_pre_receipt_hold(&self) {
         let Some(delay) = self.owned.holds.pre_receipt_hold else {
             return;
@@ -254,7 +254,7 @@ impl ExecutionHandle {
     }
     /// Deliver a durably committed stop intent (see `StopRegistry::signal`).
     pub(crate) fn signal(&self, job_id: &JobId, intent: StopIntent) -> bool {
-        #[cfg(all(unix, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if intent == StopIntent::UserCancel
             && let Some(delay) = self.owned.holds.cancel_wait_hold
             && !self.owned.stopping.load(Ordering::Acquire)
@@ -308,7 +308,7 @@ impl ExecutionHandle {
     pub(crate) async fn shutdown(&self, deadline: Instant) -> ShutdownOutcome {
         self.owned.clock.begin(deadline);
         self.owned.stopping.store(true, Ordering::Release);
-        #[cfg(all(unix, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         self.owned.shutdown_signal.send_replace(true);
         self.owned.stops.signal_all(StopIntent::EngineShutdown);
         let mut active = self.owned.active.subscribe();
@@ -347,9 +347,9 @@ pub(crate) enum ShutdownOutcome {
 pub(crate) fn start<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
 ) -> ExecutionHandle {
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     return start_with_holds(deps, ExecutionTestHolds::default());
-    #[cfg(not(all(unix, feature = "test-support")))]
+    #[cfg(not(feature = "test-support"))]
     {
         let (wake, wakes) = mpsc::channel(1);
         let owned = Arc::new(Owned {
@@ -369,7 +369,7 @@ pub(crate) fn start<S: ControllerStore, A: AttemptSource>(
 }
 
 /// Start the controller with host-side `test-support` holds (`WE-P09`).
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn start_with_holds<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
     holds: ExecutionTestHolds,
@@ -680,7 +680,7 @@ mod tests {
         assert!(!stops.signal(&other, StopIntent::UserCancel));
     }
 
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn pre_receipt_hold_waits_and_aborts_on_shutdown() {
         let (wake, _wakes) = mpsc::channel(1);
@@ -740,7 +740,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn cancel_wait_hold_delays_user_cancel_only() {
         let (wake, _wakes) = mpsc::channel(1);

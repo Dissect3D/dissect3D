@@ -66,7 +66,7 @@ fn binary(variable: &str, fallback: &str) -> PathBuf {
         .to_owned();
     let path = std::env::var_os(variable)
         .map(PathBuf::from)
-        .unwrap_or_else(|| debug.join(fallback));
+        .unwrap_or_else(|| debug.join(format!("{fallback}{}", std::env::consts::EXE_SUFFIX)));
     assert!(
         path.is_absolute() && path.is_file(),
         "BLOCKED: build {variable}"

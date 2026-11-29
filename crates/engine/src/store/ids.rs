@@ -22,7 +22,6 @@ pub(crate) fn random_id(prefix: &str) -> Result<String, CoreError> {
     Ok(value)
 }
 
-#[cfg(unix)]
 pub(super) fn digest_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(64);

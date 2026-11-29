@@ -257,7 +257,7 @@ async fn stream_to_file<S, B, E>(
     declared_length: u64,
     total_deadline: tokio::time::Instant,
     reservation_lease: Arc<()>,
-) -> Result<(PrivateInputWriter, [u8; 32]), (InputError, Option<PrivateInputWriter>)>
+) -> Result<(PrivateInputWriter, [u8; 32]), (InputError, Option<Box<PrivateInputWriter>>)>
 where
     S: Stream<Item = Result<B, E>> + Unpin,
     B: AsRef<[u8]>,
@@ -281,7 +281,7 @@ async fn stream_to_file_with_write<S, B, E>(
     total_deadline: tokio::time::Instant,
     reservation_lease: Arc<()>,
     write: fn(&mut PrivateInputWriter, &[u8]) -> Result<(), PlatformError>,
-) -> Result<(PrivateInputWriter, [u8; 32]), (InputError, Option<PrivateInputWriter>)>
+) -> Result<(PrivateInputWriter, [u8; 32]), (InputError, Option<Box<PrivateInputWriter>>)>
 where
     S: Stream<Item = Result<B, E>> + Unpin,
     B: AsRef<[u8]>,
@@ -306,7 +306,7 @@ async fn stream_to_file_in_budget<S, B, E>(
     budget: &UploadBudget,
     reservation_lease: Arc<()>,
     write: fn(&mut PrivateInputWriter, &[u8]) -> Result<(), PlatformError>,
-) -> Result<(PrivateInputWriter, [u8; 32]), (InputError, Option<PrivateInputWriter>)>
+) -> Result<(PrivateInputWriter, [u8; 32]), (InputError, Option<Box<PrivateInputWriter>>)>
 where
     S: Stream<Item = Result<B, E>> + Unpin,
     B: AsRef<[u8]>,
@@ -315,7 +315,7 @@ where
     let mut digest = Sha256::new();
     loop {
         if let Err(error) = budget.check() {
-            return Err((error, Some(writer)));
+            return Err((error, Some(Box::new(writer))));
         }
         let frame = tokio::time::timeout_at(
             budget.deadline,
@@ -325,14 +325,14 @@ where
         let frame = match frame {
             Ok(Ok(Some(Ok(frame)))) => frame,
             Ok(Ok(None)) if received == declared_length => break,
-            _ => return Err((InputError::Transfer, Some(writer))),
+            _ => return Err((InputError::Transfer, Some(Box::new(writer)))),
         };
         let bytes = frame.as_ref();
         if received
             .checked_add(bytes.len() as u64)
             .is_none_or(|n| n > declared_length)
         {
-            return Err((InputError::Transfer, Some(writer)));
+            return Err((InputError::Transfer, Some(Box::new(writer))));
         }
         for chunk in bytes.chunks(MAX_CHUNK_BYTES) {
             let owned = chunk.to_vec();
@@ -350,7 +350,7 @@ where
             };
             writer = next_writer;
             if write_result.is_err() {
-                return Err((InputError::Storage, Some(writer)));
+                return Err((InputError::Storage, Some(Box::new(writer))));
             }
             digest.update(chunk);
         }

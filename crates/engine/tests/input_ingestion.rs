@@ -1,13 +1,9 @@
-#![cfg_attr(
-    unix,
-    expect(
-        clippy::expect_used,
-        clippy::disallowed_methods,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup; \
-                  direct SQLite opens inspect engine state from outside the store"
-    )
+#![expect(
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup; \
+              direct SQLite opens inspect engine state from outside the store"
 )]
-#![cfg(unix)]
 
 use dissect3d_api::{
     Client, ClientError, ClientId, ClientLimits, ConnectionMaterial, EnrollmentReceipt, ErrorCode,
@@ -36,7 +32,6 @@ const CLIENT_ID: &str = "cli_0123456789abcdef0123456789abcdef";
 const ENROLLMENT_ID: &str = "enr_0123456789abcdef0123456789abcdef";
 const SECRET_HEX: &str = "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     let parent = TempDir::new().expect("temporary parent");
@@ -338,9 +333,39 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
         "the overlong source can leave one unreferenced capture if its declared bytes reached the server before the client detected excess source bytes"
     );
 
-    let stray_link = root_path.join("inputs/data/unrecognized.entry.bin");
-    std::os::unix::fs::symlink("missing-target", &stray_link)
-        .expect("seed an ambiguous no-follow scan entry");
+    let stray_link = root_path
+        .join("inputs")
+        .join("data")
+        .join("unrecognized.entry.bin");
+    #[cfg(unix)]
+    let stray_is_junction = {
+        std::os::unix::fs::symlink("missing-target", &stray_link)
+            .expect("seed an ambiguous no-follow scan entry");
+        false
+    };
+    #[cfg(windows)]
+    let stray_is_junction = match std::os::windows::fs::symlink_file("missing-target", &stray_link)
+    {
+        Ok(()) => false,
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            let outside_dir = parent.path().join("outside-target");
+            std::fs::create_dir(&outside_dir).expect("outside target directory");
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&stray_link)
+                .arg(&outside_dir)
+                .output()
+                .expect("mklink junction");
+            assert!(
+                output.status.success(),
+                "junction creation: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            true
+        }
+        Err(error) => panic!("symlink_file failed: {error}"),
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if std::fs::symlink_metadata(&stray_link).is_err() {
@@ -351,19 +376,32 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     })
     .await
     .expect("bounded recovery quarantines an ambiguous entry");
-    let quarantined = std::fs::read_dir(root_path.join("inputs/quarantine"))
+    let mut quarantined_reparse = None;
+    for entry in std::fs::read_dir(root_path.join("inputs/quarantine"))
         .expect("private quarantine directory")
-        .map(|entry| {
-            entry
-                .expect("quarantine entry")
-                .file_type()
-                .expect("entry type")
-        })
-        .any(|kind| kind.is_symlink());
-    assert!(
-        quarantined,
-        "quarantine preserves the link without following it"
-    );
+    {
+        let entry = entry.expect("quarantine entry");
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).expect("quarantine entry metadata");
+        #[cfg(unix)]
+        let is_reparse = meta.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        if is_reparse {
+            quarantined_reparse = Some(path);
+            break;
+        }
+    }
+    let quarantined_path =
+        quarantined_reparse.expect("quarantine preserves the link without following it");
+    if stray_is_junction {
+        std::fs::remove_dir(&quarantined_path).expect("remove quarantined junction");
+    }
 
     let expired_path = RelativePath::parse(format!(
         "inputs/data/{}.bin",

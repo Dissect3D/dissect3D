@@ -6,15 +6,10 @@
 
 mod access;
 mod discovery;
-#[cfg(any(unix, test))]
 mod framing;
-#[cfg(unix)]
 mod inputs;
-#[cfg(unix)]
 mod jobs;
-#[cfg(unix)]
 mod results;
-#[cfg(unix)]
 mod storage;
 
 #[cfg(feature = "test-support")]
@@ -28,7 +23,6 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -53,34 +47,28 @@ pub struct HttpServer {
     ca_sha256: [u8; 32],
     endpoint: SocketAddr,
     request_timeout: Duration,
-    #[cfg(unix)]
     recovery_state: Arc<crate::inputs::InputService>,
-    #[cfg(unix)]
     job_recovery_state: Arc<crate::jobs::JobsService>,
 }
 
 #[derive(Clone)]
 struct ServiceState {
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     test_hooks: Arc<crate::submission::test_support::Hooks>,
     store: Arc<Store>,
     host: String,
     policy: CorePolicy,
     diagnostic_root: Arc<OwnedRoot>,
     diagnostic_permit: Arc<Semaphore>,
-    #[cfg(unix)]
     inputs: Arc<crate::inputs::InputService>,
     catalog: Arc<Catalog>,
     /// The facts discovery observations explain: Phase 2 values, or the
     /// explicit execution host's engine-owned facts (WE-P06/6).
     observations: Arc<dyn crate::support::ObservationSource>,
-    #[cfg(unix)]
     submissions: Arc<crate::submission::service::SubmissionService>,
-    #[cfg(unix)]
     jobs: Arc<crate::jobs::JobsService>,
     /// Present only in an explicitly composed execution host (WE-001): the
     /// controller that negotiated execution routes drive.
-    #[cfg_attr(not(unix), allow(dead_code))]
     execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
 }
 
@@ -97,12 +85,12 @@ struct AuthorizedRequest {
 }
 
 impl HttpServer {
-    #[cfg(all(test, unix, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn test_router(&self) -> Router {
         self.router.clone()
     }
 
-    #[cfg(all(test, unix, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn test_recovery_states(
         &self,
     ) -> (
@@ -145,7 +133,7 @@ impl HttpServer {
     }
 
     /// The explicit execution host: prepared admission plus the controller.
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) async fn bind_with_execution(
         root: &OwnedRoot,
         store: Arc<Store>,
@@ -185,21 +173,18 @@ impl HttpServer {
             OwnedRoot::open(root.path(), dissect3d_platform::RootPurpose::EngineData)
                 .map_err(|_| HttpError::Store)?;
         let diagnostic_root = Arc::new(diagnostic_root);
-        #[cfg(unix)]
         let inputs = Arc::new(crate::inputs::InputService::new(
             store.clone(),
             diagnostic_root.clone(),
         ));
-        #[cfg(all(unix, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let prepared = prepared_readiness
             .as_ref()
             .map(crate::submission::admission::PreparedAdmission::from_verified_fixture);
-        #[cfg(all(unix, not(feature = "test-support")))]
+        #[cfg(not(feature = "test-support"))]
         let prepared = None;
-        #[cfg(all(not(unix), feature = "test-support"))]
-        let _ = prepared_readiness;
         let observations: Arc<dyn crate::support::ObservationSource> = match &execution {
-            #[cfg(all(unix, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             Some(handle) => match &prepared_readiness {
                 Some(readiness) => Arc::new(crate::execution_fixture::observations::host_facts(
                     readiness,
@@ -209,12 +194,10 @@ impl HttpServer {
             },
             _ => Arc::new(crate::support::PhaseTwoFacts),
         };
-        #[cfg(unix)]
         let jobs = Arc::new(crate::jobs::JobsService::new(
             store.clone(),
             diagnostic_root.clone(),
         ));
-        #[cfg(unix)]
         let submissions = Arc::new(crate::submission::service::SubmissionService::new(
             store.clone(),
             diagnostic_root.clone(),
@@ -224,26 +207,21 @@ impl HttpServer {
             jobs.clone(),
         ));
         let state = Arc::new(ServiceState {
-            #[cfg(all(unix, test))]
+            #[cfg(test)]
             test_hooks: crate::submission::test_support::for_root(root.path()),
             store,
             host,
             policy,
             diagnostic_root,
             diagnostic_permit: Arc::new(Semaphore::new(1)),
-            #[cfg(unix)]
             inputs,
             catalog,
             observations,
-            #[cfg(unix)]
             submissions,
-            #[cfg(unix)]
             jobs,
             execution,
         });
-        #[cfg(unix)]
         let recovery_state = state.inputs.clone();
-        #[cfg(unix)]
         let job_recovery_state = state.jobs.clone();
         let router = access::router(state);
         Ok(Self {
@@ -254,9 +232,7 @@ impl HttpServer {
             ca_sha256: tls.ca_sha256,
             endpoint,
             request_timeout,
-            #[cfg(unix)]
             recovery_state,
-            #[cfg(unix)]
             job_recovery_state,
         })
     }
@@ -290,16 +266,12 @@ impl HttpServer {
         mut shutdown: oneshot::Receiver<Instant>,
         ready: Option<oneshot::Sender<()>>,
     ) -> Result<(), HttpError> {
-        #[cfg(unix)]
         let (recovery_stop, recovery_shutdown) = oneshot::channel();
-        #[cfg(unix)]
         let mut recovery_task = tokio::spawn(crate::inputs::recovery::run(
             self.recovery_state.clone(),
             recovery_shutdown,
         ));
-        #[cfg(unix)]
         let (job_recovery_stop, job_recovery_shutdown) = oneshot::channel();
-        #[cfg(unix)]
         let mut job_recovery_task =
             tokio::spawn(self.job_recovery_state.run_recovery(job_recovery_shutdown));
         let acceptor = TlsAcceptor::from(self.tls);
@@ -314,10 +286,10 @@ impl HttpServer {
             let accepted = tokio::select! {
                 deadline = &mut shutdown => break deadline.unwrap_or_else(|_| Instant::now()),
                 _ = async {
-                    #[cfg(unix)]
-                    { tokio::select! {_=&mut recovery_task=>{},_=&mut job_recovery_task=>{}} }
-                    #[cfg(not(unix))]
-                    std::future::pending::<()>().await;
+                    tokio::select! {
+                        _ = &mut recovery_task => {}
+                        _ = &mut job_recovery_task => {}
+                    }
                 } => return Err(HttpError::Store),
                 accepted = self.listener.accept() => accepted.map_err(|_| HttpError::Accept)?,
             };
@@ -336,27 +308,19 @@ impl HttpServer {
             let router = self.router.clone();
             connections.spawn(async move {
                 let _permit = permit;
-                #[cfg(unix)]
-                {
-                    let (upload_signal_tx, mut upload_signal_rx) = oneshot::channel();
-                    let signal = UploadDeadlineSignal(Arc::new(Mutex::new(Some(upload_signal_tx))));
-                    let router = router.layer(axum::Extension(signal));
-                    let serving = serve_connection(stream, acceptor, router);
-                    tokio::pin!(serving);
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(request_deadline.into()) => {}
-                        _ = &mut serving => {}
-                        signal = &mut upload_signal_rx => {
-                            if signal.is_ok() {
-                                let _ = serving.await;
-                            }
+                let (upload_signal_tx, mut upload_signal_rx) = oneshot::channel();
+                let signal = UploadDeadlineSignal(Arc::new(Mutex::new(Some(upload_signal_tx))));
+                let router = router.layer(axum::Extension(signal));
+                let serving = serve_connection(stream, acceptor, router);
+                tokio::pin!(serving);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(request_deadline.into()) => {}
+                    _ = &mut serving => {}
+                    signal = &mut upload_signal_rx => {
+                        if signal.is_ok() {
+                            let _ = serving.await;
                         }
                     }
-                }
-                #[cfg(not(unix))]
-                {
-                    let serving = serve_connection(stream, acceptor, router);
-                    let _ = tokio::time::timeout_at(request_deadline.into(), serving).await;
                 }
             });
         };
@@ -375,13 +339,10 @@ impl HttpServer {
             }
         }
         while connections.join_next().await.is_some() {}
-        #[cfg(unix)]
-        {
-            let _ = recovery_stop.send(());
-            let _ = job_recovery_stop.send(());
-            job_recovery_task.await.map_err(|_| HttpError::Store)?;
-            recovery_task.await.map_err(|_| HttpError::Store)?;
-        }
+        let _ = recovery_stop.send(());
+        let _ = job_recovery_stop.send(());
+        job_recovery_task.await.map_err(|_| HttpError::Store)?;
+        recovery_task.await.map_err(|_| HttpError::Store)?;
         Ok(())
     }
 }
@@ -398,10 +359,8 @@ pub enum HttpError {
 /// Per-connection signal for the one authorized route allowed to exceed the
 /// short core request deadline.
 #[derive(Clone)]
-#[cfg(unix)]
 struct UploadDeadlineSignal(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
-#[cfg(unix)]
 impl UploadDeadlineSignal {
     pub(super) fn signal(&self) {
         if let Ok(mut sender) = self.0.lock()
@@ -418,11 +377,8 @@ async fn serve_connection(stream: TcpStream, acceptor: TlsAcceptor, router: Rout
     else {
         return;
     };
-    #[cfg(unix)]
     let framing = framing::WireFraming::default();
-    #[cfg(unix)]
     let router = router.layer(axum::Extension(framing.clone()));
-    #[cfg(unix)]
     let stream = framing::FramingIo::new(stream, framing);
     let service = TowerToHyperService::new(router);
     let mut builder = http1::Builder::new();
@@ -449,12 +405,8 @@ async fn engine_info(
         "auth.revoke_self".to_owned(),
         "engine.shutdown".to_owned(),
         "operation.show_own".to_owned(),
+        "inputs.create".to_owned(),
     ];
-    #[cfg(unix)]
-    let supported_operations = supported_operations
-        .into_iter()
-        .chain(std::iter::once("inputs.create".to_owned()))
-        .collect::<Vec<_>>();
     let granted_operations = context.granted_operations().to_vec();
     let mut limits = BTreeMap::new();
     limits.insert(
@@ -517,10 +469,7 @@ async fn engine_info(
     // The current native server processes one frame at a time, within the
     // accepted admission ceiling. Do not advertise parallel handling it lacks.
     limits.insert("bootstrap_connections".to_owned(), 1);
-    #[cfg(unix)]
     let submission = Some(crate::inputs::policy::capability());
-    #[cfg(not(unix))]
-    let submission = None;
     EngineInfo {
         api_version: "1.0".to_owned(),
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -629,23 +578,15 @@ mod limit_tests {
         };
         let info = engine_info(identity, context, &CorePolicy::default(), false).await;
         assert_eq!(info.granted_operations, grants);
-        #[cfg(unix)]
-        {
-            let submission = info.submission.expect("Unix capture capability");
-            assert_eq!(submission.operations, vec!["inputs.create"]);
-            assert!(!submission.dispatch_enabled);
-            assert_eq!(submission.limits["input_bytes_max"], 268_435_456);
-            assert_eq!(submission.limits["upload_concurrency_max"], 2);
-            assert!(
-                info.supported_operations
-                    .iter()
-                    .any(|operation| operation == "inputs.create")
-            );
-        }
-        #[cfg(not(unix))]
-        {
-            assert!(info.submission.is_none());
-            assert_eq!(info.supported_operations.len(), 5);
-        }
+        let submission = info.submission.expect("capture capability");
+        assert_eq!(submission.operations, vec!["inputs.create"]);
+        assert!(!submission.dispatch_enabled);
+        assert_eq!(submission.limits["input_bytes_max"], 268_435_456);
+        assert_eq!(submission.limits["upload_concurrency_max"], 2);
+        assert!(
+            info.supported_operations
+                .iter()
+                .any(|operation| operation == "inputs.create")
+        );
     }
 }

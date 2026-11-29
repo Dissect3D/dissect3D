@@ -125,7 +125,7 @@ pub async fn run_submission_test_engine(data_root: &Path) -> Result<(), StartupE
 /// Isolated execution host backed by the explicitly prepared r2 package
 /// (WE-P06/WE-P09): prepared admission plus the controller, so accepted jobs
 /// dispatch to the contained r2 worker. Never the normal composition.
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine(data_root: &Path) -> Result<(), StartupError> {
     run_execution_test_engine_with_holds(
         data_root,
@@ -136,7 +136,7 @@ pub async fn run_execution_test_engine(data_root: &Path) -> Result<(), StartupEr
 
 /// Isolated execution host with explicit host-side `test-support` holds
 /// (`WE-P09`, `fixture-contract.md`). Never available in normal builds.
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine_with_holds(
     data_root: &Path,
     holds: crate::execution::controller::ExecutionTestHolds,
@@ -213,7 +213,7 @@ enum Composition {
         Arc<crate::support::Catalog>,
         Box<crate::submission_fixture::PreparedReadiness>,
     ),
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     Execution(
         Box<crate::execution_fixture::preparation::PreparedExecutionFixture>,
         crate::execution::controller::ExecutionTestHolds,
@@ -263,7 +263,7 @@ async fn run_engine_inner(
         .map_err(|_| StartupError::Bootstrap)?;
     let bootstrap_endpoint = discovery_bootstrap(bootstrap.endpoint())?;
     // The execution controller, when this host composes one (WE-P07/3).
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
     let server = match composition {
         Composition::Catalog(catalog) => {
@@ -286,7 +286,7 @@ async fn run_engine_inner(
             )
             .await
         }
-        #[cfg(all(unix, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         Composition::Execution(mut fixture, holds) => {
             let catalog = Arc::new(std::mem::replace(
                 &mut fixture.catalog,
@@ -424,7 +424,7 @@ async fn run_engine_inner(
     // WE-005: running attempts stop within the same core deadline, before
     // the final store/session completion. An early end (HTTP failure) still
     // stops them, with a fresh bounded deadline; its result is an error anyway.
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     let execution_stop = match &execution {
         Some(handle) => {
             let deadline = match &end {
@@ -464,7 +464,7 @@ async fn run_engine_inner(
         }
     });
     // Uncertain worker cleanup is never a clean shutdown (WE-005).
-    #[cfg(all(unix, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     let result = result.and(
         if execution_stop == crate::execution::controller::ShutdownOutcome::Clean {
             Ok(())

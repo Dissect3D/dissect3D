@@ -12,7 +12,6 @@ use tempfile::{TempDir, tempdir};
 const UPGRADE_BACKUP: &str = "recovery/metadata-v8-upgrade.sqlite3";
 const LEGACY_BACKUP: &str = "recovery/metadata-upgrade.sqlite3";
 
-#[cfg(unix)]
 #[test]
 fn upload_reservations_do_not_promise_the_same_free_bytes_twice() {
     let fixture = new_fixture();

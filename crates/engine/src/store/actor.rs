@@ -4,15 +4,13 @@
 use super::*;
 
 pub(super) enum Command {
-    #[cfg(unix)]
     ExecutionRead(execution_reads::ReadCommand),
-    #[cfg(unix)]
     ResultRead(results_reads::ResultReadCommand),
     #[allow(dead_code, reason = "private execution consumers follow in WE-P04/06")]
     Execution(execution::ExecutionCommand),
     #[allow(dead_code, reason = "private result consumers follow in RP-P03/WE-P06")]
     Results(results::ResultCommand),
-    #[cfg(all(test, unix, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     JobLimits(
         admission::AcceptanceLimits,
         mpsc::SyncSender<Result<(), CoreError>>,
@@ -47,7 +45,6 @@ pub(super) enum Command {
         OperationId,
         mpsc::SyncSender<Result<OperationSnapshot, CoreError>>,
     ),
-    #[cfg(unix)]
     ReserveUpload(
         AuthContext,
         u64,
@@ -55,41 +52,33 @@ pub(super) enum Command {
         u64,
         mpsc::SyncSender<Result<UploadReservation, CoreError>>,
     ),
-    #[cfg(unix)]
     CompleteUpload(
         AuthContext,
         UploadReservation,
         DurableInput,
         mpsc::SyncSender<Result<InputReceipt, CoreError>>,
     ),
-    #[cfg(unix)]
     AbandonUpload(String, mpsc::SyncSender<Result<(), CoreError>>),
-    #[cfg(unix)]
     PinVerifiedInputs(
         AuthContext,
         Vec<InputId>,
         mpsc::SyncSender<Result<inputs::PinnedInputSet, CoreError>>,
     ),
-    #[cfg(unix)]
     ClaimInputCleanup(
         Option<i64>,
         mpsc::SyncSender<Result<Vec<inputs::InputCleanupClaim>, CoreError>>,
     ),
-    #[cfg(unix)]
     ConfirmInputCleanup(
         inputs::InputCleanupClaim,
         mpsc::SyncSender<Result<(), CoreError>>,
     ),
-    #[cfg(unix)]
     InputFileKnown(InputId, mpsc::SyncSender<Result<bool, CoreError>>),
-    #[cfg(unix)]
     ReadSubmission(
         AuthContext,
         IdempotencyKey,
         crate::submission::equivalence::SubmittedJobRequest,
         SyncSender<Result<submission::ReadState, crate::domain::SubmissionError>>,
     ),
-    #[cfg(unix)]
     FinishSubmission(
         AuthContext,
         IdempotencyKey,
@@ -103,14 +92,12 @@ pub(super) enum Command {
             >,
         >,
     ),
-    #[cfg(unix)]
     ReadRetry(
         AuthContext,
         IdempotencyKey,
         dissect3d_api::JobId,
         SyncSender<Result<retry::RetryRead, crate::domain::SubmissionError>>,
     ),
-    #[cfg(unix)]
     FinishRetry(
         AuthContext,
         IdempotencyKey,
@@ -120,24 +107,20 @@ pub(super) enum Command {
             Result<Option<dissect3d_api::ExecutionAcceptance>, crate::domain::SubmissionError>,
         >,
     ),
-    #[cfg(unix)]
     ShowJob(
         AuthContext,
         dissect3d_api::JobId,
         mpsc::SyncSender<Result<dissect3d_api::JobSnapshot, crate::domain::SubmissionError>>,
     ),
-    #[cfg(unix)]
     ListJobs(
         AuthContext,
         dissect3d_api::JobsQuery,
         mpsc::SyncSender<Result<dissect3d_api::JobPage, crate::domain::SubmissionError>>,
     ),
-    #[cfg(unix)]
     JobAuditBatch(
         String,
         mpsc::SyncSender<Result<Vec<jobs::AuditEntry>, crate::domain::SubmissionError>>,
     ),
-    #[cfg(unix)]
     MarkJobInputFault(
         InputId,
         mpsc::SyncSender<Result<(), crate::domain::SubmissionError>>,
@@ -148,14 +131,14 @@ pub(super) enum Command {
         u32,
         mpsc::SyncSender<Result<Instant, CoreError>>,
     ),
-    #[cfg(all(unix, test, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     FailNextJobCommit(mpsc::SyncSender<Result<(), CoreError>>),
     AuthorizeExecution(
         reauthorization::VerifiedAuthorization,
         SyncSender<Result<reauthorization::AuthorizationReceipt, CoreError>>,
     ),
     Close,
-    #[cfg(all(test, unix, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     PauseExecutionQueue(SyncSender<()>, Receiver<()>),
     #[cfg(test)]
     LimitDatabasePages(mpsc::SyncSender<Result<(), CoreError>>),
@@ -168,7 +151,6 @@ pub(super) enum Command {
 }
 
 /// How a handled command affects in-flight caller-side admission preparations.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparationEffect {
     /// Changes no fact behind a preparation, or only facts `finish` rechecks
@@ -178,7 +160,6 @@ enum PreparationEffect {
     Invalidates,
 }
 
-#[cfg(unix)]
 impl Command {
     /// Explicit classification; unknown and new commands invalidate by default.
     fn preparation_effect(&self) -> PreparationEffect {
@@ -238,45 +219,38 @@ pub(super) fn actor(
             return;
         }
     };
-    #[cfg(all(test, unix, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     let mut job_limits = admission::AcceptanceLimits::default();
-    #[cfg(all(unix, not(all(test, feature = "test-support"))))]
+    #[cfg(not(all(test, feature = "test-support")))]
     let job_limits = admission::AcceptanceLimits::default();
     let _ = ready.send(Ok(()));
     let mut stopping = false;
     let mut live_attempts = execution::LiveAttempts::default();
     let mut shutdown_deadline: Option<Instant> = None;
-    #[cfg(unix)]
     let mut active_uploads = inputs::ActiveUploads::new();
-    #[cfg(unix)]
     let mut input_pin_counts = inputs::InputPinCounts::new();
-    #[cfg(unix)]
     let mut input_cleanup_cursor = inputs::CleanupCursor::default();
     #[cfg(test)]
     let mut fail_next_shutdown_commit = false;
-    #[cfg(all(unix, test, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     let mut fail_next_job_commit = false;
     #[cfg(test)]
     let mut pause_next_shutdown: Option<(mpsc::SyncSender<()>, Receiver<()>)> = None;
-    #[cfg(unix)]
     let mut preparation_epoch = admission::AdmissionEpoch::default();
     while let Ok(command) = receiver.recv() {
         // Fresh admission compares this epoch with its read snapshot. The
         // generation moves after a handler whose command may have changed disk
         // usage that the caller-side free-space observation cannot recheck in SQL.
-        #[cfg(unix)]
         let mut invalidates_preparation =
             command.preparation_effect() == PreparationEffect::Invalidates;
         match command {
-            #[cfg(unix)]
             Command::ExecutionRead(command) => {
                 command.handle(&connection, policy.control_response_bytes)
             }
-            #[cfg(unix)]
             Command::ResultRead(command) => {
                 command.handle(&connection, policy.control_response_bytes)
             }
-            #[cfg(all(test, unix, feature = "test-support"))]
+            #[cfg(all(test, feature = "test-support"))]
             Command::PauseExecutionQueue(entered, resume) => {
                 let _ = entered.send(());
                 let _ = resume.recv_timeout(Duration::from_secs(5));
@@ -374,7 +348,6 @@ pub(super) fn actor(
             Command::ShowOperation(context, operation_id, response) => {
                 let _ = response.send(show_operation(&connection, context, operation_id));
             }
-            #[cfg(unix)]
             Command::ReserveUpload(
                 context,
                 declared_length,
@@ -401,7 +374,6 @@ pub(super) fn actor(
                 });
                 let _ = response.send(result);
             }
-            #[cfg(unix)]
             Command::CompleteUpload(context, reservation, input, response) => {
                 let reservation_id = reservation.reservation_id.clone();
                 let result = if stopping {
@@ -414,7 +386,6 @@ pub(super) fn actor(
                 }
                 let _ = response.send(result);
             }
-            #[cfg(unix)]
             Command::AbandonUpload(reservation_id, response) => {
                 let result = abandon_upload(&mut connection, &reservation_id);
                 if result.is_ok() {
@@ -422,13 +393,11 @@ pub(super) fn actor(
                 }
                 let _ = response.send(result);
             }
-            #[cfg(unix)]
             Command::PinVerifiedInputs(context, input_ids, response) => {
                 let result =
                     inputs::pin_inputs(&mut connection, context, input_ids, &mut input_pin_counts);
                 let _ = response.send(result);
             }
-            #[cfg(unix)]
             Command::ClaimInputCleanup(requested_time_ms, response) => {
                 let result = inputs::claim_input_cleanup(
                     &mut connection,
@@ -439,20 +408,17 @@ pub(super) fn actor(
                 );
                 let _ = response.send(result);
             }
-            #[cfg(unix)]
             Command::ConfirmInputCleanup(claim, response) => {
                 let _ = response.send(inputs::confirm_input_cleanup(&mut connection, claim));
             }
-            #[cfg(unix)]
             Command::InputFileKnown(input_id, response) => {
                 let _ = response.send(inputs::input_file_known(&connection, &input_id));
             }
-            #[cfg(all(test, unix, feature = "test-support"))]
+            #[cfg(all(test, feature = "test-support"))]
             Command::JobLimits(limits, reply) => {
                 job_limits = limits;
                 let _ = reply.send(Ok(()));
             }
-            #[cfg(unix)]
             Command::ReadSubmission(auth, key, request, reply) => {
                 let _ = reply.send(submission::read_state(
                     &mut connection,
@@ -462,7 +428,6 @@ pub(super) fn actor(
                     preparation_epoch,
                 ));
             }
-            #[cfg(unix)]
             Command::FinishSubmission(auth, key, request, candidate, prepared, reply) => {
                 #[cfg(all(test, feature = "test-support"))]
                 let fail_commit = fail_next_job_commit;
@@ -506,7 +471,6 @@ pub(super) fn actor(
                 }
                 let _ = reply.send(result);
             }
-            #[cfg(unix)]
             Command::ReadRetry(auth, key, source, reply) => {
                 let _ = reply.send(retry::read_retry(
                     &mut connection,
@@ -516,7 +480,6 @@ pub(super) fn actor(
                     preparation_epoch,
                 ));
             }
-            #[cfg(unix)]
             Command::FinishRetry(auth, key, source, prepared, reply) => {
                 #[cfg(all(test, feature = "test-support"))]
                 let fail_commit = fail_next_job_commit;
@@ -558,7 +521,6 @@ pub(super) fn actor(
                 }
                 let _ = reply.send(result);
             }
-            #[cfg(unix)]
             Command::ShowJob(auth, id, reply) => {
                 let _ = reply.send(jobs::show(
                     &connection,
@@ -567,7 +529,6 @@ pub(super) fn actor(
                     policy.control_response_bytes,
                 ));
             }
-            #[cfg(unix)]
             Command::ListJobs(auth, query, reply) => {
                 let _ = reply.send(jobs::list(
                     &connection,
@@ -576,16 +537,14 @@ pub(super) fn actor(
                     policy.control_response_bytes,
                 ));
             }
-            #[cfg(all(unix, test, feature = "test-support"))]
+            #[cfg(all(test, feature = "test-support"))]
             Command::FailNextJobCommit(reply) => {
                 fail_next_job_commit = true;
                 let _ = reply.send(Ok(()));
             }
-            #[cfg(unix)]
             Command::JobAuditBatch(after, reply) => {
                 let _ = reply.send(jobs::audit_batch(&connection, after));
             }
-            #[cfg(unix)]
             Command::MarkJobInputFault(id, reply) => {
                 let _ = reply.send(jobs::mark_fault(&connection, id));
             }
@@ -658,7 +617,6 @@ pub(super) fn actor(
             }
             Command::Close => break,
         }
-        #[cfg(unix)]
         if invalidates_preparation {
             preparation_epoch.generation = preparation_epoch.generation.wrapping_add(1);
         }

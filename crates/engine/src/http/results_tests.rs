@@ -948,8 +948,6 @@ async fn revocation_blocks_subsequent_requests_and_aborts_active_stream() {
 
 #[tokio::test]
 async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair() {
-    use std::os::unix::fs::symlink;
-
     let host = TestHost::start().await;
     host.enroll_execution(CLIENT_A, "enr_50000000000000000000000000000001", SECRET_A);
     let client = host.client(CLIENT_A, SECRET_A);
@@ -1010,20 +1008,60 @@ async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair
     .unwrap();
     drop(db);
 
-    let objects_dir = host.path.join("results/objects");
+    let objects_dir = host.path.join("results").join("objects");
     host.root()
         .ensure_private_directory(&RelativePath::parse("results/objects").unwrap())
         .unwrap();
     let outside = host.dir.as_ref().unwrap().path().join("outside-target.txt");
     std::fs::write(&outside, b"must-not-be-deleted").unwrap();
     let planted = objects_dir.join(art_id);
-    symlink(&outside, &planted).unwrap();
+    #[cfg(unix)]
+    let planted_is_junction = {
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+        false
+    };
+    #[cfg(windows)]
+    let planted_is_junction = match std::os::windows::fs::symlink_file(&outside, &planted) {
+        Ok(()) => false,
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            let outside_dir = host.dir.as_ref().unwrap().path().join("outside-dir");
+            std::fs::create_dir(&outside_dir).unwrap();
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&planted)
+                .arg(&outside_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "junction creation: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            true
+        }
+        Err(error) => panic!("symlink_file failed: {error}"),
+    };
+    let is_reparse = |path: &std::path::Path| -> bool {
+        let meta = path.symlink_metadata().unwrap();
+        #[cfg(unix)]
+        {
+            meta.file_type().is_symlink()
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+    };
 
     // Reclamation must fail closed: stop turn, keep charge, leave planted link
     // and outside target untouched, and record bounded diagnostic.
     let err = crate::publication::storage::reclaim_turn(host.store(), host.root()).unwrap_err();
     assert_eq!(err, crate::publication::PublicationError::Storage);
-    assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(is_reparse(&planted));
     assert_eq!(std::fs::read(&outside).unwrap(), b"must-not-be-deleted");
     assert!(crate::diagnostics::has_publication_reclaim_failure(
         host.root()
@@ -1034,11 +1072,15 @@ async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair
     let blocked = client.storage().await.unwrap();
     assert_eq!(blocked.measurement.status, StorageMeasurementStatus::Stale);
     assert_eq!(blocked.usage.private_staging_bytes, Some(4096));
-    assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(is_reparse(&planted));
 
     // After manual operator removal of the planted link, a clean reclaim turn
     // releases the charge and restores `current` measurement status.
-    std::fs::remove_file(&planted).unwrap();
+    if planted_is_junction {
+        std::fs::remove_dir(&planted).unwrap();
+    } else {
+        std::fs::remove_file(&planted).unwrap();
+    }
     let report = crate::publication::storage::reclaim_turn(host.store(), host.root()).unwrap();
     assert_eq!(report.released_bytes, 4096);
     assert!(!crate::diagnostics::has_publication_reclaim_failure(

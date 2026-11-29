@@ -11,9 +11,7 @@ use dissect3d_api::{
     OperationSnapshot, OperationState, OperationTarget, RevocationReceipt, TimestampMs,
     TokenDigest,
 };
-#[cfg(unix)]
 use dissect3d_api::{ContentDigest, InputId, InputIdentity, InputReceipt};
-#[cfg(unix)]
 use dissect3d_platform::DurableFile;
 use dissect3d_platform::{
     AuthorityLease, OwnedRoot, PlatformError, RelativePath, current_owner_identity,
@@ -29,22 +27,15 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 pub(crate) mod inputs;
-#[cfg(unix)]
 use crate::domain::input_policy::{
     MAX_INPUT_BYTES, MAX_INPUT_ROWS, MAX_STAGING_BYTES, MAX_UPLOADS, STORAGE_FREE_RESERVE_BYTES,
     UPLOAD_METADATA_RESERVE_BYTES, UPLOAD_TTL_MS,
 };
-#[cfg(unix)]
 use inputs::{abandon_upload, complete_upload, reserve_upload};
-#[cfg(unix)]
 pub(crate) mod admission;
-#[cfg(unix)]
 pub(crate) mod jobs;
-#[cfg(unix)]
 pub(crate) mod retry;
-#[cfg(unix)]
 pub(crate) mod submission;
 
 #[allow(
@@ -57,7 +48,6 @@ pub(crate) mod cleanup;
     reason = "WE-P04/06 integrate the private lifecycle seam; dispatch stays inactive"
 )]
 pub(crate) mod execution;
-#[cfg(unix)]
 #[allow(dead_code, reason = "WE-P06 owns public execution read activation")]
 mod execution_reads;
 mod execution_schema;
@@ -73,7 +63,13 @@ pub(crate) mod finalize;
 pub(crate) mod launch_identity;
 pub(crate) mod reauthorization;
 // WE-P07/4 restart reconciliation reads; only the execution host uses them.
-#[cfg_attr(not(all(unix, feature = "test-support")), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(
+        dead_code,
+        reason = "restart reconciliation reads are used only by the test-support execution host"
+    )
+)]
 pub(crate) mod recovery;
 #[allow(
     dead_code,
@@ -85,7 +81,6 @@ pub(crate) mod results;
     reason = "WE-P06 drives the publication commit; publication stays inactive"
 )]
 pub(crate) mod results_commit;
-#[cfg(unix)]
 pub(crate) mod results_reads;
 mod results_schema;
 use execution_schema::add_execution_tables;
@@ -117,7 +112,6 @@ pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;
 const RECOVERY_BACKUP_FREE_SPACE_FLOOR_BYTES: u64 = 1_073_741_824;
 pub(crate) const MAX_CORE_OPERATION_ROWS: i64 = 16_384;
 pub(crate) const MAX_CREDENTIAL_ROWS: i64 = 1_024;
-#[cfg(unix)]
 const MAX_CLEANUP_BATCH: usize = 64;
 /// Internal committed shutdown facts before HTTP adapts them to OperationReceipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +125,6 @@ pub(crate) struct ShutdownAcceptance {
 }
 
 /// Actor-issued authority to create one generated input identity.
-#[cfg(unix)]
 pub(crate) struct UploadReservation {
     pub(crate) reservation_id: String,
     pub(crate) input_id: InputId,
@@ -141,7 +134,6 @@ pub(crate) struct UploadReservation {
 }
 
 /// Native publication witness and engine-computed digest offered for commit.
-#[cfg(unix)]
 pub(crate) struct DurableInput {
     pub(crate) file: DurableFile,
     pub(crate) sha256: [u8; 32],
@@ -181,11 +173,9 @@ pub struct Store {
     sender: SyncSender<Command>,
     thread: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
-    #[cfg(unix)]
     preparation_root: Arc<OwnedRoot>,
     /// Submission/retry admission only (`bounded_admission`). Execution reads
     /// use the bounded actor queue and never take a slot.
-    #[cfg(unix)]
     submission_preparation: admission::PreparationGate,
 }
 
@@ -216,9 +206,7 @@ impl Store {
         let stopping = Arc::new(AtomicBool::new(false));
         let actor_stopping = stopping.clone();
         let root = Arc::new(root);
-        #[cfg(unix)]
         let preparation_root = root.clone();
-        #[cfg(unix)]
         let preparation_capacity = policy.queue_capacity;
         let policy = policy.clone();
         let thread = thread::Builder::new()
@@ -240,9 +228,7 @@ impl Store {
                 sender,
                 thread: Some(thread),
                 stopping,
-                #[cfg(unix)]
                 preparation_root,
-                #[cfg(unix)]
                 submission_preparation: admission::PreparationGate::new(preparation_capacity),
             }),
             Err(error) => {
@@ -303,7 +289,6 @@ impl Store {
         self.request(|response| Command::ShowOperation(context, operation_id, response))
     }
 
-    #[cfg(unix)]
     pub(crate) fn reserve_upload(
         &self,
         context: AuthContext,
@@ -322,7 +307,6 @@ impl Store {
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn complete_upload(
         &self,
         context: AuthContext,
@@ -334,12 +318,10 @@ impl Store {
 
     /// Release an incomplete reservation after its staging file has been
     /// durably removed. If cleanup cannot prove deletion, keep its charge.
-    #[cfg(unix)]
     pub(crate) fn abandon_upload(&self, reservation_id: String) -> Result<(), CoreError> {
         self.request(|response| Command::AbandonUpload(reservation_id, response))
     }
 
-    #[cfg(unix)]
     pub(crate) fn pin_verified_inputs(
         &self,
         context: AuthContext,
@@ -348,12 +330,11 @@ impl Store {
         self.request(|response| Command::PinVerifiedInputs(context, input_ids, response))
     }
 
-    #[cfg(unix)]
     pub(crate) fn claim_input_cleanup(&self) -> Result<Vec<inputs::InputCleanupClaim>, CoreError> {
         self.request(|response| Command::ClaimInputCleanup(None, response))
     }
 
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     pub(crate) fn claim_input_cleanup_at(
         &self,
         requested_time_ms: i64,
@@ -361,7 +342,6 @@ impl Store {
         self.request(|response| Command::ClaimInputCleanup(Some(requested_time_ms), response))
     }
 
-    #[cfg(unix)]
     pub(crate) fn confirm_input_cleanup(
         &self,
         claim: inputs::InputCleanupClaim,
@@ -369,16 +349,14 @@ impl Store {
         self.request(|response| Command::ConfirmInputCleanup(claim, response))
     }
 
-    #[cfg(unix)]
     pub(crate) fn input_file_known(&self, input_id: InputId) -> Result<bool, CoreError> {
         self.request(|response| Command::InputFileKnown(input_id, response))
     }
 
-    #[cfg(all(unix, test, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn fail_next_job_commit(&self) -> Result<(), CoreError> {
         self.request(Command::FailNextJobCommit)
     }
-    #[cfg(unix)]
     pub(crate) fn probe_job_binding(
         &self,
         auth: AuthContext,
@@ -393,7 +371,6 @@ impl Store {
         )
     }
 
-    #[cfg(unix)]
     pub(crate) fn accept_job(
         &self,
         auth: AuthContext,
@@ -410,7 +387,6 @@ impl Store {
         .ok_or_else(|| dissect3d_api::ErrorCode::StoreUnavailable.into())
     }
 
-    #[cfg(unix)]
     pub(crate) fn probe_execution_binding(
         &self,
         auth: AuthContext,
@@ -427,7 +403,6 @@ impl Store {
             None,
         )
     }
-    #[cfg(unix)]
     pub(crate) fn accept_execution_job(
         &self,
         auth: AuthContext,
@@ -446,7 +421,7 @@ impl Store {
         )?
         .ok_or_else(|| dissect3d_api::ErrorCode::StoreUnavailable.into())
     }
-    #[cfg(all(unix, test, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     #[expect(
         clippy::unwrap_used,
         reason = "cfg(test)-only helper; tests may unwrap setup"
@@ -456,7 +431,7 @@ impl Store {
             .unwrap();
     }
 
-    #[cfg(all(unix, test, feature = "test-support"))]
+    #[cfg(all(test, feature = "test-support"))]
     #[expect(
         clippy::unwrap_used,
         reason = "cfg(test)-only helper; tests may unwrap setup"
@@ -497,7 +472,6 @@ impl Store {
         drop(receiver);
     }
 
-    #[cfg(unix)]
     fn prepare_submission(
         &self,
         auth: AuthContext,
@@ -541,7 +515,6 @@ impl Store {
 
     /// WE-003 exact linked retry of a terminal source this client created.
     /// WE-P06 owns the public route; dispatch of the new job stays inactive.
-    #[cfg(unix)]
     pub(crate) fn retry_job(
         &self,
         auth: AuthContext,
@@ -583,7 +556,6 @@ impl Store {
     /// this blocking caller, and let the actor make the final decision. Stale
     /// work (`None`) is retried from SQL at most four times, then `Busy`; it
     /// cannot authorize, reserve bytes, or overwrite a competing binding.
-    #[cfg(unix)]
     fn bounded_admission<S, P, T>(
         &self,
         read: impl Fn() -> Result<S, crate::domain::SubmissionError>,
@@ -599,7 +571,6 @@ impl Store {
         Err(CoreError::Busy.into())
     }
 
-    #[cfg(unix)]
     pub(crate) fn show_job(
         &self,
         auth: AuthContext,
@@ -607,7 +578,6 @@ impl Store {
     ) -> Result<dissect3d_api::JobSnapshot, crate::domain::SubmissionError> {
         self.request(|reply| Command::ShowJob(auth, id, reply))
     }
-    #[cfg(unix)]
     pub(crate) fn list_jobs(
         &self,
         auth: AuthContext,
@@ -615,14 +585,12 @@ impl Store {
     ) -> Result<dissect3d_api::JobPage, crate::domain::SubmissionError> {
         self.request(|reply| Command::ListJobs(auth, query, reply))
     }
-    #[cfg(unix)]
     pub(crate) fn job_audit_batch(
         &self,
         after: String,
     ) -> Result<Vec<jobs::AuditEntry>, crate::domain::SubmissionError> {
         self.request(|reply| Command::JobAuditBatch(after, reply))
     }
-    #[cfg(unix)]
     pub(crate) fn mark_job_input_fault(
         &self,
         id: InputId,
@@ -715,14 +683,14 @@ fn sql<T>(value: rusqlite::Result<T>) -> Result<T, CoreError> {
 #[path = "store/core_tests.rs"]
 mod tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "store/input_cleanup_tests.rs"]
 mod input_cleanup_tests;
 #[cfg(test)]
 #[path = "store/submission_tests.rs"]
 mod submission_tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod job_tests;
 
 #[cfg(test)]
@@ -736,5 +704,5 @@ mod commit_latency_probe;
 #[path = "store/native_authorization_tests.rs"]
 mod native_authorization_tests;
 
-#[cfg(all(test, unix, feature = "test-support"))]
+#[cfg(all(test, feature = "test-support"))]
 mod preparation_tests;

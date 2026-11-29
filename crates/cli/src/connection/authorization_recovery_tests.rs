@@ -1,9 +1,4 @@
 //! Real protected files/leases; transport closures establish ordering only.
-#![expect(
-    clippy::unwrap_used,
-    reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
-)]
 use super::*;
 fn ids() -> (InstallationId, ClientId) {
     (
@@ -125,6 +120,7 @@ fn lease_and_durable_id_span_send_uncertainty_and_interrupted_completion() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn renamed_profile_namespace_cannot_make_an_old_pending_record_sendable() {
     let temp = tempfile::tempdir().unwrap();
@@ -144,6 +140,31 @@ fn renamed_profile_namespace_cannot_make_an_old_pending_record_sendable() {
             .authorization_id,
         original.authorization_id
     );
+    assert!(
+        profile
+            .begin_execution_authorization(&lease, &active())
+            .is_err()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn replaced_profile_namespace_cannot_make_an_old_pending_record_sendable() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("profile.json");
+    let profile = Profile::open(&config_path).unwrap();
+    let lease = profile.control_lease().unwrap();
+    let _original = profile
+        .begin_execution_authorization(&lease, &active())
+        .unwrap();
+    // Release the Windows ControlLease lockfile (which omits FILE_SHARE_DELETE)
+    // before renaming the profile root, then verify the retained Profile handle
+    // refuses to make any pending record sendable in the swapped namespace.
+    drop(lease);
+    let root_path = profile.root.path().to_path_buf();
+    std::fs::rename(&root_path, temp.path().join("detached-profile")).unwrap();
+    let _replacement = Profile::open(&config_path).unwrap();
+    let lease = profile.control_lease().unwrap();
     assert!(
         profile
             .begin_execution_authorization(&lease, &active())

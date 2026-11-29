@@ -4,12 +4,10 @@
 //! Host and Origin, validates the bearer, and asks the metadata actor for one
 //! serialized authorization/identity snapshot before any body is decoded.
 
-#[cfg(unix)]
 use super::UploadDeadlineSignal;
 use super::{AuthorizedRequest, BODY_TIMEOUT, MAX_BODY_BYTES, ServiceState, engine_info};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Extension, Path, Request, State};
-#[cfg(unix)]
 use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, RANGE, TRANSFER_ENCODING};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode, Version};
@@ -33,9 +31,7 @@ pub(super) fn router(state: Arc<ServiceState>) -> Router {
         .route("/v1/auth/revoke", post(revoke))
         .route("/v1/operations", post(operation_create))
         .route("/v1/operations/{operation_id}", get(operation))
-        .merge(super::discovery::routes());
-    #[cfg(unix)]
-    let router = router
+        .merge(super::discovery::routes())
         .merge(super::inputs::routes())
         .merge(super::jobs::routes())
         .merge(super::results::routes())
@@ -189,9 +185,7 @@ async fn authorize(
         return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
     }
     request.extensions_mut().insert(authorized);
-    #[cfg(unix)]
     let is_upload = request.method() == Method::POST && request.uri().path() == "/v1/inputs";
-    #[cfg(unix)]
     let request_timeout = if is_upload {
         // Capture owns its single 600-second deadline, including finalization.
         // Failure cleanup may use two seconds of slack; receipt-producing work
@@ -200,9 +194,6 @@ async fn authorize(
     } else {
         Duration::from_millis(u64::from(state.policy.request_timeout_ms))
     };
-    #[cfg(not(unix))]
-    let request_timeout = Duration::from_millis(u64::from(state.policy.request_timeout_ms));
-    #[cfg(unix)]
     if is_upload && let Some(signal) = request.extensions().get::<UploadDeadlineSignal>() {
         signal.signal();
     }
@@ -317,7 +308,6 @@ fn artifact_path(path: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
-#[cfg(unix)]
 pub(super) fn has_unsupported_read_headers(headers: &HeaderMap) -> bool {
     if headers.get_all(RANGE).iter().next().is_some()
         || headers.get_all(TRANSFER_ENCODING).iter().next().is_some()
@@ -382,7 +372,6 @@ fn hex_nibble(value: u8) -> u8 {
 
 /// `/v1/info` of an execution host: the core record plus `job_execution`,
 /// which older core clients ignore.
-#[cfg(unix)]
 #[derive(serde::Serialize)]
 struct ExecutionInfo {
     #[serde(flatten)]
@@ -394,41 +383,32 @@ async fn info(
     Extension(authorized): Extension<AuthorizedRequest>,
     State(state): State<Arc<ServiceState>>,
 ) -> Response {
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     state.test_hooks.info().await;
-    let info = engine_info(
+    let mut info = engine_info(
         authorized.identity,
         authorized.context,
         &state.policy,
         state.store.is_stopping(),
     )
     .await;
-    #[cfg(unix)]
-    let info = {
-        let mut info = info;
-        {
-            let capability = crate::submission::service::capability();
-            info.supported_operations.extend(
-                [
-                    "jobs.submit",
-                    "jobs.list",
-                    "jobs.show",
-                    "results.list",
-                    "results.show",
-                    "artifacts.read",
-                    "storage.show",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
-            info.submission = Some(capability);
-            info.result_publication = Some(crate::publication::capability());
-        }
-        info
-    };
-    #[cfg(unix)]
+    let capability = crate::submission::service::capability();
+    info.supported_operations.extend(
+        [
+            "jobs.submit",
+            "jobs.list",
+            "jobs.show",
+            "results.list",
+            "results.show",
+            "artifacts.read",
+            "storage.show",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    info.submission = Some(capability);
+    info.result_publication = Some(crate::publication::capability());
     if state.execution.is_some() {
-        let mut info = info;
         // Old Stage 3 clients refuse a dispatching engine (WE-001).
         if let Some(submission) = info.submission.as_mut() {
             submission.dispatch_enabled = true;
@@ -694,7 +674,6 @@ pub(super) fn error_response(status: StatusCode, code: ErrorCode, retryable: boo
     (status, Json(error)).into_response()
 }
 
-#[cfg(unix)]
 pub(super) fn capacity_response(limit: &'static str) -> Response {
     let mut response = ApiError {
         api_version: "1.0".to_owned(),

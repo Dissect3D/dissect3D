@@ -616,13 +616,11 @@ mod tests {
 }
 
 /// Shared submitted identity; stored configuration is never re-resolved on replay.
-#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) enum SubmittedJobRequest {
     Legacy(JobRequest),
     Execution(dissect3d_api::ExecutionJobRequest),
 }
-#[cfg(unix)]
 impl SubmittedJobRequest {
     pub(crate) fn base(&self) -> &JobRequest {
         match self {

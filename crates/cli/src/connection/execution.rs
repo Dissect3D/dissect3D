@@ -16,7 +16,7 @@ pub(crate) struct PendingExecutionAuthorization {
     pub(super) state: String,
 }
 impl PendingExecutionAuthorization {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn authorization_id(&self) -> &str {
         &self.authorization_id
     }
@@ -65,15 +65,6 @@ pub(crate) enum ExchangeFailure {
     AfterWrite(ConnectionError),
 }
 
-/// Native execution-authority records and exchanges are fail-closed on Windows
-/// until ordinary-user namespace durability is established.
-pub(crate) fn require_native_authority() -> Result<(), ConnectionError> {
-    if cfg!(windows) {
-        Err(ConnectionError::Incompatible)
-    } else {
-        Ok(())
-    }
-}
 impl Profile {
     fn read_execution_authorization(
         &self,
@@ -122,7 +113,6 @@ impl Profile {
         lease
             .require(self)
             .map_err(AuthorizationFailure::BeforeSend)?;
-        require_native_authority().map_err(AuthorizationFailure::BeforeSend)?;
         if let Some(pending) = self
             .read_execution_authorization()
             .map_err(AuthorizationFailure::BeforeSend)?
@@ -230,7 +220,6 @@ impl Profile {
         receipt: &ExecutionAuthorizationReceipt,
     ) -> Result<(), ConnectionError> {
         lease.require(self)?;
-        require_native_authority()?;
         receipt.validate().map_err(|_| ConnectionError::Invalid)?;
         let mut pending = self
             .read_execution_authorization()?
@@ -273,7 +262,6 @@ impl DiscoveredEngine {
         &self,
         request: &T,
     ) -> Result<R, ExchangeFailure> {
-        require_native_authority().map_err(ExchangeFailure::BeforeSend)?;
         let endpoint = native_endpoint(&self.discovery.bootstrap_endpoint);
         let owner = current_owner_identity()
             .map_err(|_| ExchangeFailure::BeforeSend(ConnectionError::Unavailable))?;
@@ -411,6 +399,6 @@ pub(super) fn decode_execution_authorization_receipt(
 #[cfg(test)]
 #[path = "execution_tests.rs"]
 mod execution_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "authorization_recovery_tests.rs"]
 mod recovery_tests;

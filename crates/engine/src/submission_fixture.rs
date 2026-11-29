@@ -357,8 +357,32 @@ struct ProviderCredentialExport<'a> {
     secret_hex: &'a str,
 }
 
+/// Strip the Windows verbatim disk prefix (`\\?\X:\...`) after
+/// `std::fs::canonicalize`, while preserving UNC (`\\?\UNC\...`) and
+/// non-Windows paths unchanged.
+pub(crate) fn strip_windows_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str()
+            && let Some(rest) = text.strip_prefix(r"\\?\")
+        {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 fn validate_profile_config_path(root: &Path, config_path: &Path) -> Result<PathBuf, FixtureError> {
-    let canonical = std::fs::canonicalize(config_path).map_err(|_| FixtureError::Credential)?;
+    let canonical = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(config_path).map_err(|_| FixtureError::Credential)?,
+    );
     if !canonical.starts_with(root)
         || std::fs::symlink_metadata(config_path)
             .map_err(|_| FixtureError::Credential)?
@@ -389,8 +413,9 @@ fn load_provider_credential(
     if connection.credential_file.is_some() || connection.installation_id.is_some() {
         return Err(FixtureError::Credential);
     }
-    let configured_root =
-        std::fs::canonicalize(configured_root).map_err(|_| FixtureError::Credential)?;
+    let configured_root = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(configured_root).map_err(|_| FixtureError::Credential)?,
+    );
     if configured_root != data_root {
         return Err(FixtureError::Credential);
     }
@@ -434,7 +459,9 @@ fn provider_export_paths(
         .map_err(|_| FixtureError::InvalidRoot)?;
     // Output need not exist. Keep it in the caller's namespace, including on Windows.
     let output_path = relative_under_root(data_root, output)?;
-    let canonical_root = std::fs::canonicalize(data_root).map_err(|_| FixtureError::InvalidRoot)?;
+    let canonical_root = strip_windows_verbatim_disk_prefix(
+        std::fs::canonicalize(data_root).map_err(|_| FixtureError::InvalidRoot)?,
+    );
     Ok((root, canonical_root, output_path))
 }
 
@@ -512,7 +539,7 @@ pub(crate) fn load_prepared_fixture(
 
 /// Install and re-verify the exact controlled package for internal admission
 /// tests without exposing fixture package composition to production callers.
-#[cfg(all(unix, test, feature = "test-support"))]
+#[cfg(all(test, feature = "test-support"))]
 #[expect(
     clippy::expect_used,
     reason = "test-support fixture; never in production builds"

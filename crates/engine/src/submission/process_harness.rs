@@ -97,6 +97,7 @@ impl Command {
         self.spawn()?.wait_with_output().await
     }
 
+    #[cfg(unix)]
     pub(super) async fn status(&mut self) -> io::Result<ExitStatus> {
         self.spawn()?.wait().await
     }

@@ -161,7 +161,19 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
         // A file outside the owned root with exactly the committed bytes.
         let outside = f._parent.path().join("outside.obj");
         std::fs::write(&outside, &exact).unwrap();
-        let object = |root: &Path| root.join("results/objects").join(&artifact.object_name);
+        #[cfg(windows)]
+        let outside_dir = {
+            let dir = f._parent.path().join("outside-dir");
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let object = |root: &Path| {
+            root.join("results")
+                .join("objects")
+                .join(&artifact.object_name)
+        };
+        #[cfg(windows)]
+        let mut planted_junction = false;
         let f = offline(f, |root| {
             let path = object(root);
             match damage {
@@ -180,7 +192,28 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
                 }
                 Damage::LinkedOutside => {
                     std::fs::remove_file(&path).unwrap();
+                    #[cfg(unix)]
                     std::os::unix::fs::symlink(&outside, &path).unwrap();
+                    #[cfg(windows)]
+                    match std::os::windows::fs::symlink_file(&outside, &path) {
+                        Ok(()) => {}
+                        Err(error) if error.raw_os_error() == Some(1314) => {
+                            let output = std::process::Command::new("cmd")
+                                .args(["/C", "mklink", "/J"])
+                                .arg(&path)
+                                .arg(&outside_dir)
+                                .output()
+                                .unwrap();
+                            assert!(
+                                output.status.success(),
+                                "junction creation: {}{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                            planted_junction = true;
+                        }
+                        Err(error) => panic!("symlink_file failed: {error}"),
+                    }
                 }
             }
         });
@@ -231,6 +264,10 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
             Err(expected),
             "{damage:?}"
         );
+        #[cfg(windows)]
+        if planted_junction {
+            std::fs::remove_dir(object(f.root.path())).unwrap();
+        }
     }
 }
 
@@ -267,12 +304,42 @@ fn reclaiming_a_linked_orphan_refuses_without_following_the_link() {
     let f = offline(f, |_| {});
     let outside = f._parent.path().join("outside.bin");
     std::fs::write(&outside, b"outside").unwrap();
-    let objects = f.root.path().join("results/objects");
+    #[cfg(windows)]
+    let outside_dir = {
+        let dir = f._parent.path().join("outside-dir");
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let objects = f.root.path().join("results").join("objects");
     f.root
         .ensure_private_directory(&RelativePath::parse("results/objects").unwrap())
         .unwrap();
+    #[cfg(windows)]
+    let mut planted_junctions: Vec<PathBuf> = Vec::new();
     for file in &commit.files {
-        std::os::unix::fs::symlink(&outside, objects.join(&file.object_name)).unwrap();
+        let dest = objects.join(&file.object_name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&outside, &dest) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                let output = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&dest)
+                    .arg(&outside_dir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "junction creation: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                planted_junctions.push(dest);
+            }
+            Err(error) => panic!("symlink_file failed: {error}"),
+        }
     }
     let before = f.store.result_usage().unwrap();
     assert!(matches!(
@@ -281,8 +348,21 @@ fn reclaiming_a_linked_orphan_refuses_without_following_the_link() {
     ));
     for file in &commit.files {
         let link = std::fs::symlink_metadata(objects.join(&file.object_name)).unwrap();
-        assert!(link.file_type().is_symlink(), "kept as evidence");
+        #[cfg(unix)]
+        let is_reparse = link.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            link.file_type().is_symlink()
+                || (link.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        assert!(is_reparse, "kept as evidence");
     }
     assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
     assert_eq!(f.store.result_usage().unwrap(), before, "still charged");
+    #[cfg(windows)]
+    for junction in planted_junctions {
+        std::fs::remove_dir(junction).unwrap();
+    }
 }

@@ -6,13 +6,6 @@ use super::{
 };
 use dissect3d_api::DeclarationValue as Value;
 
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "This exact immutable handoff is implemented for later job admission."
-    )
-)]
 pub(super) fn resolve(
     catalog: &Catalog,
     selection: &Selection,

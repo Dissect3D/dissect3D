@@ -14,7 +14,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(super) struct WireFraming(Arc<AtomicBool>);
 
 impl WireFraming {
-    #[cfg(any(unix, test))]
     pub(super) fn duplicate_length(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }

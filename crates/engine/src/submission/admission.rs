@@ -87,7 +87,6 @@ impl PreparedAdmission {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn build_candidate(
     catalog: &Catalog,
     prepared: &PreparedAdmission,

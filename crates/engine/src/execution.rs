@@ -11,16 +11,14 @@
 //! cancellation. Store finalization lives in
 //! `store::finalize`.
 pub(crate) mod attempt_files;
-// The submission services it uses are Unix-only until B-WINDOWS wiring.
-#[cfg(unix)]
 pub(crate) mod control;
 pub(crate) mod controller;
 pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
 pub(crate) mod progress;
-// Restart reconciliation; only the Unix execution host composes it.
-#[cfg(all(unix, feature = "test-support"))]
+// Restart reconciliation; only the execution host composes it.
+#[cfg(feature = "test-support")]
 pub(crate) mod recovery;
 pub(crate) mod scheduler;
 pub(crate) mod shutdown;

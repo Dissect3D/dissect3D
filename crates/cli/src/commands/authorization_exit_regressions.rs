@@ -3,9 +3,7 @@
 
 use super::*;
 use crate::connection::execution::AuthorizationFailure;
-#[cfg(unix)]
 use crate::connection::execution::ExchangeFailure;
-#[cfg(unix)]
 use dissect3d_api::ExecutionAuthorizationReceipt;
 use dissect3d_api::{
     EXECUTION_AUTHORIZATION_CONTRACT, EXECUTION_GRANTS, InstallationId, InstanceId,
@@ -27,7 +25,6 @@ fn enrollment_id() -> EnrollmentId {
     EnrollmentId::parse("enr_00112233445566778899aabbccddeeff").expect("enrollment")
 }
 
-#[cfg(unix)]
 fn auth_receipt(authorization_id: &str) -> ExecutionAuthorizationReceipt {
     ExecutionAuthorizationReceipt {
         bootstrap_version: "1.0".into(),
@@ -137,17 +134,6 @@ fn execution_setup_post_receipt_save_failure_exits_19_accepted_true() {
     assert!(!data.to_string().contains(&credential.secret_hex));
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_require_native_authority_maps_to_exit_5_operation_unavailable() {
-    let error = crate::connection::execution::require_native_authority()
-        .map_err(authorize::map_before_send)
-        .expect_err("Windows fails closed on native execution authority");
-    assert_eq!(error.exit_code, 5);
-    assert_eq!(error.category, "operation_unavailable");
-}
-
-#[cfg(unix)]
 #[test]
 fn unix_authorization_record_rewrite_and_receipt_unsaved_follow_cr_cs_01() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -169,22 +155,41 @@ fn unix_authorization_record_rewrite_and_receipt_unsaved_follow_cr_cs_01() {
     assert_eq!(first_err.exit_code, 19);
     assert_eq!(first_err.category, "setup_uncertain");
 
-    // Second attempt: make the profile directory read-only so reading the existing
-    // record succeeds but re-writing it fails -> RecordRewrite (19, accepted: null).
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        profile.root().path(),
-        std::fs::Permissions::from_mode(0o500),
-    )
-    .expect("set read-only profile dir");
-    let rewrite = profile
-        .with_execution_authorization(None, |_, _| unreachable!("must fail before send"))
-        .expect_err("rewrite failure");
-    std::fs::set_permissions(
-        profile.root().path(),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("restore profile dir permissions");
+    // Second attempt: make rewriting the existing record fail while reading it
+    // succeeds -> RecordRewrite (19, accepted: null).
+    #[cfg(unix)]
+    let rewrite = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            profile.root().path(),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .expect("set read-only profile dir");
+        let rewrite = profile
+            .with_execution_authorization(None, |_, _| unreachable!("must fail before send"))
+            .expect_err("rewrite failure");
+        std::fs::set_permissions(
+            profile.root().path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("restore profile dir permissions");
+        rewrite
+    };
+    #[cfg(windows)]
+    let rewrite = {
+        let record_path = profile.root().path().join("execution-authorization.json");
+        let original_perms = std::fs::metadata(&record_path)
+            .expect("record metadata")
+            .permissions();
+        let mut readonly_perms = original_perms.clone();
+        readonly_perms.set_readonly(true);
+        std::fs::set_permissions(&record_path, readonly_perms).expect("set read-only record");
+        let rewrite = profile
+            .with_execution_authorization(None, |_, _| unreachable!("must fail before send"))
+            .expect_err("rewrite failure");
+        std::fs::set_permissions(&record_path, original_perms).expect("restore writable record");
+        rewrite
+    };
     let rewrite_err = authorize::map_authorization_failure(rewrite);
     assert_eq!(rewrite_err.exit_code, 19);
     assert_eq!(rewrite_err.category, "recovery_storage_failed");

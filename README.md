@@ -27,18 +27,21 @@ verify the code. Recorded tests and explicit test support do not establish
 accepted platform or model support.
 
 - **Normal engine.** Dispatch is inactive: no worker runs and nothing is
-  published. On Unix it serves read-only committed-result list/show, manifest,
-  artifact and storage reads over an empty result store, and the CLI has
-  `results` and `storage` commands for them.
-- **Unix test-support execution host.** A FIFO scheduler and controller launch a
-  controlled CPU fixture worker under native process-tree containment, supervise
-  it through a bounded private protocol, confirm cleanup, then validate and
-  publish its output. Cancellation, linked retry, shutdown and restart
-  reconciliation are implemented there. The store uses feature schema v8.
-- **Windows.** Native worker containment and durable file primitives exist and
-  are tested, but input capture, submission, job, execution and publication
-  services are not composed in the Windows engine until ordinary-user namespace
-  guarantees and Windows parity work are complete.
+  published. On both Unix and Windows it serves read-only committed-result
+  list/show, manifest, artifact and storage reads over an empty result store,
+  and the CLI has `results` and `storage` commands for them.
+- **Test-support execution host (`test-support`).** On both Unix and Windows, a
+  FIFO scheduler and controller launch a controlled CPU fixture worker under
+  native process-tree containment (Linux guardian, Windows per-worker Job
+  Object, macOS conservative supervision), supervise it through a bounded
+  private protocol, confirm cleanup, then validate and publish its output.
+  Cancellation, linked retry, shutdown and restart reconciliation are
+  implemented there. The store uses feature schema v8.
+- **Windows.** Native Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64)
+  controlled-spine parity is implemented and verified across the workspace test
+  graphs and live `test.mesh-copy@fixture-r2` CLI/provider/matrix suites. Real
+  model preparation, NVIDIA CUDA inference, installers, and physical power-loss
+  durability remain open.
 - **macOS.** Worker trees that never fork reach confirmed cleanup in native
   tests; a tree that forks is reported as unconfirmed until forked-descendant
   closure is implemented.
@@ -48,13 +51,14 @@ accepted platform or model support.
   foreground `run` (with `--output DIR`, `--execution-timeout-ms`,
   `--observe-timeout-ms`, two-stage Ctrl+C, and inert Esc),
   `jobs watch|wait|cancel|retry`, and execution/retry `jobs recover`. Against
-  the explicit Unix `test-support` host (`execution_test_host` provisioned via
-  `execution_fixture_tool enroll-and-export`), the first complete controlled
+  the explicit `test-support` host (`execution_test_host` provisioned via
+  `execution_fixture_tool enroll-and-export`), the complete controlled
   `test.mesh-copy@fixture-r2` job flow (foreground run, supervised worker,
   confirmed cleanup, validation/publication, authenticated manifest/artifact
-  retrieval, no-overwrite download, and restart retention) is verified on
-  Darwin arm64. Native Windows execution parity (`PH-2-PRE`), bare-metal Linux
-  runtime acceptance, macOS forked-descendant closure, and real-model/GPU
+  retrieval, no-overwrite download, and restart retention) is verified natively
+  on both Darwin arm64 and Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64).
+  Bare-metal Ubuntu 24.04 LTS runtime acceptance, macOS forked-descendant
+  closure, physical power-loss durability, installers, and real-model/GPU
   inference remain open.
 
 [Why Dissect3D?](#why-dissect3d) · [Workflows](#intended-workflows) ·
@@ -198,7 +202,7 @@ requirements.
 | Ordinary-user setup | Native core binaries; explicit preparation of managed Python and compatible prebuilt inference dependencies | Installers and runtime packages are not implemented |
 
 The initial core verification targets are the macOS 15.7 arm64 release line,
-Windows 10 with exact build and architecture pending inventory, and Ubuntu 24.04
+Windows 10 22H2 x86-64 (inventoried build `10.0.19045.6466`), and Ubuntu 24.04
 LTS x86-64. These are test targets, not a completed support matrix. Core setup is
 intended to work without system Python, local compilation, or automatically
 installing inference dependencies.

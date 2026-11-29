@@ -4,7 +4,7 @@ mod compatibility;
 #[cfg(any(test, feature = "test-support"))]
 mod declarations;
 // The explicit execution host's engine-owned discovery facts (WE-P06/6).
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) mod live_facts;
 mod observations;
 mod pagination;
@@ -90,13 +90,6 @@ pub(crate) struct Catalog {
 pub(crate) struct ModelRecord {
     pub(crate) id: String,
     pub(crate) support_ref: String,
-    #[cfg_attr(
-        all(not(unix), not(test), not(feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "Retained for exact selection identity capture when admission is implemented."
-        )
-    )]
     pub(crate) document_sha256: String,
     pub(crate) description: String,
     pub(crate) test_only: bool,
@@ -112,13 +105,6 @@ pub(crate) struct ModelRecord {
 pub(crate) struct RuntimeRecord {
     pub(crate) id: String,
     pub(crate) runtime_ref: String,
-    #[cfg_attr(
-        all(not(unix), not(test), not(feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "Retained for exact selection identity capture when admission is implemented."
-        )
-    )]
     pub(crate) document_sha256: String,
     pub(crate) description: String,
     pub(crate) test_only: bool,
@@ -163,10 +149,6 @@ pub(crate) struct Selection {
 }
 
 /// Exact code provenance bound by one support release.
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(dead_code, reason = "Consumed by future durable selection capture.")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodeIdentity {
     pub(crate) upstream_repository: String,
@@ -177,10 +159,6 @@ pub(crate) struct CodeIdentity {
     pub(crate) build_provenance: String,
 }
 
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(dead_code, reason = "Consumed by future durable selection capture.")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PatchIdentity {
     pub(crate) id: String,
@@ -188,10 +166,6 @@ pub(crate) struct PatchIdentity {
 }
 
 /// Adapter identity and its declared worker interface.
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(dead_code, reason = "Consumed by future durable selection capture.")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterIdentity {
     pub(crate) id: String,
@@ -202,10 +176,6 @@ pub(crate) struct AdapterIdentity {
 }
 
 /// Exact model asset declaration, including provenance and rights binding.
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(dead_code, reason = "Consumed by future durable selection capture.")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssetIdentity {
     pub(crate) id: String,
@@ -219,10 +189,6 @@ pub(crate) struct AssetIdentity {
 }
 
 /// Exact package-local schema identity attached to one task binding.
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(dead_code, reason = "Consumed by future durable selection capture.")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SchemaIdentity {
     pub(crate) id: String,
@@ -231,13 +197,6 @@ pub(crate) struct SchemaIdentity {
 }
 
 /// Owned exact identities suitable for later durable selection capture.
-#[cfg_attr(
-    all(not(unix), not(test), not(feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "This handoff is consumed by future job admission, outside support discovery."
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedSelection {
     pub(crate) support_id: String,
@@ -270,13 +229,6 @@ pub(crate) enum DiscoveryError {
         candidates: Vec<String>,
         candidates_truncated: bool,
     },
-    #[cfg_attr(
-        all(not(unix), not(test), not(feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "Selection resolution is ready for later admission; discovery only inspects these declarations."
-        )
-    )]
     RequiredFeatureUnsupported,
     InvalidRequest,
     CursorExpired,
@@ -335,13 +287,6 @@ impl Catalog {
         self.runtimes.get(reference)
     }
 
-    #[cfg_attr(
-        all(not(unix), not(test), not(feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "This exact immutable handoff is implemented for later job admission."
-        )
-    )]
     pub(crate) fn resolve(
         &self,
         selection: &Selection,

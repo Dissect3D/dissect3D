@@ -42,7 +42,7 @@ fn binary(name: &str, fallback: &str) -> PathBuf {
         .to_owned();
     let path = std::env::var_os(name)
         .map(PathBuf::from)
-        .unwrap_or_else(|| debug.join(fallback));
+        .unwrap_or_else(|| debug.join(format!("{fallback}{}", std::env::consts::EXE_SUFFIX)));
     assert!(
         path.is_absolute() && path.is_file(),
         "BLOCKED: build workspace and examples; missing {name}"
@@ -235,6 +235,7 @@ fn envelope(output: std::process::Output, code: i32) -> Value {
     );
     data
 }
+#[cfg(unix)]
 async fn signal(child: &Child) {
     let status = Command::new("/bin/kill")
         .args(["-INT", &child.id().unwrap().to_string()])
@@ -283,6 +284,7 @@ async fn lost_responses_recover_the_same_record_before_or_after_commit() {
     host.finish().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupts_before_upload_or_post_never_submit_and_after_send_is_uncertain() {
     let host = Host::new().await;
@@ -494,6 +496,7 @@ async fn different_installation_rejects_pending_recovery_before_post() {
     replacement.finish().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_directory_permission_denial_prevents_post() {
     use std::os::unix::fs::PermissionsExt;

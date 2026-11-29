@@ -20,7 +20,6 @@ static REQUEST_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Keep the latest recovery fault in a bounded, fixed-category record. A failed
 /// diagnostics write never releases storage charges or changes input authority.
-#[cfg(unix)]
 pub(crate) fn record_input_recovery_failure(root: &OwnedRoot, code: &'static str) {
     if !matches!(code, "store_unavailable" | "storage_unavailable") {
         return;
@@ -231,7 +230,6 @@ pub(crate) fn record_startup_failure(root: &OwnedRoot, error: crate::StartupErro
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn record_job_recovery_failure(root: &OwnedRoot) {
     let Ok(path) = RelativePath::parse("run/job-recovery.json") else {
         return;
@@ -274,7 +272,6 @@ pub(crate) fn clear_publication_reclaim_failure(root: &OwnedRoot) {
 ///
 /// Fails closed: any existing or unreadable diagnostic record (including
 /// corrupt bytes) is treated as blocked; only `NotFound` clears the state.
-#[cfg(unix)]
 pub(crate) fn has_publication_reclaim_failure(root: &OwnedRoot) -> bool {
     let Ok(path) = RelativePath::parse(PUBLICATION_RECLAIM_FILE) else {
         return false;

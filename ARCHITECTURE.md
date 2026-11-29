@@ -71,9 +71,9 @@ Behaviour lives in named library modules.
 ## Engine modules
 
 All paths are relative to `crates/engine/src/`. A module `foo` is `foo.rs`, and
-its children live in `foo/`. Several modules are compiled on Unix only today
-(`inputs`, `jobs`, most of `submission`, the input/job parts of `store`,
-`http/{inputs,jobs,results,storage}` and `execution::control`).
+its children live in `foo/`. All core engine modules (`inputs`, `jobs`,
+`submission`, `store`, `http/{inputs,jobs,results,storage}`,
+`execution::control`, and `publication`) compile on both Unix and Windows.
 
 | Module | Responsibility |
 | --- | --- |
@@ -88,7 +88,7 @@ its children live in `foo/`. Several modules are compiled on Unix only today
 | `jobs` | Private job inspection. Polling reads retained snapshots only. |
 | `execution` | Worker supervision: attempt files, launcher, session legality, progress, the supervisor and the central dispatch turn (`scheduler`: FIFO among eligible queued jobs over the Store's reservation transaction) and the `controller`, the single owner of turns that launches each committed attempt once and routes a candidate to `publication::service` and an ended attempt to finalization. `loaded` records the workers the controller holds loaded (load acknowledged until confirmed cleanup), `control` is job cancellation, `shutdown` the shared core shutdown deadline that caps every stop phase, and `recovery` the restart reconciliation of earlier instances' workers before dispatch. Only the explicit `test-support` execution host composes the controller and its negotiated routes; the normal engine keeps dispatch inactive. |
 | `worker_protocol` | The private engine–worker frame and message codec. |
-| `publication` | Validation of captured result candidates, private durable storage, publication policy limits, the publish service and committed-result reads. On Unix the normal engine mounts the read-only result and storage routes over it (`http/results.rs`, `http/storage.rs`). Only the Unix `test-support` execution host runs the `controller` that calls `publication::service::publish`, so normal builds publish nothing. |
+| `publication` | Validation of captured result candidates, private durable storage, publication policy limits, the publish service and committed-result reads. The normal engine mounts the read-only result and storage routes over it (`http/results.rs`, `http/storage.rs`). Only the explicit `test-support` execution host runs the `controller` that calls `publication::service::publish`, so normal builds publish nothing. |
 | `store` | The `Store` handle, the SQL actor thread, schema and migrations, and all durable records. `store.rs` holds the handle, its records and `CoreError`. `store/actor.rs` has the command enum and actor loop, `store/schema.rs` database open, migrations and recovery backups, `store/credentials.rs` and `store/shutdown.rs` those operations, and `store/ids.rs` id and time helpers. The other files in `store/` hold one record family each (`submission`, `jobs`, `retry`, `execution`, `finalize`, `cleanup`, `recovery`, `results`, `inputs`, ...). |
 | `diagnostics` | Bounded startup diagnostics with fixed codes. No paths, request data or secrets. |
 | `domain` | Shared vocabulary below the store: `SubmissionError` and the enforced input-capture and publication storage limits. Depends only on `dissect3d-api`. The old paths (`submission::SubmissionError`, `inputs::policy`) re-export these items. |

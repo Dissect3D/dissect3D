@@ -25,7 +25,6 @@ pub(super) fn credential(
         execution_access: false,
     }
 }
-#[cfg(unix)]
 #[test]
 fn authorization_record_survives_reload_and_success_without_touching_credentials() {
     let temp = tempfile::tempdir().unwrap();
@@ -73,26 +72,6 @@ fn authorization_record_survives_reload_and_success_without_touching_credentials
             Err(AuthorizationFailure::BeforeSend(ConnectionError::Conflict))
         ));
     }
-}
-#[cfg(windows)]
-#[test]
-fn windows_authorization_pending_is_refused_before_any_record_write() {
-    let temp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(&temp.path().join("profile.json")).unwrap();
-    let (installation, client) = binding();
-    let lease = profile.control_lease().unwrap();
-    assert!(matches!(
-        profile
-            .begin_execution_authorization(&lease, &credential(&installation, &client, "active")),
-        Err(AuthorizationFailure::BeforeSend(
-            ConnectionError::Incompatible
-        ))
-    ));
-    let file = RelativePath::parse("execution-authorization.json").unwrap();
-    assert!(matches!(
-        profile.root.read_file(&file, 4096),
-        Err(PlatformError::NotFound)
-    ));
 }
 #[test]
 fn native_authorization_receipt_rejects_partial_or_substituted_grants() {

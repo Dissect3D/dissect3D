@@ -6,7 +6,6 @@
 //! `submission::SubmissionError` and `inputs::policy` re-export their items;
 //! publication callers import `domain::publication_policy` directly.
 
-#[cfg(unix)]
 pub(crate) mod input_policy;
 #[allow(
     dead_code,
@@ -15,5 +14,4 @@ pub(crate) mod input_policy;
 pub(crate) mod publication_policy;
 mod submission_error;
 
-#[cfg(unix)]
 pub(crate) use submission_error::SubmissionError;

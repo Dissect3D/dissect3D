@@ -28,7 +28,11 @@ fn host_binary() -> PathBuf {
         .parent()
         .and_then(Path::parent)
         .unwrap()
-        .join("examples/execution_test_host");
+        .join("examples")
+        .join(format!(
+            "execution_test_host{}",
+            std::env::consts::EXE_SUFFIX
+        ));
     assert!(
         path.is_file(),
         "BLOCKED: cargo build -p dissect3d-engine --examples --features test-support"
@@ -155,7 +159,7 @@ async fn engine_death_and_signal_shutdown_reconcile_real_workers() {
         .unwrap();
     assert_eq!(done.summary.state, ExecutionJobState::Succeeded);
 
-    // 3. SIGINT with a held worker: a clean stop within the core deadline.
+    // 3. Clean shutdown with a held worker: a clean stop within the core deadline.
     let (stopping, _) = submit(
         &api,
         "restart-sigint",
@@ -164,11 +168,20 @@ async fn engine_death_and_signal_shutdown_reconcile_real_workers() {
     .await;
     wait(&api, &stopping.job_id, |s| s.summary.phase == "executing").await;
     let tree = recorded(&path, &stopping.job_id);
-    let signal = Command::new("kill")
-        .args(["-INT", &host.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(signal.success());
+    #[cfg(unix)]
+    {
+        let signal = Command::new("kill")
+            .args(["-INT", &host.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(signal.success());
+    }
+    #[cfg(windows)]
+    {
+        api.shutdown(dissect3d_api::IdempotencyKey::parse("restart-shutdown").unwrap())
+            .await
+            .unwrap();
+    }
     let started = std::time::Instant::now();
     let status = host.wait().unwrap();
     assert!(status.success(), "clean shutdown: {status:?}");
