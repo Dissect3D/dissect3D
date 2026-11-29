@@ -11,9 +11,9 @@ SQLite metadata, connected CLI, and read-only support discovery. Overall core
 acceptance remains incomplete. Bounded durable queued submission/recovery/list/show
 is implemented, with no prepared production support in the normal empty catalog.
 Worker supervision, cancellation, retry, restart reconciliation and result
-publication run only in the explicit Unix test-support execution host; the normal
-engine keeps dispatch inactive and publishes nothing, and on Unix serves read-only
-result and storage routes. Production model preparation, inference, production
+publication run only in the explicit `test-support` execution host on both Unix and
+Windows; the normal engine keeps dispatch inactive and publishes nothing, and on both
+Unix and Windows serves read-only result and storage routes over an empty result store. Production model preparation, inference, production
 execution and publication, graphical clients, and installers remain unimplemented. The maintainers' feature contracts, plans, progress and
 evidence live in a separate private `patompong-docs` checkout; when present, read
 `patompong-docs/features/<feature>/{contract.md,plan.md,state.json,log.md}` for
@@ -118,8 +118,13 @@ constraints above.
   The planned command name is `dissect3d`; accepted groups include `run`, `engine`,
   `models`, `runtimes`, `tasks`, `operations`, `jobs`, `results`, `storage`, `config`,
   `auth`, and `diagnostics`. Bounded core, read-only discovery, queued submission,
-  recovery/list/show and `results`/`storage` reads are implemented; foreground `run`,
-  `jobs watch|wait|cancel|retry` and CLI execution access remain future work. Foreground run interruption
+  recovery/list/show and `results`/`storage` reads are implemented. CLI execution
+  access (`auth setup|authorize --execution-access`), foreground `run` (polling,
+  `--output DIR`, two-stage Ctrl+C), `jobs watch|wait|cancel|retry`, and
+  execution/retry `jobs recover` are implemented and exercised only against the
+  `test-support` host; see [README](README.md) for exact status. `Esc` detach is inert,
+  and resumable SSE observation, `models prepare|unload`, and other production model
+  and runtime commands remain future work. Foreground run interruption
   requests cancellation; stopping observation alone does not cancel accepted work.
 - Desktop's initial scope is management, monitoring, and 3D preview. Editing,
   model-driven modifications, and automatic conversion need separate requirements.

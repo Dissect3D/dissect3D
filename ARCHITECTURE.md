@@ -4,7 +4,7 @@ This document is a map of the Dissect3D Rust workspace: where things are, which
 module may depend on which, and where tests and fixtures live. It describes the
 code as it is today and marks known departures from the intended layering as
 TODOs. It does not add requirements. The accepted design constraints are in the
-"Architecture to preserve" section of [AGENTS.md](AGENTS.md#architecture-to-preserve),
+"Architecture to preserve" section of [CLAUDE.md](CLAUDE.md#architecture-to-preserve),
 and project status is in [README.md](README.md).
 
 Everything here can be checked against the source. If this map and the code
@@ -13,10 +13,13 @@ disagree, the code is right and this file should be fixed.
 ## Bird's-eye view
 
 One engine process runs per OS user. It owns support resolution, durable jobs,
-resource reservations and (eventually) published results. Clients such as the
-`dissect3d` CLI talk to it over an authenticated loopback HTTPS API. They never
-open its database. Workers will be supervised child processes that speak a
-private protocol. Inside the engine, a request flows like this:
+resource reservations and published results. Clients such as the `dissect3d`
+CLI talk to it over an authenticated loopback HTTPS API. They never open its
+database. Workers are supervised child processes that speak a bounded private
+protocol. Only the explicit `test-support` engine host dispatches workers and
+publishes results; the normal engine keeps dispatch inactive, publishes nothing,
+and serves read-only result and storage routes over an empty store. Inside the
+engine, a request flows like this:
 
 ```text
 client ──HTTPS/JSON──▶ http (decode, authenticate, map errors)
