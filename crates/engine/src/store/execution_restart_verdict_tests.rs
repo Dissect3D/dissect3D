@@ -144,6 +144,16 @@ fn signal(member: &ProcessIdentity, name: &str) {
     assert!(status.success());
 }
 
+/// SIGKILL a recorded member if it still matches; a member already gone (or
+/// an unreaped zombie awaiting reparenting) is fine, `gone` bounds the rest.
+fn kill_if_recorded(member: &ProcessIdentity) {
+    if process_matches(member).unwrap_or(false) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &member.pid.to_string()])
+            .status();
+    }
+}
+
 /// A held real worker is running; return the engine host, API and tree.
 async fn held_worker(
     path: &Path,
@@ -200,7 +210,11 @@ async fn macos_restart_confirms_cleanup_only_from_the_guardian_clean_verdict() {
 }
 
 /// WE-S21 (b): the guardian is frozen before engine death and then killed, so
-/// it never writes a verdict. Absence of every recorded member is not
+/// it never writes a verdict. The guardian leads its own process group
+/// (`POSIX_SPAWN_SETPGROUP`); when the engine dies that group is orphaned with
+/// a stopped member, so the kernel may already have ended it with SIGHUP (then
+/// SIGCONT) before it runs again; either way no verdict is written. Absence of
+/// every recorded member is not
 /// confirmation on macOS: restart leaves a cleanup fault, and its retained
 /// hold keeps the single fixture CPU slot from dispatching fresh work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -211,14 +225,8 @@ async fn macos_restart_without_a_guardian_verdict_keeps_a_cleanup_fault_and_its_
     signal(&guardian, "-STOP");
     host.kill().unwrap();
     host.wait().unwrap();
-    signal(&guardian, "-KILL");
-    // Best effort: the worker may already have exited or be an unreaped
-    // zombie awaiting reparenting; `gone` bounds the tree's disappearance.
-    if process_matches(&tree.process).unwrap_or(false) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &tree.process.pid.to_string()])
-            .status();
-    }
+    kill_if_recorded(&guardian);
+    kill_if_recorded(&tree.process);
     gone(&tree);
 
     let (mut host, api) = start(&path, &client).await;
