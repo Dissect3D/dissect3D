@@ -1458,6 +1458,10 @@ mod recovery_tests;
 // 2026-11-24 WE-P07/3-4 through real engine processes.
 #[path = "execution_restart_tests.rs"]
 mod execution_restart_tests;
+// 2026-12-01 WE-S21 macOS restart cleanup only from the guardian CLEAN verdict (CR-WK-01).
+#[cfg(target_os = "macos")]
+#[path = "execution_restart_verdict_tests.rs"]
+mod execution_restart_verdict_tests;
 // 2026-11-24 WE-P07/3 durable engine-shutdown stop intent.
 #[path = "shutdown_intent_tests.rs"]
 mod shutdown_intent_tests;
