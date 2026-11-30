@@ -44,6 +44,23 @@ fn host_binary() -> PathBuf {
     path
 }
 
+/// The engine host process; killed and reaped on drop so a panicking test
+/// never leaves an orphaned host behind.
+struct Host(Child);
+impl Host {
+    /// SIGKILL the host (the fault injection) and reap it.
+    fn kill(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A prepared r2 root with one enrolled, execution-authorized client.
 fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
     let dir = tempfile::tempdir().unwrap();
@@ -59,18 +76,20 @@ fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
 }
 
 /// Start the host and connect once it published its endpoint.
-async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, Client) {
+async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Host, Client) {
     let endpoint = path.join("run/endpoint.json");
     let _ = std::fs::remove_file(&endpoint);
-    let mut child = Command::new(host_binary())
-        .arg("--data-root")
-        .arg(path)
-        .spawn()
-        .unwrap();
+    let mut host = Host(
+        Command::new(host_binary())
+            .arg("--data-root")
+            .arg(path)
+            .spawn()
+            .unwrap(),
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !endpoint.is_file() {
         assert!(
-            child.try_wait().unwrap().is_none(),
+            host.0.try_wait().unwrap().is_none(),
             "host exited at startup"
         );
         assert!(
@@ -96,7 +115,7 @@ async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, 
         ClientLimits::default(),
     )
     .unwrap();
-    (child, api)
+    (host, api)
 }
 
 /// The recorded launch identity of the job's attempt.
@@ -159,7 +178,7 @@ async fn held_worker(
     path: &Path,
     client: &(ClientId, [u8; 32]),
     key: &str,
-) -> (Child, Client, JobId, WorkerIdentity) {
+) -> (Host, Client, JobId, WorkerIdentity) {
     let (host, api) = start(path, client).await;
     let (held, _) = submit(
         &api,
@@ -184,8 +203,7 @@ async fn held_worker(
 async fn macos_restart_confirms_cleanup_only_from_the_guardian_clean_verdict() {
     let (_dir, path, client) = prepared();
     let (mut host, _api, job, tree) = held_worker(&path, &client, "verdict-clean").await;
-    host.kill().unwrap();
-    host.wait().unwrap();
+    host.kill();
     gone(&tree);
 
     let (mut host, api) = start(&path, &client).await;
@@ -205,8 +223,7 @@ async fn macos_restart_confirms_cleanup_only_from_the_guardian_clean_verdict() {
     .await
     .unwrap();
     assert_eq!(done.summary.state, ExecutionJobState::Succeeded);
-    host.kill().unwrap();
-    host.wait().unwrap();
+    host.kill();
 }
 
 /// WE-S21 (b): the guardian is frozen before engine death and then killed, so
@@ -223,8 +240,7 @@ async fn macos_restart_without_a_guardian_verdict_keeps_a_cleanup_fault_and_its_
     let (mut host, _api, job, tree) = held_worker(&path, &client, "verdict-missing").await;
     let guardian = tree.guardian.clone().unwrap();
     signal(&guardian, "-STOP");
-    host.kill().unwrap();
-    host.wait().unwrap();
+    host.kill();
     kill_if_recorded(&guardian);
     kill_if_recorded(&tree.process);
     gone(&tree);
@@ -249,6 +265,5 @@ async fn macos_restart_without_a_guardian_verdict_keeps_a_cleanup_fault_and_its_
         ExecutionJobState::Queued,
         "the faulted attempt's hold keeps conflicting work from dispatching"
     );
-    host.kill().unwrap();
-    host.wait().unwrap();
+    host.kill();
 }
