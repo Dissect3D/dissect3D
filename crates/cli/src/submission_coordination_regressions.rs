@@ -22,7 +22,7 @@ fn record_coordination_is_independent_and_never_allocates_for_missing_records() 
     let independent = records.coordinate(&second).unwrap();
     drop(records);
     assert!(
-        profile.lock_control().is_ok(),
+        profile.control_lease().is_ok(),
         "record ownership cannot hold profile coordination"
     );
     let records = SubmissionRecords::lock(&profile).unwrap();

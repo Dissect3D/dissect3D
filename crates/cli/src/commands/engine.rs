@@ -95,7 +95,7 @@ pub(super) fn stop(
     let root = data_root(config, config_path).ok_or_else(unconfigured)?;
     let connection_binding = connection_binding(&root);
     let profile = Profile::open(config_path).map_err(CommandError::connection)?;
-    let _profile_control = profile.lock_control().map_err(CommandError::connection)?;
+    let profile_control = profile.control_lease().map_err(CommandError::connection)?;
     let saved_pending = profile
         .load_pending_stop()
         .map_err(CommandError::connection)?;
@@ -113,7 +113,9 @@ pub(super) fn stop(
                     Ok(false)
                 )
             {
-                record_confirmed_exit(&mut pending, |record| profile.save_pending_stop(record))?;
+                record_confirmed_exit(&mut pending, |record| {
+                    profile.save_pending_stop(&profile_control, record)
+                })?;
                 return Ok(pending_stop_data(&pending, true));
             }
             if let Some(pending) = saved_pending.as_ref()
@@ -157,7 +159,7 @@ pub(super) fn stop(
         .as_ref()
         .filter(|pending| same_target(pending));
     let credential = profile
-        .selected_credential(config, &engine)
+        .selected_credential(&profile_control, config, &engine)
         .map_err(|error| {
             preserve_pending_receipt(CommandError::connection(error), target_pending)
         })?;
@@ -204,7 +206,7 @@ pub(super) fn stop(
         StopRecord::Fresh
     };
     profile
-        .save_pending_stop(&pending)
+        .save_pending_stop(&profile_control, &pending)
         .map_err(|_| stop_record_storage_error(&pending, record, false))?;
     let process_watcher = ProcessWatcher::new(&process).map_err(|_| {
         pending
@@ -236,7 +238,9 @@ pub(super) fn stop(
             ));
         }
         Err(error) if matches!(process_watcher.wait(observation_timeout), Ok(true)) => {
-            record_confirmed_exit(&mut pending, |record| profile.save_pending_stop(record))?;
+            record_confirmed_exit(&mut pending, |record| {
+                profile.save_pending_stop(&profile_control, record)
+            })?;
             return shutdown_transport_result(pending, error, true);
         }
         Err(error) => return shutdown_transport_result(pending, error, false),
@@ -257,9 +261,11 @@ pub(super) fn stop(
     let operation = serde_json::to_value(&receipt).map_err(|_| invalid_error())?;
     pending.operation_id = Some(receipt.operation_id.clone());
     pending.receipt = Some(receipt);
-    profile.save_pending_stop(&pending).map_err(|_| {
-        shutdown_receipt_storage_error(operation_id.clone(), operation.clone(), false)
-    })?;
+    profile
+        .save_pending_stop(&profile_control, &pending)
+        .map_err(|_| {
+            shutdown_receipt_storage_error(operation_id.clone(), operation.clone(), false)
+        })?;
     let exited = match process_watcher.wait(observation_timeout) {
         Ok(exited) => exited,
         Err(_) => return Err(unconfirmed_stop_with_receipt(operation_id, operation)),
@@ -267,7 +273,9 @@ pub(super) fn stop(
     if !exited {
         return Err(unconfirmed_stop_with_receipt(operation_id, operation));
     }
-    record_confirmed_exit(&mut pending, |record| profile.save_pending_stop(record))?;
+    record_confirmed_exit(&mut pending, |record| {
+        profile.save_pending_stop(&profile_control, record)
+    })?;
     Ok(pending_stop_data(&pending, true))
 }
 

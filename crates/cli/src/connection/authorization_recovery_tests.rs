@@ -6,14 +6,15 @@ fn ids() -> (InstallationId, ClientId) {
         ClientId::parse("cli_22222222222222222222222222222222").unwrap(),
     )
 }
+/// Saves under a short-lived lease, released before the caller continues.
 fn save_credential(profile: &Profile) {
     let (installation, client) = ids();
+    let lease = profile.control_lease().unwrap();
     profile
-        .save(&super::execution_tests::credential(
-            &installation,
-            &client,
-            "active",
-        ))
+        .save(
+            &lease,
+            &super::execution_tests::credential(&installation, &client, "active"),
+        )
         .unwrap();
 }
 fn active() -> ProfileCredential {
@@ -276,7 +277,9 @@ fn active_credential_for_another_client_supersedes_and_never_sends_the_old_id() 
         .unwrap_err();
     // The profile now holds a different, active credential.
     let replacement = other_client("active");
-    profile.save(&replacement).unwrap();
+    let lease = profile.control_lease().unwrap();
+    profile.save(&lease, &replacement).unwrap();
+    drop(lease);
     let mut sent = String::new();
     profile
         .with_execution_authorization(None, |credential, pending| {

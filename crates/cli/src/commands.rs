@@ -358,7 +358,7 @@ pub(crate) fn auth(
             } else {
                 EnrollmentAccess::Core
             };
-            setup(&profile, &engine, access)
+            setup(&profile, &profile_control, &engine, access)
         }
         AuthCommand::Authorize {
             execution_access: true,
@@ -373,7 +373,7 @@ pub(crate) fn auth(
         }),
         AuthCommand::Status => {
             let credential = profile
-                .selected_credential(config, &engine)
+                .selected_credential(&profile_control, config, &engine)
                 .map_err(CommandError::connection)?;
             let client = engine
                 .client(credential)
@@ -390,7 +390,7 @@ pub(crate) fn auth(
                 .is_some()
             {
                 let credential = profile
-                    .selected_credential(config, &engine)
+                    .selected_credential(&profile_control, config, &engine)
                     .map_err(CommandError::connection)?;
                 let client = engine
                     .client(credential)
@@ -419,7 +419,7 @@ pub(crate) fn auth(
             }
             credential.instance_id = engine.discovery.instance_id.clone();
             profile
-                .save(&credential)
+                .save(&profile_control, &credential)
                 .map_err(CommandError::connection)?;
             let client = engine
                 .client(credential)
@@ -431,7 +431,7 @@ pub(crate) fn auth(
                 &receipt,
                 &engine.discovery.installation_id,
                 || profile.load(),
-                |stored| profile.save(stored),
+                |stored| profile.save(&profile_control, stored),
             )?;
             serde_json::to_value(receipt).map_err(|_| invalid_error())
         }
@@ -734,7 +734,9 @@ mod tests {
             submission_access: true,
             execution_access: false,
         };
-        profile.save(&credential).unwrap();
+        let lease = profile.control_lease().unwrap();
+        profile.save(&lease, &credential).unwrap();
+        drop(lease);
         let error = auth(
             AuthCommand::Setup {
                 submission_access: true,
@@ -786,7 +788,9 @@ mod tests {
                 submission_access: false,
                 execution_access: false,
             };
-            profile.save(&credential).expect("existing profile");
+            let lease = profile.control_lease().expect("profile lease");
+            profile.save(&lease, &credential).expect("existing profile");
+            drop(lease);
 
             let error = auth(
                 AuthCommand::Setup {

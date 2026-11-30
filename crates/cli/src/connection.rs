@@ -180,9 +180,8 @@ impl Profile {
 
     /// Serialize profile read-modify-write workflows across CLI processes.
     /// Busy is a safe rejection before enrollment/revocation/stop submission.
-    pub(crate) fn lock_control(
-        &self,
-    ) -> Result<dissect3d_platform::AuthorityLease, ConnectionError> {
+    /// Callers obtain it only through [`Profile::control_lease`].
+    fn lock_control(&self) -> Result<dissect3d_platform::AuthorityLease, ConnectionError> {
         dissect3d_platform::AuthorityLease::acquire(&self.root).map_err(|error| {
             if error == PlatformError::Busy {
                 ConnectionError::ProfileBusy
@@ -193,6 +192,7 @@ impl Profile {
     }
 
     /// Acquire the control lease as a typed proof for APIs that must run under it.
+    /// Every profile writer requires this proof; none acquires the lease itself.
     pub(crate) fn control_lease(&self) -> Result<ControlLease<'_>, ConnectionError> {
         Ok(ControlLease {
             profile: self,
@@ -233,11 +233,14 @@ impl Profile {
     }
 
     /// Reconcile an active installation credential to a freshly verified
-    /// instance before constructing any authenticated client.
+    /// instance before constructing any authenticated client. The instance
+    /// rebind is a profile write, so it runs under the caller's lease.
     pub(crate) fn active_credential(
         &self,
+        lease: &ControlLease<'_>,
         engine: &DiscoveredEngine,
     ) -> Result<ProfileCredential, ConnectionError> {
+        lease.require(self)?;
         let mut credential = self.load()?.ok_or(ConnectionError::Unauthorized)?;
         if credential.state != "active"
             || credential.installation_id != engine.discovery.installation_id
@@ -246,13 +249,14 @@ impl Profile {
         }
         if credential.instance_id != engine.discovery.instance_id {
             credential.instance_id = engine.discovery.instance_id.clone();
-            self.save(&credential)?;
+            self.save(lease, &credential)?;
         }
         Ok(credential)
     }
 
     pub(crate) fn selected_credential(
         &self,
+        lease: &ControlLease<'_>,
         config: &crate::config::ConfigFile,
         engine: &DiscoveredEngine,
     ) -> Result<AccessCredential, ConnectionError> {
@@ -260,7 +264,7 @@ impl Profile {
             .explicit_credential_reference()
             .map_err(|_| ConnectionError::Invalid)?
         else {
-            return self.active_credential(engine).map(Into::into);
+            return self.active_credential(lease, engine).map(Into::into);
         };
         let installation_id =
             InstallationId::parse(installation).map_err(|_| ConnectionError::Invalid)?;
@@ -340,11 +344,16 @@ impl Profile {
         config: &crate::config::ConfigFile,
         engine: &DiscoveredEngine,
     ) -> Result<AccessCredential, ConnectionError> {
-        let _control = self.lock_control()?;
-        self.selected_credential(config, engine)
+        let lease = self.control_lease()?;
+        self.selected_credential(&lease, config, engine)
     }
 
-    pub(crate) fn save(&self, credential: &ProfileCredential) -> Result<(), ConnectionError> {
+    pub(crate) fn save(
+        &self,
+        lease: &ControlLease<'_>,
+        credential: &ProfileCredential,
+    ) -> Result<(), ConnectionError> {
+        lease.require(self)?;
         let bytes = serde_json::to_vec(credential).map_err(|_| ConnectionError::Invalid)?;
         self.root
             .write_atomic(
@@ -386,7 +395,12 @@ impl Profile {
         Ok(Some(pending))
     }
 
-    pub(crate) fn save_pending_stop(&self, pending: &PendingStop) -> Result<(), ConnectionError> {
+    pub(crate) fn save_pending_stop(
+        &self,
+        lease: &ControlLease<'_>,
+        pending: &PendingStop,
+    ) -> Result<(), ConnectionError> {
+        lease.require(self)?;
         let bytes = serde_json::to_vec(pending).map_err(|_| ConnectionError::Invalid)?;
         self.root
             .write_atomic(
@@ -709,5 +723,9 @@ mod submission_enrollment_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "connection/control_lease_tests.rs"]
+mod control_lease_tests;
 
 pub(crate) mod execution;

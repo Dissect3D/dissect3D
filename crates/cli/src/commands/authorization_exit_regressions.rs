@@ -139,9 +139,11 @@ fn unix_authorization_record_rewrite_and_receipt_unsaved_follow_cr_cs_01() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config_path = temp.path().join("profile.json");
     let profile = Profile::open(&config_path).expect("open profile");
+    let lease = profile.control_lease().expect("profile lease");
     profile
-        .save(&active_credential())
+        .save(&lease, &active_credential())
         .expect("save active credential");
+    drop(lease);
 
     // First attempt: transport fails after write -> pending record persists.
     let mut auth_id = String::new();

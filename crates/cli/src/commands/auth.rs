@@ -1,6 +1,7 @@
 //! `auth setup`: credential generation and native enrollment.
 
 use super::*;
+use crate::connection::ControlLease;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EnrollmentAccess {
@@ -11,6 +12,7 @@ pub(super) enum EnrollmentAccess {
 
 pub(super) fn setup(
     profile: &Profile,
+    lease: &ControlLease<'_>,
     engine: &crate::connection::DiscoveredEngine,
     access: EnrollmentAccess,
 ) -> Result<serde_json::Value, CommandError> {
@@ -59,7 +61,7 @@ pub(super) fn setup(
             .supports_submission_access()
             .map_err(CommandError::connection)?;
     }
-    save_before_enroll(&credential, reused, |record| profile.save(record))?;
+    save_before_enroll(&credential, reused, |record| profile.save(lease, record))?;
     let receipt = if credential.execution_access {
         engine.enroll_execution(&credential)
     } else if credential.submission_access {
@@ -69,7 +71,7 @@ pub(super) fn setup(
     }
     .map_err(|error| enrollment_error(error, &credential))?;
     credential.state = "active".to_owned();
-    save_after_enroll(&credential, &receipt, |record| profile.save(record))?;
+    save_after_enroll(&credential, &receipt, |record| profile.save(lease, record))?;
     serde_json::to_value(receipt).map_err(|_| invalid_error())
 }
 

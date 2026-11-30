@@ -246,6 +246,65 @@ async fn pong_never_extends_the_load_bound_and_silent_control_only_warns() {
     assert!(categories(&r.exit).contains(&"control_unresponsive"));
 }
 
+/// WE-S09 (I level): a responsive worker that executes without reporting
+/// progress, with no execution deadline. Silence repeats a safe `silent_stage`
+/// warning while the attempt keeps running; it never fails the attempt or
+/// fabricates progress. Only the explicit stop ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_stage_warns_while_running_without_failure_or_fabricated_progress() {
+    let behavior = Behavior {
+        on_execute: OnExecute::Hang,
+        ..Behavior::default()
+    };
+    let mut quick = limits();
+    quick.silence_warning = Duration::from_millis(150);
+    let (launcher, record) = FakeLauncher::new(behavior);
+    let r = run_with(
+        &dispatch(None),
+        launcher,
+        record,
+        quick,
+        Some((Duration::from_millis(1_000), StopIntent::UserCancel)),
+    )
+    .await;
+
+    assert_eq!(
+        ended(&r.exit).0,
+        AttemptEnd::Stopped(StopIntent::UserCancel)
+    );
+    let diagnostics = match &r.exit {
+        AttemptExit::Candidate { diagnostics, .. } | AttemptExit::Ended { diagnostics, .. } => {
+            diagnostics
+        }
+    };
+    let silent = diagnostics
+        .categories
+        .iter()
+        .find(|(category, _)| *category == "silent_stage")
+        .map(|(_, count)| *count);
+    assert!(
+        silent.is_some_and(|count| count >= 2),
+        "silence warns repeatedly while running: {:?}",
+        diagnostics.categories
+    );
+    assert!(
+        !categories(&r.exit).contains(&"control_unresponsive"),
+        "the worker answered every ping"
+    );
+    assert!(Record::count(&r.record.pings) >= 3, "pongs were answered");
+    assert!(
+        r.observations
+            .iter()
+            .any(|o| o.phase == AttemptPhase::Executing),
+        "the attempt was observed running"
+    );
+    assert!(
+        r.observations.iter().all(|o| o.progress.is_none()),
+        "no progress is fabricated: {:?}",
+        r.observations
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_violations_contain_the_worker_without_a_second_execute_or_candidate() {
     // Wrong session from the first frame.

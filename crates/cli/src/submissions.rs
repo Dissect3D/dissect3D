@@ -2,7 +2,7 @@
 
 pub(crate) mod execution;
 
-use crate::connection::Profile;
+use crate::connection::{ControlLease, Profile};
 use dissect3d_api::{
     AcceptanceReceipt, ClientId, IdempotencyKey, InputIdentity, InstallationId, SubmissionId,
     SubmissionValue, decode_job_request, decode_submission_json, encode_job_request,
@@ -139,7 +139,7 @@ impl PendingSubmission {
 /// Hold only during bounded local scan/check/write operations, never network work.
 pub(crate) struct SubmissionRecords<'a> {
     profile: &'a Profile,
-    _lease: AuthorityLease,
+    _lease: ControlLease<'a>,
 }
 
 /// One record's send/recovery owner. The permanent lock survives receipt replacement;
@@ -214,7 +214,7 @@ impl<'a> SubmissionRecords<'a> {
     }
 
     pub(crate) fn lock(profile: &'a Profile) -> Result<Self, RecordError> {
-        let lease = profile.lock_control().map_err(|error| {
+        let lease = profile.control_lease().map_err(|error| {
             if error == crate::connection::ConnectionError::ProfileBusy {
                 RecordError::Busy
             } else {
