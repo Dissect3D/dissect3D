@@ -7,13 +7,29 @@ use crate::commands::execution::{
 };
 use crate::commands::{CommandError, CommandErrorContext};
 use crate::config::ConfigFile;
-use crate::output::write_stderr_line;
 use dissect3d_api::{
-    CleanupStatus, Client, ClientError, ClientLimits, ErrorCode, ExecutionCapability,
-    ExecutionJobSnapshot, ExecutionJobState, JobId,
+    Client, ClientError, ClientLimits, ErrorCode, ExecutionCapability, ExecutionJobSnapshot,
+    ExecutionJobState, JobId,
 };
+use renderer::{ControlAnnouncement, ObservationEvent, ObservationRenderer};
 use std::path::Path;
 use std::time::Duration;
+
+#[expect(
+    dead_code,
+    reason = "Consumed by the FEAT-06a T-05 unified observation loop; unit tests cover only \
+              classification and pinning, not the network attempt"
+)]
+pub(crate) mod reconnect;
+pub(crate) mod renderer;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Consumed by the FEAT-06a T-05 unified observation loop"
+    )
+)]
+pub(crate) mod signals;
 
 pub(crate) const MIN_OBSERVE_TIMEOUT_MS: u64 = 1_000;
 pub(crate) const MAX_OBSERVE_TIMEOUT_MS: u64 = 86_400_000;
@@ -213,117 +229,29 @@ fn attach_last_known(
     error
 }
 
-/// Emits one readiness line on the first snapshot and state-change lines only
-/// thereafter (no progress display, per `CR-CS-02`).
+/// Temporary adapter over [`ObservationRenderer`] for the existing polling
+/// loops; removed when `FEAT-06a` T-05/T-06 route them through the unified
+/// observation loop.
 pub(crate) struct ObserverPrinter {
-    foreground: bool,
-    announced: bool,
-    last_key: Option<(
-        ExecutionJobState,
-        String,
-        bool,
-        CleanupStatus,
-        Option<String>,
-    )>,
+    renderer: ObservationRenderer,
 }
 
 impl ObserverPrinter {
     pub(crate) fn new() -> Self {
         Self {
-            foreground: false,
-            announced: false,
-            last_key: None,
+            renderer: ObservationRenderer::new(ControlAnnouncement::ObservationOnly),
         }
     }
 
+    /// Foreground `run` keeps `Esc` inert until T-06, so it honestly
+    /// advertises that interactive detach is unavailable.
     pub(crate) fn for_foreground() -> Self {
         Self {
-            foreground: true,
-            announced: false,
-            last_key: None,
-        }
-    }
-
-    pub(crate) fn readiness_line(&self, snapshot: &ExecutionJobSnapshot) -> String {
-        let summary = &snapshot.summary;
-        let state = state_label(summary.state);
-        let cleanup = cleanup_label(summary.cleanup.status);
-        if self.foreground {
-            format!(
-                "running job {} (state={}, phase={}, cancel_requested={}, cleanup={}); press Ctrl+C to request cancellation (press Ctrl+C again to stop waiting)",
-                summary.job_id.as_str(),
-                state,
-                summary.phase,
-                summary.cancellation.requested,
-                cleanup
-            )
-        } else {
-            format!(
-                "observing job {} (state={}, phase={}, cancel_requested={}, cleanup={}); press Ctrl+C to stop observing (job keeps running)",
-                summary.job_id.as_str(),
-                state,
-                summary.phase,
-                summary.cancellation.requested,
-                cleanup
-            )
+            renderer: ObservationRenderer::new(ControlAnnouncement::ForegroundEscUnavailable),
         }
     }
 
     pub(crate) fn on_snapshot(&mut self, snapshot: &ExecutionJobSnapshot) {
-        let summary = &snapshot.summary;
-        let state = state_label(summary.state);
-        let cleanup = cleanup_label(summary.cleanup.status);
-        let outcome_code = summary.outcome.as_ref().map(|o| o.code.clone());
-        let key = (
-            summary.state,
-            summary.phase.clone(),
-            summary.cancellation.requested,
-            summary.cleanup.status,
-            outcome_code.clone(),
-        );
-
-        if !self.announced {
-            self.announced = true;
-            write_stderr_line(&self.readiness_line(snapshot));
-            self.last_key = Some(key);
-            return;
-        }
-
-        if self.last_key.as_ref() != Some(&key) {
-            let mut line = format!(
-                "job {}: state={} phase={} cancel_requested={} cleanup={}",
-                summary.job_id.as_str(),
-                state,
-                summary.phase,
-                summary.cancellation.requested,
-                cleanup
-            );
-            if let Some(code) = outcome_code {
-                line.push_str(&format!(" outcome={code}"));
-            }
-            write_stderr_line(&line);
-            self.last_key = Some(key);
-        }
-    }
-}
-
-pub(crate) fn state_label(state: ExecutionJobState) -> &'static str {
-    match state {
-        ExecutionJobState::Queued => "queued",
-        ExecutionJobState::Running => "running",
-        ExecutionJobState::CancelRequested => "cancel_requested",
-        ExecutionJobState::Succeeded => "succeeded",
-        ExecutionJobState::Partial => "partial",
-        ExecutionJobState::Failed => "failed",
-        ExecutionJobState::Canceled => "canceled",
-        ExecutionJobState::Interrupted => "interrupted",
-    }
-}
-
-pub(crate) fn cleanup_label(status: CleanupStatus) -> &'static str {
-    match status {
-        CleanupStatus::Pending => "pending",
-        CleanupStatus::Confirmed => "confirmed",
-        CleanupStatus::Fault => "fault",
+        self.renderer.emit(ObservationEvent::Snapshot(snapshot));
     }
 }

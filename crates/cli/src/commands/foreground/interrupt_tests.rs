@@ -45,17 +45,35 @@ fn accepted_first_interrupt_sends_cancel_once_and_second_exits_detached() {
 }
 
 #[test]
-fn foreground_and_observation_printers_describe_accurate_ctrl_c_controls() {
+fn readiness_lines_describe_accurate_controls_in_every_mode() {
+    use crate::commands::observe::renderer::{ControlAnnouncement, ObservationRenderer};
     let snap: dissect3d_api::ExecutionJobSnapshot = dissect3d_api::decode_execution_json(
         include_bytes!("../../../../api/tests/fixtures/execution-snapshot.json"),
         262_144,
     )
     .unwrap();
-    let fg = crate::commands::observe::ObserverPrinter::for_foreground().readiness_line(&snap);
-    assert!(fg.contains("request cancellation"), "fg={fg}");
-    assert!(!fg.contains("job keeps running"), "fg={fg}");
+    let active =
+        ObservationRenderer::new(ControlAnnouncement::ForegroundEscActive).readiness_line(&snap);
+    assert!(active.contains("request cancellation"), "active={active}");
+    assert!(active.contains("Esc to detach"), "active={active}");
+    assert!(!active.contains("job keeps running"), "active={active}");
 
-    let obs = crate::commands::observe::ObserverPrinter::new().readiness_line(&snap);
+    let unavailable = ObservationRenderer::new(ControlAnnouncement::ForegroundEscUnavailable)
+        .readiness_line(&snap);
+    assert!(
+        unavailable.contains("request cancellation"),
+        "unavailable={unavailable}"
+    );
+    assert!(
+        unavailable.contains("run --detach"),
+        "unavailable={unavailable}"
+    );
+    assert!(
+        !unavailable.contains("job keeps running"),
+        "unavailable={unavailable}"
+    );
+
+    let obs = ObservationRenderer::new(ControlAnnouncement::ObservationOnly).readiness_line(&snap);
     assert!(obs.contains("job keeps running"), "obs={obs}");
     assert!(!obs.contains("request cancellation"), "obs={obs}");
 }
