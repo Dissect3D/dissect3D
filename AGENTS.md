@@ -49,14 +49,18 @@ support separately.
 - Distinguish a model family, a task, a pipeline, model assets, and a runtime
   profile. The Hunyuan target is mesh-input part processing; Hunyuan3D-Part is a
   candidate implementation for segmentation and completion.
-- Windows with NVIDIA CUDA is the initial inference target. Managed Python and
-  compatible prebuilt dependencies are the intended ordinary-user setup.
+- Windows with NVIDIA CUDA is the primary inference target; Apple Silicon macOS
+  (MPS) is a secondary target where a per-model compatibility assessment permits
+  (neither is validated yet). Managed Python and compatible prebuilt
+  dependencies are the intended ordinary-user setup.
 - Desktop is intended for preview. Editing and model-driven modifications need
   later requirements before inclusion.
 - Quantization is a per-model, per-runtime capability. Precision changes,
   offloading, and mesh simplification are separate concepts.
-- Keep delivery priorities open. The overview checklist does not authorize a
-  first model, a client order, a technology stack, or an implementation schedule.
+- PartCrafter (object model) is selected as the first production model target
+  (not yet integrated or validated). Keep subsequent model order, client order,
+  delivery priorities, and implementation schedules open; the overview checklist
+  does not authorize them.
 
 ## Documentation ownership and continuity
 

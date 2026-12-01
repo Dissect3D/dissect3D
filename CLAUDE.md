@@ -31,7 +31,7 @@ Explicit test support and recorded checks do not establish accepted platform sup
   between documentation, implementation, and upstream behavior before dependent work.
   Distinguish accepted decisions, proposals, implemented behavior, and verified support.
 - Keep changes focused. Preserve unrelated user work and do not scaffold an
-  application, choose a first model, or expand scope as a side effect of a
+  application, change model selection, or expand scope as a side effect of a
   documentation or research task.
 
 ## Architecture to preserve
@@ -69,7 +69,8 @@ constraints above.
   Record intentional modifications. Engine job scheduling and a pipeline's sampling
   scheduler are different responsibilities.
 - OmniPart targets image-plus-part-mask generation; PartCrafter targets
-  image-plus-part-count generation. The Hunyuan target is existing-mesh part
+  image-plus-part-count generation and its object model is selected as the first
+  production integration target. The Hunyuan target is existing-mesh part
   segmentation/completion, with Hunyuan3D-Part as the candidate implementation.
   None is currently integrated or validated.
 - Capture exact adapter, executed source, asset, runtime, and variant revisions.
@@ -129,15 +130,18 @@ constraints above.
 - Desktop's initial scope is management, monitoring, and 3D preview. Editing,
   model-driven modifications, and automatic conversion need separate requirements.
 - CLI and engine target bounded Windows, macOS, and Linux core operation independently
-  of Desktop and inference dependencies. Initial preparation/inference targets tested
-  Windows/NVIDIA CUDA profiles only. The README records the initial core test targets;
-  none has completed application verification.
+  of Desktop and inference dependencies. Model preparation/inference targets tested
+  Windows/NVIDIA CUDA profiles as the primary target, with Apple Silicon macOS (MPS)
+  as a secondary target where a per-model compatibility assessment permits; no model
+  or hardware profile is validated yet. The README records the initial core test
+  targets; none has completed application verification.
 - Treat quantization as a per-model, per-runtime capability. Precision, offloading,
   sampling effort, and mesh simplification are distinct. No project memory floor,
   universal Q4/Q8 option, or unmeasured performance guarantee exists.
-- Keep first-model selection, client order, delivery priorities, and milestones open.
-  Remote access, cloud/distributed inference, training, and a general-purpose editor
-  require explicit scope decisions.
+- PartCrafter (object model) is selected as the first production model target (not
+  yet integrated or validated); keep subsequent model order, client order, delivery
+  priorities, and milestones open. Remote access, cloud/distributed inference,
+  training, and a general-purpose editor require explicit scope decisions.
 
 ## Documentation and repository structure
 

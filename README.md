@@ -127,8 +127,10 @@ need their own requirements.
 
 ## Target models
 
-These are integration targets, with **no Dissect3D adapters or validated support
-profiles yet**. Their input requirements are part of the integration design.
+**PartCrafter** (object model, image plus explicit part count) is selected as
+the first production integration target. These remain integration targets, with
+**no Dissect3D adapters, runtime profiles, or validated hardware support yet**.
+Their input requirements are part of the integration design.
 
 | Target | Intended workflow | Upstream input distinction |
 | --- | --- | --- |
@@ -198,7 +200,7 @@ requirements.
 | Area | Target | Current evidence |
 | --- | --- | --- |
 | CLI and engine installation and operation | Bounded Windows, macOS, and Linux targets, independently of Desktop | Bounded core evidence; full acceptance pending |
-| Initial model-runtime preparation and inference | Explicitly tested Windows + NVIDIA CUDA profiles | No model or hardware profile validated yet |
+| Model-runtime preparation and inference | Explicitly tested Windows + NVIDIA CUDA profiles (primary); Apple Silicon macOS (MPS) as a secondary target where a per-model compatibility assessment permits | No model or hardware profile validated yet |
 | Ordinary-user setup | Native core binaries; explicit preparation of managed Python and compatible prebuilt inference dependencies | Installers and runtime packages are not implemented |
 
 The initial core verification targets are the macOS 15.7 arm64 release line,
@@ -210,7 +212,9 @@ installing inference dependencies.
 GPU models, drivers, RAM/VRAM requirements, performance, export formats, and
 precision or quantization variants need evidence for each model/runtime profile.
 There is no project-wide memory minimum or universal quantization option.
-Inference on macOS, Linux, AMD, Apple accelerators, or CPU remains undecided.
+Apple Silicon macOS (MPS) is a secondary inference target where a per-model
+compatibility assessment permits (not yet validated); inference on Linux, AMD,
+or CPU remains undecided.
 
 ## Getting started today
 
@@ -279,8 +283,10 @@ engine or client contracts.
   behavior, and report what was checked and what remains unverified. Update the
   relevant documentation when behavior or accepted direction changes.
 
-Delivery priorities, the first integrated model, client order, and milestones are
-still open. A component's position in this README does not set its delivery order.
+Delivery priorities, subsequent model order, client order, and milestones are
+still open (PartCrafter is selected as the first production model target, not
+yet integrated). A component's position in this README does not set its delivery
+order.
 Training, cloud or distributed inference, remote engine access, automatic format
 conversion, and a general-purpose 3D editor require separate scope decisions.
 
