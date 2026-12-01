@@ -123,6 +123,8 @@ $env:DISSECT3D_TEST_CLI = Join-Path $target 'debug/dissect3d.exe'
 $env:DISSECT3D_TEST_DISCOVERY_ENGINE = Join-Path $target 'debug/examples/discovery_test_host.exe'
 $env:DISSECT3D_TEST_SUBMISSION_ENGINE = Join-Path $target 'debug/examples/submission_test_host.exe'
 $env:DISSECT3D_TEST_SUBMISSION_TOOL = Join-Path $target 'debug/examples/submission_fixture_tool.exe'
+$env:DISSECT3D_TEST_EXECUTION_ENGINE = Join-Path $target 'debug/examples/execution_test_host.exe'
+$env:DISSECT3D_TEST_EXECUTION_TOOL = Join-Path $target 'debug/examples/execution_fixture_tool.exe'
 
 TestGraph 'tests default workspace' @('--workspace', '--all-targets')
 TestGraph 'tests engine test-support' @('-p', 'dissect3d-engine', '--features', 'test-support', '--lib', '--tests')

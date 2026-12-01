@@ -262,6 +262,18 @@ async fn run_engine_inner(
     let bootstrap = BootstrapListener::bind(&service_root, identity.instance_id.as_str())
         .map_err(|_| StartupError::Bootstrap)?;
     let bootstrap_endpoint = discovery_bootstrap(bootstrap.endpoint())?;
+    // Only an explicit execution test host may withhold acknowledgements (WE-P11.1).
+    #[cfg(feature = "test-support")]
+    let ack = match &composition {
+        Composition::Execution(_, holds) if holds.drop_authorization_acks > 0 => {
+            crate::bootstrap::AckPolicy::DropAuthorization(Arc::new(
+                std::sync::atomic::AtomicU32::new(holds.drop_authorization_acks),
+            ))
+        }
+        _ => crate::bootstrap::AckPolicy::Deliver,
+    };
+    #[cfg(not(feature = "test-support"))]
+    let ack = crate::bootstrap::AckPolicy::Deliver;
     // The execution controller, when this host composes one (WE-P07/3).
     #[cfg(feature = "test-support")]
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
@@ -369,6 +381,7 @@ async fn run_engine_inner(
                     &bootstrap_store,
                     Duration::from_millis(250),
                     Some(bootstrap_cancelled.clone()),
+                    &ack,
                 ) {
                     Ok(())
                     | Err(BootstrapServeError::Accept | BootstrapServeError::Read)

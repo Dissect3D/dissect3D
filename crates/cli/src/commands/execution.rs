@@ -8,6 +8,10 @@ pub(crate) mod submit;
 #[path = "execution/retry_save_regressions.rs"]
 mod retry_save_regressions;
 
+#[cfg(test)]
+#[path = "execution/receipt_fault_tests.rs"]
+mod receipt_fault_tests;
+
 use crate::args::JobDefinitionArgs;
 use crate::commands::{CommandError, CommandErrorContext};
 use dissect3d_api::{

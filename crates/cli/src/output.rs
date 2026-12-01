@@ -6,6 +6,9 @@
 
 use serde::Serialize;
 
+#[cfg(test)]
+pub(crate) mod stream_faults;
+
 #[derive(Debug, Serialize)]
 pub(crate) struct CommandOutcome {
     cli_output_version: &'static str,
@@ -263,25 +266,47 @@ pub(crate) fn render(outcome: &CommandOutcome, json: bool) {
     let _ = render_checked(outcome, json);
 }
 
+#[derive(Clone, Copy)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// The locked process stream; under `cfg(test)` the fault seam may redirect it.
+fn stream(kind: StreamKind) -> Box<dyn std::io::Write> {
+    #[cfg(test)]
+    if let Some(redirected) = stream_faults::redirect(kind) {
+        return redirected;
+    }
+    match kind {
+        StreamKind::Stdout => Box::new(std::io::stdout().lock()),
+        StreamKind::Stderr => Box::new(std::io::stderr().lock()),
+    }
+}
+
 pub(crate) fn write_stderr_line(line: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{}", escape_terminal_field(line));
+    let _ = writeln!(
+        stream(StreamKind::Stderr),
+        "{}",
+        escape_terminal_field(line)
+    );
 }
 
 pub(crate) fn render_checked(outcome: &CommandOutcome, json: bool) -> std::io::Result<()> {
     use std::io::Write;
     if json {
         let encoded = serde_json::to_string(outcome).map_err(std::io::Error::other)?;
-        writeln!(std::io::stdout().lock(), "{encoded}")
+        writeln!(stream(StreamKind::Stdout), "{encoded}")
     } else if outcome.ok {
         writeln!(
-            std::io::stdout().lock(),
+            stream(StreamKind::Stdout),
             "{}",
             safe_terminal_text(&human_success(outcome))
         )
     } else if outcome.error.is_some() {
         writeln!(
-            std::io::stderr().lock(),
+            stream(StreamKind::Stderr),
             "{}",
             safe_terminal_text(&human_failure(outcome))
         )

@@ -8,6 +8,9 @@ mod connection;
 mod output;
 mod submissions;
 
+#[cfg(test)]
+mod output_fault_tests;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -673,10 +676,10 @@ fn run_connected_command<T: serde::Serialize>(
                 .is_err()
             {
                 if metadata.accepted == Some(true) {
-                    eprintln!(
+                    output::write_stderr_line(&format!(
                         "The job was accepted; output could not be written. Recovery identity: {}",
                         metadata.sub_id.as_deref().unwrap_or("unknown")
-                    );
+                    ));
                 }
                 return 19;
             }

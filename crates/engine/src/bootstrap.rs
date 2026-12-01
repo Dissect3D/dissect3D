@@ -203,7 +203,35 @@ pub fn serve_bootstrap_once(
     store: &Store,
     timeout: Duration,
 ) -> Result<(), BootstrapServeError> {
-    serve_bootstrap_once_with_cancel(listener, store, timeout, None)
+    serve_bootstrap_once_with_cancel(listener, store, timeout, None, &AckPolicy::Deliver)
+}
+
+/// Whether committed replies reach the client.
+pub(crate) enum AckPolicy {
+    Deliver,
+    /// `test-support` only (`WE-S15`, `WE-P11.1`): while the counter is above
+    /// zero, a committed `authorize_execution` reply is not written and the
+    /// channel is dropped. Every other reply is always delivered.
+    #[cfg(feature = "test-support")]
+    DropAuthorization(std::sync::Arc<std::sync::atomic::AtomicU32>),
+}
+
+impl AckPolicy {
+    /// Consume one drop for `response`; true means the reply is withheld.
+    fn withholds(&self, response: &Response) -> bool {
+        matches!(response, Response::Authorization(_))
+            && match self {
+                Self::Deliver => false,
+                #[cfg(feature = "test-support")]
+                Self::DropAuthorization(remaining) => remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                        |count| count.checked_sub(1),
+                    )
+                    .is_ok(),
+            }
+    }
 }
 
 pub(crate) fn serve_bootstrap_once_with_cancel(
@@ -211,6 +239,7 @@ pub(crate) fn serve_bootstrap_once_with_cancel(
     store: &Store,
     timeout: Duration,
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ack: &AckPolicy,
 ) -> Result<(), BootstrapServeError> {
     let mut channel = listener
         .accept_with_frame_timeout(timeout, BOOTSTRAP_FRAME_TIMEOUT)
@@ -228,6 +257,10 @@ pub(crate) fn serve_bootstrap_once_with_cancel(
         Ok(request) => handle_request(request, store, peer),
         Err(_) => error_response(RequestError::Invalid),
     };
+    if ack.withholds(&response) {
+        // The store already committed; dropping the channel loses only the reply.
+        return Ok(());
+    }
     let encoded = serde_json::to_vec(&response).map_err(|_| BootstrapServeError::Encode)?;
     channel
         .write_frame(&encoded)

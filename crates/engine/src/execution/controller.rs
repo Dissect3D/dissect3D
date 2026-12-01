@@ -59,6 +59,9 @@ pub struct ExecutionTestHolds {
     /// Delay delivering active user cancellation from `cancel_requested` to
     /// worker termination (deterministic cancel-wait Ctrl+C window for `WE-S17`).
     pub cancel_wait_hold: Option<Duration>,
+    /// Withhold this many committed native `authorize_execution` replies
+    /// (lost acknowledgement after commit, `WE-S15`, `WE-P11.1`).
+    pub drop_authorization_acks: u32,
 }
 
 /// Most unreconciled entries kept; later ones are counted only.
@@ -695,6 +698,7 @@ mod tests {
             holds: ExecutionTestHolds {
                 pre_receipt_hold: Some(Duration::from_millis(80)),
                 cancel_wait_hold: None,
+                drop_authorization_acks: 0,
             },
             shutdown_signal: watch::channel(false).0,
         });
@@ -716,6 +720,7 @@ mod tests {
             holds: ExecutionTestHolds {
                 pre_receipt_hold: Some(Duration::from_secs(10)),
                 cancel_wait_hold: None,
+                drop_authorization_acks: 0,
             },
             shutdown_signal: watch::channel(false).0,
         });
@@ -755,6 +760,7 @@ mod tests {
             holds: ExecutionTestHolds {
                 pre_receipt_hold: None,
                 cancel_wait_hold: Some(Duration::from_millis(120)),
+                drop_authorization_acks: 0,
             },
             shutdown_signal: watch::channel(false).0,
         });

@@ -97,6 +97,8 @@ export DISSECT3D_TEST_CLI="$TARGET/debug/dissect3d"
 export DISSECT3D_TEST_DISCOVERY_ENGINE="$TARGET/debug/examples/discovery_test_host"
 export DISSECT3D_TEST_SUBMISSION_ENGINE="$TARGET/debug/examples/submission_test_host"
 export DISSECT3D_TEST_SUBMISSION_TOOL="$TARGET/debug/examples/submission_fixture_tool"
+export DISSECT3D_TEST_EXECUTION_ENGINE="$TARGET/debug/examples/execution_test_host"
+export DISSECT3D_TEST_EXECUTION_TOOL="$TARGET/debug/examples/execution_fixture_tool"
 
 test_graph "tests default workspace" --workspace --all-targets
 test_graph "tests engine test-support" -p dissect3d-engine --features test-support --lib --tests

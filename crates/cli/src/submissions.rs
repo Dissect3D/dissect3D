@@ -1,6 +1,8 @@
 //! Protected client recovery metadata; the engine remains the job authority.
 
 pub(crate) mod execution;
+#[cfg(test)]
+pub(crate) mod write_faults;
 
 use crate::connection::{ControlLease, Profile};
 use dissect3d_api::{
@@ -376,10 +378,22 @@ impl<'a> SubmissionRecords<'a> {
             return Err(RecordError::Invalid);
         }
         check_capacity(ids.len(), existing_bytes, bytes.len(), replacing)?;
+        let path = record_path(sub_id)?;
+        #[cfg(test)]
+        let fault = write_faults::take();
+        #[cfg(test)]
+        if fault == Some(write_faults::RecordWriteFault::BeforeRename) {
+            return Err(RecordError::Storage);
+        }
         self.profile
             .root()
-            .write_recovery_record(&record_path(sub_id)?, bytes)
-            .map_err(|_| RecordError::Storage)
+            .write_recovery_record(&path, bytes)
+            .map_err(|_| RecordError::Storage)?;
+        #[cfg(test)]
+        if fault == Some(write_faults::RecordWriteFault::AfterRename) {
+            return Err(RecordError::Storage);
+        }
+        Ok(())
     }
 }
 
