@@ -1469,6 +1469,10 @@ mod stale_test_host_regressions;
 #[cfg(target_os = "macos")]
 #[path = "execution_restart_verdict_tests.rs"]
 mod execution_restart_verdict_tests;
+// 2026-12-02 WE-P02.4 WE-S21 (c) FAULT verdict, (d) nonce mismatch, (e) live survivor.
+#[cfg(target_os = "macos")]
+#[path = "execution_restart_verdict_fault_tests.rs"]
+mod execution_restart_verdict_fault_tests;
 // 2026-11-24 WE-P07/3 durable engine-shutdown stop intent.
 #[path = "shutdown_intent_tests.rs"]
 mod shutdown_intent_tests;

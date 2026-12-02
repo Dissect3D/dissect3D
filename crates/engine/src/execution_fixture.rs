@@ -377,6 +377,8 @@ impl Worker {
                 _ => return Err(Exit(2)),
             }
         }
+        #[cfg(test)]
+        test_fault::on_control_eof()?;
         Ok(())
     }
 
@@ -425,6 +427,8 @@ impl Worker {
             return finding("execution_failed", DECLARED_FAILURE);
         }
         if parameters.hold_before_candidate {
+            #[cfg(test)]
+            test_fault::on_hold();
             return Ok((None, Value::Null));
         }
         let Some(staging) = payload.get("output_staging_handle").and_then(Value::as_str) else {
@@ -465,6 +469,61 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod test_fault {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// `survive_control_eof`: how long after its hold a survivor may outlive
+    /// its control channel before it exits by itself (nonzero), so a failed
+    /// harness cannot leave it running indefinitely.
+    const SURVIVOR_SELF_EXIT: Duration = Duration::from_secs(120);
+    /// `fork_while_holding` children, kept so they are neither reaped nor dropped.
+    static FORKED: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+    /// `survive_control_eof`: when the hold began (monotonic).
+    static SURVIVING_SINCE: OnceLock<Instant> = OnceLock::new();
+
+    /// Private harness faults at the hold point (WE-S21 (c), (e)).
+    pub(super) fn on_hold() {
+        match std::env::var(super::FAULT_ENV).as_deref() {
+            // A child in the worker's own process group, alive at engine death.
+            Ok("fork_while_holding") => {
+                let child = Command::new("/bin/sleep")
+                    .arg("600")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                if let Ok(child) = child {
+                    FORKED
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(child);
+                }
+            }
+            // Keep running after control EOF instead of exiting.
+            Ok("survive_control_eof") => {
+                let _ = SURVIVING_SINCE.set(Instant::now());
+            }
+            _ => {}
+        }
+    }
+
+    /// At control EOF a marked survivor blocks until it is killed or its
+    /// self-exit deadline passes; then it fails with a nonzero status.
+    pub(super) fn on_control_eof() -> Result<(), super::Exit> {
+        let Some(since) = SURVIVING_SINCE.get() else {
+            return Ok(());
+        };
+        let deadline = *since + SURVIVOR_SELF_EXIT;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(super::Exit(4));
+            }
+            std::thread::park_timeout(deadline - now);
+        }
+    }
+
     /// Private harness faults: rewrite one outgoing report.
     pub(super) fn rewrite(kind: &str, frame: Vec<u8>) -> Vec<u8> {
         match (std::env::var(super::FAULT_ENV).as_deref(), kind) {

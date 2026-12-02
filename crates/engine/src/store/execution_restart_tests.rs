@@ -78,7 +78,7 @@ fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
 const STDERR_REPORT_BYTES: u64 = 4_096;
 
 /// Start the host and connect once it published its endpoint.
-async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, Client) {
+pub(super) async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, Client) {
     let endpoint = path.join("run/endpoint.json");
     let _ = std::fs::remove_file(&endpoint);
     let mut child = Command::new(host_binary())
@@ -135,7 +135,7 @@ async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, 
 }
 
 /// The recorded launch identity of the job's attempt.
-fn recorded(path: &Path, job: &JobId) -> WorkerIdentity {
+pub(super) fn recorded(path: &Path, job: &JobId) -> WorkerIdentity {
     let json: String = Connection::open(path.join(DATABASE_NAME))
         .unwrap()
         .query_row(
@@ -148,7 +148,7 @@ fn recorded(path: &Path, job: &JobId) -> WorkerIdentity {
 }
 
 /// Whether any recorded member of the worker tree is still alive.
-fn alive(identity: &WorkerIdentity) -> bool {
+pub(super) fn alive(identity: &WorkerIdentity) -> bool {
     std::iter::once(&identity.process)
         .chain(identity.guardian.as_ref())
         .any(|member| process_matches(member).unwrap())
