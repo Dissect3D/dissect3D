@@ -45,7 +45,10 @@ const ACTIVE: &str = "execution-fixture/prepared.json";
 const WORKER_FILE: &str = "execution-fixture/realization/worker";
 const GUARDIAN_FILE: &str = "execution-fixture/realization/guardian";
 const REPORT_LIMIT: usize = 1_048_576;
-const FILE_LIMIT: usize = 268_435_456;
+/// Test-support-only cap for verifying installed fixture artifacts, including
+/// unoptimized test executables re-executed as the r2 worker (not a production
+/// contract limit).
+const FILE_LIMIT: usize = 536_870_912;
 /// Bounded recorded launch inputs (WorkerCommand validates again).
 const LAUNCH_VALUES_MAX: usize = 16;
 const PROBE_BOUND: Duration = Duration::from_secs(20);

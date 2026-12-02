@@ -7,6 +7,13 @@
 //! any dispatch. The explicit host binary covers death during execution and
 //! signal shutdown (`execution_restart_tests`). Evidence is the host it ran on
 //! (WSL2/ext4 here); it is not native acceptance on another platform.
+//!
+//! RP-P07 (`RP-S06` real-engine host repeat): the same host also dies at each
+//! durable publication boundary of `publication_crash_tests`, with publication
+//! driven by the real controller after a real worker's candidate. They live
+//! here, not in their own module, because they reuse this harness's compiled
+//! controller: the r2 worker is this test executable, and keeping it compact
+//! avoids bloating the fixture's self-verified worker binary.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
@@ -57,26 +64,52 @@ enum Point {
     Cancel,
     /// Executing; the shutdown barrier committed, workers not yet stopped.
     Shutdown,
+    /// Publishing: the allocation is reserved (`preparing`), no file written.
+    Reserved,
+    /// Publishing: every file durably written, allocation still `preparing`.
+    Written,
+    /// Publishing: the allocation is `prepared`; no commit requested.
+    Prepared,
+    /// As `Prepared`, after user cancellation committed.
+    PublishCanceled,
+    /// Inside the success transaction, after its final check, before COMMIT.
+    InCommit,
+    /// COMMIT returned; nothing after it ran.
+    Committed,
 }
 impl Point {
+    const ALL: [Point; 10] = [
+        Point::BeforeIdentity,
+        Point::AfterIdentity,
+        Point::Cancel,
+        Point::Shutdown,
+        Point::Reserved,
+        Point::Written,
+        Point::Prepared,
+        Point::PublishCanceled,
+        Point::InCommit,
+        Point::Committed,
+    ];
     fn name(self) -> &'static str {
         match self {
             Point::BeforeIdentity => "before-identity",
             Point::AfterIdentity => "after-identity",
             Point::Cancel => "cancel",
             Point::Shutdown => "shutdown",
+            Point::Reserved => "reserved",
+            Point::Written => "written",
+            Point::Prepared => "prepared",
+            Point::PublishCanceled => "publish-canceled",
+            Point::InCommit => "in-commit",
+            Point::Committed => "committed",
         }
     }
     fn parse(name: &str) -> Point {
-        [
-            Point::BeforeIdentity,
-            Point::AfterIdentity,
-            Point::Cancel,
-            Point::Shutdown,
-        ]
-        .into_iter()
-        .find(|p| p.name() == name)
-        .unwrap()
+        Point::ALL.into_iter().find(|p| p.name() == name).unwrap()
+    }
+    /// Whether the child dies inside publication (its job must not hold).
+    fn publishing(self) -> bool {
+        Point::ALL[4..].contains(&self)
     }
 }
 
@@ -92,11 +125,16 @@ impl KillPoint {
     /// Publish the point and the worker identity for the parent, then wait
     /// to be killed. Nothing after this runs.
     fn stop(&self) -> ! {
+        self.stop_with(&[])
+    }
+    /// As `stop`, with extra marker lines after the root and identity.
+    fn stop_with(&self, extra: &[String]) -> ! {
         let identity = self.identity.lock().unwrap().clone().unwrap();
-        let lines = [
+        let mut lines = vec![
             self.f.root.path().display().to_string(),
             encode(&identity).unwrap(),
         ];
+        lines.extend_from_slice(extra);
         let staged = self.dir.join("point.tmp");
         std::fs::write(&staged, lines.join("\n")).unwrap();
         std::fs::rename(&staged, self.dir.join(MARKER)).unwrap();
@@ -119,9 +157,16 @@ impl DispatchStore for KillPoint {
 }
 impl ResultLedger for KillPoint {
     fn reserve(&self, request: PublicationReservation) -> Result<(), CoreError> {
-        ResultLedger::reserve(&self.f.store, request)
+        let reserved = ResultLedger::reserve(&self.f.store, request);
+        if self.point == Point::Reserved && reserved.is_ok() {
+            self.stop();
+        }
+        reserved
     }
     fn mark_prepared(&self, result_id: &str) -> Result<(), CoreError> {
+        if self.point == Point::Written {
+            self.stop();
+        }
         ResultLedger::mark_prepared(&self.f.store, result_id)
     }
     fn abandon(&self, result_id: &str) -> Result<(), CoreError> {
@@ -139,7 +184,32 @@ impl ResultLedger for KillPoint {
 }
 impl PublicationStore for KillPoint {
     fn commit(&self, commit: PublicationCommit) -> Result<CommitOutcome, CoreError> {
-        PublicationStore::commit(&self.f.store, commit)
+        match self.point {
+            Point::Prepared => self.stop(),
+            Point::PublishCanceled => {
+                let job = commit.attempt.job_id.clone();
+                let effect = self
+                    .f
+                    .store
+                    .cancel_execution_job(self.auth.clone(), job)
+                    .unwrap();
+                assert_eq!(effect, "requested");
+                self.stop();
+            }
+            _ => {}
+        }
+        let committed = PublicationStore::commit(&self.f.store, commit);
+        if self.point == Point::Committed
+            && let Ok(CommitOutcome::Committed(receipt)) = &committed
+        {
+            self.stop_with(&[
+                receipt.result_id.clone(),
+                receipt.publication_id.clone(),
+                receipt.snapshot_revision.to_string(),
+                receipt.publication_sequence.to_string(),
+            ]);
+        }
+        committed
     }
     fn committed_for(&self, attempt_id: &str) -> Result<Option<PublicationReceipt>, CoreError> {
         PublicationStore::committed_for(&self.f.store, attempt_id)
@@ -185,7 +255,7 @@ impl ControllerStore for KillPoint {
                     self.f.store.signal_shutdown(instance, 5_000).unwrap();
                     self.stop();
                 }
-                Point::BeforeIdentity | Point::AfterIdentity => {}
+                _ => {}
             }
         }
         Ok(())
@@ -207,12 +277,25 @@ async fn execution_kill_host() {
     prepare(&parent.path().join("engine"), &worker_launch()).unwrap();
     let f = Fixture::create(parent);
     let fixture = load(&f.root).unwrap();
-    accept_r2(
-        &f,
-        &fixture,
-        "killed",
-        serde_json::json!({"hold_before_candidate": true}),
-    );
+    // A publication point needs the worker's candidate; the others hold.
+    let parameters = if point.publishing() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({"hold_before_candidate": true})
+    };
+    accept_r2(&f, &fixture, "killed", parameters);
+    let in_commit = (point == Point::InCommit).then(|| {
+        let (entered, in_commit) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel::<()>(1);
+        f.store
+            .sender
+            .send(Command::Execution(
+                execution::ExecutionCommand::HoldNextCommit(entered, resume),
+            ))
+            .ok()
+            .unwrap();
+        (in_commit, release)
+    });
     // Waits behind the held job (one active attempt), so restart must decide
     // whether it may dispatch.
     accept_r2(&f, &fixture, "waiting", serde_json::json!({}));
@@ -225,6 +308,14 @@ async fn execution_kill_host() {
         auth,
         identity: std::sync::Mutex::new(None),
     });
+    if let Some((in_commit, release)) = in_commit {
+        let held = Arc::clone(&killer);
+        std::thread::spawn(move || {
+            let _never_released = release;
+            in_commit.recv().unwrap();
+            held.stop()
+        });
+    }
     let _handle = start(ExecutionDependencies {
         store: killer,
         root: Arc::clone(&root),
@@ -470,4 +561,145 @@ fn death_during_shutdown_records_the_shutdown_and_settles_the_worker() {
     );
     assert_eq!((restarted.held, restarted.results), (0, 0));
     assert!(restarted.waiting_dispatched);
+}
+
+/// RP-S06 after a death at publication `point`: restart settles the dead
+/// tree, only a committed success survives as success (exact identity and
+/// bytes), nothing else is salvaged or published, and reclamation takes only
+/// orphans of terminal work without a result.
+#[cfg(target_os = "linux")]
+fn verify_publication(point: Point, lines: &[String], tree: &WorkerIdentity) {
+    let root = PathBuf::from(&lines[0]);
+    let attempt: String = Connection::open(root.join(DATABASE_NAME))
+        .unwrap()
+        .query_row("SELECT attempt_id FROM job_attempts", [], |r| r.get(0))
+        .unwrap();
+    let restarted = restart(&root);
+    assert!(!alive(tree), "{point:?}: restart left a worker survivor");
+    let committed = point == Point::Committed;
+    let (state, outcome) = match point {
+        Point::Committed => ("succeeded", None),
+        Point::PublishCanceled => ("canceled", None),
+        _ => ("interrupted", Some("engine_restarted")),
+    };
+    assert_eq!(
+        (
+            restarted.state.as_str(),
+            restarted.outcome.as_deref(),
+            restarted.cleanup.as_str(),
+            restarted.held,
+            restarted.results
+        ),
+        (state, outcome, "confirmed", 0, i64::from(committed)),
+        "{point:?}"
+    );
+    assert!(restarted.waiting_dispatched, "{point:?}: settled resources");
+    // Reopen (as a later engine start does) to read the publication facts.
+    let owned = OwnedRoot::open(&root, RootPurpose::EngineData).unwrap();
+    let lease = AuthorityLease::acquire(&owned).unwrap();
+    let store = Store::open(owned, lease, &CorePolicy::default()).unwrap();
+    let db = Connection::open(root.join(DATABASE_NAME)).unwrap();
+    let allocation = |db: &Connection| -> Option<String> {
+        db.query_row(
+            "SELECT state FROM publication_allocations WHERE attempt_id=?1",
+            [attempt.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let files: Vec<(String, u64, Vec<u8>)> = db
+        .prepare(
+            "SELECT f.object_name,f.byte_length,f.sha256 FROM result_files f
+             JOIN publication_allocations a USING(result_id)
+             WHERE a.attempt_id=?1 ORDER BY f.object_name",
+        )
+        .unwrap()
+        .query_map([attempt.as_str()], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(files.len(), 2, "{point:?}: artifact and manifest reserved");
+    let charged: u64 = files.iter().map(|f| f.1).sum();
+    // Every durably written object holds exactly its recorded bytes.
+    let exact_on_disk = || {
+        for (name, length, sha256) in &files {
+            let bytes = std::fs::read(root.join("results/objects").join(name))
+                .unwrap_or_else(|e| panic!("{point:?}: {name} missing: {e}"));
+            assert_eq!(bytes.len() as u64, *length, "{point:?}: {name}");
+            assert_eq!(
+                Sha256::digest(&bytes).to_vec(),
+                *sha256,
+                "{point:?}: {name}"
+            );
+        }
+    };
+    let usage = store.result_usage().unwrap();
+    let receipt = store.publication_for_attempt(attempt.clone()).unwrap();
+    if committed {
+        assert_eq!(allocation(&db).as_deref(), Some("published"));
+        let Some(receipt) = receipt else {
+            panic!("committed success survives the kill");
+        };
+        assert_eq!(
+            [
+                receipt.result_id,
+                receipt.publication_id,
+                receipt.snapshot_revision.to_string(),
+                receipt.publication_sequence.to_string()
+            ],
+            lines[2..6],
+            "the exact committed identity"
+        );
+        exact_on_disk();
+        assert_eq!((usage.private_bytes, usage.published_bytes), (0, charged));
+    } else {
+        assert_eq!(receipt, None, "{point:?}: no salvage");
+        let preparing = matches!(point, Point::Reserved | Point::Written);
+        let expected = if preparing { "preparing" } else { "prepared" };
+        assert_eq!(allocation(&db).as_deref(), Some(expected), "{point:?}");
+        if point == Point::Reserved {
+            for (name, _, _) in &files {
+                assert!(
+                    !root.join("results/objects").join(name).exists(),
+                    "Reserved: {name} written before the boundary"
+                );
+            }
+        } else {
+            exact_on_disk();
+        }
+        let unwritten = if preparing { charged } else { 0 };
+        assert_eq!(
+            (
+                usage.private_bytes,
+                usage.published_bytes,
+                usage.unwritten_bytes
+            ),
+            (charged, 0, unwritten),
+            "{point:?}: charged until reclaimed"
+        );
+    }
+    store.claim_publication_reclaim().unwrap();
+    let reclaimed = if committed { "published" } else { "reclaiming" };
+    assert_eq!(
+        allocation(&db).as_deref(),
+        Some(reclaimed),
+        "{point:?}: reclamation scope"
+    );
+    if committed {
+        exact_on_disk();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn engine_death_at_each_controller_publication_boundary_recovers_truthfully() {
+    for point in Point::ALL.into_iter().filter(|p| p.publishing()) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tree) = kill_at(point, dir.path());
+        let marker = std::fs::read_to_string(dir.path().join(MARKER)).unwrap();
+        let lines: Vec<String> = marker.lines().map(str::to_owned).collect();
+        verify_publication(point, &lines, &tree);
+    }
 }

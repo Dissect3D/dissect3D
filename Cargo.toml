@@ -22,6 +22,12 @@ expect_used = "deny"
 unwrap_used = "deny"
 
 
+# Keep debug/test binaries compact with full file:line backtraces while keeping
+# `dev` examples and `test` binaries on the same `DEBUG` value for the r2 build
+# closure (`crates/engine/build.rs`).
+[profile.dev]
+debug = "line-tables-only"
+
 # Debug test workers hash their own large unoptimized binary before `hello`;
 # optimized sha2 keeps that well inside the 10 s handshake bound (WE-P06/3).
 [profile.dev.package.sha2]
