@@ -12,7 +12,10 @@ use super::execution_page_tests::reopen;
 #[cfg(target_os = "linux")]
 use super::launch_identity::LaunchRecord;
 use super::launch_identity_tests::launched;
-use super::retry_tests::{accept, authorize, db, dispatch};
+use super::retry_tests::{accept, db, dispatch};
+// Only the non-macOS durable-cancellation case authorizes (WE-005, D-2).
+#[cfg(not(target_os = "macos"))]
+use super::retry_tests::authorize;
 use super::*;
 use crate::execution::recovery::{IDENTITY_UNRECORDED, RecoveryReport, reconcile};
 // The live-survivor cases read Linux `/proc` start markers directly.
@@ -49,6 +52,9 @@ fn linux_identity(pid: u32) -> ProcessIdentity {
     }
 }
 
+// macOS confirms only from a guardian verdict (WE-005, CR-WK-01, D-2); its
+// counterpart is `recovery_verdict_tests`.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_dead_engines_worker_with_no_survivor_is_confirmed_by_owner_death_containment() {
     let f = Fixture::new();
@@ -58,7 +64,7 @@ fn a_dead_engines_worker_with_no_survivor_is_confirmed_by_owner_death_containmen
     let f = reopen(f);
     assert_eq!(facts(&f, &attempt).0, "interrupted");
     assert_eq!(facts(&f, &attempt).4, 1, "restart alone releases nothing");
-    let report = reconcile(&f.store).unwrap();
+    let report = reconcile(&f.store, &f.root).unwrap();
     assert_eq!(
         report,
         RecoveryReport {
@@ -77,7 +83,10 @@ fn a_dead_engines_worker_with_no_survivor_is_confirmed_by_owner_death_containmen
         )
     );
     // A second pass finds nothing left.
-    assert_eq!(reconcile(&f.store).unwrap(), RecoveryReport::default());
+    assert_eq!(
+        reconcile(&f.store, &f.root).unwrap(),
+        RecoveryReport::default()
+    );
 }
 
 #[test]
@@ -86,7 +95,7 @@ fn an_attempt_without_a_recorded_identity_keeps_its_holds_as_a_fault() {
     let job = accept(&f, "recovery-unrecorded").job_id;
     let attempt = AttemptRef::from(&dispatch(&f, &job));
     let f = reopen(f);
-    let report = reconcile(&f.store).unwrap();
+    let report = reconcile(&f.store, &f.root).unwrap();
     assert_eq!(
         report,
         RecoveryReport {
@@ -101,10 +110,13 @@ fn an_attempt_without_a_recorded_identity_keeps_its_holds_as_a_fault() {
         ("fault", Some(IDENTITY_UNRECORDED), 1)
     );
     // Repeating it changes nothing.
-    assert_eq!(reconcile(&f.store).unwrap(), report);
+    assert_eq!(reconcile(&f.store, &f.root).unwrap(), report);
     assert_eq!(facts(&f, &attempt).4, 1);
 }
 
+// macOS confirms only from a guardian verdict (WE-005, CR-WK-01, D-2); its
+// counterpart is `recovery_verdict_tests`.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn durable_cancellation_completes_as_canceled_once_cleanup_is_established() {
     let f = Fixture::new();
@@ -117,7 +129,7 @@ fn durable_cancellation_completes_as_canceled_once_cleanup_is_established() {
     );
     let f = reopen(f);
     assert_eq!(facts(&f, &attempt).0, "cancel_requested", "intent survives");
-    reconcile(&f.store).unwrap();
+    reconcile(&f.store, &f.root).unwrap();
     let (state, _, cleanup, _, held) = facts(&f, &attempt);
     assert_eq!(
         (state.as_str(), cleanup.as_str(), held),
@@ -149,7 +161,7 @@ fn a_live_survivor_is_ended_by_its_verified_identity() {
         })
         .unwrap();
     let f = reopen(f);
-    let report = reconcile(&f.store).unwrap();
+    let report = reconcile(&f.store, &f.root).unwrap();
     assert_eq!(
         report,
         RecoveryReport {
@@ -194,7 +206,7 @@ fn a_reused_pid_is_never_killed_by_recovery() {
         })
         .unwrap();
     let f = reopen(f);
-    reconcile(&f.store).unwrap();
+    reconcile(&f.store, &f.root).unwrap();
     assert!(
         process_matches(&live).unwrap(),
         "the unrelated process lives"
@@ -219,6 +231,9 @@ fn a_corrupt_recorded_identity_fails_closed() {
             [attempt.attempt_id.as_str()],
         )
         .unwrap();
-    assert!(matches!(reconcile(&f.store), Err(CoreError::InvalidStore)));
+    assert!(matches!(
+        reconcile(&f.store, &f.root),
+        Err(CoreError::InvalidStore)
+    ));
     assert_eq!(facts(&f, &attempt).4, 1, "nothing released");
 }

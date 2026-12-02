@@ -1455,9 +1455,16 @@ mod execution_routes_tests;
 // 2026-11-24 WE-P07/4 restart reconciliation of earlier workers.
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+// 2026-12-02 WE-P02.2 macOS restart confirms only from the guardian verdict (CR-WK-01).
+#[cfg(target_os = "macos")]
+#[path = "recovery_verdict_tests.rs"]
+mod recovery_verdict_tests;
 // 2026-11-24 WE-P07/3-4 through real engine processes.
 #[path = "execution_restart_tests.rs"]
 mod execution_restart_tests;
+// 2026-12-02 WE-P11.3 a stale execution_test_host is reported before launch.
+#[path = "stale_test_host_regressions.rs"]
+mod stale_test_host_regressions;
 // 2026-12-01 WE-S21 macOS restart cleanup only from the guardian CLEAN verdict (CR-WK-01).
 #[cfg(target_os = "macos")]
 #[path = "execution_restart_verdict_tests.rs"]

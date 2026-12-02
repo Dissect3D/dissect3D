@@ -37,7 +37,27 @@ fn host_binary() -> PathBuf {
         path.is_file(),
         "BLOCKED: cargo build -p dissect3d-engine --examples --features test-support"
     );
+    // WE-P11.3: `cargo test --lib` never rebuilds examples. A host from an
+    // older build closure refuses this binary's prepared r2 package at
+    // startup (`fixture_integrity_failed`), which used to surface only as
+    // "host exited at startup".
+    static CURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    assert!(
+        *CURRENT.get_or_init(|| host_embeds_build_closure(&path)),
+        "BLOCKED: execution_test_host is stale (built from another build closure than this test \
+         binary); cargo build -p dissect3d-engine --examples --features test-support"
+    );
     path
+}
+
+/// Whether the binary at `path` was built from this test binary's build
+/// closure: it embeds the same closure digest (`build.rs`), which its fixture
+/// verification compares with the prepared package.
+pub(super) fn host_embeds_build_closure(path: &Path) -> bool {
+    let digest = env!("D3D_R2_WORKER_CLOSURE_SHA256").as_bytes();
+    std::fs::read(path)
+        .map(|bytes| bytes.windows(digest.len()).any(|window| window == digest))
+        .unwrap_or(false)
 }
 
 /// A prepared r2 root with one enrolled, execution-authorized client.
@@ -54,6 +74,9 @@ fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
     (dir, path, client)
 }
 
+/// Most host stderr kept for an early-exit report (WE-P11.3).
+const STDERR_REPORT_BYTES: u64 = 4_096;
+
 /// Start the host and connect once it published its endpoint.
 async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, Client) {
     let endpoint = path.join("run/endpoint.json");
@@ -61,14 +84,30 @@ async fn start(path: &Path, (client, secret): &(ClientId, [u8; 32])) -> (Child, 
     let mut child = Command::new(host_binary())
         .arg("--data-root")
         .arg(path)
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Keep the first bytes of stderr and discard the rest, so a chatty host
+    // can never block on a full pipe; joined only when the host exits early.
+    let mut stderr = child.stderr.take().unwrap();
+    let captured = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut kept = Vec::new();
+        let _ = Read::by_ref(&mut stderr)
+            .take(STDERR_REPORT_BYTES)
+            .read_to_end(&mut kept);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        kept
+    });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !endpoint.is_file() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "host exited at startup"
-        );
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = captured.join().unwrap_or_default();
+            panic!(
+                "host exited at startup: {status:?}; stderr: {:?}",
+                String::from_utf8_lossy(&stderr)
+            );
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "host startup timed out"
@@ -133,7 +172,8 @@ async fn engine_death_and_signal_shutdown_reconcile_real_workers() {
     assert!(alive(&tree), "the worker runs before the engine dies");
     host.kill().unwrap();
     host.wait().unwrap();
-    // Owner-death containment: the tree goes without the engine.
+    // Owner-death containment, or on macOS the guardian's own cleanup: the tree
+    // goes without the engine.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while alive(&tree) {
         assert!(
@@ -151,7 +191,12 @@ async fn engine_death_and_signal_shutdown_reconcile_real_workers() {
     assert_eq!(restarted.summary.cleanup.status, CleanupStatus::Confirmed);
     assert_eq!(
         restarted.summary.cleanup.reason.as_deref(),
-        Some("owner_death_containment")
+        Some(if cfg!(target_os = "macos") {
+            "guardian_clean_verdict"
+        } else {
+            "owner_death_containment"
+        }),
+        "macOS confirms only from the guardian's verdict (WE-005, CR-WK-01)"
     );
     let (fresh, _) = submit(&api, "restart-fresh", serde_json::json!({})).await;
     let done = tokio::time::timeout(bound, wait(&api, &fresh.job_id, terminal))

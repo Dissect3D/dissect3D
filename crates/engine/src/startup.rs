@@ -311,8 +311,9 @@ async fn run_engine_inner(
             );
             // WE-P07/4: earlier workers are reconciled before any dispatch.
             let recovery_store = store.clone();
+            let recovery_root = Arc::clone(&attempts_root);
             tokio::task::spawn_blocking(move || {
-                crate::execution::recovery::reconcile(&recovery_store)
+                crate::execution::recovery::reconcile(&recovery_store, &recovery_root)
             })
             .await
             .map_err(|_| StartupError::Runtime)?

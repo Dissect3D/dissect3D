@@ -54,9 +54,15 @@ enum EvidenceKind {
     /// The supervisor's native whole-tree witness.
     Witness,
     /// Restart found no recorded tree member alive (owner-death containment).
+    /// Never on macOS, which has no tested owner-death containment (WE-005).
+    #[cfg(not(target_os = "macos"))]
     OwnerDeathContainment,
     /// Restart found a recorded member alive and ended it by verified identity.
+    #[cfg(not(target_os = "macos"))]
     SurvivorTerminated,
+    /// macOS restart: the guardian's durable CLEAN verdict for this attempt.
+    #[cfg(target_os = "macos")]
+    GuardianCleanVerdict,
 }
 impl CleanupEvidence {
     pub(crate) fn from_witness(witness: dissect3d_platform::CleanupConfirmed) -> Self {
@@ -66,6 +72,7 @@ impl CleanupEvidence {
         }
     }
     /// Restart reconciliation of an earlier instance's worker (WE-P07/4).
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn after_restart(absent: dissect3d_platform::SurvivorsAbsent) -> Self {
         Self {
             identity: absent.identity().clone(),
@@ -76,12 +83,27 @@ impl CleanupEvidence {
             },
         }
     }
+    /// macOS restart reconciliation: the guardian's verdict, read only after
+    /// no recorded member was found alive (WE-005, CR-WK-01).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn guardian_clean_verdict(
+        verdict: dissect3d_platform::GuardianCleanVerdict,
+    ) -> Self {
+        Self {
+            identity: verdict.identity().clone(),
+            kind: EvidenceKind::GuardianCleanVerdict,
+        }
+    }
     /// The reason recorded with confirmed cleanup; a live witness has none.
     pub(super) fn reason_code(&self) -> Option<&'static str> {
         match self.kind {
             EvidenceKind::Witness => None,
+            #[cfg(not(target_os = "macos"))]
             EvidenceKind::OwnerDeathContainment => Some("owner_death_containment"),
+            #[cfg(not(target_os = "macos"))]
             EvidenceKind::SurvivorTerminated => Some("restart_survivor_terminated"),
+            #[cfg(target_os = "macos")]
+            EvidenceKind::GuardianCleanVerdict => Some("guardian_clean_verdict"),
         }
     }
     /// The native worker identity whose whole tree the witness confirmed.

@@ -46,7 +46,13 @@ pub use root::{OwnedRoot, PlatformError, RootPurpose};
 #[cfg(unix)]
 pub use worker::child_exit_reaping_unclaimed;
 pub use worker::{
-    CleanupConfirmed, CleanupFault, MAX_WORKER_INPUTS, SurvivorsAbsent, WORKER_CONTROL_ENV,
-    WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand, WorkerIdentity, WorkerProcess,
-    reconcile_survivors, worker_control_channels, worker_inherited_input,
+    CleanupConfirmed, CleanupFault, GUARDIAN_VERDICT_ENV, MAX_WORKER_INPUTS, SurvivorsAbsent,
+    WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand, WorkerIdentity,
+    WorkerProcess, reconcile_survivors, worker_control_channels, worker_inherited_input,
+};
+#[cfg(target_os = "macos")]
+pub use worker::{
+    GUARDIAN_VERDICT_BYTES_MAX, GUARDIAN_VERDICT_FILE, GuardianCleanVerdict, GuardianVerdictKind,
+    GuardianVerdictRecord, VerdictRejection, confirm_guardian_verdict, parse_guardian_verdict_env,
+    write_guardian_verdict,
 };

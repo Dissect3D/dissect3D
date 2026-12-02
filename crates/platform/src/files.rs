@@ -237,55 +237,7 @@ impl OwnedRoot {
                 parent = open_subdirectory(&parent, component, true)?;
             }
             let final_name = final_name.ok_or(PlatformError::InvalidPath)?;
-            validate_replace_target(&parent, &final_name)?;
-            // Write and sync a private sibling first. Rename then publishes the
-            // complete file atomically; syncing the directory makes that name
-            // replacement durable across a crash.
-            let mut staged = None;
-            for _ in 0..64 {
-                let temporary = format!(
-                    ".d3d-tmp-{}-{}",
-                    rustix::process::getpid().as_raw_pid(),
-                    TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-                );
-                match openat(
-                    &parent,
-                    temporary.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_bits_truncate(0o600),
-                ) {
-                    Ok(descriptor) => {
-                        staged = Some((temporary, File::from(descriptor)));
-                        break;
-                    }
-                    Err(error) if error == rustix::io::Errno::EXIST => continue,
-                    Err(error) => return Err(crate::root::map_errno(error)),
-                }
-            }
-            let (temporary, mut file) = staged.ok_or(PlatformError::Busy)?;
-            let result = (|| {
-                file.write_all(contents).map_err(|_| PlatformError::Io)?;
-                file.sync_all().map_err(|_| PlatformError::Io)?;
-                drop(file);
-                validate_replace_target(&parent, &final_name)?;
-                rustix::fs::renameat(&parent, temporary.as_str(), &parent, final_name.as_str())
-                    .map_err(crate::root::map_errno)?;
-                rustix::fs::fsync(&parent).map_err(crate::root::map_errno)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                // A failed write must not leave a reusable temporary name that
-                // could collide with a later attempt or be mistaken for data.
-                match rustix::fs::unlinkat(&parent, temporary.as_str(), AtFlags::empty()) {
-                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                    Err(_) => return Err(PlatformError::Io),
-                }
-            }
-            result
+            write_atomic_at(&parent, &final_name, contents)
         }
         #[cfg(not(unix))]
         {
@@ -387,6 +339,23 @@ impl OwnedRoot {
         }
         Ok((parent, final_name.ok_or(PlatformError::InvalidPath)?))
     }
+
+    /// Open an existing owner-private (`0700`) directory beneath this root,
+    /// following no link and creating nothing.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_private_directory(
+        &self,
+        path: &RelativePath,
+    ) -> Result<File, PlatformError> {
+        let mut directory = self
+            .directory()
+            .try_clone()
+            .map_err(|_| PlatformError::Io)?;
+        for component in path.components() {
+            directory = open_subdirectory(&directory, component, false)?;
+        }
+        Ok(directory)
+    }
 }
 
 #[cfg(unix)]
@@ -462,4 +431,60 @@ fn validate_replace_target(parent: &File, name: &str) -> Result<(), PlatformErro
         Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(error) => Err(crate::root::map_errno(error)),
     }
+}
+
+/// Replace `final_name` in the already-opened, owner-validated directory
+/// `parent` atomically without following an existing link: write and sync a
+/// private sibling, rename it into place, then sync the directory.
+#[cfg(unix)]
+pub(crate) fn write_atomic_at(
+    parent: &File,
+    final_name: &str,
+    contents: &[u8],
+) -> Result<(), PlatformError> {
+    validate_replace_target(parent, final_name)?;
+    // Write and sync a private sibling first. Rename then publishes the
+    // complete file atomically; syncing the directory makes that name
+    // replacement durable across a crash.
+    let mut staged = None;
+    for _ in 0..64 {
+        let temporary = format!(
+            ".d3d-tmp-{}-{}",
+            rustix::process::getpid().as_raw_pid(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        match openat(
+            parent,
+            temporary.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        ) {
+            Ok(descriptor) => {
+                staged = Some((temporary, File::from(descriptor)));
+                break;
+            }
+            Err(error) if error == rustix::io::Errno::EXIST => continue,
+            Err(error) => return Err(crate::root::map_errno(error)),
+        }
+    }
+    let (temporary, mut file) = staged.ok_or(PlatformError::Busy)?;
+    let result = (|| {
+        file.write_all(contents).map_err(|_| PlatformError::Io)?;
+        file.sync_all().map_err(|_| PlatformError::Io)?;
+        drop(file);
+        validate_replace_target(parent, final_name)?;
+        rustix::fs::renameat(parent, temporary.as_str(), parent, final_name)
+            .map_err(crate::root::map_errno)?;
+        rustix::fs::fsync(parent).map_err(crate::root::map_errno)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // A failed write must not leave a reusable temporary name that
+        // could collide with a later attempt or be mistaken for data.
+        match rustix::fs::unlinkat(parent, temporary.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(_) => return Err(PlatformError::Io),
+        }
+    }
+    result
 }

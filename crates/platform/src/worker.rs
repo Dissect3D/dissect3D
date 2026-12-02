@@ -15,6 +15,15 @@ mod native;
 #[cfg(target_os = "macos")]
 #[path = "worker/macos.rs"]
 mod native;
+#[cfg(any(target_os = "macos", test))]
+#[path = "worker/verdict_macos.rs"]
+mod verdict;
+#[cfg(target_os = "macos")]
+pub use verdict::{
+    GUARDIAN_VERDICT_BYTES_MAX, GUARDIAN_VERDICT_FILE, GuardianCleanVerdict, GuardianVerdictKind,
+    GuardianVerdictRecord, VerdictRejection, confirm_guardian_verdict, parse_guardian_verdict_env,
+    write_guardian_verdict,
+};
 
 /// Names the worker's two inherited private control endpoints (WC-001) as
 /// `<engine-to-worker>:<worker-to-engine>` native handle or descriptor values.
@@ -25,6 +34,12 @@ pub const WORKER_CONTROL_ENV: &str = "DISSECT3D_WORKER_CONTROL";
 /// handle or descriptor values, in the order they were added. The platform
 /// sets it; a caller-supplied value is rejected.
 pub const WORKER_INPUTS_ENV: &str = "DISSECT3D_WORKER_INPUTS";
+
+/// Names the Darwin guardian's inherited verdict directory and the attempt's
+/// session nonce as `<descriptor>:<32 lowercase hex>` (WE-005, CR-WK-01).
+/// The platform sets it for the guardian only and strips it from the
+/// worker's environment; a caller-supplied value is rejected.
+pub const GUARDIAN_VERDICT_ENV: &str = "DISSECT3D_GUARDIAN_VERDICT";
 
 /// Inherited read-only handles per worker, counting every engine document
 /// (resolution, effective parameters) and every captured input. More are
@@ -54,6 +69,10 @@ pub struct WorkerCommand {
     /// Read-only files the worker inherits, in order; only through
     /// [`WorkerCommand::inherit_read_only`].
     inputs: Vec<File>,
+    /// The attempt folder the Darwin guardian writes its verdict into; only
+    /// through [`WorkerCommand::guardian_verdict_directory`].
+    #[cfg(target_os = "macos")]
+    verdict_directory: Option<File>,
 }
 
 impl WorkerCommand {
@@ -64,7 +83,24 @@ impl WorkerCommand {
             environment: Vec::new(),
             guardian: None,
             inputs: Vec::new(),
+            #[cfg(target_os = "macos")]
+            verdict_directory: None,
         }
+    }
+
+    /// Hold the existing owner-private `directory` beneath `root` for the
+    /// guardian's durable cleanup verdict (WE-005, CR-WK-01). The guardian
+    /// receives only a descriptor, never a path, and the worker never
+    /// inherits it. Optional: without it the guardian writes no record, which
+    /// restart reads as missing (a cleanup fault).
+    #[cfg(target_os = "macos")]
+    pub fn guardian_verdict_directory(
+        &mut self,
+        root: &crate::OwnedRoot,
+        directory: &crate::RelativePath,
+    ) -> Result<(), PlatformError> {
+        self.verdict_directory = Some(root.open_private_directory(directory)?);
+        Ok(())
     }
 
     /// Pass a read-only view of `file` to the worker (WE-004 scoped input).
@@ -124,6 +160,7 @@ impl WorkerCommand {
                 || key.as_encoded_bytes().contains(&b'=')
                 || upper == WORKER_CONTROL_ENV
                 || upper == WORKER_INPUTS_ENV
+                || upper == GUARDIAN_VERDICT_ENV
                 || !keys.insert(upper)
             {
                 return Err(PlatformError::InvalidPath);
@@ -235,7 +272,12 @@ impl WorkerProcess {
         command.validate()?;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
-            let (native, process, guardian, channels) = native::Worker::launch(command)?;
+            // The Darwin guardian binds its verdict to the session nonce.
+            #[cfg(target_os = "macos")]
+            let launched = native::Worker::launch(command, &session_nonce);
+            #[cfg(any(windows, target_os = "linux"))]
+            let launched = native::Worker::launch(command);
+            let (native, process, guardian, channels) = launched?;
             Ok(Self {
                 native,
                 identity: WorkerIdentity {

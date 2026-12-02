@@ -1,5 +1,8 @@
 //! Darwin guardian client. Forked-descendant closure remains fail-closed.
-use super::{CleanupFault, WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand};
+use super::{
+    CleanupFault, GUARDIAN_VERDICT_ENV, WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels,
+    WorkerCommand,
+};
 use crate::{PlatformError, ProcessIdentity};
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
@@ -42,6 +45,7 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn launch(
         command: WorkerCommand,
+        session_nonce: &[u8; 16],
     ) -> Result<
         (
             Self,
@@ -84,6 +88,17 @@ impl Worker {
             .collect::<Vec<_>>()
             .join(",");
         environment.push((WORKER_INPUTS_ENV.into(), names.into()));
+        // The verdict directory reaches only the guardian, right after the
+        // inputs; the guardian strips this name from the worker's environment.
+        let verdict = command.verdict_directory;
+        if verdict.is_some() {
+            let descriptor = 6 + inputs.len();
+            let descriptor = i32::try_from(descriptor).map_err(|_| PlatformError::InvalidPath)?;
+            environment.push((
+                GUARDIAN_VERDICT_ENV.into(),
+                super::verdict::guardian_verdict_env(descriptor, session_nonce).into(),
+            ));
+        }
         let sources = [
             input.as_raw_fd(),
             report.as_raw_fd(),
@@ -94,6 +109,7 @@ impl Worker {
         ]
         .into_iter()
         .chain(inputs.iter().map(|file| file.as_raw_fd()))
+        .chain(verdict.iter().map(|directory| directory.as_raw_fd()))
         .map(spawn_macos::relocate)
         .collect::<Result<Vec<_>, _>>()?;
         let mapping: Vec<_> = sources
@@ -110,6 +126,7 @@ impl Worker {
             worker_reports,
             worker_diagnostics,
             inputs,
+            verdict,
         ));
         let (send, reports) = mpsc::sync_channel(2);
         // Construct the ownership guard before any fallible identity/readiness work.

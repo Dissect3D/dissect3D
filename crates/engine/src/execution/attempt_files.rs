@@ -53,6 +53,20 @@ fn relative(path: String) -> Result<RelativePath, PlatformError> {
     RelativePath::parse(path).map_err(|_| PlatformError::InvalidPath)
 }
 
+/// The engine-private folder of one attempt, `execution/attempts/<attempt>`,
+/// for an `att_` + 32 lowercase hex identifier only.
+pub(crate) fn attempt_folder(attempt_id: &str) -> Result<RelativePath, PlatformError> {
+    let digits = attempt_id.strip_prefix("att_").unwrap_or_default();
+    if digits.len() != 32
+        || !digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PlatformError::InvalidPath);
+    }
+    relative(format!("{ATTEMPTS_DIR}/{attempt_id}"))
+}
+
 /// Create `execution/attempts/<attempt>/` with the resolution and parameters
 /// documents and an empty private `staging/` folder, then add every document
 /// and input to `command` as inherited read-only handles. Refuses an existing
@@ -65,20 +79,15 @@ pub(crate) fn prepare_attempt_files(
     inputs: &[AttemptInput<'_>],
     command: &mut WorkerCommand,
 ) -> Result<AttemptHandles, PlatformError> {
-    let digits = attempt_id.strip_prefix("att_").unwrap_or_default();
-    if digits.len() != 32
-        || !digits
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(PlatformError::InvalidPath);
-    }
-    let folder = format!("{ATTEMPTS_DIR}/{attempt_id}");
-    let folder_path = relative(folder.clone())?;
+    let folder_path = attempt_folder(attempt_id)?;
+    let folder = folder_path.as_str().to_owned();
     if root.path_for_native_vfs(&folder_path).exists() {
         return Err(PlatformError::Busy);
     }
     root.ensure_private_directory(&folder_path)?;
+    // The Darwin guardian records its cleanup verdict here (WE-005, CR-WK-01).
+    #[cfg(target_os = "macos")]
+    command.guardian_verdict_directory(root, &folder_path)?;
     let staging = root.create_attempt_root(&relative(format!("{folder}/staging"))?)?;
     let mut document = |name: &str, bytes: &[u8]| -> Result<String, PlatformError> {
         let path = relative(format!("{folder}/{name}"))?;

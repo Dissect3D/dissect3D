@@ -313,7 +313,8 @@ fn restart(root: &Path) -> Restarted {
     let owned = OwnedRoot::open(root, RootPurpose::EngineData).unwrap();
     let lease = AuthorityLease::acquire(&owned).unwrap();
     let store = Store::open(owned, lease, &CorePolicy::default()).unwrap();
-    crate::execution::recovery::reconcile(&store).unwrap();
+    let attempts = OwnedRoot::open(root, RootPurpose::EngineData).unwrap();
+    crate::execution::recovery::reconcile(&store, &attempts).unwrap();
     let db = Connection::open(root.join(DATABASE_NAME)).unwrap();
     let (job, attempt, state, outcome, cleanup, reason): (
         String,
@@ -411,6 +412,9 @@ fn death_before_the_launch_identity_is_written_keeps_the_holds_as_a_fault() {
 fn death_after_the_launch_identity_is_written_is_settled_before_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let (root, tree) = kill_at(Point::AfterIdentity, dir.path());
+    // macOS confirms from the guardian's verdict, written after the SIGKILL.
+    #[cfg(target_os = "macos")]
+    wait_until_gone(&tree);
     let restarted = restart(&root);
     assert!(!alive(&tree), "restart left a recorded survivor alive");
     assert_eq!(
@@ -430,6 +434,9 @@ fn death_after_the_launch_identity_is_written_is_settled_before_dispatch() {
 fn death_after_a_committed_cancel_completes_the_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let (root, tree) = kill_at(Point::Cancel, dir.path());
+    // macOS confirms from the guardian's verdict, written after the SIGKILL.
+    #[cfg(target_os = "macos")]
+    wait_until_gone(&tree);
     let restarted = restart(&root);
     assert!(!alive(&tree));
     assert_eq!(
@@ -448,6 +455,9 @@ fn death_after_a_committed_cancel_completes_the_cancellation() {
 fn death_during_shutdown_records_the_shutdown_and_settles_the_worker() {
     let dir = tempfile::tempdir().unwrap();
     let (root, tree) = kill_at(Point::Shutdown, dir.path());
+    // macOS confirms from the guardian's verdict, written after the SIGKILL.
+    #[cfg(target_os = "macos")]
+    wait_until_gone(&tree);
     let restarted = restart(&root);
     assert!(!alive(&tree));
     assert_eq!(
