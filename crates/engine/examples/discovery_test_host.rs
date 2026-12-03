@@ -1,7 +1,22 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // A probe child queries the driver and exits before any runtime exists.
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|flag| flag == dissect3d_engine::INTERNAL_DEVICE_PROBE_FLAG)
+        && args.next().is_none()
+    {
+        return dissect3d_engine::run_internal_device_probe();
+    }
+    serve();
+    ExitCode::SUCCESS
+}
 
 #[tokio::main]
-async fn main() {
+async fn serve() {
     let mut args = std::env::args_os().skip(1);
     let Some(flag) = args.next() else {
         eprintln!("discovery test host requires --data-root ABSOLUTE_PATH");

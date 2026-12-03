@@ -214,7 +214,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         fresh
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     let mut old = v7_store();
     let before = legacy_dump(&old.db);
@@ -225,7 +225,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         old.db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     assert_eq!(v8_schema(&old.db), v8_schema(&fresh));
     assert_eq!(v8_schema(&fresh).len(), 6, "4 tables + 2 explicit indexes");
@@ -243,11 +243,11 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         b"earlier image"
     );
     assert_eq!(
-        recovery_backup_for_version(8).unwrap().as_str(),
-        "recovery/metadata-v8-upgrade.sqlite3"
+        recovery_backup_for_version(9).unwrap().as_str(),
+        "recovery/metadata-v9-upgrade.sqlite3"
     );
     let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v8-upgrade.sqlite3"),
+        old.path.join("recovery/metadata-v9-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -270,15 +270,23 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
 fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
     let mut old = v7_store();
     let before = legacy_dump(&old.db);
-    let failing = [MigrationStep {
-        from: 7,
-        to: 8,
-        // Fails after every v8 statement ran inside the upgrade transaction.
-        apply: |tx| {
-            add_result_tables(tx)?;
-            Err(CoreError::StoreUnavailable)
+    let failing = [
+        MigrationStep {
+            from: 7,
+            to: 8,
+            // Fails after every v8 statement ran inside the upgrade transaction.
+            apply: |tx| {
+                add_result_tables(tx)?;
+                Err(CoreError::StoreUnavailable)
+            },
         },
-    }];
+        // The chain targets the current version, so its v9 image is retained.
+        MigrationStep {
+            from: 8,
+            to: 9,
+            apply: super::super::operations::migrate_v8_to_v9,
+        },
+    ];
     assert_eq!(
         run_migrations(&mut old.db, &old.root, &failing),
         Err(CoreError::StoreUnavailable)
@@ -300,7 +308,7 @@ fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
         b"v 0 0 0"
     );
     let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v8-upgrade.sqlite3"),
+        old.path.join("recovery/metadata-v9-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();

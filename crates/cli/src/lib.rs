@@ -208,11 +208,19 @@ pub fn run() -> i32 {
                 json_output,
             )
         }
+        Some(Command::Models {
+            command: ModelsCommand::Unload { selector, all },
+        }) => run_connected_command(
+            "models unload",
+            commands::resources::unload_models(selector, all, &config, &config_path, client_limits),
+            json_output,
+        ),
         Some(Command::Models { command }) => {
             let name = match &command {
                 ModelsCommand::List { .. } => "models list",
                 ModelsCommand::Show { .. } => "models show",
                 ModelsCommand::Loaded { .. } => "models loaded",
+                ModelsCommand::Unload { .. } => "models unload",
             };
             run_discovery_command(
                 name,

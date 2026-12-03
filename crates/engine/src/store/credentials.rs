@@ -63,8 +63,9 @@ pub(super) fn enroll(
         validate_grants_for_policy(base_policy, &grants)?;
         // Old receipt replay retains its original policy facts. Auth status is
         // the separate source for effective grants after explicit authorization.
+        // Never widened by `resource-management-v1` (exact EXECUTION_GRANTS).
         let effective =
-            reauthorization::effective_grants(&tx, &enrollment.client_id, grants.clone())?;
+            reauthorization::execution_grants(&tx, &enrollment.client_id, grants.clone())?;
         let grants = if enrollment.grant_policy == GrantPolicy::ExecutionV1 {
             effective
         } else {

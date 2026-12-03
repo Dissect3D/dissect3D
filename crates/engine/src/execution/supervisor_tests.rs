@@ -54,6 +54,7 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         effective_parameters_handle: "par:1".into(),
         stages: &["copy"],
         limits,
+        device_grant: None,
     }
 }
 pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
@@ -362,6 +363,46 @@ async fn declared_failures_and_early_exit_are_typed_worker_failures() {
         // The worker's own `code` text never reaches diagnostics.
         let rendered = format!("{:?}", r.exit);
         assert!(!rendered.contains("secret") && !rendered.contains("models"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_accelerator_failures_keep_only_their_typed_end() {
+    for (behavior, expected) in [
+        (
+            Behavior {
+                on_load: OnLoad::FailWith("out_of_memory"),
+                ..Behavior::default()
+            },
+            AttemptEnd::OutOfMemory,
+        ),
+        (
+            Behavior {
+                on_execute: OnExecute::FailWith("device_lost"),
+                ..Behavior::default()
+            },
+            AttemptEnd::DeviceLost,
+        ),
+        (
+            Behavior {
+                on_execute: OnExecute::FailWith("out_of_memory"),
+                ..Behavior::default()
+            },
+            AttemptEnd::OutOfMemory,
+        ),
+        (
+            Behavior {
+                on_execute: OnExecute::FailWith("custom_err"),
+                ..Behavior::default()
+            },
+            AttemptEnd::WorkerFailed,
+        ),
+    ] {
+        let r = run(behavior, None).await;
+        let (end, cleanup) = ended(&r.exit);
+        assert_eq!(end, expected);
+        assert!(matches!(cleanup, AttemptCleanup::Confirmed(_)));
+        assert!(!format!("{:?}", r.exit).contains("custom_err"));
     }
 }
 

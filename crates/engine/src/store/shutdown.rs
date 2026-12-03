@@ -282,6 +282,10 @@ pub(super) fn show_operation(
     let Some((operation, kind, instance, state, phase, created, updated, error)) = record else {
         return Err(CoreError::NotFound);
     };
+    // A `models.unload` row is served by its own route (FEAT-07a C-03).
+    if kind == dissect3d_api::MODELS_UNLOAD_KIND {
+        return Err(CoreError::NotFound);
+    }
     if kind != "engine.shutdown"
         || !matches!(
             phase.as_str(),

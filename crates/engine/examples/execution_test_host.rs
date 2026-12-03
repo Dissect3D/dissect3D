@@ -1,81 +1,164 @@
 //! Isolated execution host for the explicitly prepared r2 package (WE-P06,
-//! WE-P09, WE-P11.1). Prepare its data root first with `execution_fixture_tool`.
+//! WE-P09, WE-P11.1, FEAT-07a). Prepare its data root first with
+//! `execution_fixture_tool`.
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 const PRE_RECEIPT_HOLD_MAX_MS: u64 = 4_500;
 const CANCEL_WAIT_HOLD_MAX_MS: u64 = 10_000;
 const DROP_AUTHORIZATION_ACKS_MAX: u64 = 4;
+const PROBE_TIMEOUT_MAX_MS: u64 = 60_000;
+const RECLAMATION_TIMEOUT_MAX_MS: u64 = 60_000;
+const PROBE_ARGS_MAX: usize = 16;
+const FAIL_CODE_MAX_BYTES: usize = 64;
 
-#[tokio::main]
-async fn main() {
+fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // A probe child queries the driver and exits before any runtime exists.
+    if args.len() == 1 && args[0] == dissect3d_engine::INTERNAL_DEVICE_PROBE_FLAG {
+        return dissect3d_engine::run_internal_device_probe();
+    }
     if args.is_empty() {
         usage();
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     if args.len() == 1 && args[0] == "--help" {
         usage();
-        return;
+        return ExitCode::SUCCESS;
     }
+    match parse(&args) {
+        Ok((path, holds, resources)) => serve(path, holds, resources),
+        Err(message) => {
+            if let Some(message) = message {
+                eprintln!("{message}");
+            } else {
+                usage();
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+type Parsed = (
+    PathBuf,
+    dissect3d_engine::ExecutionTestHolds,
+    dissect3d_engine::ExecutionResourceConfig,
+);
+
+/// Parse the host flags; `Err(None)` asks for the usage text.
+fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
     let mut data_root: Option<PathBuf> = None;
     let mut pre_receipt_hold_ms: Option<u64> = None;
     let mut cancel_wait_hold_ms: Option<u64> = None;
     let mut drop_authorization_acks: Option<u64> = None;
+    let mut resources = dissect3d_engine::ExecutionResourceConfig::default();
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
-        let (Some(flag), Some(value)) = (flag.to_str(), iter.next()) else {
-            usage();
-            std::process::exit(2);
+        let Some(flag) = flag.to_str() else {
+            return Err(None);
+        };
+        if flag == "--fixture-hold-idle-loaded" {
+            if resources.hold_idle_loaded {
+                return Err(None);
+            }
+            resources.hold_idle_loaded = true;
+            continue;
+        }
+        let Some(value) = iter.next() else {
+            return Err(None);
         };
         match flag {
             "--data-root" => {
                 let path = PathBuf::from(value);
                 if !path.is_absolute() || data_root.replace(path).is_some() {
-                    eprintln!("execution test host requires one absolute --data-root");
-                    std::process::exit(2);
+                    return Err(Some(
+                        "execution test host requires one absolute --data-root",
+                    ));
                 }
             }
             "--pre-receipt-hold-ms" => {
-                let Some(ms) = parse_bounded(value, 4_500) else {
-                    eprintln!("--pre-receipt-hold-ms must be an integer in 1..=4500");
-                    std::process::exit(2);
-                };
-                if pre_receipt_hold_ms.replace(ms).is_some() {
-                    usage();
-                    std::process::exit(2);
-                }
+                let ms = parse_bounded(value, PRE_RECEIPT_HOLD_MAX_MS)
+                    .ok_or(Some("--pre-receipt-hold-ms must be an integer in 1..=4500"))?;
+                set_once(&mut pre_receipt_hold_ms, ms)?;
             }
             "--cancel-wait-hold-ms" => {
-                let Some(ms) = parse_bounded(value, 10_000) else {
-                    eprintln!("--cancel-wait-hold-ms must be an integer in 1..=10000");
-                    std::process::exit(2);
-                };
-                if cancel_wait_hold_ms.replace(ms).is_some() {
-                    usage();
-                    std::process::exit(2);
-                }
+                let ms = parse_bounded(value, CANCEL_WAIT_HOLD_MAX_MS).ok_or(Some(
+                    "--cancel-wait-hold-ms must be an integer in 1..=10000",
+                ))?;
+                set_once(&mut cancel_wait_hold_ms, ms)?;
             }
             "--drop-authorization-acks" => {
-                let Some(count) = parse_bounded(value, DROP_AUTHORIZATION_ACKS_MAX) else {
-                    eprintln!("--drop-authorization-acks must be an integer in 1..=4");
-                    std::process::exit(2);
-                };
-                if drop_authorization_acks.replace(count).is_some() {
-                    usage();
-                    std::process::exit(2);
+                let count = parse_bounded(value, DROP_AUTHORIZATION_ACKS_MAX).ok_or(Some(
+                    "--drop-authorization-acks must be an integer in 1..=4",
+                ))?;
+                set_once(&mut drop_authorization_acks, count)?;
+            }
+            "--device-probe-cmd" => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    return Err(Some("--device-probe-cmd must be an absolute path"));
                 }
+                set_once(&mut resources.probe_cmd, path)?;
             }
-            _ => {
-                usage();
-                std::process::exit(2);
+            "--device-probe-arg" => {
+                if resources.probe_args.len() == PROBE_ARGS_MAX {
+                    return Err(Some("at most 16 --device-probe-arg values are accepted"));
+                }
+                resources.probe_args.push(value.clone());
             }
+            "--device-probe-timeout-ms" => {
+                let ms = parse_bounded(value, PROBE_TIMEOUT_MAX_MS).ok_or(Some(
+                    "--device-probe-timeout-ms must be an integer in 1..=60000",
+                ))?;
+                set_once(&mut resources.probe_timeout_ms, ms)?;
+            }
+            "--reclamation-timeout-ms" => {
+                let ms = parse_bounded(value, RECLAMATION_TIMEOUT_MAX_MS).ok_or(Some(
+                    "--reclamation-timeout-ms must be an integer in 1..=60000",
+                ))?;
+                set_once(&mut resources.reclamation_timeout_ms, ms)?;
+            }
+            "--fixture-require-device" => {
+                let device = value
+                    .to_str()
+                    .filter(|device| is_device_id(device))
+                    .ok_or(Some("--fixture-require-device must be cuda:N or mps:N"))?;
+                set_once(&mut resources.require_device, device.to_owned())?;
+            }
+            "--fixture-required-vram-bytes" => {
+                let bytes = parse_bounded(value, i64::MAX as u64).ok_or(Some(
+                    "--fixture-required-vram-bytes must be a positive integer",
+                ))?;
+                set_once(&mut resources.required_vram_bytes, bytes)?;
+            }
+            "--fixture-fail-worker-code-once" => {
+                let code = value
+                    .to_str()
+                    .filter(|code| is_safe_code(code))
+                    .ok_or(Some(
+                        "--fixture-fail-worker-code-once must match [a-z0-9_]{1,64}",
+                    ))?;
+                set_once(&mut resources.fail_worker_code_once, code.to_owned())?;
+            }
+            _ => return Err(None),
         }
     }
-    let Some(path) = data_root else {
-        eprintln!("execution test host requires --data-root ABSOLUTE_PATH");
-        std::process::exit(2);
-    };
+    let path = data_root.ok_or(Some(
+        "execution test host requires --data-root ABSOLUTE_PATH",
+    ))?;
+    if resources.probe_cmd.is_none() && !resources.probe_args.is_empty() {
+        return Err(Some("--device-probe-arg requires --device-probe-cmd"));
+    }
+    let resource_fixture = resources.required_vram_bytes.is_some()
+        || resources.fail_worker_code_once.is_some()
+        || resources.hold_idle_loaded;
+    if resource_fixture && resources.require_device.is_none() {
+        return Err(Some(
+            "fixture resource flags require --fixture-require-device",
+        ));
+    }
     let holds = dissect3d_engine::ExecutionTestHolds {
         pre_receipt_hold: pre_receipt_hold_ms
             .map(|ms| Duration::from_millis(ms.min(PRE_RECEIPT_HOLD_MAX_MS))),
@@ -85,27 +168,65 @@ async fn main() {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0),
     };
-    run(path, holds).await;
+    Ok((path, holds, resources))
 }
 
-/// Parse an integer in `1..=max` (hold milliseconds or a drop count).
-fn parse_bounded(value: &std::ffi::OsStr, max: u64) -> Option<u64> {
+/// Store a flag value given at most once.
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), Option<&'static str>> {
+    if slot.replace(value).is_some() {
+        return Err(None);
+    }
+    Ok(())
+}
+
+/// Parse an integer in `1..=max`.
+fn parse_bounded(value: &OsStr, max: u64) -> Option<u64> {
     let n = value.to_str()?.parse::<u64>().ok()?;
     (1..=max).contains(&n).then_some(n)
 }
 
-async fn run(path: PathBuf, holds: dissect3d_engine::ExecutionTestHolds) {
-    if let Err(error) = dissect3d_engine::run_execution_test_engine_with_holds(&path, holds).await {
-        eprintln!(
-            "execution test host startup or service failure: {}",
-            error.safe_code()
-        );
-        std::process::exit(1);
+/// `cuda:N` or `mps:N` with one to three decimal digits.
+fn is_device_id(value: &str) -> bool {
+    let index = value
+        .strip_prefix("cuda:")
+        .or_else(|| value.strip_prefix("mps:"));
+    index.is_some_and(|index| {
+        (1..=3).contains(&index.len()) && index.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn is_safe_code(value: &str) -> bool {
+    (1..=FAIL_CODE_MAX_BYTES).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+#[tokio::main]
+async fn serve(
+    path: PathBuf,
+    holds: dissect3d_engine::ExecutionTestHolds,
+    resources: dissect3d_engine::ExecutionResourceConfig,
+) -> ExitCode {
+    match dissect3d_engine::run_execution_test_engine_with_config(&path, holds, resources).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!(
+                "execution test host startup or service failure: {}",
+                error.safe_code()
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 
 fn usage() {
     println!(
-        "Usage: execution_test_host --data-root ABSOLUTE_PATH [--pre-receipt-hold-ms 1..=4500] [--cancel-wait-hold-ms 1..=10000] [--drop-authorization-acks 1..=4]"
+        "Usage: execution_test_host --data-root ABSOLUTE_PATH [--pre-receipt-hold-ms 1..=4500] \
+         [--cancel-wait-hold-ms 1..=10000] [--drop-authorization-acks 1..=4] \
+         [--device-probe-cmd ABSOLUTE_PATH [--device-probe-arg ARG]...] \
+         [--device-probe-timeout-ms 1..=60000] [--reclamation-timeout-ms 1..=60000] \
+         [--fixture-require-device cuda:N|mps:N [--fixture-required-vram-bytes BYTES] \
+         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded]]"
     );
 }

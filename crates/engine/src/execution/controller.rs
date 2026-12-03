@@ -23,7 +23,7 @@
 //! The controller also records which workers it holds loaded (`loaded`) for
 //! discovery: from the supervisor's first `executing` phase until the
 //! attempt's cleanup is confirmed.
-use super::loaded::{LoadedProfile, LoadedWorkers};
+use super::loaded::{LoadedProfile, LoadedWorkers, Reservation};
 use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
 use super::shutdown::ShutdownClock;
 use super::supervisor::{LaunchLedger, WorkerLauncher, WorkerSupervisor};
@@ -33,6 +33,7 @@ use super::types::{
 use crate::CoreError;
 use crate::execution::progress::{AttemptPhase, ObservationUpdate};
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
+use crate::resources::{DeviceDispatchState, ResourceMonitor};
 use crate::store::cleanup::AttemptRef;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::store::finalize::{AttemptFinalization, AttemptObservation};
@@ -41,9 +42,7 @@ use dissect3d_platform::{AttemptRoot, OwnedRoot, PrivateInputReader};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "test-support")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 /// Host-side test-support hold options for `execution_test_host` (`WE-P09`).
@@ -96,6 +95,15 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     /// Blocking: create this attempt's private files and verified launch.
     /// A refusal means no process was started.
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()>;
+    /// The accelerator the attempt is granted, if any (FEAT-07a).
+    fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
+        None
+    }
+    /// Accelerator memory the attempt is tracked as holding from dispatch;
+    /// zero when none is declared.
+    fn memory_bytes(&self, _record: &DispatchRecord) -> u64 {
+        0
+    }
 }
 
 /// The Store operations the controller needs.
@@ -211,7 +219,7 @@ pub(crate) struct ExecutionDependencies<S, A> {
 /// The running controller. Dropping every handle stops new turns; attempts
 /// already dispatched still run to their outcome.
 pub(crate) struct ExecutionHandle {
-    wake: mpsc::Sender<()>,
+    pub(crate) wake: mpsc::Sender<()>,
     owned: Arc<Owned>,
 }
 
@@ -221,6 +229,9 @@ struct Owned {
     report: Mutex<Report>,
     blocked: Mutex<HashMap<JobId, &'static str>>,
     loaded: Arc<LoadedWorkers>,
+    /// The accelerator inventory that gates reservation release, when the
+    /// host composes one (FEAT-07a).
+    resources: Option<Arc<ResourceMonitor>>,
     /// The engine's shutdown deadline once shutdown began (WE-P07/3).
     clock: ShutdownClock,
     /// Shutdown began: no further dispatch turns.
@@ -329,6 +340,8 @@ impl ExecutionHandle {
                     )
                 })
         };
+        // Idle workers end with the engine; unconfirmed holds stay.
+        self.owned.loaded.clear_all_idle();
         if drained && settled && !self.owned.loaded.any_unconfirmed() {
             ShutdownOutcome::Clean
         } else {
@@ -360,6 +373,7 @@ pub(crate) fn start<S: ControllerStore, A: AttemptSource>(
             report: Mutex::new(Report::default()),
             blocked: Mutex::new(HashMap::new()),
             loaded: Arc::new(LoadedWorkers::default()),
+            resources: None,
             clock: ShutdownClock::default(),
             stopping: AtomicBool::new(false),
             active: watch::channel(0).0,
@@ -377,12 +391,26 @@ pub(crate) fn start_with_holds<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
     holds: ExecutionTestHolds,
 ) -> ExecutionHandle {
+    start_with_resources(deps, holds, Arc::new(LoadedWorkers::default()), None)
+}
+
+/// Start the controller of a host whose attempts may hold accelerators
+/// (FEAT-07a): `loaded` is shared with the attempt source's eligibility, and
+/// `resources` gates reservation release on post-exit reclamation.
+#[cfg(feature = "test-support")]
+pub(crate) fn start_with_resources<S: ControllerStore, A: AttemptSource>(
+    deps: ExecutionDependencies<S, A>,
+    holds: ExecutionTestHolds,
+    loaded: Arc<LoadedWorkers>,
+    resources: Option<Arc<ResourceMonitor>>,
+) -> ExecutionHandle {
     let (wake, wakes) = mpsc::channel(1);
     let owned = Arc::new(Owned {
         stops: StopRegistry::default(),
         report: Mutex::new(Report::default()),
         blocked: Mutex::new(HashMap::new()),
-        loaded: Arc::new(LoadedWorkers::default()),
+        loaded,
+        resources,
         clock: ShutdownClock::default(),
         stopping: AtomicBool::new(false),
         active: watch::channel(0).0,
@@ -409,11 +437,29 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     // so their stop handles are not dropped (a dropped handle reads as an
     // engine stop the Store never committed).
     let mut closing = false;
+    // A bounded re-probe while queued work waits on an unhealthy device
+    // (AC-07). The deadline survives unrelated wakes, so it always fires.
+    let mut next_recovery_probe: Option<tokio::time::Instant> = None;
     loop {
+        if next_recovery_probe.is_none() && !closing {
+            next_recovery_probe =
+                recovery_cooldown(&owned).map(|c| tokio::time::Instant::now() + c);
+        }
+        let recovery_at = next_recovery_probe;
         tokio::select! {
             wake = wakes.recv(), if !closing => {
                 if wake.is_none() {
                     closing = true;
+                }
+            }
+            () = async {
+                if let Some(at) = recovery_at {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if recovery_at.is_some() && !closing => {
+                next_recovery_probe = None;
+                if let Some(resources) = &owned.resources {
+                    resources.refresh().await;
                 }
             }
             Some((attempt_id, unsettled)) = endings.recv() => {
@@ -484,6 +530,8 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             let Some(stop) = stops.register(&record) else {
                 continue;
             };
+            // Tracked from dispatch, before any worker can allocate (AC-05).
+            reserve(&owned, &*deps.source, &record);
             active += 1;
             owned.active.send_replace(active);
             let attempt_id = record.attempt_id.clone();
@@ -492,14 +540,20 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             let root = Arc::clone(&deps.root);
             let source = Arc::clone(&deps.source);
             let attempt_owned = Arc::clone(&owned);
+            let loaded = Arc::clone(&owned.loaded);
             tokio::spawn(async move {
                 let job_id = record.job_id.clone();
                 // A panic inside the attempt is an outcome nobody
-                // established: report it, so the slot is never lost.
+                // established: report it, so the slot is never lost, and
+                // keep whatever it held as unconfirmed.
                 let attempt = run_attempt(store, root, source, record, stop, attempt_owned);
-                let outcome = tokio::spawn(attempt)
-                    .await
-                    .unwrap_or(PublishOutcome::Uncertain);
+                let outcome = match tokio::spawn(attempt).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        loaded.cleanup_unconfirmed(&attempt_id);
+                        PublishOutcome::Uncertain
+                    }
+                };
                 let unsettled = match outcome {
                     PublishOutcome::Published(_) | PublishOutcome::Ended(_) => None,
                     PublishOutcome::NotOwned => Some(Unreconciled::NotOwned {
@@ -515,6 +569,60 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             });
         }
     }
+}
+
+/// The re-probe cooldown when a device is unhealthy and a queued job waits
+/// on it; `None` when no recovery probe is due.
+fn recovery_cooldown(owned: &Owned) -> Option<Duration> {
+    let resources = owned.resources.as_ref()?;
+    if owned.stopping.load(Ordering::Acquire) || !resources.any_unhealthy() {
+        return None;
+    }
+    let waiting = owned
+        .blocked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|code| *code == "device_unhealthy");
+    waiting.then(|| Duration::from_millis(resources.policy().recovery_probe_cooldown_ms))
+}
+
+/// Record a committed attempt's accelerator reservation and the device's
+/// pre-attempt free memory, the baseline post-exit reclamation returns to.
+fn reserve<A: AttemptSource>(owned: &Owned, source: &A, record: &DispatchRecord) {
+    let Some(profile) = LoadedProfile::of_resolution(&record.resolved_json) else {
+        return;
+    };
+    let device_id = source.device_id(record);
+    let memory_bytes = source.memory_bytes(record);
+    let observed = match (&owned.resources, &device_id) {
+        (Some(resources), Some(device_id)) => {
+            let tracked = owned
+                .loaded
+                .tracked_by_device()
+                .get(device_id)
+                .copied()
+                .unwrap_or(0);
+            match resources.device_state(device_id, tracked) {
+                DeviceDispatchState::Available { descriptor, .. } => {
+                    Some((descriptor.memory.driver_free_bytes, descriptor.memory_model))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    owned.loaded.reserve_active(
+        &record.attempt_id,
+        profile,
+        record.resources.clone(),
+        Reservation {
+            device_id,
+            memory_bytes,
+            baseline_free_bytes: observed.and_then(|(free, _)| free),
+            memory_model: observed.map(|(_, model)| model),
+        },
+    );
 }
 
 /// Finalize an attempt that ended without a candidate.
@@ -585,18 +693,26 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         Ok(Ok(StopIntent::Continue)) => {}
         Ok(Ok(intent)) => {
             let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+            loaded.cleaned(&record.attempt_id);
             return finalize(store, &record, AttemptEnd::Stopped(intent), cleanup).await;
         }
         // Ownership cannot be established: never launch on a guess.
         _ => {
             let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+            loaded.cleaned(&record.attempt_id);
             return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
         }
+    }
+    // Committed and owned: observe the reserved device just before launch.
+    if let Some(resources) = &owned.resources {
+        super::reclamation::observe_baseline(resources, &loaded, &record.attempt_id).await;
     }
     let prepare_record = record.clone();
     let prepared = tokio::task::spawn_blocking(move || source.prepare(&prepare_record)).await;
     let Ok(Ok(prepared)) = prepared else {
         let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+        // No process existed: the dispatch-time reservation held nothing.
+        loaded.cleaned(&record.attempt_id);
         return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
     };
     let PreparedAttempt {
@@ -626,10 +742,28 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     // The last observation lands before the outcome is written.
     drop(observed);
     let _ = persisting.await;
-    // Loaded state clears only with established cleanup.
+    // Reservations release only after post-exit reclamation (AC-06), and a
+    // declared accelerator failure marks its device before the outcome is
+    // written (AC-07).
+    let exit = match (&owned.resources, loaded.reservation(&record.attempt_id)) {
+        (Some(resources), Some(reservation)) => {
+            let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
+            let timeout = owned.clock.cap(bound);
+            let exit =
+                super::reclamation::gate_cleanup(resources, &reservation, timeout, exit).await;
+            super::reclamation::mark_device_fault(resources, &reservation, &exit);
+            exit
+        }
+        _ => exit,
+    };
+    // Loaded state clears only with established cleanup. A host holding idle
+    // workers keeps a candidate loaded, set before the commit (never active).
+    let held_idle =
+        matches!(exit, AttemptExit::Candidate { .. }) && loaded.hold_idle(&record.attempt_id);
     match &exit {
-        AttemptExit::Candidate { .. }
-        | AttemptExit::Ended {
+        AttemptExit::Candidate { .. } if held_idle => {}
+        AttemptExit::Candidate { .. } => loaded.cleaned(&record.attempt_id),
+        AttemptExit::Ended {
             cleanup: AttemptCleanup::Confirmed(_) | AttemptCleanup::NeverLaunched(_),
             ..
         } => loaded.cleaned(&record.attempt_id),
@@ -642,6 +776,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         AttemptExit::Candidate {
             report, cleanup, ..
         } => {
+            let attempt_id = record.attempt_id.clone();
             let request = PublishRequest {
                 dispatch: record,
                 report,
@@ -650,135 +785,16 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 input,
                 input_reader,
             };
-            publish(store, root, request).await
+            let outcome = publish(store, root, request).await;
+            if held_idle && !matches!(outcome, PublishOutcome::Published(_)) {
+                loaded.cleaned(&attempt_id);
+            }
+            outcome
         }
         AttemptExit::Ended { end, cleanup, .. } => finalize(store, &record, end, cleanup).await,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::execution::supervisor_tests::dispatch;
-
-    #[test]
-    fn a_registered_attempt_is_never_registered_twice() {
-        let stops = StopRegistry::default();
-        let record = dispatch(None);
-        assert!(stops.register(&record).is_some());
-        assert!(stops.register(&record).is_none(), "same attempt ID");
-        stops.remove(&record.attempt_id);
-        assert!(stops.register(&record).is_some(), "after it ended");
-    }
-
-    #[test]
-    fn the_first_stop_intent_stays() {
-        let stops = StopRegistry::default();
-        let record = dispatch(None);
-        let stop = stops.register(&record).unwrap();
-        assert!(stops.signal(&record.job_id, StopIntent::UserCancel));
-        assert!(stops.signal(&record.job_id, StopIntent::EngineShutdown));
-        assert_eq!(*stop.borrow(), StopIntent::UserCancel);
-        let other = JobId::parse(format!("job_{}", "9".repeat(32))).unwrap();
-        assert!(!stops.signal(&other, StopIntent::UserCancel));
-    }
-
-    #[cfg(feature = "test-support")]
-    #[tokio::test]
-    async fn pre_receipt_hold_waits_and_aborts_on_shutdown() {
-        let (wake, _wakes) = mpsc::channel(1);
-        let owned = Arc::new(Owned {
-            stops: StopRegistry::default(),
-            report: Mutex::new(Report::default()),
-            blocked: Mutex::new(HashMap::new()),
-            loaded: Arc::new(LoadedWorkers::default()),
-            clock: ShutdownClock::default(),
-            stopping: AtomicBool::new(false),
-            active: watch::channel(0).0,
-            holds: ExecutionTestHolds {
-                pre_receipt_hold: Some(Duration::from_millis(80)),
-                cancel_wait_hold: None,
-                drop_authorization_acks: 0,
-            },
-            shutdown_signal: watch::channel(false).0,
-        });
-        let handle = ExecutionHandle { wake, owned };
-        let start = Instant::now();
-        handle.wait_pre_receipt_hold().await;
-        assert!(start.elapsed() >= Duration::from_millis(60));
-
-        // Shutdown immediately cancels a long pre-receipt hold.
-        let (wake2, _wakes2) = mpsc::channel(1);
-        let owned2 = Arc::new(Owned {
-            stops: StopRegistry::default(),
-            report: Mutex::new(Report::default()),
-            blocked: Mutex::new(HashMap::new()),
-            loaded: Arc::new(LoadedWorkers::default()),
-            clock: ShutdownClock::default(),
-            stopping: AtomicBool::new(false),
-            active: watch::channel(0).0,
-            holds: ExecutionTestHolds {
-                pre_receipt_hold: Some(Duration::from_secs(10)),
-                cancel_wait_hold: None,
-                drop_authorization_acks: 0,
-            },
-            shutdown_signal: watch::channel(false).0,
-        });
-        let handle2 = Arc::new(ExecutionHandle {
-            wake: wake2,
-            owned: owned2,
-        });
-        let waiter_handle = Arc::clone(&handle2);
-        let waiter = tokio::spawn(async move {
-            waiter_handle.wait_pre_receipt_hold().await;
-        });
-        tokio::task::yield_now().await;
-        assert_eq!(
-            handle2
-                .shutdown(Instant::now() + Duration::from_secs(1))
-                .await,
-            ShutdownOutcome::Clean
-        );
-        tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .expect("shutdown should wake pre-receipt hold")
-            .unwrap();
-    }
-
-    #[cfg(feature = "test-support")]
-    #[tokio::test]
-    async fn cancel_wait_hold_delays_user_cancel_only() {
-        let (wake, _wakes) = mpsc::channel(1);
-        let owned = Arc::new(Owned {
-            stops: StopRegistry::default(),
-            report: Mutex::new(Report::default()),
-            blocked: Mutex::new(HashMap::new()),
-            loaded: Arc::new(LoadedWorkers::default()),
-            clock: ShutdownClock::default(),
-            stopping: AtomicBool::new(false),
-            active: watch::channel(0).0,
-            holds: ExecutionTestHolds {
-                pre_receipt_hold: None,
-                cancel_wait_hold: Some(Duration::from_millis(120)),
-                drop_authorization_acks: 0,
-            },
-            shutdown_signal: watch::channel(false).0,
-        });
-        let record = dispatch(None);
-        let mut stop = owned.stops.register(&record).unwrap();
-        let handle = ExecutionHandle { wake, owned };
-        let start = Instant::now();
-        assert!(handle.signal(&record.job_id, StopIntent::UserCancel));
-        assert_eq!(
-            *stop.borrow(),
-            StopIntent::Continue,
-            "cancel should stay held before delay elapses"
-        );
-        tokio::time::timeout(Duration::from_secs(2), stop.changed())
-            .await
-            .expect("delayed cancel should eventually fire")
-            .unwrap();
-        assert_eq!(*stop.borrow(), StopIntent::UserCancel);
-        assert!(start.elapsed() >= Duration::from_millis(90));
-    }
-}
+#[path = "controller_tests.rs"]
+mod tests;

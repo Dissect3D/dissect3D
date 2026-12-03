@@ -59,6 +59,9 @@ const PARAMETERS_INVALID: &str = "parameters_invalid";
 const INPUTS_INVALID: &str = "inputs_invalid";
 const INPUT_MISMATCH: &str = "input_mismatch";
 const DECLARED_FAILURE: &str = "fixture_declared_failure";
+/// A safe failure code a `fail_execution` attempt declares instead of
+/// [`DECLARED_FAILURE`] (FEAT-07a test-support `--fixture-fail-worker-code-once`).
+pub(crate) const FAIL_CODE_ENV: &str = "DISSECT3D_FIXTURE_FAIL_CODE";
 const OUTPUT_FAILED: &str = "output_write_failed";
 
 /// The worker's own sources, installed into the package by preparation as
@@ -424,7 +427,16 @@ impl Worker {
             &scope,
         )?;
         if parameters.fail_execution {
-            return finding("execution_failed", DECLARED_FAILURE);
+            let code = std::env::var(FAIL_CODE_ENV).ok().filter(|code| {
+                (1..=64).contains(&code.len())
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+            return finding(
+                "execution_failed",
+                code.as_deref().unwrap_or(DECLARED_FAILURE),
+            );
         }
         if parameters.hold_before_candidate {
             #[cfg(test)]

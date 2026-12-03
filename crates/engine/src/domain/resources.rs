@@ -1,0 +1,161 @@
+//! Accelerator grants, resource policy and conservative memory arithmetic
+//! shared by the store and the resource services (FEAT-07a, Behaviour rules
+//! 2 and 3). Depends only on `dissect3d-api` and `std`.
+#![cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "the normal engine composes no accelerator dispatch (FEAT-07a)"
+    )
+)]
+
+use dissect3d_api::AcceleratorKind;
+
+/// The exclusive device grant the engine passes to a worker on `load` and
+/// `execute`; workers use only the granted device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceGrant {
+    pub(crate) device_id: String,
+    pub(crate) accelerator_kind: AcceleratorKind,
+    pub(crate) memory_budget_bytes: Option<u64>,
+}
+
+/// Bounded probe, reclamation and recovery timing plus device concurrency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResourcePolicy {
+    pub(crate) probe_timeout_ms: u64,
+    pub(crate) reclamation_timeout_ms: u64,
+    pub(crate) recovery_probe_cooldown_ms: u64,
+    pub(crate) max_active_gpu_attempts_per_device: u32,
+    pub(crate) max_probe_output_bytes: usize,
+}
+
+impl Default for ResourcePolicy {
+    fn default() -> Self {
+        Self {
+            probe_timeout_ms: 15_000,
+            reclamation_timeout_ms: 5_000,
+            recovery_probe_cooldown_ms: 1_000,
+            max_active_gpu_attempts_per_device: 1,
+            max_probe_output_bytes: 65_536,
+        }
+    }
+}
+
+/// `min(driver_free, total - tracked)` on discrete VRAM, saturating at zero
+/// when tracked allocations exceed the reported total; `None` when either
+/// driver value is unknown (always the case on unified memory).
+pub(crate) fn effective_free_bytes(
+    total: Option<u64>,
+    driver_free: Option<u64>,
+    tracked: u64,
+) -> Option<u64> {
+    Some(driver_free?.min(total?.saturating_sub(tracked)))
+}
+
+/// Post-exit reclamation tolerance: `min(64 MiB, 5% of total)`.
+pub(crate) fn reclamation_tolerance_bytes(total: u64) -> u64 {
+    (64 * 1024 * 1024).min(total / 20)
+}
+
+/// Whether driver-reported free VRAM has returned to within tolerance of the
+/// pre-attempt baseline. An attempt that tracked no allocation has nothing
+/// to reclaim. A partial recovery is not convergence: the baseline is the
+/// only reference observed before the attempt allocated.
+pub(crate) fn reclamation_converged(
+    total: u64,
+    baseline_free: u64,
+    current_free: u64,
+    tracked_delta: u64,
+) -> bool {
+    tracked_delta == 0
+        || current_free >= baseline_free.saturating_sub(reclamation_tolerance_bytes(total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn effective_free_is_the_smaller_of_driver_free_and_untracked_total() {
+        // Contract example: total - tracked < driver_free.
+        assert_eq!(
+            effective_free_bytes(Some(25_757_220_864), Some(20_000_000_000), 8_000_000_000),
+            Some(17_757_220_864)
+        );
+        assert_eq!(
+            effective_free_bytes(Some(25_757_220_864), Some(20_000_000_000), 0),
+            Some(20_000_000_000)
+        );
+    }
+
+    #[test]
+    fn effective_free_saturates_when_tracked_exceeds_total() {
+        assert_eq!(
+            effective_free_bytes(Some(4 * GIB), Some(GIB), 8 * GIB),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn effective_free_is_unknown_without_both_driver_values() {
+        assert_eq!(effective_free_bytes(None, Some(GIB), 0), None);
+        assert_eq!(effective_free_bytes(Some(GIB), None, 0), None);
+        assert_eq!(effective_free_bytes(None, None, 0), None);
+    }
+
+    #[test]
+    fn tolerance_is_capped_at_64_mib_or_five_percent() {
+        assert_eq!(reclamation_tolerance_bytes(16 * GIB), 64 * 1024 * 1024);
+        assert_eq!(reclamation_tolerance_bytes(GIB), GIB / 20);
+        assert_eq!(reclamation_tolerance_bytes(0), 0);
+    }
+
+    #[test]
+    fn reclamation_converges_back_near_the_baseline_only() {
+        let total = 17_179_869_184;
+        let baseline = 15_000_000_000;
+        assert!(reclamation_converged(
+            total,
+            baseline,
+            baseline,
+            4_000_000_000
+        ));
+        assert!(reclamation_converged(
+            total,
+            baseline,
+            baseline - 60 * 1024 * 1024,
+            4_000_000_000
+        ));
+        // Stuck low (S-05 b) or only partly recovered.
+        assert!(!reclamation_converged(
+            total,
+            baseline,
+            1_000_000_000,
+            4_000_000_000
+        ));
+        assert!(!reclamation_converged(
+            total,
+            baseline,
+            baseline - 65 * 1024 * 1024,
+            4_000_000_000
+        ));
+    }
+
+    #[test]
+    fn an_attempt_without_tracked_memory_needs_no_reclamation() {
+        assert!(reclamation_converged(16 * GIB, 15 * GIB, GIB, 0));
+    }
+
+    #[test]
+    fn default_policy_matches_the_contract_limits() {
+        let policy = ResourcePolicy::default();
+        assert_eq!(policy.probe_timeout_ms, 15_000);
+        assert_eq!(policy.reclamation_timeout_ms, 5_000);
+        assert_eq!(policy.recovery_probe_cooldown_ms, 1_000);
+        assert_eq!(policy.max_active_gpu_attempts_per_device, 1);
+        assert_eq!(policy.max_probe_output_bytes, 65_536);
+    }
+}

@@ -232,6 +232,19 @@ pub(crate) enum ModelsCommand {
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Release loaded model memory, keeping installed files.
+    #[command(group(
+        clap::ArgGroup::new("target")
+            .required(true)
+            .args(["selector", "all"])
+    ))]
+    Unload {
+        /// The model to unload.
+        selector: Option<String>,
+        /// Unload every loaded model.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -292,10 +305,19 @@ pub(crate) enum AuthCommand {
         execution_access: bool,
     },
     /// Explicitly reauthorize this profile's existing client identity.
+    #[command(group(
+        clap::ArgGroup::new("access")
+            .required(true)
+            .args(["execution_access", "resource_access"])
+    ))]
     Authorize {
         /// Upgrade this profile's existing credential to execution-v1 grants.
-        #[arg(long, required = true)]
+        #[arg(long)]
         execution_access: bool,
+        /// Add the resource-management-v1 `models.unload` grant, keeping the
+        /// client identity and its existing grants.
+        #[arg(long)]
+        resource_access: bool,
     },
     /// Read this profile's authentication status.
     Status,

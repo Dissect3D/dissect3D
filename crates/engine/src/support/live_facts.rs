@@ -4,8 +4,13 @@
 //! readiness, authorization, loaded state and eligibility stay independent:
 //! preparation never implies loaded, and loaded state clears only with
 //! confirmed cleanup (the controller's rule).
+//!
+//! Live accelerator availability (FEAT-07a AC-03) overlays eligibility only:
+//! a prepared profile keeps `readiness: passed` while its required device is
+//! missing, unhealthy, short of memory or unobserved.
 use super::observations::{InspectionScope, ObservationFacts, ObservationSource, reason};
-use dissect3d_api::TaskKey;
+use crate::resources::{DeviceDispatchState, ResourceMonitor};
+use dissect3d_api::{ObservationReason, TaskKey};
 use std::sync::Arc;
 
 /// The one verified, executable profile of the host.
@@ -40,15 +45,74 @@ pub(crate) enum LoadedFacts {
 /// The controller's loaded workers, looked up by exact selection.
 pub(crate) trait LoadedLookup: Send + Sync {
     fn loaded(&self, profile: &PreparedProfile) -> LoadedFacts;
+    /// Engine-tracked bytes held on `device_id` (active, loaded and
+    /// cleanup-unconfirmed allocations).
+    fn tracked_bytes(&self, device_id: &str) -> u64;
+}
+
+/// The device a prepared profile needs, as the host declares it.
+pub(crate) struct DeviceRequirement {
+    pub(crate) resources: Arc<ResourceMonitor>,
+    pub(crate) device_id: String,
+    /// `None` when the profile declares no memory requirement.
+    pub(crate) required_vram_bytes: Option<u64>,
 }
 
 pub(crate) struct ExecutionHostFacts {
     profile: PreparedProfile,
     loaded: Arc<dyn LoadedLookup>,
+    device: Option<DeviceRequirement>,
 }
 impl ExecutionHostFacts {
+    #[cfg(test)]
     pub(crate) fn new(profile: PreparedProfile, loaded: Arc<dyn LoadedLookup>) -> Self {
-        Self { profile, loaded }
+        Self::with_resources(profile, loaded, None)
+    }
+
+    /// Facts of a host whose prepared profile requires an accelerator.
+    pub(crate) fn with_resources(
+        profile: PreparedProfile,
+        loaded: Arc<dyn LoadedLookup>,
+        device: Option<DeviceRequirement>,
+    ) -> Self {
+        Self {
+            profile,
+            loaded,
+            device,
+        }
+    }
+
+    /// Overlay the live state of the required device on `facts`: blockers
+    /// for a missing, unhealthy or too-full device, `hardware_unknown` when
+    /// the device or its fit is unobserved. Readiness is left untouched.
+    fn overlay_device(&self, facts: &mut ObservationFacts) {
+        let Some(device) = &self.device else {
+            return;
+        };
+        let tracked = self.loaded.tracked_bytes(&device.device_id);
+        match device.resources.device_state(&device.device_id, tracked) {
+            DeviceDispatchState::Unavailable => facts.blockers.push(device_unavailable()),
+            DeviceDispatchState::Unhealthy(_) => facts.blockers.push(reason(
+                "device_unhealthy",
+                "hardware",
+                "wait_for_device_recovery",
+            )),
+            DeviceDispatchState::ProbeFailed => facts.unknowns.push(hardware_unknown()),
+            DeviceDispatchState::Available {
+                effective_free_bytes,
+                ..
+            } => match (device.required_vram_bytes, effective_free_bytes) {
+                (Some(required), Some(free)) if free < required => facts.blockers.push(reason(
+                    "insufficient_memory",
+                    "hardware",
+                    "free_device_memory",
+                )),
+                (Some(_), Some(_)) => {}
+                // Unknown requirement or unobserved free memory (unified
+                // memory, missing telemetry): never claimed to fit.
+                (None, _) | (Some(_), None) => facts.unknowns.push(hardware_unknown()),
+            },
+        }
     }
 
     /// Installed, verified and executable: the facts of the prepared
@@ -77,10 +141,19 @@ impl ExecutionHostFacts {
     }
 }
 
-fn without(
-    reasons: Vec<dissect3d_api::ObservationReason>,
-    codes: &[&str],
-) -> Vec<dissect3d_api::ObservationReason> {
+fn device_unavailable() -> ObservationReason {
+    reason(
+        "device_unavailable",
+        "hardware",
+        "connect_supported_accelerator",
+    )
+}
+
+fn hardware_unknown() -> ObservationReason {
+    reason("hardware_unknown", "hardware", "retry_device_probe")
+}
+
+fn without(reasons: Vec<ObservationReason>, codes: &[&str]) -> Vec<ObservationReason> {
     reasons
         .into_iter()
         .filter(|reason| !codes.contains(&reason.code.as_str()))
@@ -112,12 +185,22 @@ impl ObservationSource for ExecutionHostFacts {
                         allocation_ids,
                     } => ("unknown", since_ms, allocation_ids),
                 };
-                ObservationFacts {
+                let mut facts = ObservationFacts {
                     loaded_status: status.into(),
                     loaded_at_ms: Some(at),
                     allocation_ids,
                     ..self.prepared(base, now)
+                };
+                // Unconfirmed cleanup still holds its allocation (AC-03).
+                if status == "unknown" {
+                    facts.blockers.push(reason(
+                        "cleanup_unconfirmed",
+                        "execution",
+                        "confirm_worker_cleanup",
+                    ));
                 }
+                self.overlay_device(&mut facts);
+                facts
             }
             InspectionScope::Runtime { runtime_ref, .. } if runtime_ref == &profile.runtime_ref => {
                 self.prepared(base, now)
@@ -127,18 +210,24 @@ impl ObservationSource for ExecutionHostFacts {
             // values. Authorization is sourced independently.
             InspectionScope::Binding {
                 support_ref, task, ..
-            } if support_ref == &profile.support_ref && task == &profile.task => ObservationFacts {
-                installation_status: "unknown".into(),
-                blockers: without(
-                    base.blockers.clone(),
-                    &["execution_unavailable", "not_prepared"],
-                ),
-                authorization_status: "allowed".into(),
-                evaluation_required: false,
-                authorization_reasons: Vec::new(),
-                observed_at_ms: Some(now),
-                ..base
-            },
+            } if support_ref == &profile.support_ref && task == &profile.task => {
+                let mut facts = ObservationFacts {
+                    installation_status: "unknown".into(),
+                    blockers: without(
+                        base.blockers.clone(),
+                        &["execution_unavailable", "not_prepared"],
+                    ),
+                    // The Phase 2 placeholder is replaced by live checks.
+                    unknowns: Vec::new(),
+                    authorization_status: "allowed".into(),
+                    evaluation_required: false,
+                    authorization_reasons: Vec::new(),
+                    observed_at_ms: Some(now),
+                    ..base
+                };
+                self.overlay_device(&mut facts);
+                facts
+            }
             // Execution exists here, but this profile is not prepared.
             _ => ObservationFacts {
                 blockers: without(base.blockers.clone(), &["execution_unavailable"]),
@@ -165,6 +254,9 @@ mod tests {
     impl LoadedLookup for Fixed {
         fn loaded(&self, _: &PreparedProfile) -> LoadedFacts {
             self.0.lock().unwrap().clone()
+        }
+        fn tracked_bytes(&self, _: &str) -> u64 {
+            0
         }
     }
 
@@ -283,3 +375,7 @@ mod tests {
         assert_eq!(codes(&other.authorization_reasons), ["not_prepared"]);
     }
 }
+
+#[cfg(test)]
+#[path = "live_facts_tests.rs"]
+mod resource_tests;

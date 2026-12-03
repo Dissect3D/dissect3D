@@ -70,6 +70,7 @@ pub(crate) fn models(
                 .map_err(discovery_error)?;
             success("models show", detail)
         }),
+        ModelsCommand::Unload { .. } => Err(usage_error()),
         ModelsCommand::Loaded { limit, cursor } => {
             connected(config, config_path, client_limits, |client| {
                 let page = tokio_runtime()

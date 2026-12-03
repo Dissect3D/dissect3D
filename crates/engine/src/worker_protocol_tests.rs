@@ -268,6 +268,7 @@ fn engine_commands_are_bounded_lf_terminated_and_carry_supervisor_identity() {
         &EngineCommand::Load {
             resolution_handle: "res:1".into(),
             grant_id: GRT.into(),
+            device_grant: None,
         },
     )
     .unwrap();
@@ -298,6 +299,7 @@ fn engine_commands_are_bounded_lf_terminated_and_carry_supervisor_identity() {
         ],
         output_staging_handle: "o".repeat(1024),
         effective_parameters_handle: "p".repeat(1024),
+        device_grant: None,
     };
     assert_eq!(
         encode_command(SES, &command, &assignment, &huge).unwrap_err(),
@@ -337,4 +339,104 @@ fn diagnostic_capture_is_capped_at_one_mib_and_exposes_only_safe_categories() {
     // The summary has no field that could carry worker text or paths.
     let rendered = format!("{summary:?}");
     assert!(!rendered.contains("secret") && !rendered.contains("token"));
+}
+
+#[test]
+fn device_grants_are_omitted_unless_granted_and_exact_when_present() {
+    use crate::domain::resources::DeviceGrant;
+    use dissect3d_api::AcceleratorKind;
+    let assignment = Assignment {
+        job_id: JOB.into(),
+        attempt_id: ATT.into(),
+    };
+    let payload = |command: &EngineCommand| -> Value {
+        let bytes = encode_command(SES, &random_id("cmd_"), &assignment, command).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["payload"].clone()
+    };
+    let load = |device_grant| EngineCommand::Load {
+        resolution_handle: "res:1".into(),
+        grant_id: GRT.into(),
+        device_grant,
+    };
+    let execute = |device_grant| EngineCommand::Execute {
+        grant_id: GRT.into(),
+        inputs: Vec::new(),
+        output_staging_handle: "out:1".into(),
+        effective_parameters_handle: "par:1".into(),
+        device_grant,
+    };
+    // No accelerator: byte-for-byte the earlier payloads.
+    assert_eq!(
+        payload(&load(None)),
+        json!({"resolution_handle": "res:1", "grant_id": GRT})
+    );
+    assert!(payload(&execute(None)).get("device_grant").is_none());
+
+    let grant = DeviceGrant {
+        device_id: "cuda:0".into(),
+        accelerator_kind: AcceleratorKind::Cuda,
+        memory_budget_bytes: Some(4_000_000_000),
+    };
+    let expected = json!({
+        "device_id": "cuda:0",
+        "accelerator_kind": "cuda",
+        "memory_budget_bytes": 4_000_000_000_u64,
+    });
+    assert_eq!(
+        payload(&load(Some(grant.clone())))["device_grant"],
+        expected
+    );
+    assert_eq!(payload(&execute(Some(grant)))["device_grant"], expected);
+
+    let unknown_budget = DeviceGrant {
+        device_id: "mps:0".into(),
+        accelerator_kind: AcceleratorKind::Mps,
+        memory_budget_bytes: None,
+    };
+    assert_eq!(
+        payload(&load(Some(unknown_budget)))["device_grant"],
+        json!({"device_id": "mps:0", "accelerator_kind": "mps", "memory_budget_bytes": null})
+    );
+}
+
+#[test]
+fn declared_failure_codes_keep_only_the_typed_accelerator_facts() {
+    let scoped = [
+        ("job_id", Value::from(JOB)),
+        ("attempt_id", Value::from(ATT)),
+    ];
+    for (code, expected) in [
+        ("out_of_memory", WorkerFailureCode::OutOfMemory),
+        ("device_lost", WorkerFailureCode::DeviceLost),
+        ("custom_err", WorkerFailureCode::Other),
+        ("OUT_OF_MEMORY", WorkerFailureCode::Other),
+    ] {
+        let failed = frame("execution_failed", json!({"code": code}), &scoped);
+        assert_eq!(
+            decode_inbound(&failed).unwrap().report,
+            WorkerReport::ExecutionFailed(expected),
+            "{code}"
+        );
+        let mut extra = scoped.to_vec();
+        extra.push(("in_reply_to", random_id("cmd_").into()));
+        let failed = frame("load_failed", json!({"code": code}), &extra);
+        assert_eq!(
+            decode_inbound(&failed).unwrap().report,
+            WorkerReport::LoadFailed(expected),
+            "{code}"
+        );
+    }
+    // The payload stays closed and bounded.
+    let extra = frame(
+        "execution_failed",
+        json!({"code": "out_of_memory", "detail": "x"}),
+        &scoped,
+    );
+    assert!(decode_inbound(&extra).is_err());
+    let long = frame(
+        "execution_failed",
+        json!({"code": "x".repeat(129)}),
+        &scoped,
+    );
+    assert!(decode_inbound(&long).is_err());
 }

@@ -5,6 +5,7 @@
 //! record with exact field names and bounds. A kind the engine sends, or one the
 //! schema does not define, is an unknown kind when it arrives from a worker.
 use super::{FRAME_BYTES_MAX, PROTOCOL_VERSION, ProtocolViolation};
+use crate::domain::resources::DeviceGrant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -71,6 +72,24 @@ pub(crate) struct CandidateReport {
     pub(crate) files: Vec<CandidateFile>,
 }
 
+/// The only facts kept from a declared failure's untrusted `code`
+/// (CR-WK-02): two typed accelerator failures; any other text is discarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerFailureCode {
+    OutOfMemory,
+    DeviceLost,
+    Other,
+}
+impl WorkerFailureCode {
+    fn classify(code: &str) -> Self {
+        match code {
+            "out_of_memory" => Self::OutOfMemory,
+            "device_lost" => Self::DeviceLost,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One decoded worker -> engine report.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WorkerReport {
@@ -80,14 +99,14 @@ pub(crate) enum WorkerReport {
         grant_id: String,
         resolution_sha256: String,
     },
-    LoadFailed,
+    LoadFailed(WorkerFailureCode),
     Progress {
         stage: String,
         fraction: Option<f64>,
     },
     Candidate(CandidateReport),
     Rejected,
-    ExecutionFailed,
+    ExecutionFailed(WorkerFailureCode),
     CancelAck,
     Released {
         grant_id: String,
@@ -246,7 +265,7 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
                 ))
                 .ok_or(ProtocolViolation::InvalidRecord)
         }),
-        "load_failed" => code(value, shape(true, true), WorkerReport::LoadFailed),
+        "load_failed" => failure(value, shape(true, true), WorkerReport::LoadFailed),
         "progress" => decode_as::<ProgressPayload>(value, shape(false, true)).and_then(|(c, p)| {
             let fraction_ok = p
                 .fraction
@@ -279,7 +298,7 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
             })
         }
         "rejected" => code(value, shape(false, true), WorkerReport::Rejected),
-        "execution_failed" => code(value, shape(false, true), WorkerReport::ExecutionFailed),
+        "execution_failed" => failure(value, shape(false, true), WorkerReport::ExecutionFailed),
         "cancel_ack" => {
             decode_as::<ObservedPayload>(value, shape(true, true)).and_then(|(c, p)| {
                 p.observed
@@ -377,6 +396,18 @@ fn code(
         .ok_or(ProtocolViolation::InvalidRecord)
 }
 
+/// A declared load or execution failure keeps only its classified code.
+fn failure(
+    value: Value,
+    shape: Shape,
+    report: fn(WorkerFailureCode) -> WorkerReport,
+) -> Result<(Correlation, WorkerReport), ProtocolViolation> {
+    let (c, p) = decode_as::<CodePayload>(value, shape)?;
+    bounded(&p.code, 128)
+        .then(|| (c, report(WorkerFailureCode::classify(&p.code))))
+        .ok_or(ProtocolViolation::InvalidRecord)
+}
+
 /// One scoped input handle for `execute`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ExecuteInput {
@@ -396,12 +427,16 @@ pub(crate) enum EngineCommand {
     Load {
         resolution_handle: String,
         grant_id: String,
+        /// The one accelerator the worker may use (CR-WK-02); omitted when
+        /// the attempt holds no accelerator.
+        device_grant: Option<DeviceGrant>,
     },
     Execute {
         grant_id: String,
         inputs: Vec<ExecuteInput>,
         output_staging_handle: String,
         effective_parameters_handle: String,
+        device_grant: Option<DeviceGrant>,
     },
     Cancel {
         reason: CancelReason,
@@ -427,6 +462,22 @@ impl CancelReason {
             Self::EngineShutdown => "engine_shutdown",
         }
     }
+}
+
+/// Add `device_grant` to a command payload only when one is granted, so
+/// commands without an accelerator keep their exact earlier frames.
+fn with_device_grant(mut payload: Value, grant: Option<&DeviceGrant>) -> Value {
+    if let (Some(grant), Value::Object(object)) = (grant, &mut payload) {
+        object.insert(
+            "device_grant".into(),
+            serde_json::json!({
+                "device_id": grant.device_id,
+                "accelerator_kind": grant.accelerator_kind.as_str(),
+                "memory_budget_bytes": grant.memory_budget_bytes,
+            }),
+        );
+    }
+    payload
 }
 
 /// Encode one command as an LF-terminated frame of at most 65,536 bytes.
@@ -456,9 +507,13 @@ pub(crate) fn encode_command(
         EngineCommand::Load {
             resolution_handle,
             grant_id,
+            device_grant,
         } => (
             "load",
-            json!({"resolution_handle": resolution_handle, "grant_id": grant_id}),
+            with_device_grant(
+                json!({"resolution_handle": resolution_handle, "grant_id": grant_id}),
+                device_grant.as_ref(),
+            ),
             true,
         ),
         EngineCommand::Execute {
@@ -466,14 +521,18 @@ pub(crate) fn encode_command(
             inputs,
             output_staging_handle,
             effective_parameters_handle,
+            device_grant,
         } => (
             "execute",
-            json!({
-                "grant_id": grant_id,
-                "inputs": inputs,
-                "output_staging_handle": output_staging_handle,
-                "effective_parameters_handle": effective_parameters_handle,
-            }),
+            with_device_grant(
+                json!({
+                    "grant_id": grant_id,
+                    "inputs": inputs,
+                    "output_staging_handle": output_staging_handle,
+                    "effective_parameters_handle": effective_parameters_handle,
+                }),
+                device_grant.as_ref(),
+            ),
             true,
         ),
         EngineCommand::Cancel { reason } => ("cancel", json!({"reason": reason.as_str()}), true),

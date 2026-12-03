@@ -113,6 +113,13 @@ pub struct EngineInfo {
     /// Optional result-publication capability, absent on older or inactive engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_publication: Option<crate::ResultPublicationCapability>,
+    /// Optional live accelerator inventory, absent on older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceInventory>,
+    /// Optional resource-management capability, absent where `models.unload`
+    /// is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_management: Option<crate::ResourceManagementCapability>,
 }
 
 /// Versioned, optional Stage 3 capability advertised only by an active composition.
@@ -306,6 +313,11 @@ impl TimestampMs {
             return Err(ValidationError);
         }
         Ok(Self(value))
+    }
+
+    /// Construct a timestamp, clamping `value` into the signed wire range.
+    pub fn saturating(value: u64) -> Self {
+        Self(value.min(i64::MAX as u64))
     }
 
     /// Return milliseconds since the Unix epoch.

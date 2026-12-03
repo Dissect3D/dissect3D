@@ -46,6 +46,13 @@ pub(super) enum Command {
         IdempotencyKey,
         mpsc::SyncSender<Result<ShutdownAcceptance, CoreError>>,
     ),
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "HTTP reads operations through show_maintenance_operation (FEAT-07a C-03)"
+        )
+    )]
     ShowOperation(
         AuthContext,
         OperationId,
@@ -143,6 +150,11 @@ pub(super) enum Command {
         reauthorization::VerifiedAuthorization,
         SyncSender<Result<reauthorization::AuthorizationReceipt, CoreError>>,
     ),
+    AuthorizeResourceManagement(
+        reauthorization::VerifiedAuthorization,
+        SyncSender<Result<reauthorization::ResourceManagementAuthorizationReceipt, CoreError>>,
+    ),
+    Operations(operations::OperationCommand),
     Close,
     #[cfg(all(test, feature = "test-support"))]
     PauseExecutionQueue(SyncSender<()>, Receiver<()>),
@@ -263,6 +275,15 @@ pub(super) fn actor(
             }
             Command::Execution(command) => live_attempts.handle(&mut connection, command, stopping),
             Command::Results(command) => results::handle(&mut connection, command, stopping),
+            Command::AuthorizeResourceManagement(request, reply) => {
+                let result = if stopping {
+                    Err(CoreError::Busy)
+                } else {
+                    reauthorization::authorize_resource_management(&mut connection, request)
+                };
+                let _ = reply.send(result);
+            }
+            Command::Operations(command) => operations::handle(&mut connection, command, stopping),
             Command::AuthorizeExecution(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)

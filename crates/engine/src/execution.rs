@@ -7,9 +7,9 @@
 //! native contained launch, and `types` holds the supervisor's results.
 //! `scheduler` is one dispatch turn, `controller` the single owner of
 //! turns, attempt launch and outcome routing, `loaded` the workers it holds
-//! loaded, `shutdown` the shared shutdown deadline, and `control` job
-//! cancellation. Store finalization lives in
-//! `store::finalize`.
+//! loaded, `shutdown` the shared shutdown deadline, `reclamation` the
+//! post-exit accelerator memory gate, and `control` job cancellation. Store
+//! finalization lives in `store::finalize`.
 pub(crate) mod attempt_files;
 pub(crate) mod control;
 pub(crate) mod controller;
@@ -17,6 +17,7 @@ pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
 pub(crate) mod progress;
+pub(crate) mod reclamation;
 // Restart reconciliation; only the execution host composes it.
 #[cfg(feature = "test-support")]
 pub(crate) mod recovery;

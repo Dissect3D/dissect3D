@@ -293,9 +293,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                     };
                     match observation {
                         Observation::Candidate(report) => return Verdict::Candidate(report),
-                        Observation::LoadFailed
-                        | Observation::Rejected
-                        | Observation::ExecutionFailed => {
+                        Observation::LoadFailed(code) | Observation::ExecutionFailed(code) => {
+                            self.note(DiagnosticCategory::WorkerDeclaredFailure);
+                            return Verdict::End(AttemptEnd::declared(code));
+                        }
+                        Observation::Rejected => {
                             self.note(DiagnosticCategory::WorkerDeclaredFailure);
                             return Verdict::End(AttemptEnd::WorkerFailed);
                         }
@@ -559,7 +561,8 @@ impl WorkerSupervisor {
             dispatch,
             plan: &plan,
             control: Control::new(control_from_worker, control_to_worker),
-            session: Session::new(identity, plan.expectation.clone()),
+            session: Session::new(identity, plan.expectation.clone())
+                .with_device_grant(plan.device_grant.clone()),
             coalescer: ProgressCoalescer::new(
                 AttemptPhase::Handshake,
                 limits.progress_interval,

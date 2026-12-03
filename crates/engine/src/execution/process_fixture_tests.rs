@@ -482,7 +482,8 @@ async fn declared_out_of_memory_is_a_safe_typed_failure() {
     )
     .await;
     let (end, cleanup) = ended(&exit);
-    assert_eq!(end, AttemptEnd::WorkerFailed);
+    // CR-WK-02 (user-approved 2026-12-02): `out_of_memory` is its own end.
+    assert_eq!(end, AttemptEnd::OutOfMemory);
     assert!(
         matches!(cleanup, AttemptCleanup::Confirmed(_)),
         "{cleanup:?}"

@@ -4,6 +4,7 @@
 //! service channel. Discovery appears only after native bootstrap and HTTPS
 //! listeners are bound and the HTTPS accept loop acknowledges readiness.
 
+use crate::resources::{ProbeConfig, ResourceMonitor};
 use crate::{BootstrapServeError, CorePolicy, HttpError, HttpServer, Store};
 use dissect3d_api::{
     BootstrapAddress, DiscoveryRecord, MAX_DISCOVERY_BYTES, ProcessReference, decode_json,
@@ -12,7 +13,11 @@ use dissect3d_platform::{
     AuthorityLease, BootstrapEndpoint, BootstrapListener, OwnedRoot, PlatformError, RelativePath,
     RootPurpose, current_process_identity,
 };
+#[cfg(feature = "test-support")]
+use std::ffi::OsString;
 use std::path::Path;
+#[cfg(feature = "test-support")]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -65,15 +70,44 @@ impl From<HttpError> for StartupError {
 }
 
 /// Run one engine instance until its owner asks the process to exit.
+///
+/// No device probe runs: an in-process caller (such as a `libtest` harness)
+/// must never re-execute its own binary as a probe child. The engine binary
+/// uses [`run_engine_with_native_probe`].
 pub async fn run_engine(data_root: &Path) -> Result<(), StartupError> {
-    run_engine_with_catalog(data_root, crate::support::Catalog::empty()).await
+    run_engine_with_catalog(
+        data_root,
+        crate::support::Catalog::empty(),
+        ResourceMonitor::disabled(),
+    )
+    .await
+}
+
+/// [`run_engine`] with crash-isolated native device probing: the current
+/// executable must handle [`crate::INTERNAL_DEVICE_PROBE_FLAG`] by calling
+/// [`crate::run_internal_device_probe`] before anything else.
+pub async fn run_engine_with_native_probe(data_root: &Path) -> Result<(), StartupError> {
+    run_engine_with_catalog(
+        data_root,
+        crate::support::Catalog::empty(),
+        native_probe_monitor(),
+    )
+    .await
+}
+
+fn native_probe_monitor() -> Arc<ResourceMonitor> {
+    Arc::new(ResourceMonitor::new(
+        ProbeConfig::NativeSelfExec,
+        crate::domain::resources::ResourcePolicy::default(),
+    ))
 }
 
 /// Isolated synthetic HTTPS host used by connected support-discovery tests.
+/// Its executable must handle [`crate::INTERNAL_DEVICE_PROBE_FLAG`].
 #[cfg(feature = "test-support")]
 pub async fn run_discovery_test_engine(data_root: &Path) -> Result<(), StartupError> {
     let catalog = crate::support::test_support::catalog().map_err(|_| StartupError::Discovery)?;
-    run_engine_with_catalog(data_root, catalog).await
+    run_engine_with_catalog(data_root, catalog, native_probe_monitor()).await
 }
 
 /// Supplementary ambiguity/pagination host; has no prepared admission fixture.
@@ -81,7 +115,54 @@ pub async fn run_discovery_test_engine(data_root: &Path) -> Result<(), StartupEr
 pub async fn run_selection_test_engine(data_root: &Path) -> Result<(), StartupError> {
     let catalog =
         crate::support::test_support::selection_catalog().map_err(|_| StartupError::Discovery)?;
-    run_engine_with_catalog(data_root, catalog).await
+    run_engine_with_catalog(data_root, catalog, ResourceMonitor::disabled()).await
+}
+
+/// `test-support` resource options of the execution host (FEAT-07a). With
+/// no `probe_cmd`, the host probes natively by re-executing itself.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Default)]
+pub struct ExecutionResourceConfig {
+    /// Absolute probe fixture executable, launched verbatim.
+    pub probe_cmd: Option<PathBuf>,
+    pub probe_args: Vec<OsString>,
+    pub probe_timeout_ms: Option<u64>,
+    pub reclamation_timeout_ms: Option<u64>,
+    /// The device the fixture profile requires, such as `cuda:0`.
+    pub require_device: Option<String>,
+    pub required_vram_bytes: Option<u64>,
+    /// A worker failure code the fixture reports once (`out_of_memory`, ...).
+    pub fail_worker_code_once: Option<String>,
+    pub hold_idle_loaded: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl ExecutionResourceConfig {
+    fn monitor(&self) -> Arc<ResourceMonitor> {
+        let defaults = crate::domain::resources::ResourcePolicy::default();
+        let policy = crate::domain::resources::ResourcePolicy {
+            probe_timeout_ms: self.probe_timeout_ms.unwrap_or(defaults.probe_timeout_ms),
+            reclamation_timeout_ms: self
+                .reclamation_timeout_ms
+                .unwrap_or(defaults.reclamation_timeout_ms),
+            ..defaults
+        };
+        let config = match &self.probe_cmd {
+            Some(executable) => ProbeConfig::FixtureCommand {
+                executable: executable.clone(),
+                args: self.probe_args.clone(),
+            },
+            None => ProbeConfig::NativeSelfExec,
+        };
+        Arc::new(ResourceMonitor::new(config, policy))
+    }
+
+    /// The device (and optional memory) the fixture profile requires.
+    fn device(&self) -> Option<crate::http::FixtureDevice> {
+        self.require_device
+            .clone()
+            .map(|device_id| (device_id, self.required_vram_bytes))
+    }
 }
 
 /// Isolated host composition backed by an explicitly prepared CPU fixture.
@@ -134,12 +215,25 @@ pub async fn run_execution_test_engine(data_root: &Path) -> Result<(), StartupEr
     .await
 }
 
-/// Isolated execution host with explicit host-side `test-support` holds
-/// (`WE-P09`, `fixture-contract.md`). Never available in normal builds.
+/// Isolated execution host with explicit host-side `test-support` holds and
+/// the default (native) resource configuration.
 #[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine_with_holds(
     data_root: &Path,
     holds: crate::execution::controller::ExecutionTestHolds,
+) -> Result<(), StartupError> {
+    run_execution_test_engine_with_config(data_root, holds, ExecutionResourceConfig::default())
+        .await
+}
+
+/// Isolated execution host with explicit host-side `test-support` holds
+/// (`WE-P09`, `fixture-contract.md`) and resource options (FEAT-07a). Never
+/// available in normal builds.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_config(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
 ) -> Result<(), StartupError> {
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
     if !data_root.is_absolute() {
@@ -156,7 +250,8 @@ pub async fn run_execution_test_engine_with_holds(
             data_root,
             root,
             lease,
-            Composition::Execution(Box::new(fixture), holds),
+            Composition::Execution(Box::new(fixture), holds, Box::new(resources.clone())),
+            resources.monitor(),
         )
         .await
     }
@@ -172,6 +267,7 @@ pub async fn run_execution_test_engine_with_holds(
 async fn run_engine_with_catalog(
     data_root: &Path,
     catalog: crate::support::Catalog,
+    resources: Arc<ResourceMonitor>,
 ) -> Result<(), StartupError> {
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
     if !data_root.is_absolute() {
@@ -184,7 +280,7 @@ async fn run_engine_with_catalog(
     }
     .map_err(|_| StartupError::Root)?;
     let diagnostic_path = data_root.to_path_buf();
-    let result = run_engine_with_root(data_root, root, Arc::new(catalog)).await;
+    let result = run_engine_with_root(data_root, root, Arc::new(catalog), resources).await;
     if let Err(error) = result
         && let Ok(root) = OwnedRoot::open(&diagnostic_path, RootPurpose::EngineData)
     {
@@ -197,12 +293,17 @@ async fn run_engine_with_root(
     data_root: &Path,
     root: OwnedRoot,
     catalog: Arc<crate::support::Catalog>,
+    resources: Arc<ResourceMonitor>,
 ) -> Result<(), StartupError> {
     let lease = AuthorityLease::acquire(&root).map_err(|_| StartupError::Authority)?;
-    #[cfg(feature = "test-support")]
-    return run_engine_with_lease(data_root, root, lease, catalog, None).await;
-    #[cfg(not(feature = "test-support"))]
-    run_engine_with_lease(data_root, root, lease, catalog).await
+    run_engine_inner(
+        data_root,
+        root,
+        lease,
+        Composition::Catalog(catalog),
+        resources,
+    )
+    .await
 }
 
 /// What the HTTP host is composed with.
@@ -217,9 +318,12 @@ enum Composition {
     Execution(
         Box<crate::execution_fixture::preparation::PreparedExecutionFixture>,
         crate::execution::controller::ExecutionTestHolds,
+        Box<ExecutionResourceConfig>,
     ),
 }
 
+/// In-process hosts over an already acquired lease; no device probe runs.
+#[cfg(feature = "test-support")]
 pub(crate) async fn run_engine_with_lease(
     data_root: &Path,
     root: OwnedRoot,
@@ -236,7 +340,14 @@ pub(crate) async fn run_engine_with_lease(
     };
     #[cfg(not(feature = "test-support"))]
     let composition = Composition::Catalog(catalog);
-    run_engine_inner(data_root, root, lease, composition).await
+    run_engine_inner(
+        data_root,
+        root,
+        lease,
+        composition,
+        ResourceMonitor::disabled(),
+    )
+    .await
 }
 
 async fn run_engine_inner(
@@ -244,6 +355,7 @@ async fn run_engine_inner(
     root: OwnedRoot,
     lease: AuthorityLease,
     composition: Composition,
+    resources: Arc<ResourceMonitor>,
 ) -> Result<(), StartupError> {
     // Register before publishing readiness so an immediate interrupt is queued.
     #[cfg(unix)]
@@ -257,6 +369,9 @@ async fn run_engine_inner(
             .map_err(|_| StartupError::Store)?,
     );
     let identity = store.identity().map_err(|_| StartupError::Store)?;
+    // The first observation exists before readiness; a failed or hung probe
+    // is recorded as `probe_failed` and never stops startup (C-01).
+    resources.refresh().await;
     let service_root =
         OwnedRoot::open(data_root, RootPurpose::EngineData).map_err(|_| StartupError::Root)?;
     let bootstrap = BootstrapListener::bind(&service_root, identity.instance_id.as_str())
@@ -265,7 +380,7 @@ async fn run_engine_inner(
     // Only an explicit execution test host may withhold acknowledgements (WE-P11.1).
     #[cfg(feature = "test-support")]
     let ack = match &composition {
-        Composition::Execution(_, holds) if holds.drop_authorization_acks > 0 => {
+        Composition::Execution(_, holds, _) if holds.drop_authorization_acks > 0 => {
             crate::bootstrap::AckPolicy::DropAuthorization(Arc::new(
                 std::sync::atomic::AtomicU32::new(holds.drop_authorization_acks),
             ))
@@ -274,16 +389,23 @@ async fn run_engine_inner(
     };
     #[cfg(not(feature = "test-support"))]
     let ack = crate::bootstrap::AckPolicy::Deliver;
+    // Resource-management reauthorization is offered only where
+    // `models.unload` is served: the explicit execution host (FEAT-07a C-03).
+    #[cfg(feature = "test-support")]
+    let resource_management = matches!(composition, Composition::Execution(..));
+    #[cfg(not(feature = "test-support"))]
+    let resource_management = false;
     // The execution controller, when this host composes one (WE-P07/3).
     #[cfg(feature = "test-support")]
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
     let server = match composition {
         Composition::Catalog(catalog) => {
-            HttpServer::bind_with_catalog(
+            HttpServer::bind_with_catalog_and_resources(
                 &service_root,
                 store.clone(),
                 CorePolicy::default(),
                 catalog,
+                resources,
             )
             .await
         }
@@ -299,7 +421,8 @@ async fn run_engine_inner(
             .await
         }
         #[cfg(feature = "test-support")]
-        Composition::Execution(mut fixture, holds) => {
+        Composition::Execution(mut fixture, holds, config) => {
+            let device = config.device();
             let catalog = Arc::new(std::mem::replace(
                 &mut fixture.catalog,
                 crate::support::Catalog::empty(),
@@ -318,27 +441,49 @@ async fn run_engine_inner(
             .await
             .map_err(|_| StartupError::Runtime)?
             .map_err(|_| StartupError::Store)?;
-            let handle = crate::execution::controller::start_with_holds(
+            // The controller and the device gate share one tracked view.
+            let loaded = Arc::new(if config.hold_idle_loaded {
+                crate::execution::loaded::LoadedWorkers::holding_idle()
+            } else {
+                crate::execution::loaded::LoadedWorkers::default()
+            });
+            let gate = device.clone().map(|(device_id, required_vram_bytes)| {
+                crate::execution_fixture::attempts::DeviceGate {
+                    resources: Arc::clone(&resources),
+                    loaded: Arc::clone(&loaded),
+                    device_id,
+                    required_vram_bytes,
+                }
+            });
+            let handle = crate::execution::controller::start_with_resources(
                 crate::execution::controller::ExecutionDependencies {
                     store: store.clone(),
                     root: Arc::clone(&attempts_root),
-                    source: Arc::new(crate::execution_fixture::attempts::FixtureAttempts::new(
-                        *fixture,
-                        attempts_root,
-                    )),
+                    source: Arc::new(
+                        crate::execution_fixture::attempts::FixtureAttempts::new(
+                            *fixture,
+                            attempts_root,
+                        )
+                        .with_device(gate)
+                        .with_fail_code_once(config.fail_worker_code_once.clone()),
+                    ),
                     limits: crate::execution::controller::ExecutionLimits::CONTROLLED,
                 },
                 holds,
+                loaded,
+                Some(Arc::clone(&resources)),
             );
             let handle = Arc::new(handle);
             execution = Some(Arc::clone(&handle));
-            HttpServer::bind_with_execution(
+            HttpServer::bind_with_execution_and_resources(
                 &service_root,
                 store.clone(),
                 CorePolicy::default(),
                 catalog,
                 readiness,
                 handle,
+                resources,
+                device,
             )
             .await
         }
@@ -377,12 +522,13 @@ async fn run_engine_inner(
         .name("dissect3d-bootstrap".to_owned())
         .spawn(move || {
             while bootstrap_running.load(Ordering::Acquire) {
-                match crate::bootstrap::serve_bootstrap_once_with_cancel(
+                match crate::bootstrap::serve_bootstrap_once_with_options(
                     &bootstrap,
                     &bootstrap_store,
                     Duration::from_millis(250),
                     Some(bootstrap_cancelled.clone()),
                     &ack,
+                    resource_management,
                 ) {
                     Ok(())
                     | Err(BootstrapServeError::Accept | BootstrapServeError::Read)

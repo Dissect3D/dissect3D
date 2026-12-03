@@ -133,6 +133,7 @@ impl Attempt {
             output_staging_handle: self.handles.output_staging_handle.clone(),
             effective_parameters_handle: self.handles.effective_parameters_handle.clone(),
             stages: STAGES,
+            device_grant: None,
             limits: SupervisionLimits {
                 // The worker hashes its own executable before `hello`; a large
                 // unoptimized test binary needs the contract's handshake bound.
@@ -270,6 +271,31 @@ async fn r2_worker_declared_failure_is_a_typed_failure_with_nothing_staged() {
         "{cleanup:?}"
     );
     assert!(attempt.staged_names().is_empty());
+}
+
+#[tokio::test]
+async fn r2_worker_declares_a_configured_accelerator_failure_code() {
+    let parameters = FixtureParameters {
+        hold_before_candidate: false,
+        fail_execution: true,
+    };
+    for (code, expected) in [
+        ("out_of_memory", AttemptEnd::OutOfMemory),
+        ("device_lost", AttemptEnd::DeviceLost),
+        // An unsafe value is never sent: the generic declared failure is.
+        ("Device Lost!", AttemptEnd::WorkerFailed),
+    ] {
+        let mut attempt = attempt(parameters, None, None);
+        if let Some(command) = attempt.command.as_mut() {
+            command
+                .environment
+                .push((crate::execution_fixture::FAIL_CODE_ENV.into(), code.into()));
+        }
+        let exit = attempt.run(false).await;
+        let (end, cleanup) = ended(&exit);
+        assert_eq!(end, expected, "{code}");
+        assert!(matches!(cleanup, AttemptCleanup::Confirmed(_)), "{code}");
+    }
 }
 
 #[tokio::test]

@@ -18,12 +18,16 @@ pub(crate) enum OnLoad {
     Loaded,
     LoadedTwice,
     Fail,
+    /// `load_failed` with this exact `code`.
+    FailWith(&'static str),
     Hang,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnExecute {
     Candidate,
     Fail,
+    /// `execution_failed` with this exact `code`.
+    FailWith(&'static str),
     Hang,
     /// Close the control channel (crash before a report).
     Exit,
@@ -311,6 +315,12 @@ async fn run(
                         json!({"code": "C:\\models\\weights missing"}),
                         &scoped(Some(&id)),
                     )),
+                    OnLoad::FailWith(code) => out.push(line(
+                        &session,
+                        "load_failed",
+                        json!({"code": code}),
+                        &scoped(Some(&id)),
+                    )),
                     OnLoad::Hang => {}
                 }
             }
@@ -328,6 +338,12 @@ async fn run(
                         &session,
                         "execution_failed",
                         json!({"code": "upstream said /home/user/secret"}),
+                        &scoped(None),
+                    )),
+                    OnExecute::FailWith(code) => out.push(line(
+                        &session,
+                        "execution_failed",
+                        json!({"code": code}),
                         &scoped(None),
                     )),
                     OnExecute::Hang => {}
