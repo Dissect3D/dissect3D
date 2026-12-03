@@ -8,13 +8,13 @@ mod bootstrap;
 mod credentials;
 mod diagnostics;
 mod domain;
-#[allow(
+#[expect(
     dead_code,
     reason = "WE-P06 composes supervision; dispatch and public routes stay inactive"
 )]
 mod execution;
 #[cfg(any(test, feature = "test-support"))]
-#[allow(
+#[expect(
     dead_code,
     reason = "WE-P09 composes the explicit r2 test host; dispatch stays inactive"
 )]
@@ -23,7 +23,7 @@ mod http;
 mod inputs;
 mod jobs;
 mod policy;
-#[allow(
+#[expect(
     dead_code,
     reason = "RP-P02/03 integrate private candidate capture and publication"
 )]
@@ -35,7 +35,7 @@ mod submission;
 mod submission_fixture;
 pub(crate) mod support;
 mod tls;
-#[allow(
+#[expect(
     dead_code,
     reason = "WE-P04 supervisor consumes the codec; dispatch stays inactive"
 )]

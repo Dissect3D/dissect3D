@@ -38,27 +38,39 @@ pub(crate) mod jobs;
 pub(crate) mod retry;
 pub(crate) mod submission;
 
-#[allow(
+#[expect(
     dead_code,
     reason = "WE-P04/07 report attempt cleanup through this seam; dispatch stays inactive"
 )]
 pub(crate) mod cleanup;
-#[allow(
-    dead_code,
-    reason = "WE-P04/06 integrate the private lifecycle seam; dispatch stays inactive"
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "WE-P04/06 integrate the private lifecycle seam; dispatch stays inactive"
+    )
 )]
 pub(crate) mod execution;
-#[allow(dead_code, reason = "WE-P06 owns public execution read activation")]
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(dead_code, reason = "WE-P06 owns public execution read activation")
+)]
 mod execution_reads;
 mod execution_schema;
-#[allow(
-    dead_code,
-    reason = "WE-P04/06 compose supervised finalization; dispatch stays inactive"
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "WE-P04/06 compose supervised finalization; dispatch stays inactive"
+    )
 )]
 pub(crate) mod finalize;
-#[allow(
-    dead_code,
-    reason = "WE-P06 composes the supervisor's launch ledger; dispatch stays inactive"
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "WE-P06 composes the supervisor's launch ledger; dispatch stays inactive"
+    )
 )]
 pub(crate) mod launch_identity;
 pub(crate) mod reauthorization;
@@ -71,14 +83,17 @@ pub(crate) mod reauthorization;
     )
 )]
 pub(crate) mod recovery;
-#[allow(
+#[expect(
     dead_code,
     reason = "RP-P03/RP-P04/WE-P06 compose result metadata; publication stays inactive"
 )]
 pub(crate) mod results;
-#[allow(
-    dead_code,
-    reason = "WE-P06 drives the publication commit; publication stays inactive"
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "WE-P06 drives the publication commit; publication stays inactive"
+    )
 )]
 pub(crate) mod results_commit;
 pub(crate) mod results_reads;

@@ -62,7 +62,10 @@ pub(crate) trait WorkerLauncher: Send + 'static {
     type Reader: AsyncRead + Unpin + Send + 'static;
     type Writer: AsyncWrite + Unpin + Send + 'static;
     type Diagnostics: AsyncRead + Unpin + Send + 'static;
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "associated launcher types parameterize the returned Launched struct"
+    )]
     fn launch(
         self,
         session: &SessionIdentity,

@@ -28,6 +28,8 @@ impl Drop for Group {
     fn drop(&mut self) {
         // Before reaping, this owned direct child pins the numeric group identity.
         if self.unreaped {
+            // SAFETY: `self.pid` is our unreaped direct child and process-group leader,
+            // so `-self.pid` targets only its process group.
             unsafe {
                 libc::kill(-self.pid, libc::SIGKILL);
             }
@@ -36,6 +38,7 @@ impl Drop for Group {
 }
 
 fn event(ident: usize, filter: i16, flags: u32) -> libc::kevent {
+    // SAFETY: `kevent` is a plain C struct where all-zero bytes are valid.
     let mut value: libc::kevent = unsafe { std::mem::zeroed() };
     value.ident = ident;
     value.filter = filter;
@@ -58,7 +61,10 @@ fn drain(queue: &OwnedFd, wait: Option<Duration>, seen: &mut Observed) -> Result
         tv_sec: duration.as_secs() as libc::time_t,
         tv_nsec: duration.subsec_nanos() as libc::c_long,
     });
+    // SAFETY: `kevent` is a plain C struct where all-zero bytes are valid.
     let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
+    // SAFETY: `queue` is a live kqueue descriptor, `events` is a valid output slice
+    // of length 4, and `time` is either null or a valid `timespec` pointer.
     let count = unsafe {
         libc::kevent(
             queue.as_raw_fd(),
@@ -99,11 +105,14 @@ type Verdict = (std::fs::File, [u8; 16]);
 fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) -> Result<bool, ()> {
     // Explicitly clear inherited SIG_IGN and SA_NOCLDWAIT before any child can
     // exit. Spawn flags alone are not our evidence of the guardian invariant.
+    // SAFETY: `sigaction` is a plain C struct where all-zero bytes are valid.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: `action.sa_mask` is a valid mutable `sigset_t`.
     unsafe {
         libc::sigemptyset(&mut action.sa_mask);
     }
+    // SAFETY: `action` is an initialized default disposition and null writes no old action.
     if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } != 0 {
         return Err(());
     }
@@ -139,6 +148,8 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     let mut channels = Vec::with_capacity(3 + names.len());
     for fd in 3..6 + names.len() as i32 {
         channels.push(spawn_macos::relocate(fd).map_err(|_| ())?);
+        // SAFETY: closes only the inherited original descriptor after relocating a
+        // CLOEXEC duplicate into `channels`.
         if unsafe { libc::close(fd) } != 0 {
             return Err(());
         }
@@ -212,10 +223,12 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     };
     let identity = spawn_macos::observe(pid).map_err(|_| ())?;
     *observed = Some(identity.clone());
+    // SAFETY: `kqueue` takes no pointers and returns a new descriptor or -1.
     let raw_queue = unsafe { libc::kqueue() };
     if raw_queue < 0 {
         return Err(());
     }
+    // SAFETY: `kqueue` succeeded and transferred a unique open descriptor.
     let queue = unsafe { OwnedFd::from_raw_fd(raw_queue) };
     let changes = [
         event(
@@ -227,6 +240,8 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     ];
     // Observation precedes all user instructions. NOTE_TRACK is unsupported by
     // Darwin: no descendant-success claim may be inferred from direct waitpid.
+    // SAFETY: `queue` is a live kqueue descriptor and `changes` is a valid slice
+    // of initialized `kevent` registrations.
     if unsafe {
         libc::kevent(
             queue.as_raw_fd(),
@@ -246,6 +261,7 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     if !stopped {
         // The direct child is still unreaped and suspended; its PID cannot have
         // been reused. SIGCONT is sent only after the fork observer is armed.
+        // SAFETY: `pid` is our unreaped suspended direct child.
         if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
             return Err(());
         }
@@ -256,6 +272,7 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     }
     // This timeout bounds observation only; it is never cleanup evidence.
     let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: `pid` is our unreaped direct child and process-group leader.
     if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
         match std::io::Error::last_os_error().raw_os_error() {
             Some(libc::ESRCH) => {}
@@ -285,6 +302,7 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     loop {
         drain(&queue, Some(Duration::ZERO), &mut seen)?;
         let mut status = 0;
+        // SAFETY: `&mut status` is a valid out-pointer and `pid` is our direct child.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if result == pid {
             group.unreaped = false;

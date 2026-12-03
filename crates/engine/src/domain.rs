@@ -7,10 +7,6 @@
 //! publication callers import `domain::publication_policy` directly.
 
 pub(crate) mod input_policy;
-#[allow(
-    dead_code,
-    reason = "RP-P02/03 integrate private candidate capture and publication"
-)]
 pub(crate) mod publication_policy;
 mod submission_error;
 

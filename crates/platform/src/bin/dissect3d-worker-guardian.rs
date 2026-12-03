@@ -22,15 +22,19 @@ fn main() {
     use std::time::{Duration, Instant};
     // Ignored SIGCHLD/SA_NOCLDWAIT would auto-reap the leader and destroy the
     // group identity pin. Establish waitable children before the first spawn.
+    // SAFETY: `sigaction` is a plain C struct where all-zero bytes are valid.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: `action.sa_mask` is a valid mutable `sigset_t`.
     unsafe {
         libc::sigemptyset(&mut action.sa_mask);
     }
+    // SAFETY: `action` is an initialized default disposition and null writes no old action.
     if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } != 0 {
         std::process::exit(1);
     }
     // A subreaper observes orphaned grandchildren, including group escape.
+    // SAFETY: `PR_SET_CHILD_SUBREAPER` takes an integer flag (1) and no pointers.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
         std::process::exit(1);
     }
@@ -61,7 +65,10 @@ fn main() {
         .stderr(Stdio::null());
     // The worker never inherits the engine lifeline or the helper report pipe.
     // stdio replacement happens before exec; setpgid happens before user code.
+    // SAFETY: `getpid` is always safe and has no preconditions.
     let guardian_pid = unsafe { libc::getpid() };
+    // SAFETY: the `pre_exec` closure runs only async-signal-safe syscalls
+    // (`prctl`, `getppid`, `setpgid`, `errno`) and allocates nothing.
     unsafe {
         command.pre_exec(move || {
             // Protect the direct leader if the guardian dies during launch.
@@ -130,6 +137,7 @@ fn main() {
     }
     // Failed READY delivery can mean the engine died during launch. It must
     // enter cleanup too; stdout convenience macros would panic and orphan it.
+    // SAFETY: `pid` is our unreaped direct child and process-group leader.
     let killed = unsafe { libc::kill(-pid, libc::SIGKILL) };
     if killed != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
         report("FAULT");
@@ -138,6 +146,8 @@ fn main() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let mut status = 0;
+        // SAFETY: `&mut status` is a valid out-pointer; `waitpid(-1, ...)` reaps
+        // any child or adopted grandchild under this subreaper.
         let waited = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if waited > 0 {
             continue;
@@ -239,6 +249,7 @@ fn checkpoint_exchange(stage: &str) -> bool {
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(i32::MAX as u128) as i32;
+        // SAFETY: `&mut fd` points to a single initialized `pollfd` for stdin.
         let result = unsafe { libc::poll(&mut fd, 1, timeout) };
         if result > 0 {
             let mut byte = [0];
@@ -276,6 +287,9 @@ fn install_preexec_checkpoint(command: &mut std::process::Command) -> bool {
     });
     // The parent bridge performs allocation/reporting. The fork child uses only
     // native write/poll/read and errno; exact exec later closes this extra fd.
+    // SAFETY: the `pre_exec` closure runs only async-signal-safe syscalls
+    // (`getpid`, `write`, `poll`, `read`, `errno`) over stack buffers and the
+    // moved `child_gate` descriptor, with no heap allocation.
     unsafe {
         command.pre_exec(move || {
             let bytes = libc::getpid().to_ne_bytes();

@@ -150,7 +150,7 @@ by grepping `crate::<module>`:
 | http | bootstrap, diagnostics, domain, execution, execution_fixture, inputs, jobs, publication, store, submission, submission_fixture, support, tls | `execution_fixture` test-support only |
 | inputs | diagnostics, domain, store, submission | `submission` only for `#[cfg(test)]` hooks |
 | jobs | diagnostics, domain, execution, store, submission | `submission` only for `#[cfg(test)]` hooks; `execution` for the controller's queued blockers |
-| publication | domain, inputs, store, submission, worker_protocol | `inputs` only in a test; `submission::obj` OBJ parser |
+| publication | domain, execution, inputs, store, submission, worker_protocol | `execution` in `publication/service.rs` (`AttemptCleanup`, `AttemptEnd`, `StopIntent`); `inputs` only in a test; `submission::obj` OBJ parser |
 | startup | bootstrap, diagnostics, execution, execution_fixture, submission_fixture, support | `execution`/`execution_fixture` only in the test-support execution engine |
 | store | credentials, domain, execution, submission | see below |
 | submission | domain, inputs, jobs, store, submission_fixture, support | |
@@ -164,12 +164,16 @@ by grepping `crate::<module>`:
   admission can build one, and `PreparedAdmission::covers` uses admission's
   selection snapshot, so these types cannot move without changing those rules.
 - TODO: `store → execution`. `store/finalize.rs` names `AttemptCleanup`,
-  `AttemptEnd`, `StopIntent` and `ObservationUpdate`. `AttemptCleanup` holds
-  `NeverLaunched`, which only the execution module may create, and the store's
-  own `CleanupEvidence`, so it cannot move below the store unchanged.
-- TODO: the cycles `store ↔ submission` and `store ↔ execution` remain.
-  `submission ↔ inputs` and `submission ↔ jobs` remain only through test hooks,
-  and `submission ↔ submission_fixture` is test-support code.
+  `AttemptEnd`, `StopIntent` and `ObservationUpdate`, and `store/execution.rs`
+  names `StopIntent`. `AttemptCleanup` holds `NeverLaunched`, which only the
+  execution module may create, and the store's own `CleanupEvidence`, so it
+  cannot move below the store unchanged.
+- TODO: the cycles `store ↔ submission`, `store ↔ execution` and
+  `publication ↔ execution` (`execution` calls `publication::service`;
+  `publication/service.rs` imports `AttemptCleanup`, `AttemptEnd` and
+  `StopIntent` from `execution::types`) remain. `submission ↔ inputs` and
+  `submission ↔ jobs` remain only through test hooks, and
+  `submission ↔ submission_fixture` is test-support code.
 - Removed on 2026-11-23: `store → inputs` and `store → publication` (limits now
   in `domain`), `jobs → submission` in production (`SubmissionError`), and
   `submission → http`, which existed only in admission tests.

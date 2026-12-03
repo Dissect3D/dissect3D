@@ -124,7 +124,6 @@ pub(crate) fn build_execution_candidate(
         Some(&request.execution),
     )
 }
-#[allow(clippy::too_many_arguments)]
 fn build_candidate_inner(
     catalog: &Catalog,
     prepared: &PreparedAdmission,

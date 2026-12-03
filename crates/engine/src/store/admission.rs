@@ -118,7 +118,13 @@ pub(super) struct AdmissionEpoch {
 /// epoch and the instant its free-space observation was taken.
 pub(super) struct Freshness<'a> {
     /// Locates per-root test hooks; production code does not read it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "locates per-root test hooks; production code does not read it"
+        )
+    )]
     pub(super) root: &'a OwnedRoot,
     pub(super) read: AdmissionEpoch,
     pub(super) current: AdmissionEpoch,

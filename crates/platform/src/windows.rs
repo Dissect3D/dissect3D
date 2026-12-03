@@ -157,6 +157,7 @@ pub(crate) fn current_owner_identity() -> Result<OwnerIdentity, PlatformError> {
 }
 
 pub(crate) fn process_owner_identity(pid: u32) -> Result<OwnerIdentity, PlatformError> {
+    // SAFETY: `OpenProcess` returns a new non-inheritable handle or null.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return Err(PlatformError::Io);
@@ -221,6 +222,7 @@ pub(crate) fn process_start_marker(pid: u32) -> Result<String, PlatformError> {
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+    // SAFETY: `OpenProcess` returns a new non-inheritable handle or null.
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -265,6 +267,7 @@ pub(crate) fn process_start_marker(pid: u32) -> Result<String, PlatformError> {
 }
 
 pub(crate) fn process_query_error() -> PlatformError {
+    // SAFETY: `GetLastError` reads this thread's last Win32 error code.
     if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
         PlatformError::NotFound
     } else {
@@ -811,6 +814,7 @@ pub(crate) fn remove_file(root: &OwnedRoot, path: &RelativePath) -> Result<(), P
     // The final file was opened without following reparse points and checked
     // against the protected owner DACL immediately before this pathname call.
     // Same-user replacement races remain outside the approved threat model.
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer live for this call.
     if unsafe { DeleteFileW(wide.as_ptr()) } == 0 {
         return Err(map_io(std::io::Error::last_os_error()));
     }
@@ -921,7 +925,6 @@ pub(crate) fn write_atomic(
 
 /// Record of every barrier, in order, kept only by test builds so barrier
 /// order is mutation-sensitive. Normal builds construct and discard nothing.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Barrier {
     File(PathBuf),

@@ -473,6 +473,8 @@ impl BootstrapListener {
             loop {
                 let pipe = create_named_pipe(&self.name)?;
                 loop {
+                    // SAFETY: `pipe` owns a live nonblocking named-pipe handle; null
+                    // overlapped is valid for synchronous/PIPE_NOWAIT connect polling.
                     let connected = unsafe {
                         windows_sys::Win32::System::Pipes::ConnectNamedPipe(
                             pipe.as_raw_handle().cast(),

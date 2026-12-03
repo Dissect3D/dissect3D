@@ -6,9 +6,15 @@ use super::*;
 pub(super) enum Command {
     ExecutionRead(execution_reads::ReadCommand),
     ResultRead(results_reads::ResultReadCommand),
-    #[allow(dead_code, reason = "private execution consumers follow in WE-P04/06")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(dead_code, reason = "private execution consumers follow in WE-P04/06")
+    )]
     Execution(execution::ExecutionCommand),
-    #[allow(dead_code, reason = "private result consumers follow in RP-P03/WE-P06")]
+    #[cfg_attr(
+        not(all(test, feature = "test-support")),
+        expect(dead_code, reason = "private result consumers follow in RP-P03/WE-P06")
+    )]
     Results(results::ResultCommand),
     #[cfg(all(test, feature = "test-support"))]
     JobLimits(

@@ -88,13 +88,18 @@ impl Worker {
         // Unnamed and non-inheritable: only this owner keeps the kill-on-close job alive.
         let descriptor = crate::windows::private_descriptor()?;
         let security = crate::windows::private_security_attributes(&descriptor);
+        // SAFETY: `security` references the live `descriptor` above and null
+        // creates an unnamed job object.
         let raw = unsafe { CreateJobObjectW(&security, std::ptr::null()) };
         if raw.is_null() {
             return Err(PlatformError::Io);
         }
+        // SAFETY: `CreateJobObjectW` succeeded and returned a unique non-null handle.
         let job = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `raw` is a live job handle owned by `job` and `&limits` points
+        // to an initialized struct whose exact byte size is passed.
         if unsafe {
             SetInformationJobObject(
                 raw,
@@ -123,6 +128,7 @@ impl Worker {
         );
 
         let mut size = 0usize;
+        // SAFETY: passing null queries the required attribute-list buffer size into `size`.
         unsafe {
             InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size);
         }
@@ -132,12 +138,15 @@ impl Worker {
         // The opaque list requires pointer alignment, not Vec<u8> alignment.
         let mut memory = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         let attributes = memory.as_mut_ptr().cast();
+        // SAFETY: `attributes` points to a pointer-aligned buffer of at least `size` bytes.
         if unsafe { InitializeProcThreadAttributeList(attributes, 2, 0, &mut size) } == 0 {
             return Err(PlatformError::LaunchRestricted);
         }
         struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
         impl Drop for Attributes {
             fn drop(&mut self) {
+                // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList`
+                // and `memory` outlives `Attributes` in reverse declaration order.
                 unsafe {
                     DeleteProcThreadAttributeList(self.0);
                 }
@@ -156,6 +165,8 @@ impl Worker {
         let assignment_copy = if bad_assignment {
             use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
             let mut duplicate = std::ptr::null_mut();
+            // SAFETY: duplicates the live job handle `raw` within the current process
+            // into `duplicate`.
             if unsafe {
                 DuplicateHandle(
                     GetCurrentProcess(),
@@ -170,6 +181,7 @@ impl Worker {
             {
                 return Err(PlatformError::Io);
             }
+            // SAFETY: `DuplicateHandle` succeeded and transferred a unique handle.
             Some(unsafe { OwnedHandle::from_raw_handle(duplicate.cast()) })
         } else {
             None
@@ -181,6 +193,8 @@ impl Worker {
         #[cfg(not(feature = "native-test-hooks"))]
         let job_handle = raw;
         let jobs = [job_handle];
+        // SAFETY: `attributes.0` is initialized and `jobs` lives past `CreateProcessW`
+        // and `DeleteProcThreadAttributeList`.
         if unsafe {
             UpdateProcThreadAttribute(
                 attributes.0,
@@ -198,6 +212,7 @@ impl Worker {
         } == 0
         {
             #[cfg(feature = "native-test-hooks")]
+            // SAFETY: `GetLastError` reads this thread's last Win32 error code.
             hooks::native_failure(Stage::WindowsAttributeRejected, unsafe {
                 windows_sys::Win32::Foundation::GetLastError()
             });
@@ -209,6 +224,8 @@ impl Worker {
         drop(assignment_copy);
         // Exactly the three pipe ends and the listed read-only inputs are
         // inherited (WC-001, WE-004).
+        // SAFETY: `attributes.0` is initialized and `inherited` lives past `CreateProcessW`
+        // and `DeleteProcThreadAttributeList`.
         if unsafe {
             UpdateProcThreadAttribute(
                 attributes.0,
@@ -283,6 +300,9 @@ impl Worker {
         // Inheritance is limited to the explicit handle list above. Atomic
         // job-list assignment precedes any user instruction; suspended launch
         // is an additional ownership gate.
+        // SAFETY: `application`, `arguments`, and `environment` are NUL-terminated
+        // UTF-16 buffers, `startup` carries the initialized attribute list, and
+        // `process` is a writable `PROCESS_INFORMATION` out-parameter.
         let created = unsafe {
             CreateProcessW(
                 application.as_ptr(),
@@ -305,12 +325,15 @@ impl Worker {
         drop(window);
         if created == 0 {
             #[cfg(feature = "native-test-hooks")]
+            // SAFETY: `GetLastError` reads this thread's last Win32 error code.
             hooks::native_failure(Stage::WindowsCreateRejected, unsafe {
                 windows_sys::Win32::Foundation::GetLastError()
             });
             return Err(PlatformError::LaunchRestricted);
         }
+        // SAFETY: `CreateProcessW` succeeded and transferred unique process and thread handles.
         let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess.cast()) };
+        // SAFETY: `CreateProcessW` succeeded and transferred a unique primary thread handle.
         let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.cast()) };
         let worker = Self {
             job,
@@ -332,8 +355,11 @@ impl Worker {
         } else {
             thread.as_raw_handle().cast()
         };
+        // SAFETY: `resume_handle` is either the live owned primary thread handle or
+        // `INVALID_HANDLE_VALUE` in test fault injection, which `ResumeThread` rejects.
         if unsafe { ResumeThread(resume_handle) } == u32::MAX {
             #[cfg(feature = "native-test-hooks")]
+            // SAFETY: `GetLastError` reads this thread's last Win32 error code.
             hooks::native_failure(Stage::WindowsResumeRejected, unsafe {
                 windows_sys::Win32::Foundation::GetLastError()
             });
@@ -361,6 +387,8 @@ impl Worker {
         limits.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        // SAFETY: `job` is a live owned job handle and `&limits` points to an
+        // initialized struct with its exact byte size.
         if unsafe {
             SetInformationJobObject(
                 job,
@@ -374,6 +402,7 @@ impl Worker {
         }
         let mut members: Vec<(u32, OwnedHandle)> = Vec::new();
         self.track_members(&mut members)?;
+        // SAFETY: `job` is a live owned job handle with termination rights.
         if unsafe { TerminateJobObject(job, 1) } == 0 {
             return Err(CleanupFault::NativeFailure);
         }
@@ -405,6 +434,8 @@ impl Worker {
 
     fn active_processes(&self) -> Result<u32, CleanupFault> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `self.job` is a live owned job handle and `&mut info` is a
+        // writable buffer of the exact struct size.
         if unsafe {
             QueryInformationJobObject(
                 self.job.as_raw_handle().cast(),
@@ -428,6 +459,8 @@ impl Worker {
         const HEADER: usize = 2;
         let mut buffer = vec![0usize; HEADER + 256];
         let ids = loop {
+            // SAFETY: `self.job` is a live owned job handle and `buffer` is a
+            // writable pointer-aligned buffer whose exact byte length is passed.
             if unsafe {
                 QueryInformationJobObject(
                     self.job.as_raw_handle().cast(),
@@ -439,6 +472,7 @@ impl Worker {
             } == 0
             {
                 // A partial list is retried larger; anything else is a fault.
+                // SAFETY: `GetLastError` reads this thread's last Win32 error code.
                 if unsafe { windows_sys::Win32::Foundation::GetLastError() }
                     != windows_sys::Win32::Foundation::ERROR_MORE_DATA
                     || buffer.len() >= HEADER + MAX_MEMBERS
@@ -478,6 +512,7 @@ impl Worker {
             if raw.is_null() {
                 // Only a vanished PID (exited and released) needs no wait; a
                 // member that denies SYNCHRONIZE cannot be confirmed.
+                // SAFETY: `GetLastError` reads this thread's last Win32 error code.
                 if unsafe { windows_sys::Win32::Foundation::GetLastError() }
                     == windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
                 {
@@ -488,6 +523,7 @@ impl Worker {
             // SAFETY: a successful OpenProcess transfers a unique handle.
             let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
             let mut in_job = 0;
+            // SAFETY: `handle` and `self.job` are live owned handles and `in_job` is a valid out-pointer.
             if unsafe {
                 IsProcessInJob(
                     handle.as_raw_handle().cast(),

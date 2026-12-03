@@ -50,6 +50,7 @@ pub(super) fn spawn(
     struct Attributes(libc::posix_spawnattr_t);
     impl Drop for Attributes {
         fn drop(&mut self) {
+            // SAFETY: `self.0` was initialized by `posix_spawnattr_init` and is destroyed once.
             unsafe {
                 libc::posix_spawnattr_destroy(&mut self.0);
             }
@@ -58,6 +59,7 @@ pub(super) fn spawn(
     struct Files(libc::posix_spawn_file_actions_t);
     impl Drop for Files {
         fn drop(&mut self) {
+            // SAFETY: `self.0` was initialized by `posix_spawn_file_actions_init` and is destroyed once.
             unsafe {
                 libc::posix_spawn_file_actions_destroy(&mut self.0);
             }
@@ -65,13 +67,19 @@ pub(super) fn spawn(
     }
     let mut attributes = std::mem::MaybeUninit::uninit();
     let mut files = std::mem::MaybeUninit::uninit();
-    // SAFETY: native initializers write their complete opaque objects.
+    // SAFETY: `posix_spawnattr_init` initializes the opaque `attributes` object.
     check(unsafe { libc::posix_spawnattr_init(attributes.as_mut_ptr()) })?;
+    // SAFETY: `posix_spawnattr_init` returned 0, so `attributes` is initialized.
     let mut attributes = Attributes(unsafe { attributes.assume_init() });
+    // SAFETY: `posix_spawn_file_actions_init` initializes the opaque `files` object.
     check(unsafe { libc::posix_spawn_file_actions_init(files.as_mut_ptr()) })?;
+    // SAFETY: `posix_spawn_file_actions_init` returned 0, so `files` is initialized.
     let mut files = Files(unsafe { files.assume_init() });
+    // SAFETY: `sigset_t` is a plain C value type where all-zero bytes are valid.
     let mut defaults: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `sigset_t` is a plain C value type where all-zero bytes are valid.
     let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `defaults` and `mask` are valid mutable `sigset_t` values.
     unsafe {
         libc::sigemptyset(&mut defaults);
         libc::sigaddset(&mut defaults, libc::SIGCHLD);
@@ -79,7 +87,9 @@ pub(super) fn spawn(
         libc::sigaddset(&mut defaults, libc::SIGHUP);
         libc::sigemptyset(&mut mask);
     }
+    // SAFETY: `attributes.0` is initialized and `defaults` is a valid signal set.
     check(unsafe { libc::posix_spawnattr_setsigdefault(&mut attributes.0, &defaults) })?;
+    // SAFETY: `attributes.0` is initialized and `mask` is a valid signal set.
     check(unsafe { libc::posix_spawnattr_setsigmask(&mut attributes.0, &mask) })?;
     let flags = libc::POSIX_SPAWN_SETPGROUP
         | libc::POSIX_SPAWN_SETSIGDEF
@@ -90,7 +100,9 @@ pub(super) fn spawn(
         } else {
             0
         };
+    // SAFETY: `attributes.0` is initialized and `flags` combines valid Darwin spawn flags.
     check(unsafe { libc::posix_spawnattr_setflags(&mut attributes.0, flags as i16) })?;
+    // SAFETY: `attributes.0` is initialized; pgroup 0 places the child in its own group.
     check(unsafe { libc::posix_spawnattr_setpgroup(&mut attributes.0, 0) })?;
     // Actions run in order: a source must not be an earlier destination.
     // Callers pass sources relocated above every destination.
@@ -98,6 +110,7 @@ pub(super) fn spawn(
         if descriptors.iter().any(|&(_, target)| target == source) {
             return Err(PlatformError::InvalidPath);
         }
+        // SAFETY: `files.0` is initialized and `source`/`destination` are descriptor numbers.
         check(unsafe {
             libc::posix_spawn_file_actions_adddup2(&mut files.0, source, destination)
         })?;
@@ -105,6 +118,8 @@ pub(super) fn spawn(
     let mut pid = 0;
     // CLOEXEC_DEFAULT closes everything except explicit file actions. Exact
     // posix_spawn has no PATH search or ENOEXEC shell fallback.
+    // SAFETY: `binary`, `argv`, and `envp` are NUL-terminated arrays whose backing
+    // `CString`s stay alive for the call; `files.0` and `attributes.0` are initialized.
     check(unsafe {
         libc::posix_spawn(
             &mut pid,
@@ -119,7 +134,9 @@ pub(super) fn spawn(
 }
 
 pub(super) fn observe(pid: i32) -> Result<ProcessIdentity, PlatformError> {
+    // SAFETY: `proc_bsdinfo` is a plain C struct where all-zero bytes are valid.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut info` is a writable buffer whose exact byte size is passed.
     let size = unsafe {
         libc::proc_pidinfo(
             pid,

@@ -118,12 +118,14 @@ impl ProcessWatcher {
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::FromRawFd;
+            // SAFETY: `kqueue` takes no pointers and returns a new descriptor or -1.
             let raw = unsafe { libc::kqueue() };
             if raw < 0 {
                 return Err(PlatformError::Io);
             }
             // SAFETY: kqueue returned a unique descriptor owned by this value.
             let handle = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+            // SAFETY: `kevent` is a plain C struct where all-zero bytes are valid.
             let mut event: libc::kevent = unsafe { std::mem::zeroed() };
             event.ident = identity.pid as libc::uintptr_t;
             event.filter = libc::EVFILT_PROC;
@@ -162,6 +164,7 @@ impl ProcessWatcher {
             let rights = PROCESS_QUERY_LIMITED_INFORMATION
                 | PROCESS_SYNCHRONIZE
                 | if terminate { PROCESS_TERMINATE } else { 0 };
+            // SAFETY: `OpenProcess` returns a new non-inheritable handle or null.
             let raw = unsafe { OpenProcess(rights, 0, identity.pid) };
             if raw.is_null() {
                 return Err(crate::windows::process_query_error());
@@ -198,6 +201,7 @@ impl ProcessWatcher {
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: `&mut descriptor` points to one initialized `pollfd` for the live pidfd.
                 let result = unsafe { libc::poll(&mut descriptor, 1, millis) };
                 if result > 0 {
                     return Ok(true);
@@ -223,7 +227,10 @@ impl ProcessWatcher {
                     tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
                     tv_nsec: remaining.subsec_nanos() as libc::c_long,
                 };
+                // SAFETY: `kevent` is a plain C struct where all-zero bytes are valid.
                 let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+                // SAFETY: `self.handle` is a live kqueue descriptor; `&mut event` and
+                // `&timespec` are valid pointers for this call.
                 let result = unsafe {
                     libc::kevent(
                         self.handle.as_raw_fd(),
@@ -258,6 +265,7 @@ impl ProcessWatcher {
             use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
             use windows_sys::Win32::System::Threading::WaitForSingleObject;
             let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: `self.handle` is a live owned process handle opened with `PROCESS_SYNCHRONIZE`.
             match unsafe { WaitForSingleObject(self.handle.as_raw_handle().cast(), millis) } {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => Ok(false),
@@ -464,6 +472,7 @@ pub(crate) fn process_start_marker(pid: u32) -> Result<String, PlatformError> {
     {
         // proc_pidinfo fills the stable kernel start-time fields for this PID;
         // the returned byte count must cover the entire native record.
+        // SAFETY: `proc_bsdinfo` is a plain C struct where all-zero bytes are valid.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is a writable native proc_bsdinfo record and pid is
         // passed only to the read-only process query API.

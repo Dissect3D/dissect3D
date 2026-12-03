@@ -457,7 +457,10 @@ fn process_request(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit enrollment fields avoid an intermediate wrapper struct"
+)]
 fn process_enrollment(
     store: &Store,
     identity: &crate::StoreIdentity,
