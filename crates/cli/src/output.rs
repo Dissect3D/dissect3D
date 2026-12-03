@@ -1,0 +1,468 @@
+//! One human or structured response renderer for CLI outcomes.
+//!
+//! Command handlers return data and safe error categories; this module owns
+//! the single formatting boundary so JSON mode never mixes progress text with
+//! its machine-readable response.
+
+use serde::Serialize;
+
+#[cfg(test)]
+pub(crate) mod stream_faults;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CommandOutcome {
+    cli_output_version: &'static str,
+    command: String,
+    ok: bool,
+    accepted: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    data: Option<OutputData>,
+    warnings: Vec<String>,
+    error: Option<ErrorInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<ObservationMetadata>,
+}
+
+/// How observation snapshots reached the CLI (`CT-CLI-SURFACE §3`, `CR-CS-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ObservationTransport {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
+        )
+    )]
+    Polling,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Reserved for FEAT-06b SSE transport per CT-CLI-SURFACE CR-CS-05"
+        )
+    )]
+    Sse,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Reserved for FEAT-06b SSE fallback per CT-CLI-SURFACE CR-CS-05"
+        )
+    )]
+    SseFallbackPolling,
+}
+
+/// Why an observation session ended (closed `CR-CS-05` set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
+    )
+)]
+pub(crate) enum ObservationEndReason {
+    Terminal,
+    EscDetached,
+    CancelWaitDetached,
+    ObservationTimeout,
+    Interrupted,
+    ReconnectExhausted,
+    Unauthorized,
+    Incompatible,
+    NotFound,
+    ObservationFailed,
+}
+
+/// Additive envelope metadata present once observation has begun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ObservationMetadata {
+    pub(crate) transport: ObservationTransport,
+    pub(crate) stale: bool,
+    pub(crate) end_reason: ObservationEndReason,
+    pub(crate) reconnect_attempts: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum OutputData {
+    Value(serde_json::Value),
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ErrorInfo {
+    pub(crate) category: &'static str,
+    message: String,
+}
+
+impl ErrorInfo {
+    pub(crate) fn new(category: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            category,
+            message: message.into(),
+        }
+    }
+}
+
+impl CommandOutcome {
+    pub(crate) fn success(command: &str, data: serde_json::Value) -> Self {
+        Self::success_with_warnings(command, data, Vec::new())
+    }
+
+    pub(crate) fn success_raw(command: &str, data: Box<serde_json::value::RawValue>) -> Self {
+        #[derive(serde::Deserialize, Default)]
+        struct Metadata {
+            accepted: Option<bool>,
+            operation_id: Option<String>,
+            job_id: Option<String>,
+        }
+        let metadata: Metadata = serde_json::from_str(data.get()).unwrap_or_default();
+        Self {
+            cli_output_version: "1.0",
+            command: command.into(),
+            ok: true,
+            accepted: metadata.accepted.map(serde_json::Value::Bool),
+            operation_id: metadata.operation_id,
+            job_id: metadata.job_id,
+            data: Some(OutputData::Raw(data)),
+            warnings: Vec::new(),
+            error: None,
+            observation: None,
+        }
+    }
+
+    pub(crate) fn success_with_warnings(
+        command: &str,
+        data: serde_json::Value,
+        warnings: Vec<String>,
+    ) -> Self {
+        let accepted = data
+            .get("accepted")
+            .filter(|value| !value.is_null())
+            .cloned();
+        let operation_id = data
+            .get("operation_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let job_id = data
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Self {
+            cli_output_version: "1.0",
+            command: command.to_owned(),
+            ok: true,
+            accepted,
+            operation_id,
+            job_id,
+            data: Some(OutputData::Value(data)),
+            warnings,
+            error: None,
+            observation: None,
+        }
+    }
+
+    /// Replaces `data` with lossless raw JSON, lifting its top-level `job_id`
+    /// into the envelope when no `job_id` was set explicitly.
+    pub(crate) fn with_raw_data(mut self, data: Option<Box<serde_json::value::RawValue>>) -> Self {
+        if let Some(data) = data {
+            if self.job_id.is_none() {
+                #[derive(serde::Deserialize)]
+                struct JobIdField {
+                    job_id: Option<String>,
+                }
+                self.job_id = serde_json::from_str::<JobIdField>(data.get())
+                    .ok()
+                    .and_then(|field| field.job_id);
+            }
+            self.data = Some(OutputData::Raw(data));
+        }
+        self
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
+        )
+    )]
+    pub(crate) fn with_observation(mut self, observation: ObservationMetadata) -> Self {
+        self.observation = Some(observation);
+        self
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
+        )
+    )]
+    pub(crate) fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
+        self.job_id = Some(job_id.into());
+        self
+    }
+
+    pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    pub(crate) fn with_accepted(mut self, accepted: serde_json::Value) -> Self {
+        self.accepted = Some(accepted);
+        self
+    }
+
+    pub(crate) fn failure(command: &str, error: ErrorInfo) -> Self {
+        Self {
+            cli_output_version: "1.0",
+            command: command.to_owned(),
+            ok: false,
+            accepted: None,
+            operation_id: None,
+            job_id: None,
+            data: None,
+            warnings: Vec::new(),
+            error: Some(error),
+            observation: None,
+        }
+    }
+
+    pub(crate) fn failure_with_context(
+        command: &str,
+        error: ErrorInfo,
+        accepted: Option<serde_json::Value>,
+        operation_id: Option<String>,
+        data: Option<serde_json::Value>,
+    ) -> Self {
+        let job_id = data
+            .as_ref()
+            .and_then(|value| value.get("job_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Self {
+            cli_output_version: "1.0",
+            command: command.to_owned(),
+            ok: false,
+            accepted,
+            operation_id,
+            job_id,
+            data: data.map(OutputData::Value),
+            warnings: Vec::new(),
+            error: Some(error),
+            observation: None,
+        }
+    }
+}
+
+pub(crate) fn render(outcome: &CommandOutcome, json: bool) {
+    let _ = render_checked(outcome, json);
+}
+
+#[derive(Clone, Copy)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// The locked process stream; under `cfg(test)` the fault seam may redirect it.
+fn stream(kind: StreamKind) -> Box<dyn std::io::Write> {
+    #[cfg(test)]
+    if let Some(redirected) = stream_faults::redirect(kind) {
+        return redirected;
+    }
+    match kind {
+        StreamKind::Stdout => Box::new(std::io::stdout().lock()),
+        StreamKind::Stderr => Box::new(std::io::stderr().lock()),
+    }
+}
+
+pub(crate) fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(
+        stream(StreamKind::Stderr),
+        "{}",
+        escape_terminal_field(line)
+    );
+}
+
+pub(crate) fn render_checked(outcome: &CommandOutcome, json: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    if json {
+        let encoded = serde_json::to_string(outcome).map_err(std::io::Error::other)?;
+        writeln!(stream(StreamKind::Stdout), "{encoded}")
+    } else if outcome.ok {
+        writeln!(
+            stream(StreamKind::Stdout),
+            "{}",
+            safe_terminal_text(&human_success(outcome))
+        )
+    } else if outcome.error.is_some() {
+        writeln!(
+            stream(StreamKind::Stderr),
+            "{}",
+            safe_terminal_text(&human_failure(outcome))
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn human_failure(outcome: &CommandOutcome) -> String {
+    let mut lines = Vec::new();
+    if let Some(error) = &outcome.error {
+        lines.push(format!(
+            "{}: {}",
+            escape_terminal_field(error.category),
+            escape_terminal_field(&error.message)
+        ));
+    }
+    if let Some(accepted) = &outcome.accepted {
+        lines.push(format!("accepted: {accepted}"));
+    }
+    if let Some(operation_id) = &outcome.operation_id {
+        lines.push(format!(
+            "operation_id: {}",
+            escape_terminal_field(operation_id)
+        ));
+    }
+    if let Some(data) = &outcome.data {
+        lines.push(human_data(data));
+    }
+    lines.extend(
+        outcome
+            .warnings
+            .iter()
+            .map(|warning| format!("warning: {}", escape_terminal_field(warning))),
+    );
+    lines.join("\n")
+}
+
+fn human_success(outcome: &CommandOutcome) -> String {
+    let mut lines = Vec::new();
+    if let Some(data) = &outcome.data {
+        lines.push(human_data(data));
+        let navigation = match data {
+            OutputData::Value(value) => value.clone(),
+            OutputData::Raw(raw) => {
+                #[derive(serde::Deserialize)]
+                struct Navigation {
+                    #[serde(default)]
+                    truncated: bool,
+                    #[serde(default)]
+                    next_cursor: Option<String>,
+                }
+                serde_json::from_str::<Navigation>(raw.get()).ok().map(|nav|serde_json::json!({"truncated":nav.truncated,"next_cursor":nav.next_cursor})).unwrap_or(serde_json::Value::Null)
+            }
+        };
+        if navigation
+            .get("truncated")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && let Some(cursor) = navigation
+                .get("next_cursor")
+                .and_then(serde_json::Value::as_str)
+        {
+            let cursor = escape_terminal_field(cursor);
+            lines.push(format!("Next page cursor: {cursor}\nRepeat this command with the same filters and limit, then pass --cursor {cursor}."));
+        }
+    }
+    lines.extend(
+        outcome
+            .warnings
+            .iter()
+            .map(|warning| format!("warning: {}", escape_terminal_field(warning))),
+    );
+    lines.join("\n")
+}
+
+/// Escapes all C0/C1 controls (including `\n` -> `\u000A`, `\r` -> `\u000D`),
+/// DEL, ESC, and Unicode bidi controls (`U+202A..=U+202E`, `U+2066..=U+2069`)
+/// as `\uXXXX` so untrusted fields can never forge additional lines or
+/// terminal escapes.
+pub(crate) fn escape_terminal_field(value: &str) -> String {
+    use std::fmt::Write;
+    let mut safe = String::with_capacity(value.len());
+    for character in value.chars() {
+        let code = character as u32;
+        let bidi = matches!(code, 0x202A..=0x202E | 0x2066..=0x2069);
+        if character.is_control() || bidi {
+            let _ = write!(safe, "\\u{code:04X}");
+        } else {
+            safe.push(character);
+        }
+    }
+    safe
+}
+
+/// Like [`escape_terminal_field`] but keeps structural newlines between
+/// already-escaped fields and in pretty-printed JSON.
+fn safe_terminal_text(value: &str) -> String {
+    use std::fmt::Write;
+    let mut safe = String::with_capacity(value.len());
+    for character in value.chars() {
+        let code = character as u32;
+        let bidi = matches!(code, 0x202A..=0x202E | 0x2066..=0x2069);
+        if (character.is_control() && character != '\n') || bidi {
+            let _ = write!(safe, "\\u{code:04X}");
+        } else {
+            safe.push(character);
+        }
+    }
+    safe
+}
+
+fn human_data(data: &OutputData) -> String {
+    match data {
+        OutputData::Value(value) => human_value(value),
+        OutputData::Raw(raw) => raw.get().to_owned(),
+    }
+}
+
+fn human_value(data: &serde_json::Value) -> String {
+    if let Some(effective) = data.get("effective").and_then(serde_json::Value::as_object) {
+        let mut lines = Vec::new();
+        for (key, entry) in effective {
+            let value = entry.get("value").unwrap_or(&serde_json::Value::Null);
+            let value = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            let source = entry
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            lines.push(format!(
+                "{}={} source={}",
+                escape_terminal_field(key),
+                escape_terminal_field(&value),
+                escape_terminal_field(source)
+            ));
+        }
+        if let Some(connection) = data
+            .get("connection")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (key, value) in connection {
+                lines.push(format!(
+                    "connection.{}={} source=configuration",
+                    escape_terminal_field(key),
+                    escape_terminal_field(&value.to_string())
+                ));
+            }
+        }
+        return lines.join("\n");
+    }
+    serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;

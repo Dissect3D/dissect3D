@@ -1,0 +1,592 @@
+//! Authenticated HTTPS composition for the implemented core-service routes.
+//!
+//! This module owns the loopback listener, TLS acceptor, bounded HTTP/1 parser
+//! and route composition. The store remains a separate serialized authority;
+//! handlers only send typed operations to it.
+
+mod access;
+mod discovery;
+mod framing;
+mod inputs;
+mod jobs;
+mod results;
+mod storage;
+
+#[cfg(feature = "test-support")]
+use crate::submission_fixture::PreparedReadiness;
+use crate::{AuthContext, CorePolicy, Store, StoreIdentity, support::Catalog, tls::TlsMaterial};
+use axum::Router;
+use dissect3d_api::{DiscoveryCapability, EngineInfo, EnginePhase, PlatformInfo};
+use dissect3d_platform::{OwnedRoot, PlatformError};
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::JoinSet;
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+
+const MAX_CONNECTIONS: usize = 32;
+const MAX_HEADER_BYTES: usize = 16_384;
+const MAX_HEADERS: usize = 32;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BODY_BYTES: usize = 65_536;
+const BODY_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Ready HTTPS listener and the public trust material carried by discovery.
+pub struct HttpServer {
+    listener: TcpListener,
+    router: Router,
+    tls: Arc<ServerConfig>,
+    ca_der: Vec<u8>,
+    ca_sha256: [u8; 32],
+    endpoint: SocketAddr,
+    request_timeout: Duration,
+    recovery_state: Arc<crate::inputs::InputService>,
+    job_recovery_state: Arc<crate::jobs::JobsService>,
+}
+
+#[derive(Clone)]
+struct ServiceState {
+    #[cfg(test)]
+    test_hooks: Arc<crate::submission::test_support::Hooks>,
+    store: Arc<Store>,
+    host: String,
+    policy: CorePolicy,
+    diagnostic_root: Arc<OwnedRoot>,
+    diagnostic_permit: Arc<Semaphore>,
+    inputs: Arc<crate::inputs::InputService>,
+    catalog: Arc<Catalog>,
+    /// The facts discovery observations explain: Phase 2 values, or the
+    /// explicit execution host's engine-owned facts (WE-P06/6).
+    observations: Arc<dyn crate::support::ObservationSource>,
+    submissions: Arc<crate::submission::service::SubmissionService>,
+    jobs: Arc<crate::jobs::JobsService>,
+    /// Present only in an explicitly composed execution host (WE-001): the
+    /// controller that negotiated execution routes drive.
+    execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
+}
+
+#[cfg(feature = "test-support")]
+type PreparedReadinessOption = Option<PreparedReadiness>;
+#[cfg(not(feature = "test-support"))]
+type PreparedReadinessOption = ();
+
+/// Authenticated data placed on a request after the access gate succeeds.
+#[derive(Clone)]
+struct AuthorizedRequest {
+    pub(crate) identity: StoreIdentity,
+    pub(crate) context: AuthContext,
+}
+
+impl HttpServer {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn test_router(&self) -> Router {
+        self.router.clone()
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn test_recovery_states(
+        &self,
+    ) -> (
+        Arc<crate::inputs::InputService>,
+        Arc<crate::jobs::JobsService>,
+    ) {
+        (self.recovery_state.clone(), self.job_recovery_state.clone())
+    }
+
+    /// Bind exactly numeric IPv4 loopback and prepare installation TLS material.
+    pub async fn bind(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+    ) -> Result<Self, HttpError> {
+        Self::bind_with_catalog(root, store, policy, Arc::new(Catalog::empty())).await
+    }
+
+    pub(crate) async fn bind_with_catalog(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+    ) -> Result<Self, HttpError> {
+        #[cfg(feature = "test-support")]
+        return Self::bind_inner(root, store, policy, catalog, None, None).await;
+        #[cfg(not(feature = "test-support"))]
+        Self::bind_inner(root, store, policy, catalog, (), None).await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn bind_with_prepared_catalog(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        readiness: PreparedReadiness,
+    ) -> Result<Self, HttpError> {
+        Self::bind_inner(root, store, policy, catalog, Some(readiness), None).await
+    }
+
+    /// The explicit execution host: prepared admission plus the controller.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn bind_with_execution(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        readiness: PreparedReadiness,
+        execution: Arc<crate::execution::controller::ExecutionHandle>,
+    ) -> Result<Self, HttpError> {
+        Self::bind_inner(
+            root,
+            store,
+            policy,
+            catalog,
+            Some(readiness),
+            Some(execution),
+        )
+        .await
+    }
+
+    async fn bind_inner(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        #[cfg(feature = "test-support")] prepared_readiness: PreparedReadinessOption,
+        #[cfg(not(feature = "test-support"))] _prepared_readiness: PreparedReadinessOption,
+        execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
+    ) -> Result<Self, HttpError> {
+        let tls = TlsMaterial::load_or_create(root).map_err(|_| HttpError::Tls)?;
+        let request_timeout = Duration::from_millis(u64::from(policy.request_timeout_ms));
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .map_err(|_| HttpError::Bind)?;
+        let endpoint = listener.local_addr().map_err(|_| HttpError::Bind)?;
+        let host = format!("127.0.0.1:{}", endpoint.port());
+        let diagnostic_root =
+            OwnedRoot::open(root.path(), dissect3d_platform::RootPurpose::EngineData)
+                .map_err(|_| HttpError::Store)?;
+        let diagnostic_root = Arc::new(diagnostic_root);
+        let inputs = Arc::new(crate::inputs::InputService::new(
+            store.clone(),
+            diagnostic_root.clone(),
+        ));
+        #[cfg(feature = "test-support")]
+        let prepared = prepared_readiness
+            .as_ref()
+            .map(crate::submission::admission::PreparedAdmission::from_verified_fixture);
+        #[cfg(not(feature = "test-support"))]
+        let prepared = None;
+        let observations: Arc<dyn crate::support::ObservationSource> = match &execution {
+            #[cfg(feature = "test-support")]
+            Some(handle) => match &prepared_readiness {
+                Some(readiness) => Arc::new(crate::execution_fixture::observations::host_facts(
+                    readiness,
+                    handle.loaded(),
+                )),
+                None => Arc::new(crate::support::PhaseTwoFacts),
+            },
+            _ => Arc::new(crate::support::PhaseTwoFacts),
+        };
+        let jobs = Arc::new(crate::jobs::JobsService::new(
+            store.clone(),
+            diagnostic_root.clone(),
+        ));
+        let submissions = Arc::new(crate::submission::service::SubmissionService::new(
+            store.clone(),
+            diagnostic_root.clone(),
+            catalog.clone(),
+            prepared,
+            inputs.clone(),
+            jobs.clone(),
+        ));
+        let state = Arc::new(ServiceState {
+            #[cfg(test)]
+            test_hooks: crate::submission::test_support::for_root(root.path()),
+            store,
+            host,
+            policy,
+            diagnostic_root,
+            diagnostic_permit: Arc::new(Semaphore::new(1)),
+            inputs,
+            catalog,
+            observations,
+            submissions,
+            jobs,
+            execution,
+        });
+        let recovery_state = state.inputs.clone();
+        let job_recovery_state = state.jobs.clone();
+        let router = access::router(state);
+        Ok(Self {
+            listener,
+            router,
+            tls: tls.server,
+            ca_der: tls.ca_der,
+            ca_sha256: tls.ca_sha256,
+            endpoint,
+            request_timeout,
+            recovery_state,
+            job_recovery_state,
+        })
+    }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("https://127.0.0.1:{}", self.endpoint.port())
+    }
+
+    pub fn trust_anchor(&self) -> (&[u8], &[u8; 32]) {
+        (&self.ca_der, &self.ca_sha256)
+    }
+
+    /// Serve bounded connections until the owner requests shutdown.
+    pub async fn run(self, shutdown: oneshot::Receiver<()>) -> Result<(), HttpError> {
+        let (deadline_tx, deadline_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            if shutdown.await.is_ok() {
+                let _ = deadline_tx.send(Instant::now() + Duration::from_secs(5));
+            }
+        });
+        self.run_with_ready(deadline_rx, None).await
+    }
+
+    /// Start accepting HTTPS requests, signal readiness, then serve until stop.
+    pub async fn run_with_ready(
+        self,
+        mut shutdown: oneshot::Receiver<Instant>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> Result<(), HttpError> {
+        let (recovery_stop, recovery_shutdown) = oneshot::channel();
+        let mut recovery_task = tokio::spawn(crate::inputs::recovery::run(
+            self.recovery_state.clone(),
+            recovery_shutdown,
+        ));
+        let (job_recovery_stop, job_recovery_shutdown) = oneshot::channel();
+        let mut job_recovery_task =
+            tokio::spawn(self.job_recovery_state.run_recovery(job_recovery_shutdown));
+        let acceptor = TlsAcceptor::from(self.tls);
+        let request_timeout = self.request_timeout;
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let mut connections = JoinSet::new();
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
+        let drain_deadline = loop {
+            while connections.try_join_next().is_some() {}
+            let accepted = tokio::select! {
+                deadline = &mut shutdown => break deadline.unwrap_or_else(|_| Instant::now()),
+                _ = async {
+                    tokio::select! {
+                        _ = &mut recovery_task => {}
+                        _ = &mut job_recovery_task => {}
+                    }
+                } => return Err(HttpError::Store),
+                accepted = self.listener.accept() => accepted.map_err(|_| HttpError::Accept)?,
+            };
+            let (stream, peer) = accepted;
+            let request_deadline = Instant::now() + request_timeout;
+            // Binding to 127.0.0.1 is the primary boundary; reject any socket
+            // peer that the OS reports outside that numeric loopback address.
+            if peer.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+                continue;
+            }
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            let router = self.router.clone();
+            connections.spawn(async move {
+                let _permit = permit;
+                let (upload_signal_tx, mut upload_signal_rx) = oneshot::channel();
+                let signal = UploadDeadlineSignal(Arc::new(Mutex::new(Some(upload_signal_tx))));
+                let router = router.layer(axum::Extension(signal));
+                let serving = serve_connection(stream, acceptor, router);
+                tokio::pin!(serving);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(request_deadline.into()) => {}
+                    _ = &mut serving => {}
+                    signal = &mut upload_signal_rx => {
+                        if signal.is_ok() {
+                            let _ = serving.await;
+                        }
+                    }
+                }
+            });
+        };
+        // Accepted requests share the intent deadline; no new stage receives
+        // a fresh grace period after slow headers or bodies consume the budget.
+        // Idle
+        // keep-alive connections are disabled, and a final deadline bounds
+        // the process lifetime if a peer stalls at the TLS or HTTP boundary.
+        while !connections.is_empty() {
+            tokio::select! {
+                _ = tokio::time::sleep_until(drain_deadline.into()) => {
+                    connections.abort_all();
+                    break;
+                }
+                _ = connections.join_next() => {}
+            }
+        }
+        while connections.join_next().await.is_some() {}
+        let _ = recovery_stop.send(());
+        let _ = job_recovery_stop.send(());
+        job_recovery_task.await.map_err(|_| HttpError::Store)?;
+        recovery_task.await.map_err(|_| HttpError::Store)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    Catalog,
+    Bind,
+    Accept,
+    Tls,
+    Store,
+}
+
+/// Per-connection signal for the one authorized route allowed to exceed the
+/// short core request deadline.
+#[derive(Clone)]
+struct UploadDeadlineSignal(Arc<Mutex<Option<oneshot::Sender<()>>>>);
+
+impl UploadDeadlineSignal {
+    pub(super) fn signal(&self) {
+        if let Ok(mut sender) = self.0.lock()
+            && let Some(sender) = sender.take()
+        {
+            let _ = sender.send(());
+        }
+    }
+}
+
+async fn serve_connection(stream: TcpStream, acceptor: TlsAcceptor, router: Router) {
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await
+    else {
+        return;
+    };
+    let framing = framing::WireFraming::default();
+    let router = router.layer(axum::Extension(framing.clone()));
+    let stream = framing::FramingIo::new(stream, framing);
+    let service = TowerToHyperService::new(router);
+    let mut builder = http1::Builder::new();
+    builder
+        .max_header_size(MAX_HEADER_BYTES)
+        .max_headers(MAX_HEADERS)
+        .header_read_timeout(HEADER_TIMEOUT)
+        .keep_alive(false)
+        .timer(hyper_util::rt::TokioTimer::new());
+    let _ = builder
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+}
+
+async fn engine_info(
+    identity: StoreIdentity,
+    context: AuthContext,
+    policy: &CorePolicy,
+    stopping: bool,
+) -> EngineInfo {
+    let supported_operations = vec![
+        "engine.info".to_owned(),
+        "auth.status".to_owned(),
+        "auth.revoke_self".to_owned(),
+        "engine.shutdown".to_owned(),
+        "operation.show_own".to_owned(),
+        "inputs.create".to_owned(),
+    ];
+    let granted_operations = context.granted_operations().to_vec();
+    let mut limits = BTreeMap::new();
+    limits.insert(
+        "store_queue_capacity".to_owned(),
+        policy.queue_capacity as u64,
+    );
+    limits.insert(
+        "sqlite_busy_timeout_ms".to_owned(),
+        policy.busy_timeout_ms as u64,
+    );
+    limits.insert(
+        "maximum_store_value_bytes".to_owned(),
+        policy.maximum_value_bytes as u64,
+    );
+    limits.insert(
+        "control_response_bytes".to_owned(),
+        policy.control_response_bytes as u64,
+    );
+    limits.insert(
+        "request_timeout_ms".to_owned(),
+        policy.request_timeout_ms as u64,
+    );
+    limits.insert(
+        "shutdown_timeout_ms".to_owned(),
+        policy.shutdown_timeout_ms as u64,
+    );
+    limits.insert("http_header_bytes".to_owned(), MAX_HEADER_BYTES as u64);
+    limits.insert("http_header_count".to_owned(), MAX_HEADERS as u64);
+    limits.insert("http_body_bytes".to_owned(), MAX_BODY_BYTES as u64);
+    limits.insert("http_connections".to_owned(), MAX_CONNECTIONS as u64);
+    limits.insert("diagnostic_log_file_bytes".to_owned(), 1_048_576);
+    limits.insert("diagnostic_log_files".to_owned(), 3);
+    limits.insert(
+        "credential_rows".to_owned(),
+        crate::store::MAX_CREDENTIAL_ROWS as u64,
+    );
+    limits.insert(
+        "core_operation_rows".to_owned(),
+        crate::store::MAX_CORE_OPERATION_ROWS as u64,
+    );
+    limits.insert("inventory_page_default".to_owned(), 20);
+    limits.insert("inventory_page_max".to_owned(), 100);
+    limits.insert("catalog_records_max".to_owned(), 1024);
+    limits.insert("catalog_bytes_max".to_owned(), 8_388_608);
+    limits.insert("inventory_record_bytes_max".to_owned(), 196_608);
+    limits.insert("inventory_cursor_bytes_max".to_owned(), 1024);
+    limits.insert("inventory_query_bytes_max".to_owned(), 4096);
+    limits.insert(
+        "recovery_backup_bytes".to_owned(),
+        crate::store::RECOVERY_BACKUP_LIMIT_BYTES as u64,
+    );
+    limits.insert(
+        "bootstrap_frame_bytes".to_owned(),
+        dissect3d_platform::MAX_BOOTSTRAP_FRAME_BYTES as u64,
+    );
+    limits.insert(
+        "bootstrap_timeout_ms".to_owned(),
+        crate::bootstrap::BOOTSTRAP_FRAME_TIMEOUT.as_millis() as u64,
+    );
+    // The current native server processes one frame at a time, within the
+    // accepted admission ceiling. Do not advertise parallel handling it lacks.
+    limits.insert("bootstrap_connections".to_owned(), 1);
+    let submission = Some(crate::inputs::policy::capability());
+    EngineInfo {
+        api_version: "1.0".to_owned(),
+        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+        installation_id: identity.installation_id,
+        instance_id: identity.instance_id,
+        phase: if stopping {
+            EnginePhase::Stopping
+        } else {
+            EnginePhase::Ready
+        },
+        supported_operations,
+        granted_operations,
+        required_features: Vec::new(),
+        limits,
+        limits_source: Some("built_in".to_owned()),
+        platform: PlatformInfo {
+            os: std::env::consts::OS.to_owned(),
+            architecture: std::env::consts::ARCH.to_owned(),
+        },
+        discovery: Some(DiscoveryCapability {
+            version: "1.0".to_owned(),
+            operations: vec![
+                "models.list".to_owned(),
+                "models.show".to_owned(),
+                "runtimes.list".to_owned(),
+                "runtimes.show".to_owned(),
+                "tasks.list".to_owned(),
+                "tasks.show".to_owned(),
+            ],
+            authorization_grant: "engine.info".to_owned(),
+        }),
+        submission,
+        result_publication: None,
+    }
+}
+
+impl From<PlatformError> for HttpError {
+    fn from(_: PlatformError) -> Self {
+        Self::Tls
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    #[tokio::test]
+    async fn engine_info_reports_enforced_policy_and_its_source() {
+        let identity = StoreIdentity {
+            installation_id: dissect3d_api::InstallationId::parse(
+                "ins_0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            instance_id: dissect3d_api::InstanceId::parse("eng_0123456789abcdef0123456789abcdef")
+                .unwrap(),
+        };
+        let context = AuthContext {
+            installation_id: identity.installation_id.clone(),
+            client_id: dissect3d_api::ClientId::parse("cli_0123456789abcdef0123456789abcdef")
+                .unwrap(),
+            granted_operations: Vec::new(),
+        };
+        let info = engine_info(identity, context, &CorePolicy::default(), false).await;
+        assert_eq!(info.limits_source.as_deref(), Some("built_in"));
+        for (key, expected) in [
+            ("credential_rows", 1024),
+            ("core_operation_rows", 16384),
+            ("recovery_backup_bytes", 268435456),
+            ("bootstrap_frame_bytes", 16384),
+            ("bootstrap_timeout_ms", 5000),
+            ("bootstrap_connections", 1),
+            ("maximum_store_value_bytes", 1_048_576),
+            ("control_response_bytes", 262_144),
+        ] {
+            assert_eq!(info.limits[key], expected, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_info_reports_the_authenticated_clients_full_grant_set() {
+        let identity = StoreIdentity {
+            installation_id: dissect3d_api::InstallationId::parse(
+                "ins_0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            instance_id: dissect3d_api::InstanceId::parse("eng_0123456789abcdef0123456789abcdef")
+                .unwrap(),
+        };
+        let grants = [
+            "auth.revoke_self",
+            "auth.status",
+            "engine.info",
+            "engine.shutdown",
+            "inputs.create",
+            "jobs.list",
+            "jobs.show",
+            "jobs.submit",
+            "operation.show_own",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let context = AuthContext {
+            installation_id: identity.installation_id.clone(),
+            client_id: dissect3d_api::ClientId::parse("cli_0123456789abcdef0123456789abcdef")
+                .unwrap(),
+            granted_operations: grants.clone(),
+        };
+        let info = engine_info(identity, context, &CorePolicy::default(), false).await;
+        assert_eq!(info.granted_operations, grants);
+        let submission = info.submission.expect("capture capability");
+        assert_eq!(submission.operations, vec!["inputs.create"]);
+        assert!(!submission.dispatch_enabled);
+        assert_eq!(submission.limits["input_bytes_max"], 268_435_456);
+        assert_eq!(submission.limits["upload_concurrency_max"], 2);
+        assert!(
+            info.supported_operations
+                .iter()
+                .any(|operation| operation == "inputs.create")
+        );
+    }
+}

@@ -7,10 +7,59 @@ images into 3D assets and processing existing meshes into parts. The goal is to
 prepare models once, run them on your own hardware, and use the same jobs and
 results from a terminal, a desktop application, Blender, or Unity.
 
-**Status: early design; no runnable application yet.** The project has established
-its core requirements and engine direction. The engine, clients, installers, and
-model adapters have not been implemented. Everything described below is intended
-behavior unless explicitly identified as available today.
+**Status: bounded Rust core service and CLI implemented; acceptance incomplete.**
+Available operations include local configuration, engine start/status/info/stop,
+auth setup/status/revoke, and read-only model/runtime/task support discovery.
+`auth setup --submission-access` opts a new empty CLI profile into four queued-
+submission grants; it does not upgrade an existing profile. Bounded durable
+queued submission, exact-request recovery and creator-private list/show are
+implemented. The normal production catalog is empty, so it supplies no prepared
+support for new jobs. Explicitly prepared CPU test support exercises those paths
+in a separate maintainer host.
+Discovery describes declared support, not installed or validated inference.
+Production model preparation, inference, production worker execution and result publication,
+graphical clients, plugins, and installers remain unimplemented.
+
+Worker execution and result publication exist as engine code that only an
+explicit maintainer test host runs. The maintainers' feature records hold exact
+contents, recorded evidence and open gates; they are not needed to build or
+verify the code. Recorded tests and explicit test support do not establish
+accepted platform or model support.
+
+- **Normal engine.** Dispatch is inactive: no worker runs and nothing is
+  published. On both Unix and Windows it serves read-only committed-result
+  list/show, manifest, artifact and storage reads over an empty result store,
+  and the CLI has `results` and `storage` commands for them.
+- **Test-support execution host (`test-support`).** On both Unix and Windows, a
+  FIFO scheduler and controller launch a controlled CPU fixture worker under
+  native process-tree containment (Linux guardian, Windows per-worker Job
+  Object, macOS conservative supervision), supervise it through a bounded
+  private protocol, confirm cleanup, then validate and publish its output.
+  Cancellation, linked retry, shutdown and restart reconciliation are
+  implemented there. The store uses feature schema v8.
+- **Windows.** Native Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64)
+  controlled-spine parity is implemented and verified across the workspace test
+  graphs and live `test.mesh-copy@fixture-r2` CLI/provider/matrix suites. Real
+  model preparation, NVIDIA CUDA inference, installers, and physical power-loss
+  durability remain open.
+- **macOS.** Worker trees that never fork reach confirmed cleanup in native
+  tests; a tree that forks is reported as unconfirmed until forked-descendant
+  closure is implemented.
+
+- **CLI execution and controlled-spine proof (`CJ-G1`).** The CLI implements
+  `auth setup --execution-access`, `auth authorize --execution-access`,
+  foreground `run` (with `--output DIR`, `--execution-timeout-ms`,
+  `--observe-timeout-ms`, two-stage Ctrl+C, and inert Esc),
+  `jobs watch|wait|cancel|retry`, and execution/retry `jobs recover`. Against
+  the explicit `test-support` host (`execution_test_host` provisioned via
+  `execution_fixture_tool enroll-and-export`), the complete controlled
+  `test.mesh-copy@fixture-r2` job flow (foreground run, supervised worker,
+  confirmed cleanup, validation/publication, authenticated manifest/artifact
+  retrieval, no-overwrite download, and restart retention) is verified natively
+  on both Darwin arm64 and Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64).
+  Bare-metal Ubuntu 24.04 LTS runtime acceptance, macOS forked-descendant
+  closure, physical power-loss durability, installers, and real-model/GPU
+  inference remain open.
 
 [Why Dissect3D?](#why-dissect3d) · [Workflows](#intended-workflows) ·
 [Models](#target-models) · [Architecture](#architecture) ·
@@ -78,8 +127,10 @@ need their own requirements.
 
 ## Target models
 
-These are integration targets, with **no Dissect3D adapters or validated support
-profiles yet**. Their input requirements are part of the integration design.
+**PartCrafter** (object model, image plus explicit part count) is selected as
+the first production integration target. These remain integration targets, with
+**no Dissect3D adapters, runtime profiles, or validated hardware support yet**.
+Their input requirements are part of the integration design.
 
 | Target | Intended workflow | Upstream input distinction |
 | --- | --- | --- |
@@ -132,11 +183,14 @@ native inference libraries outside Blender and Unity.
 Selected engine foundations are **Rust**, **HTTP/JSON** with polling and resumable
 **Server-Sent Events (SSE)**, and **SQLite** for local metadata. Large inputs,
 weights, and meshes live outside the database. Public access is restricted to
-loopback with per-client authorization. These are design decisions; their
-implementation and validation are pending.
+loopback with per-client authorization. The bounded core implements service control, authentication, and SQLite metadata;
+broader execution and resumable events remain planned.
 
 Client languages and frameworks, runtime provisioning tools, installer technology,
-exact API schemas, and source-directory layout remain open.
+broader API schemas, and future component layouts remain open.
+
+For the current source layout (crates, engine modules, allowed dependency
+directions, and where tests and fixtures live), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Platform direction
 
@@ -145,12 +199,12 @@ requirements.
 
 | Area | Target | Current evidence |
 | --- | --- | --- |
-| CLI and engine installation and operation | Bounded Windows, macOS, and Linux targets, independently of Desktop | No application verification yet |
-| Initial model-runtime preparation and inference | Explicitly tested Windows + NVIDIA CUDA profiles | No model or hardware profile validated yet |
+| CLI and engine installation and operation | Bounded Windows, macOS, and Linux targets, independently of Desktop | Bounded core evidence; full acceptance pending |
+| Model-runtime preparation and inference | Explicitly tested Windows + NVIDIA CUDA profiles (primary); Apple Silicon macOS (MPS) as a secondary target where a per-model compatibility assessment permits | No model or hardware profile validated yet |
 | Ordinary-user setup | Native core binaries; explicit preparation of managed Python and compatible prebuilt inference dependencies | Installers and runtime packages are not implemented |
 
 The initial core verification targets are the macOS 15.7 arm64 release line,
-Windows 10 with exact build and architecture pending inventory, and Ubuntu 24.04
+Windows 10 22H2 x86-64 (inventoried build `10.0.19045.6466`), and Ubuntu 24.04
 LTS x86-64. These are test targets, not a completed support matrix. Core setup is
 intended to work without system Python, local compilation, or automatically
 installing inference dependencies.
@@ -158,26 +212,58 @@ installing inference dependencies.
 GPU models, drivers, RAM/VRAM requirements, performance, export formats, and
 precision or quantization variants need evidence for each model/runtime profile.
 There is no project-wide memory minimum or universal quantization option.
-Inference on macOS, Linux, AMD, Apple accelerators, or CPU remains undecided.
+Apple Silicon macOS (MPS) is a secondary inference target where a per-model
+compatibility assessment permits (not yet validated); inference on Linux, AMD,
+or CPU remains undecided.
 
 ## Getting started today
 
-There is no Dissect3D installation, build, or inference command to run yet. Start
-with this README to understand the project, and [AGENTS.md](AGENTS.md) for repository
-conventions and guidance for coding agents. Dedicated public documentation will
-be added as the project develops.
+Developer prerequisites are Rust 1.99.1 with rustfmt and Clippy (pinned in
+`rust-toolchain.toml`), a native linker/C toolchain (MSVC Build Tools and Windows
+SDK on Windows), and Python 3 (standard library only) for the verification scripts. Cargo needs
+registry dependencies cached or network access on the first build. OpenSSL-backed
+Python TLS verification is required by the public consumer. These are developer
+prerequisites, not model-runtime or ordinary-user installation requirements.
 
-The public repository's current project files are:
+Each supported OS has one non-interactive verification command. It runs the
+protected-input check, formatting, the build, strict Clippy for the default,
+engine `test-support` and platform `native-test-hooks` graphs, and the matching
+three test graphs with one harness thread. Every step runs even after a
+failure; the command prints a pass/fail summary and exits non-zero if any step
+failed. Any engine or test host left running by a failed test is stopped and
+counted as a failure.
 
-```text
-README.md       Project purpose, intended behavior, architecture, and status
-AGENTS.md       Repository guidance for coding agents and contributors
-LICENSE         MIT license
-.gitignore      Repository exclusions
+On Linux (including WSL2) and macOS:
+
+```sh
+scripts/verify-unix.sh
 ```
 
-The architecture above describes logical components; it does not imply that
-engine, client, adapter, or test directories already exist.
+On Windows, Cargo and containing launcher Job Objects prevent the detached engine
+from using the required breakaway lifetime. Run the script from an independent
+PowerShell terminal outside such a Job Object; it refuses an unsuitable host,
+compiles with Cargo and runs the reported test binaries directly:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows.ps1
+```
+
+Do not weaken engine lifetime or security to make it pass. The protected-input
+check alone is `python scripts/verify_protected_inputs.py`; it compares the
+byte-protected integration tests with the hashes recorded in
+`scripts/protected-inputs.json`. Individual graphs can still be run with the
+commands the scripts print, for example `cargo test --workspace --all-targets
+--locked -- --test-threads=1` after `cargo build -p dissect3d-engine --features
+test-support --examples --locked` and the `DISSECT3D_TEST_*` exports in
+`scripts/verify-unix.sh`. On Windows, a graph run through `cargo test` executes
+inside Cargo's Job Object, so the detached-engine tests cannot pass there; use
+`scripts/verify-windows.ps1`, which runs the test binaries directly. Individual concurrency scenarios still execute their
+own concurrent operations.
+
+The workspace contains API, platform, connection, engine, and CLI crates.
+Use `target/debug/dissect3d --help` (`.exe` on Windows) for implemented commands.
+Core verification is incomplete, including CS-N01-CS-N05 deferred manual/fault
+criteria. There is no supported installer or validated inference profile yet.
 
 ## Contributing
 
@@ -191,12 +277,16 @@ engine or client contracts.
 - **Investigate a model:** identify the upstream revision, required conditioning,
   complete dependencies and assets, licenses, platform constraints, and a
   reproducible validation procedure. Separate upstream evidence from project tests.
+- **Change the code:** start with [ARCHITECTURE.md](ARCHITECTURE.md) for where
+  things live and which module may depend on which.
 - **Submit a pull request:** keep the scope focused, explain the resulting
   behavior, and report what was checked and what remains unverified. Update the
   relevant documentation when behavior or accepted direction changes.
 
-Delivery priorities, the first integrated model, client order, and milestones are
-still open. A component's position in this README does not set its delivery order.
+Delivery priorities, subsequent model order, client order, and milestones are
+still open (PartCrafter is selected as the first production model target, not
+yet integrated). A component's position in this README does not set its delivery
+order.
 Training, cloud or distributed inference, remote engine access, automatic format
 conversion, and a general-purpose 3D editor require separate scope decisions.
 

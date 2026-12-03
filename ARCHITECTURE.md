@@ -1,0 +1,232 @@
+# Architecture
+
+This document is a map of the Dissect3D Rust workspace: where things are, which
+module may depend on which, and where tests and fixtures live. It describes the
+code as it is today and marks known departures from the intended layering as
+TODOs. It does not add requirements. The accepted design constraints are in the
+"Architecture to preserve" section of [CLAUDE.md](CLAUDE.md#architecture-to-preserve),
+and project status is in [README.md](README.md).
+
+Everything here can be checked against the source. If this map and the code
+disagree, the code is right and this file should be fixed.
+
+## Bird's-eye view
+
+One engine process runs per OS user. It owns support resolution, durable jobs,
+resource reservations and published results. Clients such as the `dissect3d`
+CLI talk to it over an authenticated loopback HTTPS API. They never open its
+database. Workers are supervised child processes that speak a bounded private
+protocol. Only the explicit `test-support` engine host dispatches workers and
+publishes results; the normal engine keeps dispatch inactive, publishes nothing,
+and serves read-only result and storage routes over an empty store. Inside the
+engine, a request flows like this:
+
+```text
+client ──HTTPS/JSON──▶ http (decode, authenticate, map errors)
+                          │
+                          ▼
+              services: submission, inputs, jobs, execution, publication, support
+                          │
+                          ▼
+              store (one SQL actor thread owning the SQLite connection)
+                          │
+                          ▼
+              SQLite metadata  +  engine-owned files via dissect3d-platform
+```
+
+HTTP handlers contain no SQL. The CLI contains no SQL and no engine file access.
+
+## Crates
+
+The workspace has five crates under `crates/`. Arrows show allowed project
+dependencies. Nothing depends on `dissect3d-engine` or `dissect3d-cli`.
+
+```text
+dissect3d-cli ──▶ dissect3d-connection ──▶ dissect3d-api
+      │                    │
+      │                    └──────────────▶ dissect3d-platform
+      ├──▶ dissect3d-api (feature "client")
+      └──▶ dissect3d-platform
+
+dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
+                 ──▶ dissect3d-connection (only with feature "test-support")
+```
+
+| Crate | Path | Role |
+| --- | --- | --- |
+| `dissect3d-api` | `crates/api/` | Shared wire types, public error codes and strict JSON decoding. The optional `client` feature adds the HTTP client (`Client`) that the CLI and tests use. It has no project dependencies. |
+| `dissect3d-platform` | `crates/platform/` | Operating-system boundary: owned root and files, durable writes, authority lease, private bootstrap IPC, process lifetime, console Ctrl+C delivery and the interactive `Esc` terminal guard (`console.rs`, `console/{unix,windows}.rs`), worker containment and restart reconciliation of a previous engine's worker by verified identity (`reconcile_survivors`), and the Darwin guardian's durable, nonce-bound cleanup verdict with its strict restart read (`worker/verdict_macos.rs`, `confirm_guardian_verdict`). All `unsafe` and native flag handling lives here, in per-OS modules (`windows.rs`, `worker/linux.rs`, `worker/macos.rs`, ...). Also builds the `dissect3d-worker-guardian` helper binary. It has no project dependencies. |
+| `dissect3d-connection` | `crates/connection/` | Engine discovery validation, process identity checks and native readiness probes shared by the CLI and engine test hosts. |
+| `dissect3d-engine` | `crates/engine/` | The engine library and the `dissect3d-engine` binary: access control, HTTP service, durable store, submission, execution supervision and result publication. |
+| `dissect3d-cli` | `crates/cli/` | The `dissect3d` command-line client: argument parsing, profiles and configuration, connection setup (including native execution authorization in `connection/execution.rs`), pending recovery records (`submissions.rs`, `submissions/execution.rs`), command handlers (`commands/{auth,authorize,discovery,engine,execution,foreground,job_control,job_outcome,jobs,observe,results,submission}.rs`, with `commands/execution/{request,submit}.rs`, `commands/foreground/interrupt.rs`, and `commands/observe/{renderer,reconnect,signals}.rs` (transport-agnostic observation rendering; bounded reconnect and termination-signal listeners, not yet wired into the observation loop)), and output rendering. |
+
+Feature flags:
+
+| Flag | Crate | Meaning |
+| --- | --- | --- |
+| `client` | `dissect3d-api` | Compiles the HTTP client and its transport dependencies. |
+| `test-support` | `dissect3d-engine` | Compiles the explicit test hosts and fixtures (`submission_fixture`, `execution_fixture`, the `examples/` binaries; `execution_fixture` also compiles in plain `cargo test`). Never part of a normal engine build. |
+| `native-test-hooks` | `dissect3d-platform` | Exposes the `native_test_hooks` fault-injection seam. Absent from normal builds. |
+
+Both `main.rs` files only set up the process and call a library entry point.
+Behaviour lives in named library modules.
+
+## Engine modules
+
+All paths are relative to `crates/engine/src/`. A module `foo` is `foo.rs`, and
+its children live in `foo/`. All core engine modules (`inputs`, `jobs`,
+`submission`, `store`, `http/{inputs,jobs,results,storage}`,
+`execution::control`, and `publication`) compile on both Unix and Windows.
+
+| Module | Responsibility |
+| --- | --- |
+| `startup` | Engine entry: root and authority, metadata recovery, listeners, ready descriptor. Also the `test-support` test-engine entry points. |
+| `bootstrap` | Private same-owner enrollment over native IPC, before any HTTP credential exists. |
+| `credentials` | Credential and grant records passed into the store actor (`AuthContext`, `VerifiedEnrollment`, grant policies). Raw tokens never appear here. |
+| `http` | Loopback listener, TLS, bounded HTTP/1 parsing, Host/Origin policy, authentication and error mapping. Feature routes are in `http/{access,discovery,inputs,jobs,results,storage}.rs`; `http/framing.rs` holds shared response framing. |
+| `tls` | Installation certificate authority and the per-run loopback HTTPS identity. |
+| `support` | The support catalog: declaration decoding and validation (`support/declarations.rs`), resolution, compatibility, observations and paginated discovery reads. Observations read their operational facts through `ObservationSource`: the Phase 2 values, or in the explicit execution host `support/live_facts.rs`, fed by the prepared profile and the controller's loaded workers. |
+| `submission` | Bounded admission, request equivalence, durable submission orchestration and the bounded OBJ fixture validator. |
+| `inputs` | Input upload capture and publication, budgets, policy limits and conservative recovery. |
+| `jobs` | Private job inspection. Polling reads retained snapshots only. |
+| `execution` | Worker supervision: attempt files, launcher, session legality, progress, the supervisor and the central dispatch turn (`scheduler`: FIFO among eligible queued jobs over the Store's reservation transaction) and the `controller`, the single owner of turns that launches each committed attempt once and routes a candidate to `publication::service` and an ended attempt to finalization. `loaded` records the workers the controller holds loaded (load acknowledged until confirmed cleanup), `control` is job cancellation, `shutdown` the shared core shutdown deadline that caps every stop phase, and `recovery` the restart reconciliation of earlier instances' workers before dispatch (on macOS it confirms cleanup only from the guardian's durable `CLEAN` verdict for the attempt, `guardian_clean_verdict`; otherwise it records a cleanup fault). Only the explicit `test-support` execution host composes the controller and its negotiated routes; the normal engine keeps dispatch inactive. |
+| `worker_protocol` | The private engine–worker frame and message codec. |
+| `publication` | Validation of captured result candidates, private durable storage, publication policy limits, the publish service and committed-result reads. The normal engine mounts the read-only result and storage routes over it (`http/results.rs`, `http/storage.rs`). Only the explicit `test-support` execution host runs the `controller` that calls `publication::service::publish`, so normal builds publish nothing. |
+| `store` | The `Store` handle, the SQL actor thread, schema and migrations, and all durable records. `store.rs` holds the handle, its records and `CoreError`. `store/actor.rs` has the command enum and actor loop, `store/schema.rs` database open, migrations and recovery backups, `store/credentials.rs` and `store/shutdown.rs` those operations, and `store/ids.rs` id and time helpers. The other files in `store/` hold one record family each (`submission`, `jobs`, `retry`, `execution`, `finalize`, `cleanup`, `recovery`, `results`, `inputs`, ...). |
+| `diagnostics` | Bounded startup diagnostics with fixed codes. No paths, request data or secrets. |
+| `domain` | Shared vocabulary below the store: `SubmissionError` and the enforced input-capture and publication storage limits. Depends only on `dissect3d-api`. The old paths (`submission::SubmissionError`, `inputs::policy`) re-export these items. |
+| `policy` | `CorePolicy`, the engine-wide bounds. |
+| `submission_fixture`, `execution_fixture` | `test-support` only (`execution_fixture` also in plain `cargo test`). Explicit prepared test support and a fixture worker, used by the `examples/` test hosts. |
+
+Public surface: `lib.rs` re-exports a small set of names (`Store`, `CoreError`,
+`StoreIdentity`, `HttpServer`, `CorePolicy`, `AuthContext`, `run_engine`, and the
+`test-support` entry points). Integration tests import these paths, so keep
+them stable when you move code. Everything else is crate-private.
+
+## Dependency rules
+
+These are the intended directions inside the engine. "A → B" means code in A
+may use items from B.
+
+```text
+startup, bootstrap
+      │
+      ▼
+http ──▶ services (submission, inputs, jobs, execution, publication, support)
+                              │
+                              ▼
+                            store
+                              │
+                              ▼
+         shared engine types (domain, credentials, policy)
+                              │
+                              ▼
+              dissect3d-api, dissect3d-platform, SQLite
+```
+
+- `http` may use services and `store`. Services must not use `http`.
+- Services may use `store`. `store` must not use services; it depends only on
+  shared engine types, `dissect3d-api`, `dissect3d-platform` and `rusqlite`.
+- `domain` must not use `store` or any service. Put a type there only when both
+  the store and a service need it and moving it changes no behaviour or
+  construction rule.
+- `worker_protocol` is a leaf codec. `execution` may use it.
+- `submission_fixture` and `execution_fixture` may use anything. Production
+  modules may refer to them only behind `#[cfg(feature = "test-support")]`.
+- Tests (`*_tests.rs`, `*_regressions.rs`, inline `mod tests`) may reach across
+  modules to drive real paths, for example by starting an `HttpServer`.
+- Native and per-OS code belongs in `dissect3d-platform`, not in the engine.
+
+### Known violations (TODO)
+
+Measured from production code (test files and inline test modules excluded)
+by grepping `crate::<module>`:
+
+| From | To | Production edges |
+| --- | --- | --- |
+| bootstrap | credentials, store | |
+| execution | publication, store, submission, worker_protocol | `submission` for `SubmissionError` in `control` |
+| execution_fixture | execution, store, submission_fixture, support, worker_protocol | test-support only |
+| http | bootstrap, diagnostics, domain, execution, execution_fixture, inputs, jobs, publication, store, submission, submission_fixture, support, tls | `execution_fixture` test-support only |
+| inputs | diagnostics, domain, store, submission | `submission` only for `#[cfg(test)]` hooks |
+| jobs | diagnostics, domain, execution, store, submission | `submission` only for `#[cfg(test)]` hooks; `execution` for the controller's queued blockers |
+| publication | domain, execution, inputs, store, submission, worker_protocol | `execution` in `publication/service.rs` (`AttemptCleanup`, `AttemptEnd`, `StopIntent`); `inputs` only in a test; `submission::obj` OBJ parser |
+| startup | bootstrap, diagnostics, execution, execution_fixture, submission_fixture, support | `execution`/`execution_fixture` only in the test-support execution engine |
+| store | credentials, domain, execution, submission | see below |
+| submission | domain, inputs, jobs, store, submission_fixture, support | |
+| submission_fixture | submission, support | test-support only |
+
+- TODO: `store → submission`. The store names `AdmissionCandidate`,
+  `PreparedAdmission`, `SubmittedJobRequest` and `VerifiedInputMap`, and it calls
+  `SubmittedJobRequest::canonicalize` in the actor to verify replays.
+  `store/admission.rs` also uses `submission::test_support` hooks under
+  `#[cfg(test)]`. `AdmissionCandidate` keeps a private field so that only
+  admission can build one, and `PreparedAdmission::covers` uses admission's
+  selection snapshot, so these types cannot move without changing those rules.
+- TODO: `store → execution`. `store/finalize.rs` names `AttemptCleanup`,
+  `AttemptEnd`, `StopIntent` and `ObservationUpdate`, and `store/execution.rs`
+  names `StopIntent`. `AttemptCleanup` holds `NeverLaunched`, which only the
+  execution module may create, and the store's own `CleanupEvidence`, so it
+  cannot move below the store unchanged.
+- TODO: the cycles `store ↔ submission`, `store ↔ execution` and
+  `publication ↔ execution` (`execution` calls `publication::service`;
+  `publication/service.rs` imports `AttemptCleanup`, `AttemptEnd` and
+  `StopIntent` from `execution::types`) remain. `submission ↔ inputs` and
+  `submission ↔ jobs` remain only through test hooks, and
+  `submission ↔ submission_fixture` is test-support code.
+- Removed on 2026-11-23: `store → inputs` and `store → publication` (limits now
+  in `domain`), `jobs → submission` in production (`SubmissionError`), and
+  `submission → http`, which existed only in admission tests.
+
+## Tests and fixtures
+
+| Kind | Location | Convention |
+| --- | --- | --- |
+| Unit tests | Next to the code | Put substantial tests in a sibling `<name>_tests.rs` included from the parent with `#[cfg(test)] #[path = "<name>_tests.rs"] mod tests;` (or as a named child module). Keep inline `mod tests` blocks small. Including a file as `mod tests` keeps the test path (`module::tests::name`) stable when it moves out of the parent file. |
+| Defect regressions | Next to the code | A separate `<topic>_regressions.rs` per fixed defect group, added without rewriting older tests. |
+| Integration tests | `crates/<crate>/tests/*.rs` | One Cargo test target per file. Verification catalogues refer to these target names, so do not rename them or move them between crates. |
+| Protected tests | `crates/*/tests/`, `crates/cli/src/commands/exit_rule_regressions.rs` | Some test files are byte-protected (hashes recorded in `scripts/protected-inputs.json`; the integration tests are also pinned to CRLF in [.gitattributes](.gitattributes)). Do not edit them. Add new tests in new files. |
+| Data fixtures | `crates/<crate>/tests/fixtures/` | Each folder has a `PROVENANCE.md`. Bytes are hashed or embedded, so line endings are fixed by `.gitattributes`. |
+| Test hosts | `crates/engine/examples/` | `discovery_test_host`, `selection_test_host`, `submission_test_host`, `submission_fixture_tool`, `execution_test_host`, `execution_fixture_worker` and `execution_fixture_tool`. They need `--features test-support`. |
+| Fixture modules | `crates/engine/src/submission_fixture.rs`, `crates/engine/src/execution_fixture.rs` | Prepared CPU test support and a fixture worker. `test-support` only (`execution_fixture` also in plain `cargo test`). |
+| Native fault seams | `crates/platform/src/native_test_hooks.rs` | Behind `native-test-hooks`. |
+| Child processes in engine tests | `crates/engine/src/submission/process_harness.rs` | Engine tests spawn children with `std::process`. The engine does not enable tokio's `process` feature: its process-wide SIGCHLD reaper makes the macOS worker launch refuse (`tests/child_exit_disposition.rs` guards production startup). |
+| Verification runners | `scripts/` | `verify-unix.sh` (Linux, WSL2, macOS) and `verify-windows.ps1` run every graph in one non-interactive command; `verify_protected_inputs.py` checks the protected-test hashes. |
+
+Many integration tests launch real engine and CLI binaries. See
+[Getting started today](README.md#getting-started-today) for the environment
+variables and the Windows independent-host runner.
+
+## Naming and file size
+
+- Name modules by responsibility (`access`, `admission`, `shutdown`), not
+  `utils`, `helpers` or `common`. Use the project vocabulary (support
+  definition, task, runtime profile, attempt, artifact) and do not invent a
+  second name for an existing fact.
+- A parent module is `foo.rs`, with children in `foo/`. Do not use `mod.rs`.
+- Soft cap: about 800 production lines per file, not counting tests. Above that,
+  split by responsibility. No file needs to be split just to reach a number.
+  Files still over the cap are `platform/src/windows.rs`, `platform/src/ipc.rs`
+  and the test-support module `engine/src/submission_fixture.rs`.
+- Default to private. Use `pub(super)` before `pub(crate)`, and `pub(crate)`
+  before `pub`. Items reach other crates only through re-exports in `lib.rs`.
+- Keep wire types (`dissect3d-api`), SQLite rows (`store`) and OS handles
+  (`dissect3d-platform`) separate. Do not create a catch-all `types` module.
+- Keep `#[cfg(unix)]`, `#[cfg(windows)]` and feature gates on the item they
+  protect. Do not use a module move to change where a gate applies.
+- Line endings differ between source files. Keep each file's existing style.
+
+## Adding a feature module
+
+1. Pick the layer. Wire types go in `dissect3d-api`. OS behaviour goes in
+   `dissect3d-platform`. Engine logic goes in a named engine module.
+2. Create `crates/engine/src/<feature>.rs` and declare it in `lib.rs`. Keep it
+   private, and add a `lib.rs` re-export only if another crate needs it.
+3. Put durable records in a new `store/<feature>.rs` with its own `Command`
+   variants handled by the store actor. Store code must not import the feature
+   module. Shared record types go in the layer below `store`.
+4. Add HTTP routes in `http/<feature>.rs`. Handlers decode, authenticate, call
+   the service and map errors.
+5. Add unit tests in `<feature>_tests.rs`, and integration tests as a new file
+   in `crates/engine/tests/`.
+6. Update this map if you add a module, a crate or a dependency direction.

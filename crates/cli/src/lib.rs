@@ -1,0 +1,771 @@
+//! CLI command entry point, local config orchestration and stable presentation.
+#![forbid(unsafe_code)]
+
+mod args;
+mod commands;
+mod config;
+mod connection;
+mod output;
+mod submissions;
+
+#[cfg(test)]
+mod output_fault_tests;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use args::{
+    Cli, Command, ConfigCommand, JobsCommand, ModelsCommand, ResultsCommand, RuntimesCommand,
+    StorageCommand, TasksCommand,
+};
+use clap::{Parser, error::ErrorKind};
+use config::{ConfigEnvironment, ConfigFile, ConfigProblem, default_config_path, resolve_config};
+use output::{CommandOutcome, ErrorInfo, render};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Run the offline CLI command subset implemented by the current feature slice.
+pub fn run() -> i32 {
+    let raw_args = std::env::args_os().collect::<Vec<_>>();
+    let explicit_json = raw_args.iter().any(|arg| arg == "--json");
+    let environment = ConfigEnvironment::capture();
+    let requested_json = explicit_json || environment.output_is_json();
+
+    let cli = match Cli::try_parse_from(&raw_args) {
+        Ok(cli) => cli,
+        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
+            print!("{error}");
+            return 0;
+        }
+        Err(error) if error.kind() == ErrorKind::DisplayVersion => {
+            println!("dissect3d {VERSION}");
+            return 0;
+        }
+        Err(error) => {
+            let outcome = CommandOutcome::failure(
+                "cli",
+                ErrorInfo::new("usage_error", "Invalid command or arguments"),
+            );
+            if requested_json {
+                render(&outcome, true);
+                eprintln!("Invalid command or arguments");
+            } else {
+                eprintln!("{}", error.render().to_string().trim());
+            }
+            return 2;
+        }
+    };
+
+    if cli.version {
+        if cli.json {
+            render(
+                &CommandOutcome::success(
+                    "version",
+                    serde_json::json!({
+                        "cli_version": VERSION,
+                        "cli_output_version": "1.0"
+                    }),
+                ),
+                true,
+            );
+        } else {
+            println!("dissect3d {VERSION}");
+        }
+        return 0;
+    }
+
+    let (config_path, explicitly_selected) = config_path(&environment);
+    #[cfg(windows)]
+    let config_path = if config_path.is_absolute() {
+        std::fs::canonicalize(&config_path).unwrap_or_else(|_| {
+            // Win32 final-component aliases must select the same sibling lock.
+            let mut path = config_path.clone();
+            if let Some(name) = config_path.file_name().and_then(|name| name.to_str()) {
+                path.set_file_name(name.trim_end_matches([' ', '.']));
+            }
+            path
+        })
+    } else {
+        config_path
+    };
+    if !config_path.is_absolute() {
+        let outcome = CommandOutcome::failure(
+            "config",
+            ErrorInfo::new("usage_error", "Configuration path must be absolute"),
+        );
+        if cli.json || requested_json {
+            render(&outcome, true);
+        } else {
+            eprintln!("Configuration path must be absolute");
+        }
+        return 2;
+    }
+    if let Some(exit_code) = stage3_preflight(
+        cli.command.as_ref(),
+        &config_path,
+        cli.json || requested_json,
+    ) {
+        return exit_code;
+    }
+    let allow_create = matches!(
+        &cli.command,
+        Some(Command::Config {
+            command: ConfigCommand::Set { .. }
+        })
+    );
+    let config = match ConfigFile::load(&config_path, explicitly_selected, allow_create) {
+        Ok(config) => config,
+        Err(problem) => {
+            let json_output = cli.json || requested_json;
+            let outcome = CommandOutcome::failure(
+                "config",
+                ErrorInfo::new("usage_error", problem.safe_message()),
+            );
+            if json_output {
+                render(&outcome, true);
+            } else {
+                eprintln!("{}", problem.safe_message());
+            }
+            return 2;
+        }
+    };
+
+    let preferences = match resolve_config(&config, &cli, &environment) {
+        Ok(preferences) => preferences,
+        Err(problem) => {
+            let json_output = cli.json || requested_json;
+            let outcome = CommandOutcome::failure(
+                "config",
+                ErrorInfo::new("usage_error", problem.safe_message()),
+            );
+            if json_output {
+                render(&outcome, true);
+            } else {
+                eprintln!("{}", problem.safe_message());
+            }
+            return 2;
+        }
+    };
+    let json_output = cli.json || preferences.output.value == "json";
+    let client_limits = dissect3d_api::ClientLimits {
+        connect_timeout: Duration::from_millis(
+            preferences
+                .numeric("connect_timeout_ms")
+                .unwrap_or(dissect3d_api::DEFAULT_CONNECT_TIMEOUT_MS),
+        ),
+        request_timeout: Duration::from_millis(
+            preferences
+                .numeric("read_timeout_ms")
+                .unwrap_or(dissect3d_api::DEFAULT_READ_TIMEOUT_MS),
+        ),
+        read_attempts: preferences.numeric("read_attempts").unwrap_or(1) as u8,
+        ..Default::default()
+    };
+
+    match cli.command {
+        Some(Command::Config { command }) => {
+            match run_config(command, &config, &preferences, &config_path) {
+                Ok(data) => {
+                    render(&CommandOutcome::success("config", data), json_output);
+                    0
+                }
+                Err(problem) => {
+                    let outcome = CommandOutcome::failure(
+                        "config",
+                        ErrorInfo::new("usage_error", problem.safe_message()),
+                    );
+                    if json_output {
+                        render(&outcome, true);
+                    } else {
+                        eprintln!("{}", problem.safe_message());
+                    }
+                    2
+                }
+            }
+        }
+        Some(Command::Engine { command }) => run_connected_command(
+            "engine",
+            commands::engine(
+                command,
+                &config,
+                &config_path,
+                preferences.numeric("start_timeout_ms").unwrap_or(15_000),
+                preferences.numeric("stop_timeout_ms").unwrap_or(15_000),
+                client_limits,
+            ),
+            json_output,
+        ),
+        Some(Command::Auth { command }) => {
+            let name = match &command {
+                args::AuthCommand::Setup { .. } => "auth setup",
+                args::AuthCommand::Authorize { .. } => "auth authorize",
+                args::AuthCommand::Status => "auth status",
+                args::AuthCommand::Revoke => "auth revoke",
+            };
+            run_connected_command(
+                name,
+                commands::auth(command, &config, &config_path, client_limits),
+                json_output,
+            )
+        }
+        Some(Command::Models { command }) => {
+            let name = match &command {
+                ModelsCommand::List { .. } => "models list",
+                ModelsCommand::Show { .. } => "models show",
+                ModelsCommand::Loaded { .. } => "models loaded",
+            };
+            run_discovery_command(
+                name,
+                commands::discovery::models(command, &config, &config_path, client_limits),
+                json_output,
+            )
+        }
+        Some(Command::Runtimes { command }) => {
+            let name = match &command {
+                RuntimesCommand::List { .. } => "runtimes list",
+                RuntimesCommand::Show { .. } => "runtimes show",
+            };
+            run_discovery_command(
+                name,
+                commands::discovery::runtimes(command, &config, &config_path, client_limits),
+                json_output,
+            )
+        }
+        Some(Command::Tasks { command }) => {
+            let name = match &command {
+                TasksCommand::List { .. } => "tasks list",
+                TasksCommand::Show { .. } => "tasks show",
+            };
+            run_discovery_command(
+                name,
+                commands::discovery::tasks(command, &config, &config_path, client_limits),
+                json_output,
+            )
+        }
+        Some(Command::Jobs {
+            command: JobsCommand::Submit(args),
+        }) => run_connected_command(
+            "jobs submit",
+            commands::execution::submit::submit_or_stage3(
+                *args,
+                &config,
+                &config_path,
+                client_limits,
+            ),
+            json_output,
+        ),
+        Some(Command::Run(args)) if args.detach => run_connected_command(
+            "run",
+            commands::execution::submit::submit_or_stage3(
+                args.definition,
+                &config,
+                &config_path,
+                client_limits,
+            ),
+            json_output,
+        ),
+        Some(Command::Jobs {
+            command: JobsCommand::Recover { sub_id },
+        }) => run_connected_command(
+            "jobs recover",
+            commands::execution::submit::recover_any(&sub_id, &config, &config_path, client_limits),
+            json_output,
+        ),
+        Some(Command::Jobs {
+            command: command @ (JobsCommand::List { .. } | JobsCommand::Show { .. }),
+        }) => {
+            let name = if matches!(&command, JobsCommand::List { .. }) {
+                "jobs list"
+            } else {
+                "jobs show"
+            };
+            match commands::jobs::inspect(command, &config, &config_path, client_limits) {
+                Ok(raw) => {
+                    if output::render_checked(&CommandOutcome::success_raw(name, raw), json_output)
+                        .is_ok()
+                    {
+                        0
+                    } else {
+                        19
+                    }
+                }
+                Err(error) => {
+                    run_connected_command::<serde_json::Value>(name, Err(error), json_output)
+                }
+            }
+        }
+        Some(Command::Jobs {
+            command:
+                JobsCommand::Watch {
+                    job_id,
+                    observe_timeout_ms,
+                },
+        }) => run_observe_command(
+            "jobs watch",
+            commands::job_outcome::Promise::Watch,
+            commands::observe::run_observe(
+                job_id,
+                observe_timeout_ms,
+                &config,
+                &config_path,
+                client_limits,
+            ),
+            json_output,
+        ),
+        Some(Command::Jobs {
+            command:
+                JobsCommand::Wait {
+                    job_id,
+                    observe_timeout_ms,
+                },
+        }) => run_observe_command(
+            "jobs wait",
+            commands::job_outcome::Promise::Wait,
+            commands::observe::run_observe(
+                job_id,
+                observe_timeout_ms,
+                &config,
+                &config_path,
+                client_limits,
+            ),
+            json_output,
+        ),
+        Some(Command::Jobs {
+            command: JobsCommand::Cancel { job_id },
+        }) => run_connected_command(
+            "jobs cancel",
+            commands::job_control::cancel(job_id, &config, &config_path, client_limits),
+            json_output,
+        ),
+        Some(Command::Jobs {
+            command:
+                JobsCommand::Retry {
+                    job_id,
+                    idempotency_key,
+                },
+        }) => run_connected_command(
+            "jobs retry",
+            commands::job_control::retry(
+                job_id,
+                idempotency_key,
+                &config,
+                &config_path,
+                client_limits,
+            ),
+            json_output,
+        ),
+        Some(Command::Results { command }) => match command {
+            ResultsCommand::List { limit, cursor } => {
+                match commands::results::list(limit, cursor, &config, &config_path, client_limits) {
+                    Ok(raw) => {
+                        if output::render_checked(
+                            &CommandOutcome::success_raw("results list", raw),
+                            json_output,
+                        )
+                        .is_ok()
+                        {
+                            0
+                        } else {
+                            19
+                        }
+                    }
+                    Err(error) => run_connected_command::<serde_json::Value>(
+                        "results list",
+                        Err(error),
+                        json_output,
+                    ),
+                }
+            }
+            ResultsCommand::Show { result_id } => {
+                match commands::results::show(result_id, &config, &config_path, client_limits) {
+                    Ok(raw) => {
+                        if output::render_checked(
+                            &CommandOutcome::success_raw("results show", raw),
+                            json_output,
+                        )
+                        .is_ok()
+                        {
+                            0
+                        } else {
+                            19
+                        }
+                    }
+                    Err(error) => run_connected_command::<serde_json::Value>(
+                        "results show",
+                        Err(error),
+                        json_output,
+                    ),
+                }
+            }
+            ResultsCommand::Download { result_id, output } => {
+                match commands::results::download(
+                    result_id,
+                    output,
+                    &config,
+                    &config_path,
+                    client_limits,
+                ) {
+                    Ok(report) => {
+                        let raw = match serde_json::value::to_raw_value(&report) {
+                            Ok(raw) => raw,
+                            Err(_) => return 16,
+                        };
+                        if output::render_checked(
+                            &CommandOutcome::success_raw("results download", raw),
+                            json_output,
+                        )
+                        .is_err()
+                        {
+                            eprintln!(
+                                "local_output_write_failed: downloaded result {} (job {}) with {} saved file(s), but stdout could not be written",
+                                report.result_id,
+                                report.job_id,
+                                report.files.len()
+                            );
+                            return 16;
+                        }
+                        0
+                    }
+                    Err(error) => run_connected_command::<serde_json::Value>(
+                        "results download",
+                        Err(error),
+                        json_output,
+                    ),
+                }
+            }
+        },
+        Some(Command::Storage {
+            command: StorageCommand::Show,
+        }) => match commands::results::storage_show(&config, &config_path, client_limits) {
+            Ok(success) => {
+                if output::render_checked(
+                    &CommandOutcome::success_raw("storage show", success.data)
+                        .with_warnings(success.warnings),
+                    json_output,
+                )
+                .is_ok()
+                {
+                    0
+                } else {
+                    19
+                }
+            }
+            Err(error) => {
+                run_connected_command::<serde_json::Value>("storage show", Err(error), json_output)
+            }
+        },
+        Some(Command::Run(args)) => {
+            match commands::foreground::run_foreground(args, &config, &config_path, client_limits) {
+                Ok(result) => {
+                    if output::render_checked(&result.outcome, json_output).is_err()
+                        && result.exit_code == 0
+                    {
+                        return 19;
+                    }
+                    result.exit_code
+                }
+                Err(error) => {
+                    run_connected_command::<serde_json::Value>("run", Err(error), json_output)
+                }
+            }
+        }
+        None => {
+            let outcome = CommandOutcome::failure(
+                "cli",
+                ErrorInfo::new("usage_error", "A command is required"),
+            );
+            render(&outcome, json_output);
+            2
+        }
+    }
+}
+
+fn stage3_preflight(
+    command: Option<&Command>,
+    config_path: &std::path::Path,
+    json: bool,
+) -> Option<i32> {
+    let failure = |name: &str, category: &'static str, message: &'static str, exit_code: i32| {
+        let outcome = CommandOutcome::failure_with_context(
+            name,
+            ErrorInfo::new(category, message),
+            Some(serde_json::Value::Bool(false)),
+            None,
+            None,
+        );
+        render(&outcome, json);
+        exit_code
+    };
+    match command {
+        Some(Command::Run(args)) => {
+            if let Some(raw) = args.observe_timeout_ms.as_deref()
+                && let Err(error) = commands::observe::ObserveTimeout::parse(raw)
+            {
+                return Some(failure(
+                    "run",
+                    error.category,
+                    error.message,
+                    error.exit_code,
+                ));
+            }
+            if let Some(code) =
+                commands::execution::preflight_definition("run", &args.definition, json)
+            {
+                return Some(code);
+            }
+            None
+        }
+        Some(Command::Jobs {
+            command: JobsCommand::Recover { sub_id },
+        }) => {
+            let Ok(id) = dissect3d_api::SubmissionId::parse(sub_id.clone()) else {
+                return Some(failure(
+                    "jobs recover",
+                    "usage_error",
+                    "Submission ID is invalid.",
+                    2,
+                ));
+            };
+            let result = (|| {
+                let profile = submissions::SubmissionRecords::open_existing(config_path)?;
+                let records = submissions::SubmissionRecords::lock(&profile)?;
+                records.load_any(&id)
+            })();
+            match result {
+                Err(error) => {
+                    let error = commands::submission::record_error(error);
+                    Some(failure(
+                        "jobs recover",
+                        error.category,
+                        error.message,
+                        error.exit_code,
+                    ))
+                }
+                Ok(_) => None,
+            }
+        }
+        Some(Command::Jobs {
+            command: JobsCommand::Submit(args),
+        }) => commands::execution::preflight_definition("jobs submit", args, json),
+        Some(Command::Jobs {
+            command: JobsCommand::List { .. } | JobsCommand::Show { .. },
+        }) => None,
+        Some(Command::Jobs {
+            command:
+                JobsCommand::Watch {
+                    job_id,
+                    observe_timeout_ms,
+                },
+        }) => preflight_observe("jobs watch", job_id, observe_timeout_ms.as_deref(), json),
+        Some(Command::Jobs {
+            command:
+                JobsCommand::Wait {
+                    job_id,
+                    observe_timeout_ms,
+                },
+        }) => preflight_observe("jobs wait", job_id, observe_timeout_ms.as_deref(), json),
+        Some(Command::Jobs {
+            command: JobsCommand::Cancel { job_id },
+        }) => {
+            if dissect3d_api::JobId::parse(job_id.clone()).is_err() {
+                return Some(failure(
+                    "jobs cancel",
+                    "usage_error",
+                    "Job ID is invalid",
+                    2,
+                ));
+            }
+            None
+        }
+        Some(Command::Jobs {
+            command:
+                JobsCommand::Retry {
+                    job_id,
+                    idempotency_key,
+                },
+        }) => {
+            if dissect3d_api::JobId::parse(job_id.clone()).is_err() {
+                return Some(failure("jobs retry", "usage_error", "Job ID is invalid", 2));
+            }
+            if let Some(key) = idempotency_key
+                && dissect3d_api::IdempotencyKey::parse(key).is_err()
+            {
+                return Some(failure(
+                    "jobs retry",
+                    "usage_error",
+                    "Idempotency key is invalid",
+                    2,
+                ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn preflight_observe(
+    command: &str,
+    job_id: &str,
+    observe_timeout_ms: Option<&str>,
+    json: bool,
+) -> Option<i32> {
+    if dissect3d_api::JobId::parse(job_id.to_owned()).is_err() {
+        let outcome = CommandOutcome::failure_with_context(
+            command,
+            ErrorInfo::new("usage_error", "Job ID is invalid"),
+            Some(serde_json::Value::Bool(false)),
+            None,
+            None,
+        );
+        render(&outcome, json);
+        return Some(2);
+    }
+    if let Some(raw) = observe_timeout_ms
+        && let Err(error) = commands::observe::ObserveTimeout::parse(raw)
+    {
+        let outcome = CommandOutcome::failure_with_context(
+            command,
+            ErrorInfo::new(error.category, error.message),
+            Some(serde_json::Value::Bool(false)),
+            None,
+            None,
+        );
+        render(&outcome, json);
+        return Some(error.exit_code);
+    }
+    None
+}
+
+fn run_observe_command(
+    command: &str,
+    promise: commands::job_outcome::Promise,
+    result: Result<commands::observe::ObserveEnd, commands::CommandError>,
+    json_output: bool,
+) -> i32 {
+    match result {
+        Ok(end) => {
+            let code = commands::job_outcome::exit_code(promise, &end);
+            let outcome = commands::job_outcome::render_outcome(command, promise, &end);
+            if output::render_checked(&outcome, json_output).is_err() && code == 0 {
+                return 19;
+            }
+            code
+        }
+        Err(error) => run_connected_command::<serde_json::Value>(command, Err(error), json_output),
+    }
+}
+
+fn run_connected_command<T: serde::Serialize>(
+    command: &str,
+    result: Result<T, commands::CommandError>,
+    json_output: bool,
+) -> i32 {
+    match result {
+        Ok(data) => {
+            let raw = match serde_json::value::to_raw_value(&data) {
+                Ok(raw) => raw,
+                Err(_) => return 19,
+            };
+            #[derive(serde::Deserialize, Default)]
+            struct Metadata {
+                accepted: Option<bool>,
+                sub_id: Option<String>,
+            }
+            let metadata: Metadata = serde_json::from_str(raw.get()).unwrap_or_default();
+            if output::render_checked(&CommandOutcome::success_raw(command, raw), json_output)
+                .is_err()
+            {
+                if metadata.accepted == Some(true) {
+                    output::write_stderr_line(&format!(
+                        "The job was accepted; output could not be written. Recovery identity: {}",
+                        metadata.sub_id.as_deref().unwrap_or("unknown")
+                    ));
+                }
+                return 19;
+            }
+            0
+        }
+        Err(error) => {
+            let context = error.context.unwrap_or_default();
+            let outcome = CommandOutcome::failure_with_context(
+                command,
+                ErrorInfo::new(error.category, error.message),
+                context.accepted,
+                context.operation_id,
+                context.data,
+            )
+            .with_raw_data(context.raw_data);
+            render(&outcome, json_output);
+            error.exit_code
+        }
+    }
+}
+
+fn run_discovery_command(
+    command: &str,
+    result: Result<commands::discovery::Success, commands::CommandError>,
+    json_output: bool,
+) -> i32 {
+    match result {
+        Ok(success) => {
+            render(
+                &CommandOutcome::success_raw(success.command, success.data)
+                    .with_warnings(success.warnings),
+                json_output,
+            );
+            0
+        }
+        Err(error) => {
+            let context = error.context.unwrap_or_default();
+            let outcome = CommandOutcome::failure_with_context(
+                command,
+                ErrorInfo::new(error.category, error.message),
+                context.accepted,
+                context.operation_id,
+                context.data,
+            )
+            .with_raw_data(context.raw_data);
+            render(&outcome, json_output);
+            error.exit_code
+        }
+    }
+}
+
+fn config_path(environment: &ConfigEnvironment) -> (PathBuf, bool) {
+    if let Some(path) = &environment.config_file {
+        return (path.clone(), true);
+    }
+    (default_config_path(environment), false)
+}
+
+fn run_config(
+    command: ConfigCommand,
+    config: &ConfigFile,
+    preferences: &config::EffectivePreferences,
+    path: &std::path::Path,
+) -> Result<serde_json::Value, ConfigProblem> {
+    match command {
+        ConfigCommand::Show => Ok(serde_json::json!({
+            "effective": preferences.as_json(),
+            "connection": config.connection_json(),
+        })),
+        ConfigCommand::Get { key } => {
+            let (value, source) = config.get_value(&key, preferences)?;
+            Ok(serde_json::json!({"key": key, "value": value, "source": source.as_str()}))
+        }
+        ConfigCommand::Set { key, value } => {
+            let _lock = config::lock_mutation(path)?;
+            let latest = ConfigFile::load(path, false, true)?;
+            let updated = latest.with_override(&key, &value)?;
+            updated.save(path)?;
+            Ok(serde_json::json!({"key": key, "value": updated.stored_value(&key)?}))
+        }
+        ConfigCommand::Unset { key } => {
+            let _lock = config::lock_mutation(path)?;
+            let latest = ConfigFile::load(path, false, false)?;
+            let updated = latest.without_override(&key)?;
+            updated.save(path)?;
+            Ok(serde_json::json!({"key": key, "removed": true}))
+        }
+    }
+}
