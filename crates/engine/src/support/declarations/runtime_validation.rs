@@ -7,7 +7,7 @@ pub(super) fn validate_runtime(
     raw: &RawDocument,
 ) -> Result<RuntimeRecord, CatalogError> {
     let value = &raw.value;
-    require_keys(
+    require_keys_with_optional(
         value,
         &[
             "schema_version",
@@ -25,7 +25,14 @@ pub(super) fn validate_runtime(
             "limitations",
             "evidence",
         ],
+        &["declared_cpu_fallbacks"],
     )?;
+    let declared_cpu_fallbacks = match value.get("declared_cpu_fallbacks") {
+        Some(fallbacks) => string_array(fallbacks, 64)
+            .filter(|entries| entries.iter().all(|entry| !entry.is_empty()))
+            .ok_or(CatalogError::InvalidPackage)?,
+        None => Vec::new(),
+    };
     if value["schema_version"] != "1.0" || value["runtime_ref"] != reference {
         return Err(CatalogError::InvalidPackage);
     }
@@ -117,6 +124,7 @@ pub(super) fn validate_runtime(
         description: value["description"].as_str().unwrap_or_default().to_owned(),
         test_only,
         declaration: value.clone(),
+        declared_cpu_fallbacks,
         unresolved_paths,
     })
 }

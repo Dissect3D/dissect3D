@@ -440,3 +440,55 @@ fn declared_failure_codes_keep_only_the_typed_accelerator_facts() {
     );
     assert!(decode_inbound(&long).is_err());
 }
+
+#[test]
+fn candidate_lengths_decode_independently_of_publication_limits() {
+    for (byte_length, valid) in [(0, false), (1, true), (268_435_457, true), (u64::MAX, true)] {
+        let line = frame(
+            "candidate",
+            json!({
+                "description_handle": "parts.json",
+                "files": [{
+                    "relative_name": "part.obj",
+                    "byte_length": byte_length,
+                    "sha256": "a".repeat(64),
+                }],
+            }),
+            &scoped(),
+        );
+        assert_eq!(decode_inbound(&line).is_ok(), valid, "{byte_length}");
+    }
+}
+
+#[test]
+fn part_set_candidate_bound_and_fallback_decode_before_supervision() {
+    for count in [16, 17, 64, 65] {
+        let files = (0..count)
+            .map(|i| {
+                json!({
+                    "relative_name": format!("part_{i}.obj"),
+                    "byte_length": 268_435_456,
+                    "sha256": "a".repeat(64),
+                })
+            })
+            .collect::<Vec<_>>();
+        let line = frame(
+            "candidate",
+            json!({"description_handle":"parts.json", "files":files}),
+            &scoped(),
+        );
+        assert_eq!(decode_inbound(&line).is_ok(), count <= 64, "{count}");
+    }
+    let failed = frame(
+        "execution_failed",
+        json!({"code":"undeclared_cpu_fallback"}),
+        &scoped(),
+    );
+    let WorkerReport::ExecutionFailed(code) = decode_inbound(&failed).unwrap().report else {
+        panic!("typed execution failure");
+    };
+    assert_eq!(
+        crate::execution::types::AttemptEnd::declared(code),
+        crate::execution::types::AttemptEnd::UndeclaredCpuFallback
+    );
+}

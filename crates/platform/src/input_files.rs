@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 
-const MAX_INPUT_BYTES: u64 = 268_435_456;
+pub(crate) const MAX_INPUT_BYTES: u64 = 268_435_456;
 const MAX_CHUNK_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -348,6 +348,9 @@ fn inspection_selection(
     let mut unresolved_paths = model.unresolved_paths.clone();
     unresolved_paths.extend(task.unresolved_paths.clone());
     unresolved_paths.extend(runtime.unresolved_paths.clone());
+    if super::resolver::missing_adapter_entrypoint(model, task, runtime) {
+        unresolved_paths.push("adapter.entrypoint".to_owned());
+    }
     unresolved_paths.sort();
     unresolved_paths.dedup();
     Ok(InspectionSelection {

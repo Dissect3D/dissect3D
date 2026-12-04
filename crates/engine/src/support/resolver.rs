@@ -45,7 +45,7 @@ pub(super) fn resolve(
         .runtimes
         .get(runtime_ref)
         .ok_or(DiscoveryError::NotFound)?;
-    if !runtime.unresolved_paths.is_empty() {
+    if !runtime.unresolved_paths.is_empty() || missing_adapter_entrypoint(model, task, runtime) {
         return Err(DiscoveryError::RequiredFeatureUnsupported);
     }
 
@@ -146,6 +146,16 @@ pub(super) fn resolve(
         runtime_sha256: runtime.document_sha256.clone(),
         variant: variant_id.to_owned(),
     })
+}
+
+pub(super) fn missing_adapter_entrypoint(
+    model: &super::ModelRecord,
+    task: &super::TaskBindingRecord,
+    runtime: &super::RuntimeRecord,
+) -> bool {
+    runtime.declaration["execution_kind"] == "managed_python"
+        && model.adapter_entrypoint.is_none()
+        && task.task_shape.is_some()
 }
 
 fn string(value: &Value, path: &str) -> String {

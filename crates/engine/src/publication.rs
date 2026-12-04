@@ -6,6 +6,7 @@ use crate::store::execution::DispatchRecord;
 use crate::submission::obj::{MAX_BYTES, ObjError, parse_obj_until};
 use dissect3d_api::*;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -78,6 +79,11 @@ pub(crate) struct ValidatedCandidate {
     resolved: ResolvedJob,
     input: InputIdentity,
 }
+
+enum ValidatedPublication {
+    Rp01(Box<ValidatedCandidate>),
+    PartSet10(Box<part_set::ValidatedPartSet>),
+}
 /// The canonical manifest, serialized once. Later reads serve these exact
 /// bytes; nothing re-serializes a stored manifest.
 pub(crate) struct ManifestBytes {
@@ -97,6 +103,35 @@ fn digest(bytes: &[u8], deadline: Instant) -> Result<[u8; 32], PublicationError>
     for turn in bytes.chunks(65_536) {
         budget(deadline)?;
         hash.update(turn);
+    }
+    budget(deadline)?;
+    Ok(hash.finalize().into())
+}
+
+fn stream_digest(
+    mut reader: impl Read,
+    length: u64,
+    deadline: Instant,
+) -> Result<[u8; 32], PublicationError> {
+    let mut hash = Sha256::new();
+    let mut remaining = length;
+    let mut buffer = [0u8; 65_536];
+    loop {
+        budget(deadline)?;
+        let cap = buffer.len().min(remaining.saturating_add(1) as usize);
+        let count = reader
+            .read(&mut buffer[..cap])
+            .map_err(|_| PublicationError::Storage)?;
+        if count == 0 {
+            if remaining != 0 {
+                return Err(PublicationError::InvalidCandidate);
+            }
+            break;
+        }
+        remaining = remaining
+            .checked_sub(count as u64)
+            .ok_or(PublicationError::InvalidCandidate)?;
+        hash.update(&buffer[..count]);
     }
     budget(deadline)?;
     Ok(hash.finalize().into())
@@ -280,6 +315,7 @@ impl ValidatedCandidate {
     }
 }
 pub(crate) mod capture;
+mod part_set;
 pub(crate) mod policy;
 pub(crate) mod service;
 pub(crate) mod storage;
@@ -329,3 +365,8 @@ pub(crate) fn capability() -> dissect3d_api::ResultPublicationCapability {
 #[cfg(test)]
 #[path = "publication_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn lock_validation_tests() -> std::sync::MutexGuard<'static, ()> {
+    tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}

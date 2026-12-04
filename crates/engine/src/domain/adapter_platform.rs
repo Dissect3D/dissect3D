@@ -8,10 +8,10 @@ use dissect3d_api::ValidationFinding;
 /// Closed `support.tasks[].task_shape` enum (`C-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "test-support")),
     expect(
         dead_code,
-        reason = "catalog and publication consumers follow in T-04/T-06"
+        reason = "controlled catalog declarations are composed in test support"
     )
 )]
 pub(crate) enum TaskShape {
@@ -21,13 +21,6 @@ pub(crate) enum TaskShape {
     MeshPartCompletion,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "catalog and publication consumers follow in T-04/T-06"
-    )
-)]
 impl TaskShape {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -38,6 +31,7 @@ impl TaskShape {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "image_part_count" => Self::ImagePartCount,
@@ -51,7 +45,6 @@ impl TaskShape {
 
 /// `adapter.entrypoint` for `managed_python` execution (`C-01`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "catalog and launch consumers follow in T-04/T-08")]
 pub(crate) struct AdapterEntrypoint {
     pub(crate) module: String,
     pub(crate) class_name: String,
@@ -59,9 +52,12 @@ pub(crate) struct AdapterEntrypoint {
 
 /// Closed tagged `x-output-policy.part_count` rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "catalog and publication consumers follow in T-04/T-06"
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "controlled catalog declarations are composed in test support"
+    )
 )]
 pub(crate) enum PartCountRule {
     Exact(u32),
@@ -70,9 +66,12 @@ pub(crate) enum PartCountRule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "catalog and publication consumers follow in T-04/T-06"
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "controlled catalog declarations are composed in test support"
+    )
 )]
 pub(crate) enum SegmentationFaceRefs {
     Forbidden,
@@ -82,10 +81,6 @@ pub(crate) enum SegmentationFaceRefs {
 
 /// A part-set output's declared `x-output-policy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "catalog and publication consumers follow in T-04/T-06"
-)]
 pub(crate) struct PartSetOutputPolicy {
     pub(crate) mandatory: bool,
     pub(crate) partial_allowed: bool,
@@ -100,7 +95,6 @@ pub(crate) struct PartSetOutputPolicy {
 /// Facts `dissect3d.part_set.validator@1` needs from the resolved support,
 /// threaded on the attempt so publication never reads the catalog itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "publication consumers follow in T-06/T-08")]
 pub(crate) struct PartSetPublishContext {
     pub(crate) task_shape: TaskShape,
     pub(crate) output_policy: PartSetOutputPolicy,
@@ -127,6 +121,11 @@ pub(crate) struct InvalidFindings;
 pub(crate) struct ValidationFindings(Vec<ValidationFinding>);
 
 impl ValidationFindings {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn from_invalid_test_input(findings: Vec<ValidationFinding>) -> Self {
+        Self(findings)
+    }
+
     pub(crate) fn new(findings: Vec<ValidationFinding>) -> Result<Self, InvalidFindings> {
         let findings = Self(findings);
         findings.to_json_opt()?;

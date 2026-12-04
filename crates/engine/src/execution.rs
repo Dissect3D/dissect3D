@@ -23,6 +23,7 @@ pub(crate) mod reclamation;
 pub(crate) mod recovery;
 pub(crate) mod scheduler;
 pub(crate) mod shutdown;
+mod stops;
 pub(crate) mod supervisor;
 pub(crate) mod types;
 

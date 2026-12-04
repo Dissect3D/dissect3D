@@ -370,7 +370,7 @@ pub(super) fn finish(
     {
         return Err(ErrorCode::CapacityExceeded.into());
     }
-    if candidate.obj_summaries.len() != candidate.original_inputs.len() {
+    if !candidate.has_complete_input_validation() {
         return Err(ErrorCode::InvalidInput.into());
     }
     let now = observe_wall_time_at(&transaction, now_ms()?)?;

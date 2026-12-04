@@ -142,7 +142,7 @@ pub(super) fn validate_tested_profiles(
 pub(super) fn validate_evidence(value: &Value) -> Result<BTreeSet<String>, CatalogError> {
     let mut ids = BTreeSet::new();
     for item in array(value, 1024).ok_or(CatalogError::InvalidPackage)? {
-        require_keys(
+        require_keys_with_optional(
             item,
             &[
                 "id",
@@ -156,7 +156,30 @@ pub(super) fn validate_evidence(value: &Value) -> Result<BTreeSet<String>, Catal
                 "limitations",
                 "invalidated_by",
             ],
+            &[
+                "conformance_kit_version",
+                "runtime_ref",
+                "conformance_validity_effect",
+            ],
         )?;
+        if let Some(version) = item.get("conformance_kit_version") {
+            version_value(version)?;
+        }
+        if let Some(runtime_ref) = item.get("runtime_ref")
+            && !runtime_ref
+                .as_str()
+                .is_some_and(|reference| valid_reference(reference, false))
+        {
+            return Err(CatalogError::InvalidPackage);
+        }
+        if let Some(effect) = item.get("conformance_validity_effect")
+            && !matches!(
+                effect.as_str(),
+                Some("valid" | "revalidation_required" | "invalidated")
+            )
+        {
+            return Err(CatalogError::InvalidPackage);
+        }
         let id = ident(&item["id"])?;
         if !ids.insert(id.to_owned()) {
             return Err(CatalogError::InvalidPackage);
@@ -229,12 +252,17 @@ pub(super) fn validate_asset_graph(assets: &[Value]) -> Result<(), CatalogError>
     Ok(())
 }
 
+pub(super) struct ConstraintValidators {
+    pub(super) legacy: bool,
+    pub(super) part_set: bool,
+}
+
 pub(super) fn validate_constraints(
     value: &Value,
     input: &Value,
     params: &Value,
     output: &Value,
-    known_validator: bool,
+    validators: ConstraintValidators,
     unresolved: &mut Vec<String>,
     prefix: &str,
 ) -> Result<(), CatalogError> {
@@ -270,16 +298,24 @@ pub(super) fn validate_constraints(
         let validator_id = ident(&validator["id"])?;
         let validator_revision =
             nonempty_text(&validator["revision"], 128).ok_or(CatalogError::InvalidPackage)?;
-        let known_kind = matches!(
-            kind,
-            "alignment" | "requires" | "mutually_exclusive" | "range_relation"
-        );
+        let known_kind =
+            matches!(
+                kind,
+                "alignment" | "requires" | "mutually_exclusive" | "range_relation"
+            ) || (validators.part_set && kind == "alpha_valid" && part_set_validator(validator));
         if known_kind {
             match kind {
                 "alignment" | "requires" | "mutually_exclusive" if names.len() < 2 => {
                     return Err(CatalogError::InvalidPackage);
                 }
                 "range_relation" if names.len() != 2 => return Err(CatalogError::InvalidPackage),
+                "alpha_valid"
+                    if !matches!(names.as_slice(), [image, prep]
+                        if image.starts_with("inputs.") && prep.starts_with("parameters.")
+                            && property_type(params, prep.trim_start_matches("parameters.")) == Some("string")) =>
+                {
+                    return Err(CatalogError::InvalidPackage);
+                }
                 _ => {}
             }
             if kind == "range_relation" {
@@ -297,11 +333,11 @@ pub(super) fn validate_constraints(
                 }
             }
         }
-        if !known_kind
-            || !known_validator
-            || validator_id != dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
-            || validator_revision != dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION
-        {
+        let accepted_validator = (validators.legacy
+            && validator_id == dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
+            && validator_revision == dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION)
+            || (validators.part_set && part_set_validator(validator));
+        if !known_kind || !accepted_validator {
             unresolved.push(format!("{prefix}[{index}]"));
         }
     }

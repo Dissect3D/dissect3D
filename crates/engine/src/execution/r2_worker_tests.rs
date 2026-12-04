@@ -132,7 +132,8 @@ impl Attempt {
             inputs: self.handles.inputs.clone(),
             output_staging_handle: self.handles.output_staging_handle.clone(),
             effective_parameters_handle: self.handles.effective_parameters_handle.clone(),
-            stages: STAGES,
+            stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
+            publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             device_grant: None,
             limits: SupervisionLimits {
                 // The worker hashes its own executable before `hello`; a large

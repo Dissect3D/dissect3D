@@ -557,8 +557,12 @@ fn a_refused_candidate_finalizes_through_the_real_store() {
             },
             cleanup: evidence(&attempt),
             staging,
-            input: identity,
-            input_reader: f.root.open_immutable_input(&probe).unwrap(),
+            inputs: vec![crate::execution::types::VerifiedAttemptInput {
+                role: "mesh".into(),
+                identity,
+                reader: f.root.open_immutable_input(&probe).unwrap(),
+            }],
+            part_set: None,
         },
     );
     assert!(matches!(outcome, PublishOutcome::Ended(_)), "{outcome:?}");
@@ -583,4 +587,288 @@ fn a_refused_candidate_finalizes_through_the_real_store() {
         "nothing reserved or published"
     );
     assert_eq!(f.store.result_usage().unwrap(), ResultUsage::default());
+}
+
+fn part_set_request(
+    f: &Fixture,
+    job: &JobId,
+    count: u32,
+    placeholder: bool,
+) -> crate::publication::service::PublishRequest {
+    use crate::domain::adapter_platform::{
+        PartCountRule, PartSetOutputPolicy, PartSetPublishContext, SegmentationFaceRefs, TaskShape,
+    };
+    use crate::execution::types::VerifiedAttemptInput;
+    use crate::publication::service::PublishRequest;
+    use crate::worker_protocol::{CandidateFile, CandidateReport};
+    use dissect3d_api::{
+        PART_SET_VALIDATOR_ID, PART_SET_VALIDATOR_REVISION, ResolvedJob, ValidationEvidence,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let initial = f.store.show_job(f.auth.clone(), job.clone()).unwrap();
+    let mut resolved: ResolvedJob = initial.resolved;
+    resolved.validation = vec![ValidationEvidence {
+        validator_id: PART_SET_VALIDATOR_ID.into(),
+        revision: PART_SET_VALIDATOR_REVISION.into(),
+        status: "passed".into(),
+    }];
+    let input = resolved.inputs["mesh"][0].clone();
+    resolved.inputs.insert("second".into(), vec![input.clone()]);
+    db(f)
+        .execute(
+            "UPDATE jobs SET resolved_json=?2 WHERE job_id=?1",
+            rusqlite::params![job.as_str(), serde_json::to_string(&resolved).unwrap()],
+        )
+        .unwrap();
+    let record = launched(f, job);
+    let attempt = AttemptRef::from(&record);
+    let staging = f
+        .root
+        .create_attempt_root(
+            &RelativePath::parse(format!("execution/attempts/{}/staging", attempt.attempt_id))
+                .unwrap(),
+        )
+        .unwrap();
+    let mut files = Vec::new();
+    let mut write = |name: String, bytes: &[u8]| {
+        std::fs::write(staging.worker_path().join(&name), bytes).unwrap();
+        files.push(CandidateFile {
+            relative_name: name,
+            byte_length: bytes.len() as u64,
+            sha256: Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        });
+    };
+    let mut parts = Vec::new();
+    for index in 0..count {
+        let name = format!("part_{index}.obj");
+        write(
+            name.clone(),
+            if placeholder {
+                b"v 0 0 0\n"
+            } else {
+                include_bytes!("../../tests/fixtures/submission/tetrahedron.obj")
+            },
+        );
+        parts.push(json!({
+            "component_id":format!("part_{index}"),"part_index":index,"filename":name,
+            "format":"obj","role":"part_mesh","status":"valid","failure_reason":null,"parent_id":null,
+            "local_transform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]
+        }));
+    }
+    let mut auxiliary = vec![b' '; 1_100_000];
+    auxiliary[..2].copy_from_slice(b"{}");
+    write("detail.json".into(), &auxiliary);
+    let desc = json!({
+        "description_version":"1.0","task_shape":"image_part_count","parts":parts,
+        "auxiliary_files":[{"filename":"detail.json","role":"bounding_boxes","format":"json","mandatory":false}],
+        "coordinates":{"axes":"unknown","handedness":"unknown","units":"unknown","scale_assumption":"unknown"},
+        "materials":{"status":"none","filenames":[]},
+        "provenance_notes":{"preprocessing_path":null,"effective_seed":null,"declared_cpu_fallbacks":[],
+            "transformations":[],"reproducibility_limits":[]}
+    });
+    std::fs::write(
+        staging.worker_path().join("parts.json"),
+        serde_json::to_vec(&desc).unwrap(),
+    )
+    .unwrap();
+    let path = RelativePath::parse(format!("inputs/data/{}.bin", input.input_id.as_str())).unwrap();
+    PublishRequest {
+        dispatch: record,
+        report: CandidateReport {
+            description_handle: "parts.json".into(),
+            files,
+        },
+        cleanup: evidence(&attempt),
+        staging,
+        inputs: ["mesh", "second"]
+            .into_iter()
+            .map(|role| VerifiedAttemptInput {
+                role: role.to_owned(),
+                identity: input.clone(),
+                reader: f.root.open_immutable_input(&path).unwrap(),
+            })
+            .collect(),
+        part_set: Some(PartSetPublishContext {
+            task_shape: TaskShape::ImagePartCount,
+            output_policy: PartSetOutputPolicy {
+                mandatory: true,
+                partial_allowed: false,
+                formats: vec!["obj".into()],
+                part_count: PartCountRule::Exact(count),
+                segmentation_face_refs: SegmentationFaceRefs::Forbidden,
+                require_unassigned_faces_list: false,
+                require_non_degenerate_geometry: true,
+                max_parts: 64,
+            },
+            declared_cpu_fallbacks: vec![],
+            intentional_modifications: vec![],
+            conformance_kit_version: Some("1.0".into()),
+            extra_required_features: vec![],
+        }),
+    }
+}
+
+#[test]
+fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
+    use crate::publication::service::{PublishOutcome, publish_blocking};
+    use crate::publication::storage::{
+        ARTIFACT_STREAM_CHUNK_BYTES, VerifiedArtifact, check_result_availability,
+        open_verified_artifact, read_committed,
+    };
+    use dissect3d_api::{ResultAvailability, ResultsQuery};
+    use sha2::Digest;
+    use std::io::Read;
+    let _serial = crate::publication::lock_validation_tests();
+    let f = Fixture::new();
+    let job = accept(&f, "real-part-set").job_id;
+    let request = part_set_request(&f, &job, 17, false);
+    let attempt = AttemptRef::from(&request.dispatch);
+    let outcome = publish_blocking(&f.store, &f.root, request);
+    let PublishOutcome::Published(receipt) = outcome else {
+        panic!("part-set publication failed: {outcome:?}");
+    };
+    let row = facts(&f, &attempt);
+    assert_eq!(
+        (
+            row.0.as_str(),
+            row.3.as_str(),
+            row.6.as_deref(),
+            row.7,
+            row.8,
+            row.9
+        ),
+        ("succeeded", "confirmed", Some("published"), 1, 1, 1)
+    );
+    let count: i64 = db(&f)
+        .query_row(
+            "SELECT count(*) FROM result_files WHERE result_id=?1",
+            [&receipt.result_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 19);
+    let results_auth = super::retry_tests::authorize(&f);
+    let manifest_file = f
+        .store
+        .result_manifest_file(results_auth.clone(), receipt.result_id)
+        .unwrap();
+    let manifest = dissect3d_api::decode_part_set_manifest(
+        &read_committed(&f.root, &manifest_file.file).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest.files.len(), 18);
+    assert_eq!(manifest.provenance.input_identities.len(), 2);
+    let detail = manifest
+        .files
+        .iter()
+        .find(|file| file.filename == "detail.json")
+        .unwrap();
+    let stored = f
+        .store
+        .result_artifact_file(results_auth.clone(), detail.artifact_id.clone())
+        .unwrap();
+    let VerifiedArtifact::Chunked {
+        mut reader,
+        chunk_digests,
+    } = open_verified_artifact(&f.root, &stored).unwrap()
+    else {
+        panic!("oversized artifact must use chunk verification");
+    };
+    let mut first = [0; ARTIFACT_STREAM_CHUNK_BYTES];
+    reader.read_exact(&mut first).unwrap();
+    assert_eq!(&first[..2], b"{}");
+    assert_eq!(chunk_digests.len(), 17);
+    assert_eq!(
+        chunk_digests[0],
+        <[u8; 32]>::from(sha2::Sha256::digest(first))
+    );
+    assert_eq!(stored.file.byte_length, 1_100_000);
+    let page = f
+        .store
+        .list_results_raw(results_auth, ResultsQuery::default())
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(
+        check_result_availability(&f.root, &page.rows[0]),
+        ResultAvailability::Available
+    );
+    for (column, invalid) in [("filename", "different.json"), ("media_type", "text/plain")] {
+        let original = if column == "filename" {
+            &detail.filename
+        } else {
+            &detail.media_type
+        };
+        let db = db(&f);
+        let sql = format!("UPDATE result_files SET {column}=?1 WHERE object_name=?2");
+        db.execute(&sql, [invalid, detail.artifact_id.as_str()])
+            .unwrap();
+        let auth = super::retry_tests::authorize(&f);
+        let page = f
+            .store
+            .list_results_raw(auth.clone(), ResultsQuery::default())
+            .unwrap();
+        let stored = f
+            .store
+            .result_artifact_file(auth, detail.artifact_id.clone())
+            .unwrap();
+        assert!(matches!(
+            open_verified_artifact(&f.root, &stored),
+            Err(crate::publication::storage::ArtifactFault::Integrity)
+        ));
+        assert_eq!(
+            check_result_availability(&f.root, &page.rows[0]),
+            ResultAvailability::IntegrityFault
+        );
+        db.execute(&sql, [original, &detail.artifact_id]).unwrap();
+    }
+}
+
+#[test]
+fn invalid_part_set_finalizes_with_findings_before_reserving_or_writing_results() {
+    use crate::publication::service::{PublishOutcome, publish_blocking};
+    let _serial = crate::publication::lock_validation_tests();
+    let f = Fixture::new();
+    let job = accept(&f, "invalid-part-set").job_id;
+    let request = part_set_request(&f, &job, 1, true);
+    let attempt = AttemptRef::from(&request.dispatch);
+    assert!(matches!(
+        publish_blocking(&f.store, &f.root, request),
+        PublishOutcome::Ended(_)
+    ));
+    let row = facts(&f, &attempt);
+    assert_eq!(
+        (
+            row.0.as_str(),
+            row.2.as_deref(),
+            row.3.as_str(),
+            row.6,
+            row.7,
+            row.8
+        ),
+        (
+            "failed",
+            Some("result_validation_failed"),
+            "confirmed",
+            None,
+            0,
+            0
+        )
+    );
+    assert_eq!(f.store.result_usage().unwrap(), ResultUsage::default());
+    assert_eq!(
+        std::fs::read_dir(f.root.path().join("results/objects")).map_or(0, |files| files.count()),
+        0
+    );
+    let snapshot = f.store.execution_job_snapshot(f.auth.clone(), job).unwrap();
+    assert_eq!(snapshot.validation_findings.len(), 1);
+    assert_eq!(
+        snapshot.validation_findings[0].component_id.as_deref(),
+        Some("part_0")
+    );
+    assert_eq!(snapshot.validation_findings[0].part_index, Some(0));
 }

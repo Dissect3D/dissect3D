@@ -25,14 +25,23 @@
 //! refuses before charging or writing anything. Windows uses the DS-G04
 //! namespace-durability protocol (decision 2026-11-23); physical power-loss
 //! evidence remains a separate open gate on every target.
-use super::{ManifestBytes, PublicationError, ValidatedCandidate, budget, digest};
+use super::{
+    ManifestBytes, PublicationError, ValidatedCandidate, ValidatedPublication, budget, digest,
+    part_set::ValidatedPartSet, stream_digest,
+};
 use crate::CoreError;
+use crate::domain::publication_policy::{
+    ARTIFACT_BYTES_PER_ATTEMPT_MAX, MANIFEST_BYTES_PER_ATTEMPT_MAX, PublicationLimitsMode,
+};
 use crate::store::results::{
     FileRole, PublicationReservation, ReclaimBatch, ReservedFile, generated_name,
 };
-use dissect3d_api::JobId;
+use crate::store::results_commit::CommittedFile;
+use crate::store::results_reads::{RawResultRow, StoredResultFile};
+use dissect3d_api::{JobId, ParsedResultManifest, PartSetManifest};
 use dissect3d_platform::{DurableArtifact, OwnedInputScan, OwnedRoot, PlatformError, RelativePath};
-use std::io::Read;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +50,7 @@ const OBJECTS_DIR: &str = "results/objects";
 const QUARANTINE_DIR: &str = "results/quarantine";
 /// The reserved local name of the canonical manifest (RP-005).
 const MANIFEST_FILENAME: &str = "manifest.json";
+pub(crate) const ARTIFACT_STREAM_CHUNK_BYTES: usize = 65_536;
 
 /// The Store operations publication storage relies on. `Store` is the
 /// production ledger; tests drive the same SQL through a seeded connection.
@@ -334,29 +344,133 @@ fn prepare_publication_with(
             Arc::from(manifest),
         ),
     ];
-    let available_space_bytes = root.available_space_bytes().map_err(storage)?;
+    let reservation = PublicationReservation {
+        result_id,
+        publication_id,
+        job_id: candidate.job_id.as_str().to_owned(),
+        attempt_id: candidate.attempt_id.clone(),
+        limits_mode: PublicationLimitsMode::Rp01,
+        files: files.iter().map(|(file, _)| file.clone()).collect(),
+        available_space_bytes: root.available_space_bytes().map_err(storage)?,
+    };
+    prepare_reserved(
+        ledger,
+        reservation,
+        version,
+        published_at_ms,
+        deadline,
+        |index, file| prepare_file(root, file, &files[index].1, deadline, hook),
+    )
+}
+
+pub(super) fn prepare_validated_publication(
+    ledger: &impl ResultLedger,
+    root: &OwnedRoot,
+    candidate: &ValidatedPublication,
+    deadline: Instant,
+) -> Result<PreparedPublication, PublicationError> {
+    match candidate {
+        ValidatedPublication::Rp01(candidate) => {
+            prepare_publication(ledger, root, candidate, deadline)
+        }
+        ValidatedPublication::PartSet10(candidate) => {
+            prepare_part_set(ledger, root, candidate, deadline)
+        }
+    }
+}
+
+fn prepare_part_set(
+    ledger: &impl ResultLedger,
+    root: &OwnedRoot,
+    candidate: &ValidatedPartSet,
+    deadline: Instant,
+) -> Result<PreparedPublication, PublicationError> {
     budget(deadline)?;
-    ledger
-        .reserve(PublicationReservation {
-            result_id: result_id.clone(),
-            publication_id: publication_id.clone(),
-            job_id: candidate.job_id.as_str().to_owned(),
-            attempt_id: candidate.attempt_id.clone(),
-            limits_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
-            files: files.iter().map(|(file, _)| file.clone()).collect(),
-            available_space_bytes,
+    root.check_durable_mutation_support().map_err(storage)?;
+    let result_id = new_id("res_")?;
+    let publication_id = new_id("pub_")?;
+    let ids = candidate
+        .artifacts
+        .iter()
+        .map(|_| new_id("art_"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let published_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| PublicationError::Storage)?
+        .as_millis() as u64;
+    let ManifestBytes {
+        version,
+        bytes: manifest,
+        sha256,
+    } = candidate.build_manifest(&result_id, &publication_id, &ids, published_at_ms)?;
+    let mut files = candidate
+        .manifest
+        .files
+        .iter()
+        .zip(&candidate.artifacts)
+        .zip(ids)
+        .map(|((file, artifact), object_name)| ReservedFile {
+            object_name,
+            role: FileRole::Artifact,
+            filename: file.filename.clone(),
+            media_type: file.media_type.clone(),
+            byte_length: artifact.length,
+            sha256: artifact.sha256,
         })
-        .map_err(from_store)?;
-    // From here the charge stays until a commit keeps it or reclamation has
-    // durably deleted every name below. This call is synchronous: when it
-    // returns, its native writes have finished, so an error may hand the
-    // allocation to reclamation. If recording that fails the allocation stays
-    // `preparing` and is reclaimed only after restart.
+        .collect::<Vec<_>>();
+    files.push(ReservedFile {
+        object_name: publication_id.clone(),
+        role: FileRole::Manifest,
+        filename: MANIFEST_FILENAME.to_owned(),
+        media_type: "application/json".to_owned(),
+        byte_length: manifest.len() as u64,
+        sha256,
+    });
+    let reservation = PublicationReservation {
+        result_id,
+        publication_id,
+        job_id: candidate.manifest.job_id.as_str().to_owned(),
+        attempt_id: candidate.manifest.attempt_id.clone(),
+        limits_mode: PublicationLimitsMode::PartSet10,
+        files,
+        available_space_bytes: root.available_space_bytes().map_err(storage)?,
+    };
+    prepare_reserved(
+        ledger,
+        reservation,
+        version,
+        published_at_ms,
+        deadline,
+        |index, file| {
+            if let Some(artifact) = candidate.artifacts.get(index) {
+                let mut source = &artifact.file;
+                source
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|_| PublicationError::Storage)?;
+                prepare_streaming_file(root, file, source, deadline)
+            } else {
+                prepare_streaming_file(root, file, manifest.as_slice(), deadline)
+            }
+        },
+    )
+}
+
+fn prepare_reserved(
+    ledger: &impl ResultLedger,
+    reservation: PublicationReservation,
+    version: &'static str,
+    published_at_ms: u64,
+    deadline: Instant,
+    mut create: impl FnMut(usize, &ReservedFile) -> Result<DurableArtifact, PublicationError>,
+) -> Result<PreparedPublication, PublicationError> {
+    let job_id = JobId::parse(&reservation.job_id).map_err(|_| PublicationError::Storage)?;
+    budget(deadline)?;
+    ledger.reserve(reservation.clone()).map_err(from_store)?;
     let written = (|| {
-        let mut prepared = Vec::with_capacity(files.len());
-        for (file, bytes) in files {
+        let mut prepared = Vec::with_capacity(reservation.files.len());
+        for (index, file) in reservation.files.into_iter().enumerate() {
             budget(deadline)?;
-            let durable = prepare_file(root, &file, &bytes, deadline, hook)?;
+            let durable = create(index, &file)?;
             prepared.push(PreparedFile {
                 object_name: file.object_name,
                 role: file.role,
@@ -368,25 +482,64 @@ fn prepare_publication_with(
             });
         }
         budget(deadline)?;
-        ledger.mark_prepared(&result_id).map_err(from_store)?;
+        ledger
+            .mark_prepared(&reservation.result_id)
+            .map_err(from_store)?;
         Ok(prepared)
     })();
-    let prepared = match written {
-        Ok(prepared) => prepared,
+    let files = match written {
+        Ok(files) => files,
         Err(error) => {
-            let _ = ledger.abandon(&result_id);
+            // Native writes are over before handing anything to reclamation.
+            let _ = ledger.abandon(&reservation.result_id);
             return Err(error);
         }
     };
     Ok(PreparedPublication {
-        result_id,
-        publication_id,
-        job_id: candidate.job_id.clone(),
-        attempt_id: candidate.attempt_id.clone(),
+        result_id: reservation.result_id,
+        publication_id: reservation.publication_id,
+        attempt_id: reservation.attempt_id,
+        job_id,
         published_at_ms,
         manifest_version: version,
-        files: prepared,
+        files,
     })
+}
+
+fn prepare_streaming_file(
+    root: &OwnedRoot,
+    file: &ReservedFile,
+    mut source: impl Read,
+    deadline: Instant,
+) -> Result<DurableArtifact, PublicationError> {
+    struct Within<'a, R>(&'a mut R, Instant);
+    impl<R: Read> Read for Within<'_, R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if Instant::now() >= self.1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            self.0.read(buffer)
+        }
+    }
+    let object = under(OBJECTS_DIR, &file.object_name)?;
+    let prepared = root.prepare_artifact_streaming(
+        &under(STAGING_DIR, &file.object_name)?,
+        &object,
+        Within(&mut source, deadline),
+        file.byte_length,
+    );
+    budget(deadline)?;
+    let durable = prepared.map_err(storage)?;
+    let stored = root.open_immutable_input(&object).map_err(storage)?;
+    if durable.length() != file.byte_length
+        || stream_digest(stored, file.byte_length, deadline).map_err(|error| match error {
+            PublicationError::Deadline => error,
+            _ => PublicationError::Storage,
+        })? != file.sha256
+    {
+        return Err(PublicationError::Storage);
+    }
+    Ok(durable)
 }
 
 fn prepare_file(
@@ -483,10 +636,35 @@ pub(crate) enum ArtifactFault {
 /// object name is never opened.
 pub(crate) fn read_committed(
     root: &OwnedRoot,
-    file: &crate::store::results_commit::CommittedFile,
+    file: &CommittedFile,
 ) -> Result<Vec<u8>, ArtifactFault> {
-    use sha2::{Digest, Sha256};
-    if !generated_name(&file.object_name, "art_") && !generated_name(&file.object_name, "pub_") {
+    let deadline = read_deadline();
+    let mut reader = open_committed(root, file, PublicationLimitsMode::Rp01)?;
+    let mut bytes = vec![0; file.byte_length as usize];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|_| ArtifactFault::Integrity)?;
+    if reader
+        .read(&mut [0])
+        .map_err(|_| ArtifactFault::Integrity)?
+        != 0
+        || digest(&bytes, deadline).map_err(|_| ArtifactFault::Integrity)? != file.sha256
+    {
+        return Err(ArtifactFault::Integrity);
+    }
+    Ok(bytes)
+}
+
+fn open_committed(
+    root: &OwnedRoot,
+    file: &CommittedFile,
+    mode: PublicationLimitsMode,
+) -> Result<std::fs::File, ArtifactFault> {
+    let (prefix, max) = match file.role {
+        FileRole::Manifest => ("pub_", MANIFEST_BYTES_PER_ATTEMPT_MAX),
+        FileRole::Artifact => ("art_", mode.limits().file_bytes),
+    };
+    if !generated_name(&file.object_name, prefix) || !(1..=max).contains(&file.byte_length) {
         return Err(ArtifactFault::Integrity);
     }
     let object = under(OBJECTS_DIR, &file.object_name).map_err(|_| ArtifactFault::Integrity)?;
@@ -495,15 +673,126 @@ pub(crate) fn read_committed(
         Err(PlatformError::NotFound) => return Err(ArtifactFault::Unavailable),
         Err(_) => return Err(ArtifactFault::Integrity),
     };
-    let mut bytes = Vec::new();
     reader
-        .take(file.byte_length.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| ArtifactFault::Integrity)?;
-    if bytes.len() as u64 != file.byte_length || Sha256::digest(&bytes)[..] != file.sha256 {
+        .snapshot_file()
+        .try_clone()
+        .map_err(|_| ArtifactFault::Integrity)
+}
+
+fn read_deadline() -> Instant {
+    Instant::now() + std::time::Duration::from_secs(30)
+}
+
+fn check_committed(
+    root: &OwnedRoot,
+    file: &CommittedFile,
+    mode: PublicationLimitsMode,
+) -> Result<(), ArtifactFault> {
+    let reader = open_committed(root, file, mode)?;
+    match stream_digest(reader, file.byte_length, read_deadline()) {
+        Ok(digest) if digest == file.sha256 => Ok(()),
+        _ => Err(ArtifactFault::Integrity),
+    }
+}
+
+fn extended_profile(
+    root: &OwnedRoot,
+    result_id: &str,
+    manifest_file: &CommittedFile,
+) -> Result<Box<PartSetManifest>, ArtifactFault> {
+    let bytes = read_committed(root, manifest_file)?;
+    match dissect3d_api::decode_any_result_manifest(&bytes) {
+        Ok(ParsedResultManifest::PartSet10(manifest))
+            if manifest.result_id == result_id
+                && manifest.publication_id == manifest_file.object_name =>
+        {
+            Ok(manifest)
+        }
+        _ => Err(ArtifactFault::Integrity),
+    }
+}
+
+fn require_matching_descriptor(
+    manifest: &PartSetManifest,
+    stored: &StoredResultFile,
+) -> Result<(), ArtifactFault> {
+    let file = &stored.file;
+    let digest = super::hex(file.sha256);
+    manifest
+        .files
+        .iter()
+        .any(|d| {
+            d.artifact_id == file.object_name
+                && d.byte_length == file.byte_length
+                && d.sha256.as_str() == digest
+                && d.filename == stored.filename
+                && d.media_type == stored.media_type
+        })
+        .then_some(())
+        .ok_or(ArtifactFault::Integrity)
+}
+
+pub(crate) enum VerifiedArtifact {
+    Buffered(Vec<u8>),
+    Chunked {
+        reader: std::fs::File,
+        chunk_digests: Vec<[u8; 32]>,
+    },
+}
+
+pub(crate) fn open_verified_artifact(
+    root: &OwnedRoot,
+    stored: &StoredResultFile,
+) -> Result<VerifiedArtifact, ArtifactFault> {
+    let file = &stored.file;
+    if file.byte_length <= ARTIFACT_BYTES_PER_ATTEMPT_MAX {
+        return read_committed(root, file).map(VerifiedArtifact::Buffered);
+    }
+    let (result_id, manifest_file) = stored
+        .extended_artifact_profile
+        .as_ref()
+        .ok_or(ArtifactFault::Integrity)?;
+    let manifest = extended_profile(root, result_id, manifest_file)?;
+    require_matching_descriptor(&manifest, stored)?;
+    let mut reader = open_committed(root, file, PublicationLimitsMode::PartSet10)?;
+
+    // Hash each boundary from the same bytes used for the committed SHA-256.
+    // The accepted 256 MiB cap permits at most 4096 32-byte witnesses.
+    let deadline = read_deadline();
+    let mut buffer = [0; ARTIFACT_STREAM_CHUNK_BYTES];
+    let mut hash = Sha256::new();
+    let mut chunk_digests = Vec::with_capacity(
+        file.byte_length
+            .div_ceil(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize,
+    );
+    let mut remaining = file.byte_length;
+    while remaining != 0 {
+        budget(deadline).map_err(|_| ArtifactFault::Integrity)?;
+        let length = remaining.min(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
+        let chunk = &mut buffer[..length];
+        reader
+            .read_exact(chunk)
+            .map_err(|_| ArtifactFault::Integrity)?;
+        hash.update(&*chunk);
+        chunk_digests.push(Sha256::digest(chunk).into());
+        remaining -= length as u64;
+    }
+    if reader
+        .read(&mut buffer[..1])
+        .map_err(|_| ArtifactFault::Integrity)?
+        != 0
+        || <[u8; 32]>::from(hash.finalize()) != file.sha256
+    {
         return Err(ArtifactFault::Integrity);
     }
-    Ok(bytes)
+    budget(deadline).map_err(|_| ArtifactFault::Integrity)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| ArtifactFault::Integrity)?;
+    Ok(VerifiedArtifact::Chunked {
+        reader,
+        chunk_digests,
+    })
 }
 
 /// Verify all committed files of one result for `GET /v1/results` availability
@@ -511,15 +800,39 @@ pub(crate) fn read_committed(
 /// over missing files; nothing is mutated or regenerated.
 pub(crate) fn check_result_availability(
     root: &OwnedRoot,
-    files: &[crate::store::results_commit::CommittedFile],
+    row: &RawResultRow,
 ) -> dissect3d_api::ResultAvailability {
     use dissect3d_api::ResultAvailability;
+    let files = &row.files;
     if files.is_empty() {
         return ResultAvailability::IntegrityFault;
     }
     let mut missing = false;
-    for file in files {
-        match read_committed(root, file) {
+    let mut profile = None;
+    for stored in files {
+        let file = &stored.file;
+        let checked = if file.role == FileRole::Artifact
+            && file.byte_length > ARTIFACT_BYTES_PER_ATTEMPT_MAX
+        {
+            let profile = profile.get_or_insert_with(|| {
+                let manifest_file = files
+                    .iter()
+                    .map(|stored| &stored.file)
+                    .find(|f| f.role == FileRole::Manifest && f.object_name == row.publication_id)
+                    .ok_or(ArtifactFault::Integrity)?;
+                extended_profile(root, &row.result_id, manifest_file)
+            });
+            profile
+                .as_ref()
+                .map_err(|fault| *fault)
+                .and_then(|manifest| {
+                    require_matching_descriptor(manifest, stored)?;
+                    check_committed(root, file, PublicationLimitsMode::PartSet10)
+                })
+        } else {
+            check_committed(root, file, PublicationLimitsMode::Rp01)
+        };
+        match checked {
             Ok(_) => {}
             Err(ArtifactFault::Unavailable) => missing = true,
             Err(ArtifactFault::Integrity) => return ResultAvailability::IntegrityFault,

@@ -13,7 +13,7 @@ use crate::resources::{DeviceDispatchState, ResourceMonitor};
 use dissect3d_api::{ObservationReason, TaskKey};
 use std::sync::Arc;
 
-/// The one verified, executable profile of the host.
+/// A verified executable profile of the host.
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedProfile {
     pub(crate) support_ref: String,
@@ -59,9 +59,8 @@ pub(crate) struct DeviceRequirement {
 }
 
 pub(crate) struct ExecutionHostFacts {
-    profile: PreparedProfile,
+    profiles: Vec<(PreparedProfile, Option<DeviceRequirement>)>,
     loaded: Arc<dyn LoadedLookup>,
-    device: Option<DeviceRequirement>,
 }
 impl ExecutionHostFacts {
     #[cfg(test)]
@@ -70,23 +69,27 @@ impl ExecutionHostFacts {
     }
 
     /// Facts of a host whose prepared profile requires an accelerator.
+    #[cfg(test)]
     pub(crate) fn with_resources(
         profile: PreparedProfile,
         loaded: Arc<dyn LoadedLookup>,
         device: Option<DeviceRequirement>,
     ) -> Self {
-        Self {
-            profile,
-            loaded,
-            device,
-        }
+        Self::with_profiles(vec![(profile, device)], loaded)
+    }
+
+    pub(crate) fn with_profiles(
+        profiles: Vec<(PreparedProfile, Option<DeviceRequirement>)>,
+        loaded: Arc<dyn LoadedLookup>,
+    ) -> Self {
+        Self { profiles, loaded }
     }
 
     /// Overlay the live state of the required device on `facts`: blockers
     /// for a missing, unhealthy or too-full device, `hardware_unknown` when
     /// the device or its fit is unobserved. Readiness is left untouched.
-    fn overlay_device(&self, facts: &mut ObservationFacts) {
-        let Some(device) = &self.device else {
+    fn overlay_device(&self, facts: &mut ObservationFacts, device: Option<&DeviceRequirement>) {
+        let Some(device) = device else {
             return;
         };
         let tracked = self.loaded.tracked_bytes(&device.device_id);
@@ -117,14 +120,14 @@ impl ExecutionHostFacts {
 
     /// Installed, verified and executable: the facts of the prepared
     /// selection and of its runtime. Only unresolved fields still block.
-    fn prepared(&self, base: ObservationFacts, now: u64) -> ObservationFacts {
+    fn prepared(profile: &PreparedProfile, base: ObservationFacts, now: u64) -> ObservationFacts {
         ObservationFacts {
             installation_status: "present".into(),
-            realization: Some(self.profile.realization.clone()),
+            realization: Some(profile.realization.clone()),
             readiness_status: "passed".into(),
             freshness: "current".into(),
-            check_id: Some(self.profile.check_id.clone()),
-            fingerprint: Some(self.profile.fingerprint.clone()),
+            check_id: Some(profile.check_id.clone()),
+            fingerprint: Some(profile.fingerprint.clone()),
             blockers: without(
                 base.blockers.clone(),
                 &["execution_unavailable", "not_prepared"],
@@ -166,14 +169,22 @@ impl ObservationSource for ExecutionHostFacts {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let base = ObservationFacts::phase_two(scope);
-        let profile = &self.profile;
-        match scope {
-            InspectionScope::Selection(selection)
-                if selection.support_ref == profile.support_ref
+        let mut matching = self.profiles.iter().filter(|(profile, _)| match scope {
+            InspectionScope::Selection(selection) => {
+                selection.support_ref == profile.support_ref
                     && selection.task == profile.task
                     && selection.runtime_ref == profile.runtime_ref
-                    && selection.variant == profile.variant =>
-            {
+                    && selection.variant == profile.variant
+            }
+            InspectionScope::Runtime { runtime_ref, .. } => runtime_ref == &profile.runtime_ref,
+            InspectionScope::Binding {
+                support_ref, task, ..
+            } => support_ref == &profile.support_ref && task == &profile.task,
+        });
+        let matched = matching.next();
+        let unique = matching.clone().next().is_none();
+        match (scope, matched) {
+            (InspectionScope::Selection(_), Some((profile, device))) if unique => {
                 let (status, at, allocation_ids) = match self.loaded.loaded(profile) {
                     LoadedFacts::NotLoaded => ("not_loaded", now, Vec::new()),
                     LoadedFacts::Loaded {
@@ -189,7 +200,7 @@ impl ObservationSource for ExecutionHostFacts {
                     loaded_status: status.into(),
                     loaded_at_ms: Some(at),
                     allocation_ids,
-                    ..self.prepared(base, now)
+                    ..Self::prepared(profile, base, now)
                 };
                 // Unconfirmed cleanup still holds its allocation (AC-03).
                 if status == "unknown" {
@@ -199,18 +210,36 @@ impl ObservationSource for ExecutionHostFacts {
                         "confirm_worker_cleanup",
                     ));
                 }
-                self.overlay_device(&mut facts);
+                self.overlay_device(&mut facts, device.as_ref());
                 facts
             }
-            InspectionScope::Runtime { runtime_ref, .. } if runtime_ref == &profile.runtime_ref => {
-                self.prepared(base, now)
+            (InspectionScope::Runtime { .. }, Some((profile, _)))
+                if matching.all(|(other, _)| {
+                    other.realization == profile.realization
+                        && other.check_id == profile.check_id
+                        && other.fingerprint == profile.fingerprint
+                }) =>
+            {
+                Self::prepared(profile, base, now)
             }
+            (InspectionScope::Runtime { .. }, Some(_)) => ObservationFacts {
+                installation_status: "present".into(),
+                blockers: without(
+                    base.blockers.clone(),
+                    &["execution_unavailable", "not_prepared"],
+                ),
+                unknowns: vec![reason(
+                    "selection_required",
+                    "readiness",
+                    "select_runtime_and_variant",
+                )],
+                observed_at_ms: Some(now),
+                ..base
+            },
             // SD-C06: realization-scoped facts stay unknown until the
             // selection is complete; readiness and loaded keep their binding
             // values. Authorization is sourced independently.
-            InspectionScope::Binding {
-                support_ref, task, ..
-            } if support_ref == &profile.support_ref && task == &profile.task => {
+            (InspectionScope::Binding { .. }, Some((_, device))) => {
                 let mut facts = ObservationFacts {
                     installation_status: "unknown".into(),
                     blockers: without(
@@ -225,7 +254,9 @@ impl ObservationSource for ExecutionHostFacts {
                     observed_at_ms: Some(now),
                     ..base
                 };
-                self.overlay_device(&mut facts);
+                if unique {
+                    self.overlay_device(&mut facts, device.as_ref());
+                }
                 facts
             }
             // Execution exists here, but this profile is not prepared.
@@ -373,6 +404,37 @@ mod tests {
         assert_eq!(other.loaded_status, "not_loaded");
         assert_eq!(other.eligibility_status(), "blocked");
         assert_eq!(codes(&other.authorization_reasons), ["not_prepared"]);
+    }
+
+    #[test]
+    fn two_prepared_profiles_keep_checks_and_realizations_separate() {
+        let (single, lookup) = host(LoadedFacts::NotLoaded);
+        let first = single.profiles[0].0.clone();
+        let second = PreparedProfile {
+            support_ref: "s@r3".into(),
+            realization: "other-realization".into(),
+            check_id: "other-check".into(),
+            ..first.clone()
+        };
+        let host = ExecutionHostFacts::with_profiles(vec![(first, None), (second, None)], lookup);
+        let first = host.facts(&selection("s@r2", &[]));
+        let second = host.facts(&selection("s@r3", &["tasks[0].task_shape"]));
+        assert_eq!(first.check_id.as_deref(), Some("chk"));
+        assert_eq!(second.check_id.as_deref(), Some("other-check"));
+        assert_eq!(second.realization.as_deref(), Some("other-realization"));
+        assert_eq!(second.readiness_status, "passed");
+        assert_eq!(second.eligibility_status(), "blocked");
+        let runtime = host.facts(&InspectionScope::Runtime {
+            runtime_ref: "rt@r2".into(),
+            unresolved_paths: Vec::new(),
+        });
+        assert_eq!(runtime.installation_status, "present");
+        assert!(runtime.realization.is_none());
+        assert_ne!(runtime.eligibility_status(), "eligible");
+        assert_eq!(
+            host.facts(&selection("s@r1", &[])).installation_status,
+            "absent"
+        );
     }
 }
 

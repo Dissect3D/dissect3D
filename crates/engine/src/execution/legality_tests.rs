@@ -91,6 +91,50 @@ fn candidate() -> InboundFrame {
 }
 
 #[test]
+fn part_set_execute_sends_every_input_and_retains_legacy_candidate_ceiling() {
+    use crate::domain::publication_policy::PublicationLimitsMode;
+    let inputs = (0..16)
+        .map(|i| ExecuteInput {
+            role: format!("input_{i}"),
+            handle: format!("in:{i}"),
+            sha256: "c".repeat(64),
+            byte_length: (i + 1) as u64,
+        })
+        .collect::<Vec<_>>();
+    let mut part_set = session().with_publication_mode(PublicationLimitsMode::PartSet10);
+    to_loaded(&mut part_set);
+    let command = part_set
+        .execute(inputs.clone(), "out:1".into(), "par:1".into())
+        .unwrap();
+    let execute_payload: Value = serde_json::from_slice(&command).unwrap();
+    assert_eq!(
+        execute_payload["payload"]["inputs"],
+        serde_json::to_value(inputs).unwrap()
+    );
+    let many_files = || {
+        let files = (0..17).map(|index| json!({
+            "relative_name":format!("part_{index}.obj"),"byte_length":10,"sha256":"d".repeat(64)
+        })).collect::<Vec<_>>();
+        inbound(frame(
+            "candidate",
+            json!({"description_handle":"parts.json","files":files}),
+            &scoped(None),
+        ))
+    };
+    assert!(matches!(
+        part_set.accept(many_files()),
+        Ok(Observation::Candidate(_))
+    ));
+    let mut legacy = session();
+    to_loaded(&mut legacy);
+    execute(&mut legacy).unwrap();
+    assert_eq!(
+        legacy.accept(many_files()),
+        Err(ProtocolViolation::IllegalSequence)
+    );
+}
+
+#[test]
 fn hello_configure_load_execute_candidate_is_the_only_legal_order() {
     let mut s = session();
     // Nothing but hello before the handshake.

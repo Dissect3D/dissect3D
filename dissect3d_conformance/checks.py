@@ -1,0 +1,779 @@
+"""The eight mandatory conformance checks (FEAT-15 AC-07) and the report.
+
+One *nominal* host (network denied, undeclared CPU fallback disabled, plus the
+optional ``--inject-adapter-fault``) carries the declaration, admission,
+offline, fallback and provenance checks over a single valid job. Cancellation
+and each part-set defect start their own host with the kit's deterministic
+fault. Only hosts needed by the selected checks are started.
+
+Faults reach the adapter as ``DISSECT3D_TEST_ADAPTER_FAULT``. Kit 1.0 expects a
+test-support adapter to honor the fault names in ``PART_FAULTS`` (or
+``SEGMENTATION_FAULTS`` for segmentation), ``cancel_wait``,
+``outbound_network_connect`` and ``undeclared_cpu_fallback``; an adapter that
+ignores one fails the corresponding check rather than passing silently.
+"""
+
+import hashlib
+import json
+import secrets
+import tempfile
+import time
+from pathlib import Path
+
+from . import CHECK_IDS, KIT_VERSION, REPORT_VERSION, evidence, harness, inputs, wire_schema
+from .target import Target, TargetError, load_target, sha256  # noqa: F401  (public API)
+
+TASK_SHAPES = {"image_part_count", "image_part_mask", "mesh_part_segmentation",
+               "mesh_part_completion"}
+SEGMENTATION = "mesh_part_segmentation"
+CONSTRAINT_KINDS = {"alignment", "alpha_valid", "requires", "mutually_exclusive",
+                    "range_relation"}
+PART_FAULTS = ("missing_part", "placeholder_single_vertex", "zero_area_triangle",
+               "worker_failed_part")
+SEGMENTATION_FAULTS = ("segmentation_overlap", "segmentation_oob_face",
+                       "segmentation_omitted_face")
+PART_FINDING_CODES = {
+    "missing_part": "missing_required_part",
+    "placeholder_single_vertex": "invalid_part_geometry",
+    "zero_area_triangle": "invalid_part_geometry",
+    "worker_failed_part": "worker_reported_unusable_part",
+    "segmentation_overlap": "overlapping_face_assignment",
+    "segmentation_oob_face": "face_index_out_of_bounds",
+    "segmentation_omitted_face": "segmentation_incomplete_face_coverage",
+}
+GUARDS = ("--network-denied", "--disallow-undeclared-cpu-fallback")
+NOMINAL_CHECKS = {"protocol_legality_and_wire_fixtures", "declaration_validity",
+                  "admission_rejection", "offline_network_denied",
+                  "undeclared_fallback_disabled", "provenance_completeness"}
+LEAK_SECONDS = 10.0
+WORKER_START_SECONDS = 20.0
+
+
+def result(check_id, passed, details, observations=None):
+    return {"id": check_id, "status": "passed" if passed else "failed",
+            "passed": bool(passed), "details": list(details),
+            "observations": observations or {}}
+
+
+def build_report(target_summary, results):
+    by_id = {r["id"]: r for r in results}
+    if not by_id or set(by_id) - set(CHECK_IDS) or len(by_id) != len(results):
+        raise ValueError("report needs distinct known check results")
+    checks = [by_id.get(check) or {"id": check, "status": "not_selected", "passed": False,
+                                   "details": ["not selected for this run"], "observations": {}}
+              for check in CHECK_IDS]
+    return {
+        "conformance_report_version": REPORT_VERSION,
+        "conformance_kit_version": KIT_VERSION,
+        **target_summary,
+        "selected_checks": [check for check in CHECK_IDS if check in by_id],
+        "overall_passed": all(check["passed"] for check in checks),
+        "checks": checks,
+    }
+
+
+class Run:
+    """State shared by the checks of one kit invocation."""
+
+    def __init__(self, target, binaries, python_bin, fault=None):
+        self.target = target
+        self.binaries = binaries
+        self.python_bin = Path(python_bin)
+        self.fault = fault
+        self.nominal = {}
+        self.direct = None
+
+    def host(self, fault=None):
+        flags = list(GUARDS) + (["--inject-adapter-fault", fault] if fault else [])
+        return harness.EngineHost(self.binaries, self.python_bin, [self.target.package_dir],
+                                  flags)
+
+    def upload(self, host, representation, media, size=inputs.IMAGE_SIZE, alpha=None):
+        data = (inputs.png(size, size, alpha=alpha) if alpha
+                else inputs.role_bytes(representation, size))
+        status, input_id = host.upload(data, media)
+        if status != 201:
+            raise harness.HarnessError(f"{representation} upload returned {status}")
+        return input_id, data
+
+    def submit_valid(self, host, key):
+        plan = {role: (media, rep)
+                for role, media, rep in inputs.input_plan(self.target.input_schema)}
+        selected, parameters = _request(self.target, plan)
+        uploaded = {role: (*self.upload(host, rep, media), media)
+                    for role, (media, rep) in selected.items()}
+        status, body = host.submit(self.target, {r: v[0] for r, v in uploaded.items()},
+                                   parameters, key)
+        return status, body, uploaded, parameters
+
+
+def _request(target, available):
+    return inputs.nominal_request(available, target.input_schema, target.parameter_schema,
+                                  target.binding.get("constraints", []))
+
+
+def run_checks(run, selected):
+    if NOMINAL_CHECKS & set(selected):
+        try:
+            with run.host(run.fault) as host:
+                _nominal(run, host, selected)
+        except (harness.HarnessError, OSError, AttributeError, KeyError, TypeError,
+                ValueError) as error:
+            run.nominal["error"] = str(error)
+    results = []
+    for check in CHECK_IDS:
+        if check in selected:
+            try:
+                results.append(CHECKS[check](run))
+            except (harness.HarnessError, OSError, AttributeError, KeyError, TypeError,
+                    ValueError) as error:
+                results.append(result(check, False, [f"harness: {error}"]))
+    return results
+
+
+def _nominal(run, host, selected):
+    """Discovery, then the rejection vectors, then one valid job."""
+    nominal = run.nominal
+    nominal["model_status"], nominal["model"] = host.request(
+        "GET", f"/v1/models/{run.target.support_ref}")
+    if "admission_rejection" in selected:
+        nominal["admission"] = _admission_vectors(run, host)
+    status, body, uploaded, parameters = run.submit_valid(host, "conformance-nominal")
+    nominal.update(submit_status=status, uploaded=uploaded, parameters=parameters)
+    if status != 201:
+        nominal["submit_error"] = (body.get("error") or {}).get("code") if isinstance(
+            body, dict) else None
+        return
+    snapshot = host.wait(body["job_id"])
+    nominal["snapshot"] = snapshot
+    if snapshot.get("state") == "succeeded" and snapshot.get("result_ids"):
+        nominal["manifest_status"], nominal["manifest"] = host.request(
+            "GET", f"/v1/results/{snapshot['result_ids'][0]}/manifest")
+
+
+def _nominal_job(run, check):
+    """``(snapshot, None)`` or ``(None, failing result)``."""
+    nominal = run.nominal
+    if "error" in nominal:
+        return None, result(check, False, [f"harness: {nominal['error']}"])
+    if nominal.get("submit_status") != 201:
+        return None, result(check, False, [
+            f"valid request was not accepted ({nominal.get('submit_status')} "
+            f"{nominal.get('submit_error')})"])
+    return nominal["snapshot"], None
+
+
+def _outcome(snapshot):
+    return {"state": snapshot.get("state"),
+            "outcome": (snapshot.get("outcome") or {}).get("code"),
+            "cleanup": (snapshot.get("cleanup") or {}).get("status"),
+            "result_ids": snapshot.get("result_ids") or []}
+
+
+def _manifest(run):
+    if run.nominal.get("manifest_status") != 200:
+        return None
+    return run.nominal["manifest"]
+
+
+# --------------------------------------------------------------------------
+# 1. protocol_legality_and_wire_fixtures
+# --------------------------------------------------------------------------
+
+def _new_id(prefix):
+    return prefix + secrets.token_hex(16)
+
+
+def _direct_session(run, problems, cancel=False, fault=None):
+    """Drive one full direct-pipe lifecycle; returns the frames exchanged."""
+    from dissect3d_adapter_host.host import compute_host_build_sha256
+    target = run.target
+    with tempfile.TemporaryDirectory(prefix="d3d-conf-direct-") as temporary:
+        root = Path(temporary)
+        scratch, staging = root / "scratch", root / "staging"
+        scratch.mkdir()
+        staging.mkdir()
+        resolution = root / "resolution.json"
+        resolution_bytes = json.dumps({
+            "resolution_version": "ap-test-1.0", "support_ref": target.support_ref,
+            "task": {"id": target.task_id, "version": target.task_version},
+            "task_shape": target.task_shape, "runtime_ref": target.runtime_ref,
+            "variant": target.variant,
+            "declared_cpu_fallbacks": target.runtime.get("declared_cpu_fallbacks", []),
+        }).encode()
+        resolution.write_bytes(resolution_bytes)
+        parameters = root / "parameters.json"
+        plan = {role: rep for role, _, rep in inputs.input_plan(target.input_schema)}
+        selected, values = _request(target, plan)
+        parameters.write_bytes(json.dumps(dict(target.default_parameters(), **values)).encode())
+        entries = []
+        for role, representation in selected.items():
+            data = inputs.role_bytes(representation)
+            path = root / f"input-{role}"
+            path.write_bytes(data)
+            entries.append({"role": role, "handle": str(path), "sha256": sha256(data),
+                            "byte_length": len(data)})
+        session, job, attempt, grant = (_new_id(p) for p in ("ses_", "job_", "att_", "grt_"))
+        host = harness.DirectHost(run.python_bin, target, session, scratch,
+                                  fault="cancel_wait" if cancel else fault)
+
+        def command(kind, payload, assigned=True):
+            frame = {"protocol_version": "d3d-worker/1", "kind": kind, "session_id": session,
+                     "message_id": _new_id("msg_"), "command_id": _new_id("cmd_"),
+                     "payload": payload}
+            if assigned:
+                frame.update(job_id=job, attempt_id=attempt)
+            host.send(frame)
+            return frame["command_id"]
+
+        def expect(kind, reply=None):
+            frame = host.read()
+            if frame is None or frame.get("kind") != kind:
+                raise harness.HarnessError(
+                    f"expected {kind}, got {None if frame is None else frame.get('kind')}")
+            if reply is not None and frame.get("in_reply_to") != reply:
+                problems.append(f"{kind} does not reply to its command")
+            return frame
+
+        try:
+            hello = expect("hello")["payload"]
+            adapter = target.support["adapter"]
+            if (hello["adapter_id"], hello["adapter_revision"]) != (adapter["id"],
+                                                                   adapter["revision"]):
+                problems.append("hello names another adapter identity")
+            if hello["worker_build_sha256"] != compute_host_build_sha256():
+                problems.append("hello worker_build_sha256 is not the shared host build")
+            if "cooperative_cancel" not in hello["features"]:
+                problems.append("adapter host does not announce cooperative_cancel")
+            reply = command("configure", {
+                "resolution_handle": str(resolution), "features": ["cooperative_cancel"],
+                "limits": {"frame_bytes": harness.FRAME_BYTES, "buffered_frames": 32}},
+                assigned=False)
+            expect("configured", reply)
+            reply = command("load", {"resolution_handle": str(resolution), "grant_id": grant})
+            loaded = expect("loaded", reply)["payload"]
+            if loaded != {"grant_id": grant, "resolution_sha256": sha256(resolution_bytes)}:
+                problems.append("loaded does not echo the grant and resolution digest")
+            command("execute", {"grant_id": grant, "inputs": entries,
+                                "output_staging_handle": str(staging),
+                                "effective_parameters_handle": str(parameters)})
+            if cancel:
+                expect("progress")
+                reply = command("cancel", {"reason": "user_cancel"})
+                report = expect("cancel_ack", reply)
+                if report["payload"] != {"observed": True}:
+                    problems.append("cancel_ack did not confirm observation")
+                if any(staging.iterdir()):
+                    problems.append("cooperative cancel left candidate files")
+                terminal = "cancel_ack"
+            else:
+                while True:
+                    frame = host.read()
+                    kind = None if frame is None else frame.get("kind")
+                    if kind == "progress":
+                        continue
+                    if kind != "candidate":
+                        raise harness.HarnessError(f"execution ended with {kind} "
+                                                   f"{(frame or {}).get('payload')}")
+                    _check_candidate(target, staging, frame["payload"], problems)
+                    break
+                reply = command("shutdown", {"reason": "conformance_complete"}, assigned=False)
+                expect("released")
+                expect("shutdown_ack", reply)
+                terminal = "shutdown_ack"
+            if host.read() is not None:
+                problems.append(f"adapter host reported after {terminal}")
+            if host.finish() != 0:
+                problems.append("adapter host exited with a failure status")
+        except (harness.HarnessError, KeyError, TypeError, ValueError) as error:
+            problems.append(f"direct lifecycle: {error}")
+        finally:
+            host.close()
+        return host.sent, host.received
+
+
+def _check_candidate(target, staging, payload, problems):
+    def staged_file(name):
+        path = staging / name
+        resolved = path.resolve(strict=True)
+        if path.name != name or resolved.parent != staging.resolve() or not resolved.is_file():
+            raise harness.HarnessError("candidate file is outside staging or is not regular")
+        return resolved
+
+    with staged_file(payload["description_handle"]).open("rb") as stream:
+        raw = stream.read(harness.FRAME_BYTES + 1)
+    if len(raw) > harness.FRAME_BYTES:
+        raise harness.HarnessError("candidate description exceeds its byte limit")
+    description = json.loads(raw)
+    for error in wire_schema.validate_named(description, wire_schema.DESCRIPTION):
+        problems.append(f"part-set description: {error}")
+    if description.get("task_shape") != target.task_shape:
+        problems.append("part-set description names another task_shape")
+    listed = set()
+    for entry in payload["files"]:
+        claimed = entry["byte_length"]
+        if type(claimed) is not int or not 1 <= claimed <= 268_435_456:
+            raise harness.HarnessError("candidate artifact exceeds its byte limit")
+        path = staged_file(entry["relative_name"])
+        length = 0
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            while length <= claimed and (chunk := stream.read(min(65_536, claimed - length + 1))):
+                length += len(chunk)
+                digest.update(chunk)
+        if (length, digest.hexdigest()) != (claimed, entry["sha256"]):
+            problems.append(f"candidate file {entry['relative_name']} does not match its digest")
+        listed.add(entry["relative_name"])
+    for part in description.get("parts", []):
+        if part.get("filename") and part["filename"] not in listed:
+            problems.append(f"part {part.get('component_id')} names an unlisted file")
+
+
+def _guarded_direct(run):
+    if run.direct is None:
+        problems = []
+        sent, received = _direct_session(run, problems, fault=run.fault)
+        for frame in sent + received:
+            for error in wire_schema.validate_named(frame, wire_schema.WORKER)[:3]:
+                problems.append(f"{frame.get('kind')} frame: {error}")
+        run.direct = problems, sent, received
+    return run.direct
+
+
+def protocol_legality(run):
+    check = "protocol_legality_and_wire_fixtures"
+    direct_problems, sent, received = _guarded_direct(run)
+    problems = list(direct_problems)
+    snapshot, failure = _nominal_job(run, check)
+    if failure:
+        problems += failure["details"]
+    elif snapshot.get("state") != "succeeded":
+        problems.append(f"engine-launched job did not succeed: {_outcome(snapshot)}")
+    elif _manifest(run) is None:
+        problems.append("published manifest was not readable")
+    else:
+        for error in wire_schema.validate_named(_manifest(run), wire_schema.MANIFEST):
+            problems.append(f"published manifest: {error}")
+    details = problems or [f"direct lifecycle and engine job legal; {len(sent) + len(received)} "
+                           "frames and the manifest match the pinned schemas"]
+    return result(check, not problems, details, {
+        "direct_frames_sent": [f.get("kind") for f in sent],
+        "direct_frames_received": [f.get("kind") for f in received],
+        "schemas": {name: digest for name, digest in wire_schema.PINNED.items()}})
+
+
+# --------------------------------------------------------------------------
+# 2. declaration_validity
+# --------------------------------------------------------------------------
+
+def declaration_validity(run):
+    check = "declaration_validity"
+    target, problems = run.target, []
+    refs = [entry["ref"] for entry, _ in target.documents]
+    if len(set(refs)) != len(refs):
+        problems.append("package index repeats a document ref")
+    entries = {(entry["kind"], entry["ref"]): entry for entry, _ in target.documents}
+    if target.task_shape not in TASK_SHAPES:
+        problems.append(f"task_shape {target.task_shape!r} is not a declared shape")
+    for key in ("input_schema", "parameter_schema", "output_schema"):
+        reference = target.binding[key]
+        entry = entries.get(("schema", f"{reference['id']}@{reference['version']}"))
+        document = target.schema_document(key)
+        if entry is None or document is None or entry["sha256"] != reference["sha256"]:
+            problems.append(f"{key} is not the indexed document of that digest")
+            continue
+        body = document["schema"]
+        if body.get("type") != "object" or body.get("additionalProperties") is not False:
+            problems.append(f"{key} is not a closed object schema")
+    if not problems:
+        _check_schema_bodies(target, problems)
+    _check_selection(target, problems)
+    observations = {"evidence": []}
+    for item in target.conformance_evidence():
+        try:
+            effect = evidence.evidence_effect(item["conformance_kit_version"], KIT_VERSION)
+        except ValueError:
+            problems.append(f"evidence {item.get('id')} has a malformed kit version")
+            continue
+        if item.get("conformance_validity_effect") not in (
+                "valid", "revalidation_required", "invalidated"):
+            problems.append(f"evidence {item.get('id')} has no explicit validity effect")
+        observations["evidence"].append(dict(effect, id=item.get("id")))
+    if run.nominal.get("error"):
+        problems.append(f"harness: {run.nominal['error']}")
+    elif run.nominal.get("model_status") != 200:
+        problems.append(f"engine did not discover the support ({run.nominal.get('model_status')})")
+    else:
+        tasks = run.nominal["model"]["item"]["declaration"]["tasks"]
+        shapes = [t.get("task_shape") for t in tasks
+                  if t.get("task") == {"id": target.task_id, "version": target.task_version}]
+        if shapes != [target.task_shape]:
+            problems.append("engine discovery does not show the declared task_shape")
+    details = problems or [f"closed {target.task_shape} declaration is consistent and discovered"]
+    return result(check, not problems, details, observations)
+
+
+def _check_schema_bodies(target, problems):
+    parameters = target.parameter_schema.get("properties", {})
+    roles = target.input_schema.get("properties", {})
+    for role, entry in roles.items():
+        representations = entry.get("x-representations") or []
+        if (entry.get("x-role") != role or not entry.get("x-media-types")
+                or not set(representations) <= set(inputs.MEDIA_FOR_REPRESENTATION)
+                or not representations):
+            problems.append(f"input role {role} lacks a known role, media or representation")
+    for name, spec in parameters.items():
+        if "type" not in spec and "enum" not in spec:
+            problems.append(f"parameter {name} has no type")
+    try:
+        policy = target.output_policy
+    except (KeyError, StopIteration):
+        problems.append("output schema has no x-output-policy")
+        return
+    count = policy.get("part_count") or {}
+    if count.get("kind") == "parameter_ref" and count.get("parameter") not in parameters:
+        problems.append("parameter-linked part count names an undeclared parameter")
+    segmentation = target.task_shape == SEGMENTATION
+    if segmentation != (policy.get("segmentation_face_refs") != "forbidden"):
+        problems.append("segmentation face references do not match the task_shape")
+    if segmentation and policy.get("require_unassigned_faces_list") is not True:
+        problems.append("segmentation must require the unassigned faces list")
+    for constraint in target.binding.get("constraints", []):
+        if constraint.get("kind") not in CONSTRAINT_KINDS:
+            problems.append(f"constraint kind {constraint.get('kind')!r} is unknown")
+        for field_name in constraint.get("fields", []):
+            scope, _, name = field_name.partition(".")
+            known = roles if scope == "inputs" else parameters if scope == "parameters" else {}
+            if name not in known:
+                problems.append(f"constraint field {field_name} is not declared")
+
+
+def _check_selection(target, problems):
+    support, runtime = target.support, target.runtime
+    if target.runtime_ref not in support.get("runtime_refs", []):
+        problems.append("support does not list the runtime_ref")
+    variant = next(v for v in support["variants"] if v["id"] == target.variant)
+    if ({"id": target.task_id, "version": target.task_version} not in variant.get("task_keys", [])
+            or target.runtime_ref not in variant.get("runtime_refs", [])):
+        problems.append("variant does not declare the task and runtime")
+    try:
+        target.verified_module_path()
+    except TargetError as error:
+        problems.append(str(error))
+    rights = {item["id"] for item in support.get("rights", [])}
+    for asset in support.get("assets", []):
+        for rights_id in [asset.get("rights_id")] + list(asset.get("rights_ids", [])):
+            if rights_id is not None and rights_id not in rights:
+                problems.append(f"asset {asset.get('id')} names unknown rights {rights_id}")
+    runtime_rights = {item["id"]: item for item in runtime.get("rights", [])}
+    dependencies = {item["id"] for item in runtime.get("dependencies", [])}
+    for dependency in runtime.get("dependencies", []):
+        if dependency.get("rights_id") not in runtime_rights:
+            problems.append(f"runtime dependency {dependency['id']} has no rights record")
+    for item in runtime_rights.values():
+        if not set(item.get("component_ids", [])) <= dependencies:
+            problems.append(f"runtime rights {item['id']} names unknown components")
+
+
+# --------------------------------------------------------------------------
+# 3. admission_rejection
+# --------------------------------------------------------------------------
+
+def _admission_vectors(run, host):
+    target = run.target
+    plan = {role: (media, rep) for role, media, rep in inputs.input_plan(target.input_schema)}
+    outcomes = []
+    status, _ = host.upload(b"conformance plain text", "text/plain")
+    outcomes.append(("unsupported_media_type", status))
+    available = {role: run.upload(host, rep, media)[0] for role, (media, rep) in plan.items()}
+    valid, parameters = _request(target, available)
+
+    def submit(name, chosen, values):
+        status, _ = host.submit(target, chosen, values, f"conformance-reject-{len(outcomes)}")
+        outcomes.append((name, status))
+
+    for name, values in inputs.parameter_vectors(target.parameter_schema, parameters):
+        submit(name, valid, values)
+    for role in target.input_schema.get("required", []):
+        submit(f"missing_role:{role}", {r: i for r, i in valid.items() if r != role},
+               parameters)
+    submit("undeclared_role", dict(valid, **{inputs.UNDECLARED: next(iter(valid.values()))}),
+           parameters)
+    for role, (_, representation) in plan.items():
+        other = ("rgb", "image/png") if representation == "obj" else ("obj", "model/obj")
+        input_id, _ = run.upload(host, *other)
+        submit(f"wrong_representation:{role}", dict(valid, **{role: input_id}), parameters)
+    skipped = []
+    vector_start = len(outcomes)
+
+    def submit_constraint(name, chosen, values):
+        if len(outcomes) - vector_start >= inputs.CONSTRAINT_VECTORS_MAX:
+            raise ValueError("combined declared constraints exceed the conformance vector limit")
+        submit(name, chosen, values)
+
+    for index, constraint in enumerate(target.binding.get("constraints", [])):
+        kind, paths = constraint["kind"], constraint["fields"]
+        fields = [field.split(".", 1) for field in paths]
+        roles = [name for scope, name in fields if scope == "inputs"]
+        if kind == "alpha_valid" and roles:
+            role = roles[0]
+            option = next((name for scope, name in fields if scope == "parameters"), None)
+            spec = target.parameter_schema.get("properties", {}).get(option, {})
+            if ("alpha_crop" not in spec.get("enum", [])
+                    or "image/png" not in target.input_schema["properties"][role]["x-media-types"]):
+                skipped.append(f"{kind}:{index}")
+                continue
+            values = dict(parameters, **{option: "alpha_crop"})
+            representations = target.input_schema["properties"][role]["x-representations"]
+            if "rgb" in representations or "png" in representations:
+                submit_constraint(
+                    f"alpha_valid:rgb:{role}",
+                    dict(valid, **{role: run.upload(host, "rgb", "image/png")[0]}), values)
+            if "rgba" in representations or "png" in representations:
+                transparent = run.upload(host, "rgba", "image/png", alpha="transparent")[0]
+                submit_constraint(f"alpha_valid:transparent:{role}",
+                                  dict(valid, **{role: transparent}), values)
+            if not set(representations) & {"rgb", "rgba", "png"}:
+                skipped.append(f"{kind}:{index}")
+        elif kind == "alignment" and len(roles) >= 2:
+            role = roles[-1]
+            media, representation = plan[role]
+            input_id, _ = run.upload(host, representation, media, size=inputs.MISALIGNED_SIZE)
+            submit_constraint(f"alignment:{role}", dict(valid, **{role: input_id}), parameters)
+        else:
+            vectors = inputs.constraint_vectors(
+                kind, paths, available, valid, parameters, target.parameter_schema,
+                target.input_schema.get("required", []))
+            before = len(outcomes)
+            for name, chosen, values in vectors:
+                submit_constraint(f"{kind}:{index}:{name}", chosen, values)
+            if before == len(outcomes):
+                skipped.append(f"{kind}:{index}")
+    return {"vectors": outcomes, "skipped": skipped, "jobs_created": host.job_count()}
+
+
+def admission_rejection(run):
+    check = "admission_rejection"
+    if run.nominal.get("error"):
+        return result(check, False, [f"harness: {run.nominal['error']}"])
+    admission = run.nominal.get("admission")
+    if admission is None:
+        return result(check, False, ["admission vectors did not run"])
+    problems = [f"{name} returned {status}, not a 4xx rejection"
+                for name, status in admission["vectors"] if not 400 <= (status or 0) < 500]
+    if admission["jobs_created"] != 0:
+        problems.append(f"rejected submissions created {admission['jobs_created']} jobs")
+    if run.nominal.get("submit_status") != 201:
+        problems.append("the valid control request was not accepted")
+    if admission["skipped"]:
+        problems.append(f"constraint kinds without generated vectors: {admission['skipped']}")
+    details = problems or [f"{len(admission['vectors'])} vectors rejected before acceptance"]
+    return result(check, not problems, details, {
+        "vectors": [{"name": n, "status": s} for n, s in admission["vectors"]],
+        "jobs_created": admission["jobs_created"]})
+
+
+# --------------------------------------------------------------------------
+# 4. offline_network_denied and 7. undeclared_fallback_disabled
+# --------------------------------------------------------------------------
+
+def offline_network_denied(run):
+    check = "offline_network_denied"
+    snapshot, failure = _nominal_job(run, check)
+    if failure:
+        return failure
+    outcome = _outcome(snapshot)
+    direct, _, _ = _guarded_direct(run)
+    problems = [f"guarded direct lifecycle: {problem}" for problem in direct]
+    if outcome["state"] != "succeeded":
+        problems.append(f"engine execution under the Python socket guard failed: {outcome}")
+    details = problems or ["engine execution and direct lifecycle passed with the Python socket guard active"]
+    return result(check, not problems, details, {
+        "guard": "--network-denied", "guard_scope": "Python socket connect calls",
+        "direct_lifecycle_passed": not direct, **outcome})
+
+
+def undeclared_fallback_disabled(run):
+    check = "undeclared_fallback_disabled"
+    snapshot, failure = _nominal_job(run, check)
+    if failure:
+        return failure
+    outcome = _outcome(snapshot)
+    declared = run.target.runtime.get("declared_cpu_fallbacks", [])
+    if outcome["outcome"] == "undeclared_cpu_fallback":
+        problems = ["adapter attempted an undeclared CPU fallback"]
+    elif outcome["state"] != "succeeded" or _manifest(run) is None:
+        problems = [f"execution with the fallback guard did not publish: {outcome}"]
+    elif _manifest(run)["provenance"].get("declared_cpu_fallbacks") != declared:
+        problems = ["provenance does not record exactly the declared CPU fallbacks"]
+    else:
+        problems = []
+    direct, _, _ = _guarded_direct(run)
+    problems.extend(f"guarded direct lifecycle: {problem}" for problem in direct)
+    details = problems or [f"guard active; declared CPU fallbacks recorded: {declared}"]
+    return result(check, not problems, details,
+                  {"guard": "--disallow-undeclared-cpu-fallback",
+                   "direct_lifecycle_passed": not direct, **outcome})
+
+
+# --------------------------------------------------------------------------
+# 5. cancellation_and_cleanup
+# --------------------------------------------------------------------------
+
+def cancellation_and_cleanup(run):
+    check = "cancellation_and_cleanup"
+    module, problems = run.target.module, []
+    _, reports = _direct_session(run, problems, cancel=True)
+    cooperative_ack = not problems and bool(reports) and reports[-1].get("kind") == "cancel_ack"
+    baseline = harness.adapter_host_processes(module)
+    with run.host("cancel_wait") as host:
+        status, body, _, _ = run.submit_valid(host, "conformance-cancel")
+        if status != 201:
+            return result(check, False, [f"valid request was not accepted ({status})"])
+        job = body["job_id"]
+        deadline = time.monotonic() + WORKER_START_SECONDS
+        live = set()
+        while not live and time.monotonic() < deadline:
+            snapshot = host.job(job)
+            if snapshot.get("state") in harness.TERMINAL:
+                break
+            if snapshot.get("progress") is not None:
+                live = harness.adapter_host_processes(module) - baseline
+            if not live:
+                time.sleep(0.05)
+        if not live:
+            problems.append("no live adapter host with public progress was observed before cancellation")
+        status, _ = host.cancel(job)
+        if status not in (200, 202):
+            problems.append(f"cancel returned {status}")
+        outcome = _outcome(host.wait(job))
+    if outcome["state"] != "canceled":
+        problems.append(f"job finished {outcome['state']}, not canceled")
+    if outcome["cleanup"] != "confirmed":
+        problems.append(f"process-tree cleanup was {outcome['cleanup']}, not confirmed")
+    if outcome["result_ids"]:
+        problems.append("a canceled job published a result")
+    deadline = time.monotonic() + LEAK_SECONDS
+    leaked = harness.adapter_host_processes(module) - baseline
+    while leaked and time.monotonic() < deadline:
+        time.sleep(0.2)
+        leaked = harness.adapter_host_processes(module) - baseline
+    if leaked:
+        problems.append(f"{len(leaked)} adapter host process(es) leaked")
+    details = problems or ["direct lifecycle acknowledged cancellation",
+                           "engine cancellation confirmed cleanup with zero leaked processes"]
+    return result(check, not problems, details,
+                  dict(outcome, direct_cancel_ack=cooperative_ack,
+                       observed_workers=len(live), leaked=len(leaked)))
+
+
+# --------------------------------------------------------------------------
+# 6. part_set_validation
+# --------------------------------------------------------------------------
+
+def part_set_validation(run):
+    check = "part_set_validation"
+    faults = SEGMENTATION_FAULTS if run.target.task_shape == SEGMENTATION else PART_FAULTS
+    partial = run.target.output_policy.get("partial_allowed") is True
+    problems, observed = [], {}
+    for fault in faults:
+        with run.host(fault) as host:
+            status, body, _, _ = run.submit_valid(host, f"conformance-{fault}")
+            if status != 201:
+                problems.append(f"{fault}: valid request was not accepted ({status})")
+                continue
+            snapshot = host.wait(body["job_id"])
+        outcome = _outcome(snapshot)
+        findings = snapshot.get("validation_findings") or []
+        observed[fault] = dict(outcome, findings=findings)
+        states = {"failed", "partial"} if partial else {"failed"}
+        if outcome["state"] not in states or (
+                outcome["state"] == "failed" and outcome["outcome"] != "result_validation_failed"):
+            problems.append(f"{fault}: expected result_validation_failed, got {outcome}")
+        elif outcome["state"] == "failed" and outcome["result_ids"]:
+            problems.append(f"{fault}: a failed validation published a result")
+        if not any(_matches_part_finding(f, fault) for f in findings):
+            problems.append(f"{fault}: missing {PART_FINDING_CODES[fault]} finding")
+    details = problems or [f"{len(faults)} injected defects failed engine validation"]
+    if run.target.task_shape == SEGMENTATION:
+        details.append("incomplete coverage is reported for the face partition")
+    return result(check, not problems, details, {"faults": observed})
+
+
+def _matches_part_finding(finding, fault):
+    if finding.get("severity") != "error" or finding.get("code") != PART_FINDING_CODES[fault]:
+        return False
+    if fault == "segmentation_omitted_face":
+        return True
+    index = finding.get("part_index")
+    return bool(finding.get("component_id")) or (type(index) is int and index >= 0)
+
+
+# --------------------------------------------------------------------------
+# 8. provenance_completeness
+# --------------------------------------------------------------------------
+
+def provenance_completeness(run):
+    check = "provenance_completeness"
+    snapshot, failure = _nominal_job(run, check)
+    if failure:
+        return failure
+    manifest = _manifest(run)
+    if snapshot.get("state") != "succeeded" or manifest is None:
+        return result(check, False, [f"no published manifest: {_outcome(snapshot)}"])
+    target, problems = run.target, []
+    provenance = manifest.get("provenance", {})
+    resolved = provenance.get("resolved", {})
+    selection = resolved.get("selection", {})
+    expected = {"support_ref": target.support_ref, "runtime_ref": target.runtime_ref,
+                "variant": target.variant,
+                "task": {"id": target.task_id, "version": target.task_version}}
+    if {key: selection.get(key) for key in expected} != expected:
+        problems.append("resolved selection is not the exact selection run")
+    if (selection.get("adapter") or {}).get("sha256") != target.support["adapter"]["sha256"]:
+        problems.append("resolved adapter digest is not the declared adapter")
+    support_entry = next(e for e, _ in target.documents
+                         if e["kind"] == "support" and e["ref"] == target.support_ref)
+    if selection.get("support_sha256") != support_entry["sha256"]:
+        problems.append("resolved support digest is not the indexed support document")
+    effective = dict(target.default_parameters(), **run.nominal["parameters"])
+    if resolved.get("effective_parameters") != effective:
+        problems.append("effective parameters are not the submitted values plus defaults")
+    captured = sorted((d.get("sha256"), d.get("byte_length"), d.get("media_type"))
+                      for d in provenance.get("input_identities", []))
+    uploaded = sorted((sha256(data), len(data), media)
+                      for _, data, media in run.nominal["uploaded"].values())
+    if captured != uploaded:
+        problems.append("captured input identities are not the uploaded inputs")
+    if not isinstance(provenance.get("preprocessing_path"), str) or not provenance.get(
+            "preprocessing_path"):
+        problems.append("preprocessing path is not recorded")
+    if provenance.get("declared_cpu_fallbacks") != target.runtime.get(
+            "declared_cpu_fallbacks", []):
+        problems.append("declared CPU fallbacks are not recorded exactly")
+    patches = {f"patch:{p['id']}" for p in target.support.get("code", {}).get("patches", [])}
+    modifications = provenance.get("intentional_modifications")
+    if not isinstance(modifications, list) or not patches <= set(modifications):
+        problems.append("intentional modifications omit a declared patch")
+    recorded = [e["conformance_kit_version"] for e in target.conformance_evidence()]
+    if provenance.get("conformance_kit_version") != (recorded[0] if recorded else None):
+        problems.append("conformance metadata is not the recorded kit version")
+    for error in wire_schema.validate_named(manifest, wire_schema.MANIFEST)[:5]:
+        problems.append(f"manifest: {error}")
+    details = problems or ["published provenance is complete for the run"]
+    return result(check, not problems, details, {
+        "conformance_kit_version": provenance.get("conformance_kit_version"),
+        "intentional_modifications": modifications,
+        "preprocessing_path": provenance.get("preprocessing_path")})
+
+
+CHECKS = {
+    "protocol_legality_and_wire_fixtures": protocol_legality,
+    "declaration_validity": declaration_validity,
+    "admission_rejection": admission_rejection,
+    "offline_network_denied": offline_network_denied,
+    "cancellation_and_cleanup": cancellation_and_cleanup,
+    "part_set_validation": part_set_validation,
+    "undeclared_fallback_disabled": undeclared_fallback_disabled,
+    "provenance_completeness": provenance_completeness,
+}

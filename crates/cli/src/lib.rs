@@ -386,9 +386,9 @@ pub fn run() -> i32 {
             }
             ResultsCommand::Show { result_id } => {
                 match commands::results::show(result_id, &config, &config_path, client_limits) {
-                    Ok(raw) => {
+                    Ok(shown) => {
                         if output::render_checked(
-                            &CommandOutcome::success_raw("results show", raw),
+                            &output::result_show(shown, json_output),
                             json_output,
                         )
                         .is_ok()

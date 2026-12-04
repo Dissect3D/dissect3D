@@ -37,9 +37,11 @@ pub(super) fn authorize(f: &Fixture) -> AuthContext {
 }
 pub(super) fn prerequisites(f: &Fixture) -> RetryPrerequisites {
     RetryPrerequisites {
-        prepared: Some(PreparedAdmission::from_verified_fixture(
+        prepared: [PreparedAdmission::from_verified_fixture(
             &f.prepared.readiness,
-        )),
+        )]
+        .into_iter()
+        .collect(),
         reconciled: true,
     }
 }
@@ -237,7 +239,7 @@ fn same_key_replays_without_a_sequence_and_another_source_conflicts() {
             IdempotencyKey::parse(KEY).unwrap(),
             source,
             RetryPrerequisites {
-                prepared: None,
+                prepared: Default::default(),
                 reconciled: false,
             },
         )
@@ -495,7 +497,7 @@ fn unavailable_input_storage_fault_or_unprepared_resolution_is_refused() {
     };
     // Normal empty catalog: nothing is prepared.
     let none = RetryPrerequisites {
-        prepared: None,
+        prepared: Default::default(),
         reconciled: true,
     };
     assert_eq!(
@@ -555,7 +557,9 @@ fn unavailable_input_storage_fault_or_unprepared_resolution_is_refused() {
     let mut other = prerequisites(&f);
     let mut readiness = f.prepared.readiness.clone();
     readiness.snapshot.check_id = "another-prepared-check".into();
-    other.prepared = Some(PreparedAdmission::from_verified_fixture(&readiness));
+    other.prepared = [PreparedAdmission::from_verified_fixture(&readiness)]
+        .into_iter()
+        .collect();
     assert_eq!(
         unavailable("other-readiness", other),
         ErrorCode::RetryPrerequisiteUnavailable

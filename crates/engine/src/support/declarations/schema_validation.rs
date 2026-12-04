@@ -1,6 +1,7 @@
 //! Task schema selection, schema-use and schema-tree validation, and value matching.
 
 use super::*;
+use crate::support::schema_values::{matches_type, value_matches};
 
 pub(super) fn schema_for_binding(
     binding: &Value,
@@ -16,28 +17,35 @@ pub(super) fn schema_for_binding(
         .document["schema"]
         .clone())
 }
-pub(super) fn all_task_schema(
-    tasks: &[(TaskKey, TaskBindingRecord)],
+pub(super) fn all_task_schema<'a>(
+    tasks: impl Iterator<Item = &'a (TaskKey, TaskBindingRecord)>,
     key: &str,
-    schemas: &BTreeMap<(String, String), SchemaRecord>,
-) -> Result<Value, CatalogError> {
+) -> Value {
     let mut props = Map::new();
     for (_, task) in tasks {
-        let schema = task
-            .schemas
-            .iter()
-            .find(|attachment| attachment.document["id"] == task.binding[key]["id"]);
+        let reference = &task.binding[key];
+        let schema = task.schemas.iter().find(|attachment| {
+            attachment.document["id"] == reference["id"]
+                && attachment.document["version"] == reference["version"]
+        });
         if let Some(schema) = schema
             && let Some(map) = schema.document["schema"]["properties"].as_object()
         {
-            props.extend(map.clone());
+            let root = &schema.document["schema"];
+            props.extend(map.keys().map(|name| {
+                let property_type = property_type(root, name)
+                    .map_or(Value::Null, |kind| Value::String(kind.to_owned()));
+                (
+                    name.clone(),
+                    Value::Object(BTreeMap::from([("type".into(), property_type)])),
+                )
+            }));
         }
     }
-    let _ = schemas;
-    Ok(Value::Object(BTreeMap::from([(
+    Value::Object(BTreeMap::from([(
         "properties".into(),
         Value::Object(props),
-    )])))
+    )]))
 }
 
 pub(super) fn validate_schema_use(
@@ -71,20 +79,139 @@ pub(super) fn validate_schema_use(
                 }
             }
             SchemaUse::Output => {
-                let policy = &property["x-output-policy"];
-                if !exact_keys(policy, &["mandatory", "partial_allowed", "formats"])
-                    || policy["mandatory"].as_bool().is_none()
-                    || policy["partial_allowed"].as_bool().is_none()
-                    || string_array(&policy["formats"], 1024)
-                        .is_none_or(|v| v.is_empty() || v.iter().any(String::is_empty))
-                {
-                    return Err(CatalogError::InvalidPackage);
-                }
+                validate_output_policy(&property["x-output-policy"])?;
             }
             SchemaUse::Parameters => {}
         }
     }
     Ok(())
+}
+
+fn validate_output_policy(policy: &Value) -> Result<(), CatalogError> {
+    if exact_keys(policy, &["mandatory", "partial_allowed", "formats"]) {
+        policy_fields(policy)?;
+    } else {
+        parse_part_set_policy(policy)?;
+    }
+    Ok(())
+}
+
+fn policy_fields(policy: &Value) -> Result<(bool, bool, Vec<String>), CatalogError> {
+    let mandatory = policy["mandatory"]
+        .as_bool()
+        .ok_or(CatalogError::InvalidPackage)?;
+    let partial_allowed = policy["partial_allowed"]
+        .as_bool()
+        .ok_or(CatalogError::InvalidPackage)?;
+    let formats = string_array(&policy["formats"], 1024)
+        .filter(|formats| !formats.is_empty() && formats.iter().all(|format| !format.is_empty()))
+        .ok_or(CatalogError::InvalidPackage)?;
+    Ok((mandatory, partial_allowed, formats))
+}
+
+fn parse_part_set_policy(policy: &Value) -> Result<PartSetOutputPolicy, CatalogError> {
+    require_keys(
+        policy,
+        &[
+            "mandatory",
+            "partial_allowed",
+            "formats",
+            "part_count",
+            "segmentation_face_refs",
+            "require_unassigned_faces_list",
+            "require_non_degenerate_geometry",
+            "max_parts",
+        ],
+    )?;
+    let (mandatory, partial_allowed, formats) = policy_fields(policy)?;
+    if formats.iter().any(|format| {
+        !matches!(
+            format.as_str(),
+            "obj" | "glb" | "ply" | "stl" | "png" | "webp" | "gif" | "mtl" | "json" | "npy"
+        )
+    }) {
+        return Err(CatalogError::InvalidPackage);
+    }
+    let count = |value: &Value| {
+        value
+            .as_u64()
+            .filter(|n| (1..=64).contains(n))
+            .map(|n| n as u32)
+            .ok_or(CatalogError::InvalidPackage)
+    };
+    let max_parts = count(&policy["max_parts"])?;
+    let rule = &policy["part_count"];
+    let part_count = match rule["kind"].as_str() {
+        Some("exact") if exact_keys(rule, &["kind", "count"]) => {
+            let n = count(&rule["count"])?;
+            if n > max_parts {
+                return Err(CatalogError::InvalidPackage);
+            }
+            PartCountRule::Exact(n)
+        }
+        Some("range") if exact_keys(rule, &["kind", "min", "max"]) => {
+            let min = count(&rule["min"])?;
+            let max = count(&rule["max"])?;
+            if min > max || max > max_parts {
+                return Err(CatalogError::InvalidPackage);
+            }
+            PartCountRule::Range { min, max }
+        }
+        Some("parameter_ref") if exact_keys(rule, &["kind", "parameter"]) => {
+            PartCountRule::ParameterRef(ident(&rule["parameter"])?.to_owned())
+        }
+        _ => return Err(CatalogError::InvalidPackage),
+    };
+    let segmentation_face_refs = match policy["segmentation_face_refs"].as_str() {
+        Some("forbidden") => SegmentationFaceRefs::Forbidden,
+        Some("optional") => SegmentationFaceRefs::Optional,
+        Some("required") => SegmentationFaceRefs::Required,
+        _ => return Err(CatalogError::InvalidPackage),
+    };
+    Ok(PartSetOutputPolicy {
+        mandatory,
+        partial_allowed,
+        formats,
+        part_count,
+        segmentation_face_refs,
+        max_parts,
+        require_unassigned_faces_list: policy["require_unassigned_faces_list"]
+            .as_bool()
+            .ok_or(CatalogError::InvalidPackage)?,
+        require_non_degenerate_geometry: policy["require_non_degenerate_geometry"]
+            .as_bool()
+            .ok_or(CatalogError::InvalidPackage)?,
+    })
+}
+
+pub(super) fn part_set_policy_for_binding(
+    output: &Value,
+    parameters: &Value,
+) -> Result<PartSetOutputPolicy, CatalogError> {
+    let policy = parse_part_set_policy(&output["properties"]["part_set"]["x-output-policy"])?;
+    if let PartCountRule::ParameterRef(name) = &policy.part_count
+        && property_type(parameters, name) != Some("integer")
+    {
+        return Err(CatalogError::InvalidPackage);
+    }
+    Ok(policy)
+}
+
+fn schema_target<'a>(root: &'a Value, mut node: &'a Value) -> Option<&'a Value> {
+    for _ in 0..=16 {
+        let Some(reference) = node.get("$ref").and_then(Value::as_str) else {
+            return Some(node);
+        };
+        let name = reference.strip_prefix("#/$defs/")?;
+        node = root.get("$defs")?.get(name)?;
+    }
+    None
+}
+
+pub(super) fn property_type<'a>(schema: &'a Value, name: &str) -> Option<&'a str> {
+    schema_target(schema, schema.get("properties")?.get(name)?)?
+        .get("type")?
+        .as_str()
 }
 
 pub(super) fn validate_schema_tree(
@@ -209,14 +336,7 @@ pub(super) fn validate_schema_tree(
                     return Err(());
                 }
             }
-            "x-output-policy"
-                if !exact_keys(child, &["mandatory", "partial_allowed", "formats"])
-                    || child["mandatory"].as_bool().is_none()
-                    || child["partial_allowed"].as_bool().is_none()
-                    || strings(&child["formats"]).is_none_or(|v| v.is_empty()) =>
-            {
-                return Err(());
-            }
+            "x-output-policy" => validate_output_policy(child).map_err(|_| ())?,
             _ => {}
         }
     }
@@ -278,77 +398,6 @@ pub(super) fn validate_schema_tree(
         return Err(());
     }
     Ok(())
-}
-
-fn has_unknown_schema_keyword(root: &Value, value: &Value, edges: usize) -> bool {
-    unknown_schema_keyword(root, value, edges, &mut BTreeMap::new())
-}
-
-fn unknown_schema_keyword(
-    root: &Value,
-    value: &Value,
-    edges: usize,
-    checked: &mut BTreeMap<(String, usize), bool>,
-) -> bool {
-    if edges > 16 {
-        return true;
-    }
-    const KNOWN: &[&str] = &[
-        "$schema",
-        "$defs",
-        "$ref",
-        "type",
-        "properties",
-        "required",
-        "additionalProperties",
-        "items",
-        "minItems",
-        "maxItems",
-        "minLength",
-        "maxLength",
-        "minimum",
-        "maximum",
-        "enum",
-        "const",
-        "default",
-        "title",
-        "description",
-        "x-role",
-        "x-media-types",
-        "x-representations",
-        "x-output-policy",
-    ];
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-        let Some(name) = reference.strip_prefix("#/$defs/") else {
-            return true;
-        };
-        let key = (name.to_owned(), edges);
-        if let Some(unknown) = checked.get(&key) {
-            return *unknown;
-        }
-        let unknown = root
-            .get("$defs")
-            .and_then(|defs| defs.get(name))
-            .is_none_or(|target| unknown_schema_keyword(root, target, edges + 1, checked));
-        checked.insert(key, unknown);
-        return unknown;
-    }
-    object.iter().any(|(key, child)| {
-        !KNOWN.contains(&key.as_str())
-            || match key.as_str() {
-                "properties" | "$defs" => child.as_object().is_some_and(|items| {
-                    items
-                        .values()
-                        .any(|sub| unknown_schema_keyword(root, sub, edges, checked))
-                }),
-                "items" => unknown_schema_keyword(root, child, edges, checked),
-                "x-output-policy" => false,
-                _ => false,
-            }
-    })
 }
 
 pub(super) fn validate_schema_refs(root: &Value) -> Result<(), ()> {
@@ -427,127 +476,4 @@ pub(super) fn validate_schema_refs(root: &Value) -> Result<(), ()> {
         scan(def, &defs, &mut Vec::new(), 0, 0, &mut checked)?;
     }
     Ok(())
-}
-
-fn value_matches(
-    root: &Value,
-    schema: &Value,
-    value: &Value,
-    depth: usize,
-    edges: usize,
-) -> Option<bool> {
-    if depth > 32 || edges > 16 {
-        return Some(false);
-    }
-    let object = schema.as_object()?;
-    // References are structurally checked before any const/default evaluation.
-    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-        let name = reference.strip_prefix("#/$defs/")?;
-        let target = root.get("$defs")?.get(name)?;
-        return value_matches(root, target, value, depth, edges + 1);
-    }
-    let mut unknown = has_unknown_schema_keyword(root, schema, edges);
-    if let Some(ty) = object.get("type").and_then(Value::as_str)
-        && !matches_type(ty, value)
-    {
-        return Some(false);
-    }
-    if let Some(c) = object.get("const")
-        && c != value
-    {
-        return Some(false);
-    }
-    if let Some(list) = object.get("enum").and_then(Value::as_array)
-        && !list.contains(value)
-    {
-        return Some(false);
-    }
-    if let Some(n) = value.as_number() {
-        for (key, rejected) in [
-            ("minimum", std::cmp::Ordering::Less),
-            ("maximum", std::cmp::Ordering::Greater),
-        ] {
-            if let Some(bound) = object.get(key)
-                && n.compare(bound.as_number()?)? == rejected
-            {
-                return Some(false);
-            }
-        }
-    }
-    if let Some(s) = value.as_str() {
-        let len = s.chars().count();
-        if object
-            .get("minLength")
-            .and_then(Value::as_u64)
-            .is_some_and(|min| (len as u64) < min)
-            || object
-                .get("maxLength")
-                .and_then(Value::as_u64)
-                .is_some_and(|max| (len as u64) > max)
-        {
-            return Some(false);
-        }
-    }
-    if let Some(items) = value.as_array() {
-        if object
-            .get("minItems")
-            .and_then(Value::as_u64)
-            .is_some_and(|min| (items.len() as u64) < min)
-            || object
-                .get("maxItems")
-                .and_then(Value::as_u64)
-                .is_some_and(|max| (items.len() as u64) > max)
-        {
-            return Some(false);
-        }
-        if let Some(item_schema) = object.get("items") {
-            for item in items {
-                match value_matches(root, item_schema, item, depth + 1, edges) {
-                    Some(false) => return Some(false),
-                    None => unknown = true,
-                    Some(true) => {}
-                }
-            }
-        }
-    }
-    if let Some(fields) = value.as_object() {
-        if object.get("additionalProperties") == Some(&Value::Bool(false)) {
-            let props = object.get("properties").and_then(Value::as_object)?;
-            if fields.keys().any(|key| !props.contains_key(key)) {
-                return Some(false);
-            }
-        }
-        if let Some(required) = object.get("required").and_then(Value::as_array)
-            && required
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|key| !fields.contains_key(key))
-        {
-            return Some(false);
-        }
-        if let Some(props) = object.get("properties").and_then(Value::as_object) {
-            for (key, subschema) in props {
-                if let Some(item) = fields.get(key) {
-                    match value_matches(root, subschema, item, depth + 1, edges) {
-                        Some(false) => return Some(false),
-                        None => unknown = true,
-                        Some(true) => {}
-                    }
-                }
-            }
-        }
-    }
-    if unknown { None } else { Some(true) }
-}
-
-fn matches_type(name: &str, value: &Value) -> bool {
-    match name {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "number" => value.as_f64().is_some(),
-        _ => false,
-    }
 }

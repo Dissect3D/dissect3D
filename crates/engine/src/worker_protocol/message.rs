@@ -5,6 +5,7 @@
 //! record with exact field names and bounds. A kind the engine sends, or one the
 //! schema does not define, is an unknown kind when it arrives from a worker.
 use super::{FRAME_BYTES_MAX, PROTOCOL_VERSION, ProtocolViolation};
+use crate::domain::publication_policy::PART_SET_FILES_PER_ATTEMPT_MAX;
 use crate::domain::resources::DeviceGrant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,13 +79,15 @@ pub(crate) struct CandidateReport {
 pub(crate) enum WorkerFailureCode {
     OutOfMemory,
     DeviceLost,
+    UndeclaredCpuFallback,
     Other,
 }
 impl WorkerFailureCode {
-    fn classify(code: &str) -> Self {
+    fn classify(code: &str, execution: bool) -> Self {
         match code {
             "out_of_memory" => Self::OutOfMemory,
             "device_lost" => Self::DeviceLost,
+            "undeclared_cpu_fallback" if execution => Self::UndeclaredCpuFallback,
             _ => Self::Other,
         }
     }
@@ -265,7 +268,7 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
                 ))
                 .ok_or(ProtocolViolation::InvalidRecord)
         }),
-        "load_failed" => failure(value, shape(true, true), WorkerReport::LoadFailed),
+        "load_failed" => failure(value, shape(true, true), false, WorkerReport::LoadFailed),
         "progress" => decode_as::<ProgressPayload>(value, shape(false, true)).and_then(|(c, p)| {
             let fraction_ok = p
                 .fraction
@@ -282,7 +285,8 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
         }),
         "candidate" => {
             decode_as::<CandidatePayload>(value, shape(false, true)).and_then(|(c, p)| {
-                let files_ok = (1..=16).contains(&p.files.len())
+                // Publication checks file sizes against the selected attempt mode.
+                let files_ok = (1..=PART_SET_FILES_PER_ATTEMPT_MAX).contains(&p.files.len())
                     && p.files.iter().all(|f| {
                         bounded(&f.relative_name, 256) && f.byte_length >= 1 && is_sha256(&f.sha256)
                     });
@@ -298,7 +302,12 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
             })
         }
         "rejected" => code(value, shape(false, true), WorkerReport::Rejected),
-        "execution_failed" => failure(value, shape(false, true), WorkerReport::ExecutionFailed),
+        "execution_failed" => failure(
+            value,
+            shape(false, true),
+            true,
+            WorkerReport::ExecutionFailed,
+        ),
         "cancel_ack" => {
             decode_as::<ObservedPayload>(value, shape(true, true)).and_then(|(c, p)| {
                 p.observed
@@ -400,11 +409,12 @@ fn code(
 fn failure(
     value: Value,
     shape: Shape,
+    execution: bool,
     report: fn(WorkerFailureCode) -> WorkerReport,
 ) -> Result<(Correlation, WorkerReport), ProtocolViolation> {
     let (c, p) = decode_as::<CodePayload>(value, shape)?;
     bounded(&p.code, 128)
-        .then(|| (c, report(WorkerFailureCode::classify(&p.code))))
+        .then(|| (c, report(WorkerFailureCode::classify(&p.code, execution))))
         .ok_or(ProtocolViolation::InvalidRecord)
 }
 

@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "id": "ref.image-part-mask.input",
+  "version": "1.0",
+  "required_features": [],
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": [
+      "image",
+      "part_mask"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "image": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 1,
+        "x-role": "image",
+        "x-media-types": [
+          "image/png"
+        ],
+        "x-representations": [
+          "rgb",
+          "rgba"
+        ]
+      },
+      "part_mask": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 1,
+        "x-role": "part_mask",
+        "x-media-types": [
+          "image/x-exr"
+        ],
+        "x-representations": [
+          "labels"
+        ]
+      }
+    }
+  }
+}

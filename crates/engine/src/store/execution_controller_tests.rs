@@ -413,15 +413,22 @@ impl AttemptSource for Source {
             launcher.cleanup = Err(dissect3d_platform::CleanupFault::NativeFailure);
         }
         self.workers.lock().unwrap().push(worker);
+        let mut plan = plan(SupervisionLimits {
+            cooperative_cancel: self.cooperative.unwrap_or(limits().cooperative_cancel),
+            ..limits()
+        });
+        plan.inputs[0].sha256 = input.sha256.as_str().to_owned();
+        plan.inputs[0].byte_length = input.byte_length;
         Ok(PreparedAttempt {
-            plan: plan(SupervisionLimits {
-                cooperative_cancel: self.cooperative.unwrap_or(limits().cooperative_cancel),
-                ..limits()
-            }),
+            plan,
             launcher,
             staging,
-            input,
-            input_reader,
+            inputs: vec![crate::execution::types::VerifiedAttemptInput {
+                role: "mesh".into(),
+                identity: input,
+                reader: input_reader,
+            }],
+            part_set: None,
         })
     }
 }

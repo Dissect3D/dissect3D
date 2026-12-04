@@ -23,6 +23,13 @@ pub(crate) mod attempts;
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/observations.rs"]
 pub(crate) mod observations;
+// FEAT-15 catalog packages and the shared Python adapter host (C-06).
+#[cfg(feature = "test-support")]
+#[path = "execution_fixture/packages.rs"]
+pub(crate) mod packages;
+#[cfg(all(test, feature = "test-support"))]
+#[path = "execution_fixture/packages_tests.rs"]
+mod packages_tests;
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/preparation.rs"]
 pub(crate) mod preparation;

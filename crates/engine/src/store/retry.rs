@@ -14,7 +14,7 @@ use super::admission::{
 use super::submission::{ActorTurn, event_bytes, lifecycle_bytes, snapshot_bytes};
 use super::*;
 use crate::domain::SubmissionError;
-use crate::submission::admission::PreparedAdmission;
+use crate::submission::admission::PreparedAdmissionSet;
 use dissect3d_api::{
     ErrorCode, ExecutionAcceptance, ExecutionPolicy, JOB_CONTRACT, JobId, ResolvedJob,
 };
@@ -23,7 +23,7 @@ use dissect3d_api::{
 #[derive(Clone)]
 pub(crate) struct RetryPrerequisites {
     /// The currently prepared, verified support resolution, if any.
-    pub(crate) prepared: Option<PreparedAdmission>,
+    pub(crate) prepared: PreparedAdmissionSet,
     /// Startup input/job reconciliation has finished.
     pub(crate) reconciled: bool,
 }
@@ -294,11 +294,7 @@ fn fresh(
         return Err(unavailable());
     }
     // The exact retained resolution must be the one currently prepared.
-    if !prerequisites
-        .prepared
-        .as_ref()
-        .is_some_and(|prepared| prepared.covers(&resolved))
-    {
+    if !prerequisites.prepared.covers(&resolved) {
         return Err(unavailable());
     }
     // The actor assigns the sequence; budgets use the maximum width.

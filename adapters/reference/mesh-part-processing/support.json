@@ -1,0 +1,164 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "support_ref": "ref.mesh-part-processing@1.0",
+  "family": "reference",
+  "implementation": "ref.mesh-part-processing",
+  "description": "CPU reference adapter for existing-mesh segmentation and completion",
+  "limitations": [
+    "Not production support"
+  ],
+  "test_only": true,
+  "code": {
+    "upstream_repository": "repository:adapters",
+    "upstream_revision": "1.0",
+    "executed_repository": "repository:adapters",
+    "executed_revision": "1.0",
+    "patches": [],
+    "build_provenance": "test-support"
+  },
+  "adapter": {
+    "id": "ref.mesh-part-processing.adapter",
+    "revision": "1.0",
+    "sha256": "e465dae55931dbad04103b24ea4436ad4aa496352212b132f193b86c25f726c6",
+    "interface_version": "1.0",
+    "required_worker_features": [],
+    "entrypoint": {
+      "module": "ref_mesh_part_processing",
+      "class": "Adapter"
+    }
+  },
+  "tasks": [
+    {
+      "task": {
+        "id": "ref.mesh-segment",
+        "version": "1.0"
+      },
+      "pipeline": {
+        "id": "ref.mesh-segment.pipeline",
+        "revision": "1"
+      },
+      "input_schema": {
+        "id": "ref.mesh-part-processing.input",
+        "version": "1.0",
+        "sha256": "14a905a2ebb90ef4f79829eb8c06b44dc235583c9fb4375c39bc2f160f2c4c36"
+      },
+      "parameter_schema": {
+        "id": "ref.mesh-part-processing.params",
+        "version": "1.0",
+        "sha256": "dceab788c057ed430090a0c61226ac273eb51251a3f062208e267da06531e404"
+      },
+      "output_schema": {
+        "id": "ref.mesh-segment.output",
+        "version": "1.0",
+        "sha256": "977a525b5dda4d9d4c2e7f46dad8d0519e5f0235eb8252eb8879609d2af01abf"
+      },
+      "constraints": [],
+      "preprocessing": [],
+      "required_features": [],
+      "validator": {
+        "id": "dissect3d.part_set.validator",
+        "revision": "1"
+      },
+      "task_shape": "mesh_part_segmentation"
+    },
+    {
+      "task": {
+        "id": "ref.mesh-complete",
+        "version": "1.0"
+      },
+      "pipeline": {
+        "id": "ref.mesh-complete.pipeline",
+        "revision": "1"
+      },
+      "input_schema": {
+        "id": "ref.mesh-part-processing.input",
+        "version": "1.0",
+        "sha256": "14a905a2ebb90ef4f79829eb8c06b44dc235583c9fb4375c39bc2f160f2c4c36"
+      },
+      "parameter_schema": {
+        "id": "ref.mesh-part-processing.params",
+        "version": "1.0",
+        "sha256": "dceab788c057ed430090a0c61226ac273eb51251a3f062208e267da06531e404"
+      },
+      "output_schema": {
+        "id": "ref.mesh-complete.output",
+        "version": "1.0",
+        "sha256": "16077eb83383aa448a444361cf0c68e1138e205527ee6cf3fcc95fac4d64527b"
+      },
+      "constraints": [],
+      "preprocessing": [],
+      "required_features": [],
+      "validator": {
+        "id": "dissect3d.part_set.validator",
+        "revision": "1"
+      },
+      "task_shape": "mesh_part_completion"
+    }
+  ],
+  "assets": [],
+  "runtime_refs": [
+    "test.python-cpu@1.0"
+  ],
+  "default_runtime_ref": "test.python-cpu@1.0",
+  "variants": [
+    {
+      "id": "cpu-ref",
+      "components": [],
+      "offload": false,
+      "task_keys": [
+        {
+          "id": "ref.mesh-segment",
+          "version": "1.0"
+        },
+        {
+          "id": "ref.mesh-complete",
+          "version": "1.0"
+        }
+      ],
+      "runtime_refs": [
+        "test.python-cpu@1.0"
+      ],
+      "constraints": [],
+      "evidence_ids": [
+        "conformance-1-0"
+      ]
+    }
+  ],
+  "default_variant": "cpu-ref",
+  "rights": [],
+  "resources": {
+    "device": "cpu",
+    "ram_bytes": null,
+    "vram_bytes": null,
+    "workload": "reference",
+    "evidence_ids": []
+  },
+  "lifecycle": {
+    "cancellation": "cooperative",
+    "progress": "activity",
+    "reuse": false,
+    "reset": "unsupported",
+    "cleanup": "process_exit"
+  },
+  "tested_profiles": [],
+  "evidence": [
+    {
+      "id": "conformance-1-0",
+      "scope": "test_support_reference",
+      "procedure": "dissect3d_conformance 1.0 against execution_test_host",
+      "observed_result": "recorded for test support; rerun the conformance kit to verify",
+      "observed_at": null,
+      "build": "test-support",
+      "hardware": "CPU",
+      "workload": "reference",
+      "limitations": [
+        "not production support"
+      ],
+      "invalidated_by": [],
+      "conformance_kit_version": "1.0",
+      "runtime_ref": "test.python-cpu@1.0",
+      "conformance_validity_effect": "valid"
+    }
+  ]
+}

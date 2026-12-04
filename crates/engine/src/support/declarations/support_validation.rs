@@ -2,6 +2,26 @@
 
 use super::*;
 
+fn parse_entrypoint(value: &Value) -> Result<AdapterEntrypoint, CatalogError> {
+    require_keys(value, &["module", "class"])?;
+    fn python_identifier(segment: &str) -> bool {
+        let mut bytes = segment.bytes();
+        bytes
+            .next()
+            .is_some_and(|c| c == b'_' || c.is_ascii_alphabetic())
+            && bytes.all(|c| c == b'_' || c.is_ascii_alphanumeric())
+    }
+    let module = nonempty_text(&value["module"], 128).ok_or(CatalogError::InvalidPackage)?;
+    let class_name = nonempty_text(&value["class"], 128).ok_or(CatalogError::InvalidPackage)?;
+    if !module.split('.').all(python_identifier) || !python_identifier(class_name) {
+        return Err(CatalogError::InvalidPackage);
+    }
+    Ok(AdapterEntrypoint {
+        module: module.into(),
+        class_name: class_name.into(),
+    })
+}
+
 pub(super) fn validate_support(
     reference: &str,
     raw: &RawDocument,
@@ -64,7 +84,7 @@ fn validate_support_inner(
     string_array(&value["limitations"], 1024).ok_or(CatalogError::InvalidPackage)?;
     validate_code(&value["code"])?;
     let adapter = &value["adapter"];
-    require_keys(
+    require_keys_with_optional(
         adapter,
         &[
             "id",
@@ -73,7 +93,12 @@ fn validate_support_inner(
             "interface_version",
             "required_worker_features",
         ],
+        &["entrypoint"],
     )?;
+    let adapter_entrypoint = adapter
+        .get("entrypoint")
+        .map(parse_entrypoint)
+        .transpose()?;
     let adapter_id = ident(&adapter["id"])?;
     nonempty_text(&adapter["revision"], 128).ok_or(CatalogError::InvalidPackage)?;
     digest_value(&adapter["sha256"])?;
@@ -191,7 +216,7 @@ fn validate_support_inner(
     let task_values = array(&value["tasks"], 1024).ok_or(CatalogError::InvalidPackage)?;
     let mut task_keys = BTreeSet::new();
     for (index, binding) in task_values.iter().enumerate() {
-        require_keys(
+        require_keys_with_optional(
             binding,
             &[
                 "task",
@@ -204,6 +229,7 @@ fn validate_support_inner(
                 "required_features",
                 "validator",
             ],
+            &["task_shape"],
         )?;
         let task_obj = &binding["task"];
         require_keys(task_obj, &["id", "version"])?;
@@ -263,10 +289,26 @@ fn validate_support_inner(
         let input_schema = schema_for_binding(binding, "input_schema", schemas)?;
         let parameter_schema = schema_for_binding(binding, "parameter_schema", schemas)?;
         let output_schema = schema_for_binding(binding, "output_schema", schemas)?;
-        let known_validator = test_only
+        let legacy_validator = test_only
             && validator_id == dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
             && validator["revision"] == dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION;
-        if !known_validator {
+        let part_set = part_set_validator(validator);
+        let task_shape = binding
+            .get("task_shape")
+            .and_then(Value::as_str)
+            .and_then(TaskShape::parse);
+        if task_shape.is_none() && (part_set || binding.get("task_shape").is_some()) {
+            unresolved.push(format!("tasks[{index}].task_shape"));
+        }
+        let output_policy = if part_set {
+            Some(part_set_policy_for_binding(
+                &output_schema,
+                &parameter_schema,
+            )?)
+        } else {
+            None
+        };
+        if !part_set && !legacy_validator {
             unresolved.push(format!("tasks[{index}].validator"));
         }
         validate_constraints(
@@ -274,7 +316,10 @@ fn validate_support_inner(
             &input_schema,
             &parameter_schema,
             &output_schema,
-            known_validator,
+            ConstraintValidators {
+                legacy: legacy_validator,
+                part_set,
+            },
             &mut unresolved,
             &format!("tasks[{index}].constraints"),
         )?;
@@ -295,6 +340,8 @@ fn validate_support_inner(
             support_ref: reference.to_owned(),
             description: value["description"].as_str().unwrap_or_default().to_owned(),
             binding: binding.clone(),
+            task_shape,
+            output_policy,
             schemas: attached,
             unresolved_paths: unresolved,
         };
@@ -374,12 +421,26 @@ fn validate_support_inner(
                 }
             }
         }
+        let belongs_to_variant = |key: &TaskKey| {
+            variant_task_keys.contains(&(key.id().to_owned(), key.version().to_owned()))
+        };
+        let part_set = declared_tasks.iter().any(|(key, task)| {
+            belongs_to_variant(key) && part_set_validator(&task.binding["validator"])
+        });
+        let schema_tasks = || {
+            declared_tasks
+                .iter()
+                .filter(|(key, _)| !part_set || belongs_to_variant(key))
+        };
         validate_constraints(
             &variant["constraints"],
-            &all_task_schema(&declared_tasks, "input_schema", schemas)?,
-            &all_task_schema(&declared_tasks, "parameter_schema", schemas)?,
-            &all_task_schema(&declared_tasks, "output_schema", schemas)?,
-            test_only,
+            &all_task_schema(schema_tasks(), "input_schema"),
+            &all_task_schema(schema_tasks(), "parameter_schema"),
+            &all_task_schema(schema_tasks(), "output_schema"),
+            ConstraintValidators {
+                legacy: test_only,
+                part_set,
+            },
             &mut unresolved_paths,
             "variants.constraints",
         )?;
@@ -455,6 +516,7 @@ fn validate_support_inner(
         description: value["description"].as_str().unwrap_or_default().to_owned(),
         test_only,
         declaration: value.clone(),
+        adapter_entrypoint,
         schemas: attached_schemas,
         #[cfg(test)]
         unresolved: declared_tasks

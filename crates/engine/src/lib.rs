@@ -65,7 +65,8 @@ pub use startup::run_selection_test_engine;
 pub use startup::run_submission_test_engine;
 #[cfg(feature = "test-support")]
 pub use startup::{
-    ExecutionResourceConfig, run_execution_test_engine, run_execution_test_engine_with_config,
+    ExecutionResourceConfig, TestAdapterHostConfig, run_execution_test_engine,
+    run_execution_test_engine_with_adapters, run_execution_test_engine_with_config,
     run_execution_test_engine_with_holds,
 };
 pub use startup::{StartupError, run_engine, run_engine_with_native_probe};

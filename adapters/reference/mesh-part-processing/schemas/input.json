@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "id": "ref.mesh-part-processing.input",
+  "version": "1.0",
+  "required_features": [],
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": [
+      "mesh"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "mesh": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 1,
+        "x-role": "mesh",
+        "x-media-types": [
+          "model/obj"
+        ],
+        "x-representations": [
+          "obj"
+        ]
+      }
+    }
+  }
+}

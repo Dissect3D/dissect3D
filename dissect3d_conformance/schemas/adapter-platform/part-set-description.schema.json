@@ -1,0 +1,454 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dissect3d:adapter-platform:part-set-description:1.0",
+  "title": "Untrusted worker part-set candidate description (part-set-description/1.0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "description_version",
+    "task_shape",
+    "parts",
+    "coordinates",
+    "materials",
+    "provenance_notes"
+  ],
+  "properties": {
+    "description_version": {
+      "const": "1.0"
+    },
+    "task_shape": {
+      "enum": [
+        "image_part_count",
+        "image_part_mask",
+        "mesh_part_segmentation",
+        "mesh_part_completion"
+      ]
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "component_id",
+          "part_index",
+          "filename",
+          "format",
+          "role",
+          "status",
+          "failure_reason",
+          "parent_id",
+          "local_transform"
+        ],
+        "properties": {
+          "component_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          },
+          "part_index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 63
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "enum": [
+                  "obj",
+                  "glb"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "enum": [
+              "part_mesh",
+              "assembled_mesh",
+              "primary_mesh",
+              "textured_mesh",
+              "segmented_mesh",
+              "segmentation_map",
+              "preview"
+            ]
+          },
+          "status": {
+            "enum": [
+              "valid",
+              "failed",
+              "missing",
+              "unusable"
+            ]
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "local_transform": {
+            "type": "array",
+            "minItems": 16,
+            "maxItems": 16,
+            "items": {
+              "type": "number"
+            }
+          },
+          "bounds_aabb": {
+            "type": "array",
+            "minItems": 6,
+            "maxItems": 6,
+            "items": {
+              "type": "number"
+            }
+          },
+          "appearance": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "has_uvs",
+              "has_vertex_colors",
+              "has_textures"
+            ],
+            "properties": {
+              "has_uvs": { "type": "boolean" },
+              "has_vertex_colors": { "type": "boolean" },
+              "has_textures": { "type": "boolean" }
+            }
+          },
+          "source_face_indices": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 1000000,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "auxiliary_files": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "filename",
+          "role",
+          "format",
+          "mandatory"
+        ],
+        "properties": {
+          "filename": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          },
+          "role": {
+            "enum": [
+              "assembled_mesh",
+              "primary_mesh",
+              "textured_mesh",
+              "segmented_mesh",
+              "segmentation_map",
+              "bounding_boxes",
+              "point_cloud",
+              "splat_cloud",
+              "material_map",
+              "exploded_view",
+              "preview"
+            ]
+          },
+          "format": {
+            "enum": [
+              "obj",
+              "glb",
+              "ply",
+              "stl",
+              "png",
+              "webp",
+              "gif",
+              "mtl",
+              "json",
+              "npy"
+            ]
+          },
+          "mandatory": {
+            "const": false
+          }
+        }
+      }
+    },
+    "unassigned_input_faces": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1000000,
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "segmentation_target_filename": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "normalization_transform": {
+      "anyOf": [
+        {
+          "type": "array",
+          "minItems": 16,
+          "maxItems": 16,
+          "items": {
+            "type": "number"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "inverse_normalization_transform": {
+      "anyOf": [
+        {
+          "type": "array",
+          "minItems": 16,
+          "maxItems": 16,
+          "items": {
+            "type": "number"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "axes",
+        "handedness",
+        "units",
+        "scale_assumption"
+      ],
+      "properties": {
+        "axes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "handedness": {
+          "enum": [
+            "right_handed",
+            "left_handed",
+            "unknown"
+          ]
+        },
+        "units": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "scale_assumption": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "space": {
+          "enum": [
+            "input",
+            "canonical",
+            "exploded",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "materials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "filenames"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "none",
+            "present",
+            "unknown"
+          ]
+        },
+        "filenames": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          }
+        },
+        "slots": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "slot",
+              "filename"
+            ],
+            "properties": {
+              "slot": {
+                "enum": [
+                  "albedo",
+                  "metallic",
+                  "roughness",
+                  "metallic_roughness",
+                  "normal",
+                  "ao",
+                  "emissive",
+                  "mtl",
+                  "embedded_pbr"
+                ]
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "provenance_notes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preprocessing_path",
+        "effective_seed",
+        "declared_cpu_fallbacks",
+        "transformations",
+        "reproducibility_limits"
+      ],
+      "properties": {
+        "preprocessing_path": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pipeline_stages": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "declared_cpu_fallbacks": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "transformations": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "reproducibility_limits": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      }
+    },
+    "task_extensions": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z0-9._-]+/[0-9]+\\.[0-9]+$"
+      },
+      "additionalProperties": {
+        "type": "object"
+      }
+    }
+  },
+  "$comment": "Untrusted worker proposal. Engine validates file confinement, geometry, part counts, segmentation partitions, acyclicity, and finiteness independently before publishing a ResultManifest."
+}

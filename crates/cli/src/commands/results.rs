@@ -9,16 +9,15 @@
 use super::{CommandError, CommandErrorContext, discovery, invalid_error, tokio_runtime};
 use crate::config::ConfigFile;
 use dissect3d_api::{
-    ArtifactStream, Client, ClientError, ClientLimits, ContentDigest, ErrorCode, ResultsQuery,
-    StorageMeasurementStatus, StorageSnapshot, VerifiedManifest,
+    ArtifactStream, Client, ClientError, ClientLimits, ContentDigest, ErrorCode,
+    ParsedResultManifest, PartSetManifest, ResultsQuery, StorageMeasurementStatus, StorageSnapshot,
+    VerifiedAnyManifest,
 };
 use dissect3d_platform::{ClientOutputDirectory, ClientOutputError, OutputFilename};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// Maximum single-artifact byte cap enforced by the `rp-0.1` fixture contract.
-pub(crate) const FIXTURE_ARTIFACT_CAP_BYTES: u64 = 1_048_576;
 const MANIFEST_CHUNK_BYTES: usize = 65_536;
 const MANIFEST_FILENAME: &str = "manifest.json";
 
@@ -117,21 +116,31 @@ pub(crate) fn list(
 
 /// Show the exact immutable manifest JSON for one committed result
 /// (`dissect3d results show ID`).
+pub(crate) struct ShowResult {
+    pub(crate) raw: Box<serde_json::value::RawValue>,
+    pub(crate) part_set: Option<Box<PartSetManifest>>,
+}
+
 pub(crate) fn show(
     result_id: String,
     config: &ConfigFile,
     path: &Path,
     limits: ClientLimits,
-) -> Result<Box<serde_json::value::RawValue>, CommandError> {
+) -> Result<ShowResult, CommandError> {
     if !valid_result_id(&result_id) {
         return Err(usage_error("Result ID is invalid"));
     }
     discovery::connected(config, path, limits, |client| {
         let verified = tokio_runtime()
-            .block_on(client.result_manifest(&result_id))
+            .block_on(client.result_manifest_any(&result_id))
             .map_err(read_error)?;
         let text = String::from_utf8(verified.raw_bytes).map_err(|_| invalid_error())?;
-        serde_json::value::RawValue::from_string(text).map_err(|_| invalid_error())
+        let raw = serde_json::value::RawValue::from_string(text).map_err(|_| invalid_error())?;
+        let part_set = match verified.manifest {
+            ParsedResultManifest::Rp01(_) => None,
+            ParsedResultManifest::PartSet10(manifest) => Some(manifest),
+        };
+        Ok(ShowResult { raw, part_set })
     })
 }
 
@@ -198,7 +207,7 @@ impl DownloadStream for ArtifactStream {
 trait DownloadSource {
     type Stream: DownloadStream;
 
-    async fn result_manifest(&self, result_id: &str) -> Result<VerifiedManifest, ClientError>;
+    async fn result_manifest(&self, result_id: &str) -> Result<VerifiedAnyManifest, ClientError>;
     async fn artifact(
         &self,
         artifact_id: &str,
@@ -209,8 +218,8 @@ trait DownloadSource {
 impl DownloadSource for Client {
     type Stream = ArtifactStream;
 
-    async fn result_manifest(&self, result_id: &str) -> Result<VerifiedManifest, ClientError> {
-        Client::result_manifest(self, result_id).await
+    async fn result_manifest(&self, result_id: &str) -> Result<VerifiedAnyManifest, ClientError> {
+        self.result_manifest_any(result_id).await
     }
 
     async fn artifact(
@@ -226,14 +235,14 @@ impl DownloadSource for Client {
 /// `WE-P08` foreground `run --output DIR`.
 ///
 /// Protocol (stage -> digest-verify -> atomic no-replace install):
-/// 1. Fetch and verify the canonical manifest via `client.result_manifest`.
+/// 1. Fetch and verify the canonical manifest via `client.result_manifest_any`.
 /// 2. Validate every manifest filename against destination OS rules, reserve
 ///    `manifest.json`, and reject any case-insensitive collision.
 /// 3. Open/create `destination` with OS-level no-follow confinement.
-/// 4. Stream each artifact in `<= 64 KiB` chunks (enforcing the 1 MiB fixture
-///    cap), verify exact byte length and SHA-256 independently before atomic
+/// 4. Stream each artifact in `<= 64 KiB` chunks under its manifest profile's
+///    cap. Verify exact byte length and SHA-256 independently before atomic
 ///    no-replace install.
-/// 5. Stage `manifest.json` verbatim from `VerifiedManifest.raw_bytes`, verify
+/// 5. Stage `manifest.json` verbatim from `VerifiedAnyManifest.raw_bytes`, verify
 ///    exact length and SHA-256, and install atomically with no-replace.
 /// 6. Any partial staging is cleaned up on drop; existing user files are never
 ///    modified, and local save failures return exit code `16` without altering
@@ -265,7 +274,13 @@ async fn download_result_with<S: DownloadSource>(
         .result_manifest(result_id)
         .await
         .map_err(|error| manifest_fetch_error(result_id, error))?;
-    let job_id = verified.manifest.job_id.as_str().to_owned();
+    let (job_id, attempt_id, publication_id) = match &verified.manifest {
+        ParsedResultManifest::Rp01(m) => (&m.job_id, &m.attempt_id, &m.publication_id),
+        ParsedResultManifest::PartSet10(m) => (&m.job_id, &m.attempt_id, &m.publication_id),
+    };
+    let job_id = job_id.as_str().to_owned();
+    let max_bytes = verified.manifest.max_artifact_bytes();
+    let files = verified.manifest.files();
     let mut completed_files = Vec::new();
 
     // Validate all manifest filenames and reserve `manifest.json` before
@@ -279,10 +294,10 @@ async fn download_result_with<S: DownloadSource>(
             Vec::new(),
         )
     })?;
-    let mut planned: Vec<(OutputFilename, &dissect3d_api::ResultFile)> =
-        Vec::with_capacity(verified.manifest.files.len());
-    for file in &verified.manifest.files {
-        if file.byte_length == 0 || file.byte_length > FIXTURE_ARTIFACT_CAP_BYTES {
+    let mut planned: Vec<(OutputFilename, dissect3d_api::ManifestFileRef<'_>)> =
+        Vec::with_capacity(files.len());
+    for file in files {
+        if file.byte_length == 0 || file.byte_length > max_bytes {
             return Err(local_save_error(
                 result_id,
                 &job_id,
@@ -291,7 +306,7 @@ async fn download_result_with<S: DownloadSource>(
                 Vec::new(),
             ));
         }
-        let output_name = OutputFilename::parse(&file.filename).map_err(|_| {
+        let output_name = OutputFilename::parse(file.filename).map_err(|_| {
             local_save_error(
                 result_id,
                 &job_id,
@@ -321,12 +336,12 @@ async fn download_result_with<S: DownloadSource>(
 
     for (output_name, file) in planned {
         let mut stream = source
-            .artifact(&file.artifact_id, FIXTURE_ARTIFACT_CAP_BYTES)
+            .artifact(file.artifact_id, max_bytes)
             .await
             .map_err(|error| {
                 artifact_transfer_error(result_id, &job_id, error, completed_files.clone())
             })?;
-        if stream.content_length() != file.byte_length || stream.sha256() != &file.sha256 {
+        if stream.content_length() != file.byte_length || stream.sha256() != file.sha256 {
             return Err(local_save_error(
                 result_id,
                 &job_id,
@@ -357,7 +372,7 @@ async fn download_result_with<S: DownloadSource>(
                             completed_files,
                         ));
                     };
-                    if next > file.byte_length || next > FIXTURE_ARTIFACT_CAP_BYTES {
+                    if next > file.byte_length || next > max_bytes {
                         return Err(local_save_error(
                             result_id,
                             &job_id,
@@ -393,13 +408,13 @@ async fn download_result_with<S: DownloadSource>(
 
         completed_files.push(SavedFile {
             filename: output_name.as_str().to_owned(),
-            artifact_id: Some(file.artifact_id.clone()),
+            artifact_id: Some(file.artifact_id.to_owned()),
             byte_length: received,
             sha256: actual_digest,
         });
     }
 
-    // Save `manifest.json` verbatim from `VerifiedManifest.raw_bytes` using the
+    // Save `manifest.json` verbatim from `VerifiedAnyManifest.raw_bytes` using the
     // exact same private staging, digest verification, and no-replace install.
     let mut staged_manifest = directory.begin_staged_file().map_err(|error| {
         output_directory_error(result_id, &job_id, error, completed_files.clone())
@@ -437,10 +452,10 @@ async fn download_result_with<S: DownloadSource>(
     });
 
     Ok(DownloadReport {
-        result_id: verified.manifest.result_id,
+        result_id: verified.manifest.result_id().to_owned(),
         job_id,
-        attempt_id: verified.manifest.attempt_id,
-        publication_id: verified.manifest.publication_id,
+        attempt_id: attempt_id.clone(),
+        publication_id: publication_id.clone(),
         complete: true,
         files: completed_files,
     })

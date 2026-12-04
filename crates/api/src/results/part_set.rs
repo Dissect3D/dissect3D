@@ -365,12 +365,14 @@ impl PartSetManifest {
             )?;
         }
         let resolves = |artifact: &str| id(artifact, "art_") && artifacts.contains(artifact);
-        let mut component_ids = BTreeSet::new();
+        let mut parents = BTreeMap::new();
         let mut part_indices = BTreeSet::new();
         for c in &self.components {
             require(
                 safe_name(&c.component_id, 64)
-                    && component_ids.insert(c.component_id.as_str())
+                    && parents
+                        .insert(c.component_id.as_str(), c.parent_id.as_deref())
+                        .is_none()
                     && c.part_index <= PART_INDEX_MAX
                     && part_indices.insert(c.part_index)
                     && c.artifact_ids.len() <= 8
@@ -384,6 +386,15 @@ impl PartSetManifest {
                         .as_ref()
                         .is_none_or(|f| f.len() <= FACE_INDICES_MAX),
             )?;
+        }
+        for mut parent in parents.values().copied() {
+            let mut depth = 0;
+            while let Some(id) = parent {
+                // A chain in an acyclic graph reaches a root within this count.
+                require(depth < parents.len())?;
+                parent = *parents.get(id).ok_or_else(invalid)?;
+                depth += 1;
+            }
         }
         if let Some(s) = &self.segmentation {
             require(

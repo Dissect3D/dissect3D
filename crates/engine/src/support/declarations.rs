@@ -1,10 +1,14 @@
 //! Strict package decoding, identity construction, declaration validation and resolution.
 
 use super::{
-    Catalog, CatalogError, ControlledPackage, DiscoveryLimits, ModelRecord, RuntimeRecord,
-    SchemaRecord, TaskBindingRecord,
+    Catalog, CatalogError, ControlledPackage, DiscoveryLimits, ModelRecord,
+    PART_SET_OUTPUT_VALIDATOR_ID, PART_SET_OUTPUT_VALIDATOR_REVISION, RuntimeRecord, SchemaRecord,
+    TaskBindingRecord,
 };
 use super::{ObservationFacts, for_model_binding, for_runtime, observe};
+use crate::domain::adapter_platform::{
+    AdapterEntrypoint, PartCountRule, PartSetOutputPolicy, SegmentationFaceRefs, TaskShape,
+};
 use dissect3d_api::DeclarationValue as Value;
 use dissect3d_api::{
     ModelDetail, ModelSummary, RuntimeDetail, RuntimeSummary, SchemaAttachment, TaskBindingDetail,
@@ -26,6 +30,11 @@ use schema_validation::*;
 use section_validation::*;
 use support_validation::*;
 use values::*;
+
+fn part_set_validator(validator: &Value) -> bool {
+    validator["id"] == PART_SET_OUTPUT_VALIDATOR_ID
+        && validator["revision"] == PART_SET_OUTPUT_VALIDATOR_REVISION
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

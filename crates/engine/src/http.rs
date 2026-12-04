@@ -78,8 +78,9 @@ struct ServiceState {
     unload: Option<Arc<crate::resources::unload::UnloadService>>,
 }
 
+/// The host's first prepared profile and any further FEAT-15 profiles.
 #[cfg(feature = "test-support")]
-type PreparedReadinessOption = Option<PreparedReadiness>;
+type PreparedReadinessOption = Option<(PreparedReadiness, Vec<PreparedReadiness>)>;
 /// A fixture profile's required device and optional required memory bytes.
 #[cfg(feature = "test-support")]
 pub(crate) type FixtureDevice = (String, Option<u64>);
@@ -161,7 +162,7 @@ impl HttpServer {
             store,
             policy,
             catalog,
-            Some(readiness),
+            Some((readiness, Vec::new())),
             None,
             ResourceMonitor::disabled(),
             None,
@@ -186,6 +187,7 @@ impl HttpServer {
             policy,
             catalog,
             readiness,
+            Vec::new(),
             execution,
             ResourceMonitor::disabled(),
             None,
@@ -207,6 +209,7 @@ impl HttpServer {
         policy: CorePolicy,
         catalog: Arc<Catalog>,
         readiness: PreparedReadiness,
+        python: Vec<PreparedReadiness>,
         execution: Arc<crate::execution::controller::ExecutionHandle>,
         resources: Arc<ResourceMonitor>,
         device: Option<FixtureDevice>,
@@ -216,7 +219,7 @@ impl HttpServer {
             store,
             policy,
             catalog,
-            Some(readiness),
+            Some((readiness, python)),
             Some(execution),
             resources,
             device,
@@ -258,25 +261,30 @@ impl HttpServer {
             diagnostic_root.clone(),
         ));
         #[cfg(feature = "test-support")]
-        let prepared = prepared_readiness
-            .as_ref()
-            .map(crate::submission::admission::PreparedAdmission::from_verified_fixture);
+        let prepared: crate::submission::admission::PreparedAdmissionSet = prepared_readiness
+            .iter()
+            .flat_map(|(first, more)| std::iter::once(first).chain(more))
+            .map(crate::submission::admission::PreparedAdmission::from_verified_fixture)
+            .collect();
         #[cfg(not(feature = "test-support"))]
-        let prepared = None;
+        let prepared = Default::default();
         let observations: Arc<dyn crate::support::ObservationSource> = match &execution {
             #[cfg(feature = "test-support")]
             Some(handle) => match &prepared_readiness {
-                Some(readiness) => Arc::new(crate::execution_fixture::observations::host_facts(
-                    readiness,
-                    handle.loaded(),
-                    device.map(|(device_id, required_vram_bytes)| {
-                        crate::support::live_facts::DeviceRequirement {
-                            resources: resources.clone(),
-                            device_id,
-                            required_vram_bytes,
-                        }
-                    }),
-                )),
+                Some((readiness, python)) => {
+                    Arc::new(crate::execution_fixture::observations::host_facts(
+                        readiness,
+                        python,
+                        handle.loaded(),
+                        device.map(|(device_id, required_vram_bytes)| {
+                            crate::support::live_facts::DeviceRequirement {
+                                resources: resources.clone(),
+                                device_id,
+                                required_vram_bytes,
+                            }
+                        }),
+                    ))
+                }
                 None => Arc::new(crate::support::PhaseTwoFacts),
             },
             _ => Arc::new(crate::support::PhaseTwoFacts),
@@ -285,14 +293,16 @@ impl HttpServer {
             store.clone(),
             diagnostic_root.clone(),
         ));
-        let submissions = Arc::new(crate::submission::service::SubmissionService::new(
-            store.clone(),
-            diagnostic_root.clone(),
-            catalog.clone(),
-            prepared,
-            inputs.clone(),
-            jobs.clone(),
-        ));
+        let submissions = Arc::new(
+            crate::submission::service::SubmissionService::with_prepared_set(
+                store.clone(),
+                diagnostic_root.clone(),
+                catalog.clone(),
+                prepared,
+                inputs.clone(),
+                jobs.clone(),
+            ),
+        );
         // Resource management is active only on the explicit execution host.
         #[cfg(feature = "test-support")]
         let unload = execution.as_ref().map(|handle| {

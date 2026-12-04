@@ -56,7 +56,7 @@ fn worker_launch(entry: &str) -> WorkerLaunch {
     }
 }
 
-fn prepared() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn prepared() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("engine");
     prepare(&root, &worker_launch(ENTRY)).unwrap();
@@ -148,6 +148,85 @@ fn relative_or_missing_launch_paths_are_refused_before_anything_is_written() {
     assert!(!root.exists());
 }
 
+#[test]
+fn worker_file_preparation_inherits_sixteen_snapshots_and_two_control_documents() {
+    use std::collections::BTreeSet;
+    let temp = tempfile::tempdir().unwrap();
+    let root =
+        OwnedRoot::create_private(&temp.path().join("engine"), RootPurpose::EngineData).unwrap();
+    root.ensure_private_directory(&RelativePath::parse("inputs").unwrap())
+        .unwrap();
+    let path = RelativePath::parse("inputs/mesh.obj").unwrap();
+    root.write_atomic(&path, MESH).unwrap();
+    let roles = (0..17)
+        .map(|index| format!("input_{index}"))
+        .collect::<Vec<_>>();
+    let readers = (0..17)
+        .map(|_| root.open_immutable_input(&path).unwrap())
+        .collect::<Vec<_>>();
+    let hash = sha256_hex(MESH);
+    let inputs = roles
+        .iter()
+        .zip(&readers)
+        .map(|(role, reader)| AttemptInput {
+            role,
+            reader,
+            sha256: &hash,
+            byte_length: MESH.len() as u64,
+        })
+        .collect::<Vec<_>>();
+    let exe = std::env::current_exe().unwrap();
+    let mut command = dissect3d_platform::WorkerCommand::new(exe.clone());
+    let record = dispatch(None);
+    let handles = prepare_attempt_files(
+        &root,
+        &record.attempt_id,
+        b"{}",
+        b"{}",
+        &inputs[..16],
+        &mut command,
+    )
+    .unwrap();
+    assert_eq!(
+        handles
+            .inputs
+            .iter()
+            .map(|input| input.role.as_str())
+            .collect::<Vec<_>>(),
+        roles[..16].iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let values = handles
+        .inputs
+        .iter()
+        .map(|input| input.handle.as_str())
+        .chain([
+            handles.resolution_handle.as_str(),
+            handles.effective_parameters_handle.as_str(),
+        ])
+        .collect::<BTreeSet<_>>();
+    assert_eq!(values.len(), dissect3d_platform::MAX_WORKER_INPUTS);
+    let rejected = dispatch(None);
+    let mut command = dissect3d_platform::WorkerCommand::new(exe);
+    assert!(matches!(
+        prepare_attempt_files(
+            &root,
+            &rejected.attempt_id,
+            b"{}",
+            b"{}",
+            &inputs,
+            &mut command
+        ),
+        Err(dissect3d_platform::PlatformError::InvalidFile)
+    ));
+    assert!(
+        !root
+            .path()
+            .join("execution/attempts")
+            .join(rejected.attempt_id)
+            .exists()
+    );
+}
+
 #[tokio::test]
 async fn the_installed_worker_runs_a_supervised_copy_attempt() {
     let (_temp, root_path) = prepared();
@@ -186,7 +265,8 @@ async fn the_installed_worker_runs_a_supervised_copy_attempt() {
         inputs: handles.inputs.clone(),
         output_staging_handle: handles.output_staging_handle.clone(),
         effective_parameters_handle: handles.effective_parameters_handle.clone(),
-        stages: STAGES,
+        stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
+        publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         device_grant: None,
         limits: SupervisionLimits {
             handshake: SupervisionLimits::CONTRACT.handshake,

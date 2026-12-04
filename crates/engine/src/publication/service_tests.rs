@@ -4,7 +4,7 @@
 //! transactions are verified on the real Store in `store/results_commit_tests`
 //! and `store/finalize_tests`.
 use super::*;
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
+use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent, VerifiedAttemptInput};
 use crate::publication::service::{
     PublicationStore, PublishOutcome, PublishRequest, publish, publish_blocking,
 };
@@ -187,8 +187,12 @@ impl Case {
             },
             cleanup: CleanupEvidence::for_test(test_identity(&self.dispatch.session_id, "publish")),
             staging,
-            input: inputs.identities[0].clone(),
-            input_reader: self.root.open_immutable_input(&input_name).unwrap(),
+            inputs: vec![VerifiedAttemptInput {
+                role: "mesh".into(),
+                identity: inputs.identities[0].clone(),
+                reader: self.root.open_immutable_input(&input_name).unwrap(),
+            }],
+            part_set: None,
         }
     }
     fn run(&self, mesh: &[u8]) -> PublishOutcome {

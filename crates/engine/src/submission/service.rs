@@ -1,7 +1,7 @@
 //! Engine-owned submission orchestration; files never cross into the actor.
 
 use super::SubmissionError;
-use super::admission::{AdmissionError, PreparedAdmission, build_candidate};
+use super::admission::{AdmissionError, PreparedAdmissionSet, build_candidate};
 use super::equivalence::SubmittedJobRequest;
 use crate::{AuthContext, Store, support::Catalog};
 use dissect3d_api::{AcceptanceReceipt, ErrorCode, IdempotencyKey, JobRequest};
@@ -21,7 +21,7 @@ pub(crate) struct SubmissionService {
     store: Arc<Store>,
     root: Arc<OwnedRoot>,
     catalog: Arc<Catalog>,
-    prepared: Option<PreparedAdmission>,
+    prepared: PreparedAdmissionSet,
     inputs: Arc<crate::inputs::InputService>,
     jobs: Arc<crate::jobs::JobsService>,
     validation: Arc<Semaphore>,
@@ -29,11 +29,30 @@ pub(crate) struct SubmissionService {
 }
 
 impl SubmissionService {
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn new(
         store: Arc<Store>,
         root: Arc<OwnedRoot>,
         catalog: Arc<Catalog>,
-        prepared: Option<PreparedAdmission>,
+        prepared: Option<super::admission::PreparedAdmission>,
+        inputs: Arc<crate::inputs::InputService>,
+        jobs: Arc<crate::jobs::JobsService>,
+    ) -> Self {
+        Self::with_prepared_set(
+            store,
+            root,
+            catalog,
+            prepared.into_iter().collect(),
+            inputs,
+            jobs,
+        )
+    }
+
+    pub(crate) fn with_prepared_set(
+        store: Arc<Store>,
+        root: Arc<OwnedRoot>,
+        catalog: Arc<Catalog>,
+        prepared: PreparedAdmissionSet,
         inputs: Arc<crate::inputs::InputService>,
         jobs: Arc<crate::jobs::JobsService>,
     ) -> Self {
@@ -208,10 +227,7 @@ impl SubmissionService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionError::from(ErrorCode::CapacityExceeded))?;
-        let prepared = self
-            .prepared
-            .clone()
-            .ok_or_else(|| SubmissionError::from(ErrorCode::NotPrepared))?;
+        let prepared = self.prepared.clone();
         let store = self.store.clone();
         let root = self.root.clone();
         let catalog = self.catalog.clone();
@@ -219,6 +235,9 @@ impl SubmissionService {
         let test_hooks = self.test_hooks.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let prepared = prepared
+                .for_request(&catalog, request.base())
+                .map_err(admission_error)?;
             let ids = request
                 .base()
                 .inputs
@@ -242,10 +261,10 @@ impl SubmissionService {
                 .map_err(|_| SubmissionError::from(ErrorCode::InvalidRequest))?;
             let candidate = match &request {
                 SubmittedJobRequest::Legacy(r) => {
-                    build_candidate(&catalog, &prepared, r, size, pins, readers)
+                    build_candidate(&catalog, prepared, r, size, pins, readers)
                 }
                 SubmittedJobRequest::Execution(r) => super::admission::build_execution_candidate(
-                    &catalog, &prepared, r, size, pins, readers,
+                    &catalog, prepared, r, size, pins, readers,
                 ),
             }
             .map_err(admission_error)?;

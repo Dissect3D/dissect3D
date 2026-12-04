@@ -84,6 +84,7 @@ pub(crate) struct Session {
     loaded: bool,
     /// The accelerator granted to this attempt, sent on `load`/`execute`.
     device_grant: Option<DeviceGrant>,
+    publication_mode: crate::domain::publication_policy::PublicationLimitsMode,
 }
 
 impl Session {
@@ -99,6 +100,7 @@ impl Session {
             reported: false,
             loaded: false,
             device_grant: None,
+            publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         }
     }
 
@@ -110,6 +112,13 @@ impl Session {
 
     pub(crate) fn phase(&self) -> Phase {
         self.phase
+    }
+    pub(crate) fn with_publication_mode(
+        mut self,
+        mode: crate::domain::publication_policy::PublicationLimitsMode,
+    ) -> Self {
+        self.publication_mode = mode;
+        self
     }
     /// Explicit `loaded` evidence for this grant; process existence is not.
     pub(crate) fn loaded(&self) -> bool {
@@ -178,6 +187,9 @@ impl Session {
             return Err(ProtocolViolation::RepeatedExecute);
         }
         self.expect(Phase::Loaded)?;
+        if !(1..=super::types::attempt_inputs_max(self.publication_mode)).contains(&inputs.len()) {
+            return Err(ProtocolViolation::InvalidRecord);
+        }
         let grant_id = self.identity.grant_id.clone();
         let frame = self.send(
             &EngineCommand::Execute {
@@ -314,7 +326,10 @@ impl Session {
             WorkerReport::Progress { stage, fraction } if executing_or_racing_cancel => {
                 Ok(Observation::Progress { stage, fraction })
             }
-            WorkerReport::Candidate(report) if executing_or_racing_cancel => {
+            WorkerReport::Candidate(report)
+                if executing_or_racing_cancel
+                    && report.files.len() <= self.publication_mode.limits().artifact_files =>
+            {
                 self.finish_execution();
                 Ok(Observation::Candidate(report))
             }

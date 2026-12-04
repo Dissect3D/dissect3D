@@ -109,6 +109,20 @@ fn part_set() -> Value {
     })
 }
 
+#[test]
+fn assembly_requires_resolved_acyclic_parent_links() {
+    let mut manifest = part_set();
+    manifest["components"][1]["parent_id"] = json!("part_0");
+    assert!(decode_part_set_manifest(&serde_json::to_vec(&manifest).unwrap()).is_ok());
+    for parent in ["missing", "part_0", "part_1"] {
+        manifest["components"][0]["parent_id"] = json!(parent);
+        assert!(
+            decode_part_set_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err(),
+            "unexpectedly accepted parent {parent}"
+        );
+    }
+}
+
 /// Segmentation manifest exercising `target_artifact_id` and every scalable
 /// optional field (auxiliary files, `bounds_aabb`, `appearance`,
 /// `coordinates.space`, `materials.slots`, `pipeline_stages`, `task_extensions`).

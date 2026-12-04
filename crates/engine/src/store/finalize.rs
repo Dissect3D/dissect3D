@@ -14,7 +14,7 @@ use super::execution::{ExecutionCommand, LiveAttempts, is_safe_code, record_even
 use super::launch_identity::CleanupBasis;
 use super::*;
 use crate::domain::adapter_platform::ValidationFindings;
-use crate::execution::progress::ObservationUpdate;
+use crate::execution::progress::{ObservationUpdate, safe_stage};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
 /// Typed failure/interruption report for one attempt. Never success.
@@ -97,7 +97,7 @@ impl AttemptObservation {
     fn validate(&self) -> Result<(), CoreError> {
         self.attempt.validate()?;
         let progress_ok = self.update.progress.as_ref().is_none_or(|p| {
-            is_safe_code(p.stage) && p.fraction.is_finite() && (0.0..=1.0).contains(&p.fraction)
+            safe_stage(&p.stage) && p.fraction.is_finite() && (0.0..=1.0).contains(&p.fraction)
         });
         if !progress_ok {
             return Err(CoreError::Conflict);

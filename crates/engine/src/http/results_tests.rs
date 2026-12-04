@@ -838,6 +838,77 @@ async fn offline_missing_and_corrupt_content_returns_410_and_503_without_regener
 }
 
 #[tokio::test]
+async fn oversized_legacy_artifact_is_a_fault_in_listing_and_download() {
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let seeded = seed_committed_result(
+        &host.path,
+        host.root(),
+        SeedSpec {
+            client_id: CLIENT_A,
+            acceptance_seq: 1,
+            pub_seq: 1,
+            n: 1,
+            artifact_bytes: vec![b'a'; 1_048_577],
+            override_features: None,
+            override_version: None,
+        },
+    );
+    let client = host.client(CLIENT_A, SECRET_A);
+    let page = client.results(ResultsQuery::default()).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].availability,
+        ResultAvailability::IntegrityFault
+    );
+    assert_eq!(
+        client.artifact(&seeded.artifact_id, 1_048_577).await.err(),
+        Some(ClientError::Rejected(ErrorCode::StorageIntegrityFault))
+    );
+}
+
+#[tokio::test]
+async fn small_legacy_artifact_remains_available_without_the_manifest() {
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let bytes = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let seeded = seed_committed_result(
+        &host.path,
+        host.root(),
+        SeedSpec {
+            client_id: CLIENT_A,
+            acceptance_seq: 1,
+            pub_seq: 1,
+            n: 1,
+            artifact_bytes: bytes.to_vec(),
+            override_features: None,
+            override_version: None,
+        },
+    );
+    std::fs::remove_file(
+        host.path
+            .join("results/objects")
+            .join(&seeded.publication_id),
+    )
+    .unwrap();
+    let client = host.client(CLIENT_A, SECRET_A);
+    let page = client.results(ResultsQuery::default()).await.unwrap();
+    assert_eq!(page.items[0].availability, ResultAvailability::Unavailable);
+    let response = host
+        .raw_http()
+        .get(format!(
+            "{}/v1/artifacts/{}",
+            host.base_url, seeded.artifact_id
+        ))
+        .header("Authorization", TestHost::bearer(CLIENT_A, SECRET_A))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+}
+
+#[tokio::test]
 async fn historical_manifest_bytes_are_served_verbatim_and_unknown_features_fail_closed() {
     let host = TestHost::start().await;
     host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
@@ -912,7 +983,9 @@ async fn revocation_blocks_subsequent_requests_and_aborts_active_stream() {
     // Deterministic mid-stream revocation: pull chunk 1 (64 KiB), revoke
     // credential through HTTP, then pull chunk 2 -> must abort with PermissionDenied.
     let mut stream = Box::pin(super::artifact_body_stream(
-        large_obj,
+        std::io::Cursor::new(&large_obj),
+        large_obj.len() as u64,
+        None,
         host.store().clone(),
         auth,
     ));
@@ -946,6 +1019,79 @@ async fn revocation_blocks_subsequent_requests_and_aborts_active_stream() {
         client.storage().await.err(),
         Some(ClientError::Rejected(ErrorCode::Unauthorized))
     );
+}
+
+#[tokio::test]
+async fn changing_a_verified_file_chunk_aborts_delivery_before_emitting_it() {
+    use futures_util::StreamExt;
+    use std::io::{Seek, Write};
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let auth = host
+        .store()
+        .authenticate(
+            ClientId::parse(CLIENT_A).unwrap(),
+            dissect3d_api::TokenDigest::new(Sha256::digest(SECRET_A).into()),
+        )
+        .unwrap();
+    let original = vec![b'a'; 1_048_577];
+    #[cfg(unix)]
+    let (mut file, reader) = {
+        let seeded = seed_committed_result(
+            &host.path,
+            host.root(),
+            SeedSpec {
+                client_id: CLIENT_A,
+                acceptance_seq: 1,
+                pub_seq: 1,
+                n: 1,
+                artifact_bytes: original.clone(),
+                override_features: None,
+                override_version: None,
+            },
+        );
+        let relative = format!("results/objects/{}", seeded.artifact_id);
+        let path = RelativePath::parse(&relative).unwrap();
+        let reader = host.root().open_immutable_input(&path).unwrap();
+        (
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(host.path.join(&relative))
+                .unwrap(),
+            reader.snapshot_file().try_clone().unwrap(),
+        )
+    };
+    // Windows denies concurrent writers on the production handle. Use a
+    // shared fixture handle there to exercise the same delivery guard.
+    #[cfg(windows)]
+    let mut temporary = tempfile::NamedTempFile::new().unwrap();
+    #[cfg(windows)]
+    let (mut file, reader) = {
+        temporary.write_all(&original).unwrap();
+        (
+            temporary.reopen().unwrap(),
+            std::fs::File::open(temporary.path()).unwrap(),
+        )
+    };
+    let chunk_digests = original
+        .chunks(super::ARTIFACT_STREAM_CHUNK_BYTES)
+        .map(|chunk| Sha256::digest(chunk).into())
+        .collect();
+    let mut stream = Box::pin(super::artifact_body_stream(
+        tokio::fs::File::from_std(reader),
+        original.len() as u64,
+        Some(chunk_digests),
+        host.store().clone(),
+        auth,
+    ));
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(&first[..], &original[..65_536]);
+    file.seek(std::io::SeekFrom::Start(65_536)).unwrap();
+    file.write_all(b"changed after verification").unwrap();
+    assert!(
+        matches!(stream.next().await, Some(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]

@@ -1,4 +1,30 @@
 use super::*;
+
+#[test]
+fn model_and_task_show_render_task_shape_and_keep_raw_json() {
+    let binding = serde_json::json!({
+        "task": {"id": "fixture.parts", "version": "1.0"},
+        "task_shape": "image_part_count",
+        "input_schema": {"id": "fixture.input"}
+    });
+    for (command, data) in [
+        (
+            "models show",
+            serde_json::json!({"item":{"declaration":{"tasks":[binding]}}}),
+        ),
+        (
+            "tasks show",
+            serde_json::json!({"item":{"bindings":[{"binding":binding}]}}),
+        ),
+    ] {
+        let raw = serde_json::value::to_raw_value(&data).unwrap();
+        let report = CommandOutcome::success_raw(command, raw);
+        let rendered = human_success(&report);
+        assert!(rendered.starts_with("fixture.parts@1.0  task_shape: image_part_count\n"));
+        assert!(rendered.contains("fixture.input"));
+        assert_eq!(serde_json::to_value(&report).unwrap()["data"], data);
+    }
+}
 #[test]
 fn inspection_output_preserves_exact_decimal_tokens() {
     let raw = serde_json::value::RawValue::from_string(

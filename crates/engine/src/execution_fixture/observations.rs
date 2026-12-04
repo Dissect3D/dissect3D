@@ -48,14 +48,15 @@ impl LoadedLookup for LoadedWorkers {
 }
 
 /// The execution host's observation source; `device` is the accelerator its
-/// prepared profile requires, if any.
+/// first prepared profile requires, if any. FEAT-15 Python profiles are CPU.
 pub(crate) fn host_facts(
     readiness: &PreparedReadiness,
+    python: &[PreparedReadiness],
     loaded: Arc<LoadedWorkers>,
     device: Option<DeviceRequirement>,
 ) -> ExecutionHostFacts {
-    let resolved = &readiness.resolved;
-    ExecutionHostFacts::with_resources(
+    let profile = |readiness: &PreparedReadiness| {
+        let resolved = &readiness.resolved;
         PreparedProfile {
             support_ref: resolved.support_ref.clone(),
             task: resolved.task.clone(),
@@ -64,8 +65,9 @@ pub(crate) fn host_facts(
             realization: readiness.snapshot.runtime_realization.clone(),
             check_id: readiness.snapshot.check_id.clone(),
             fingerprint: readiness.snapshot.fingerprint.as_str().to_owned(),
-        },
-        loaded,
-        device,
-    )
+        }
+    };
+    let mut profiles = vec![(profile(readiness), device)];
+    profiles.extend(python.iter().map(|readiness| (profile(readiness), None)));
+    ExecutionHostFacts::with_profiles(profiles, loaded)
 }

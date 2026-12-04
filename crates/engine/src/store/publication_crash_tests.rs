@@ -227,8 +227,12 @@ pub(super) fn publication_job(f: &Fixture) -> (JobId, AttemptRef, PublishRequest
         },
         cleanup: evidence(&attempt),
         staging,
-        input,
-        input_reader,
+        inputs: vec![crate::execution::types::VerifiedAttemptInput {
+            role: "mesh".into(),
+            identity: input,
+            reader: input_reader,
+        }],
+        part_set: None,
     };
     (job, attempt, request)
 }

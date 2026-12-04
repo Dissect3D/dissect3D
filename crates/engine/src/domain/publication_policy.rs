@@ -5,7 +5,8 @@
 
 /// Artifact bytes one attempt may prepare: one 1-MiB OBJ for mesh-copy.
 pub(crate) const ARTIFACT_BYTES_PER_ATTEMPT_MAX: u64 = 1_048_576;
-/// Artifact files one attempt may prepare (the worker schema's candidate bound).
+/// Artifact files one `rp-0.1` attempt may prepare. This legacy mesh-copy
+/// ceiling is narrower than the worker schema's 64-file candidate bound.
 pub(crate) const ARTIFACT_FILES_PER_ATTEMPT_MAX: usize = 16;
 /// The canonical manifest's bound (`dissect3d_api::MANIFEST_BYTES_MAX`).
 pub(crate) const MANIFEST_BYTES_PER_ATTEMPT_MAX: u64 = dissect3d_api::MANIFEST_BYTES_MAX as u64;
@@ -29,10 +30,6 @@ pub(crate) const RECLAIM_BYTES_PER_TURN: u64 = 1_048_576;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PublicationLimitsMode {
     Rp01,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "part-set publication constructs it in T-06")
-    )]
     PartSet10,
 }
 
@@ -49,7 +46,6 @@ pub(crate) const PART_SET_PRIVATE_BYTES_MAX: u64 = 17_180_131_328;
 /// Retained published bytes for part-set reservations (16 GiB + manifest headroom).
 pub(crate) const PART_SET_PUBLISHED_BYTES_MAX: u64 = 17_180_131_328;
 /// `dissect3d.part_set.validator@1` budget, outside the SQLite actor.
-#[expect(dead_code, reason = "the part-set validator follows in T-06")]
 pub(crate) const PART_SET_VALIDATION_BUDGET_MS: u64 = 15_000;
 
 /// The caps one reservation is checked against.

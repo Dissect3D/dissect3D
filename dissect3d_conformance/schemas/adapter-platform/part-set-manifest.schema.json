@@ -1,0 +1,674 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dissect3d:adapter-platform:part-set-manifest:1.0",
+  "title": "Versioned result manifest 1.0 with scalable part-set-1.0 interpretation feature",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_version",
+    "required_features",
+    "result_id",
+    "job_id",
+    "attempt_id",
+    "publication_id",
+    "published_at_ms",
+    "files",
+    "components",
+    "assembly",
+    "coordinates",
+    "materials",
+    "provenance",
+    "validation"
+  ],
+  "properties": {
+    "manifest_version": {
+      "const": "1.0"
+    },
+    "required_features": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "contains": {
+        "const": "result_publication.part-set-1.0"
+      },
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    },
+    "result_id": {
+      "type": "string",
+      "pattern": "^res_[0-9a-f]{32}$"
+    },
+    "job_id": {
+      "type": "string",
+      "pattern": "^job_[0-9a-f]{32}$"
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^att_[0-9a-f]{32}$"
+    },
+    "publication_id": {
+      "type": "string",
+      "pattern": "^pub_[0-9a-f]{32}$"
+    },
+    "published_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artifact_id",
+          "filename",
+          "role",
+          "format",
+          "media_type",
+          "byte_length",
+          "sha256",
+          "mandatory",
+          "availability",
+          "fidelity"
+        ],
+        "properties": {
+          "artifact_id": {
+            "type": "string",
+            "pattern": "^art_[0-9a-f]{32}$"
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          },
+          "role": {
+            "enum": [
+              "part_mesh",
+              "assembled_mesh",
+              "primary_mesh",
+              "textured_mesh",
+              "segmented_mesh",
+              "segmentation_map",
+              "bounding_boxes",
+              "point_cloud",
+              "splat_cloud",
+              "material_map",
+              "exploded_view",
+              "preview",
+              "mesh"
+            ]
+          },
+          "format": {
+            "enum": [
+              "obj",
+              "glb",
+              "ply",
+              "stl",
+              "png",
+              "webp",
+              "gif",
+              "mtl",
+              "json",
+              "npy"
+            ]
+          },
+          "media_type": {
+            "type": "string",
+            "pattern": "^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$",
+            "maxLength": 128
+          },
+          "byte_length": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 268435456
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "mandatory": {
+            "type": "boolean"
+          },
+          "availability": {
+            "enum": [
+              "available",
+              "data_deleted",
+              "artifact_unavailable"
+            ]
+          },
+          "fidelity": {
+            "enum": [
+              "generated_part",
+              "segmented_part",
+              "completed_part",
+              "assembled_scene",
+              "textured_mesh",
+              "auxiliary_artifact",
+              "byte_preserving_copy"
+            ]
+          }
+        }
+      }
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "component_id",
+          "part_index",
+          "artifact_ids",
+          "parent_id",
+          "status",
+          "failure_reason",
+          "local_transform"
+        ],
+        "properties": {
+          "component_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          },
+          "part_index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 63
+          },
+          "artifact_ids": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 8,
+            "items": {
+              "type": "string",
+              "pattern": "^art_[0-9a-f]{32}$"
+            }
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "valid",
+              "missing",
+              "failed",
+              "unusable"
+            ]
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "local_transform": {
+            "type": "array",
+            "minItems": 16,
+            "maxItems": 16,
+            "items": {
+              "type": "number"
+            }
+          },
+          "bounds_aabb": {
+            "type": "array",
+            "minItems": 6,
+            "maxItems": 6,
+            "items": {
+              "type": "number"
+            }
+          },
+          "appearance": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "has_uvs",
+              "has_vertex_colors",
+              "has_textures"
+            ],
+            "properties": {
+              "has_uvs": { "type": "boolean" },
+              "has_vertex_colors": { "type": "boolean" },
+              "has_textures": { "type": "boolean" }
+            }
+          },
+          "source_face_indices": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 1000000,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "segmentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_role",
+        "input_face_count",
+        "assigned_face_count",
+        "unassigned_input_faces"
+      ],
+      "properties": {
+        "input_role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "target_artifact_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^art_[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_face_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "assigned_face_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unassigned_input_faces": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 1000000,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "assembly": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "matrix_storage",
+        "vectors",
+        "composition"
+      ],
+      "properties": {
+        "matrix_storage": {
+          "const": "column_major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "composition": {
+          "const": "parent_world_times_local"
+        },
+        "normalization_transform": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 16,
+              "maxItems": 16,
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inverse_normalization_transform": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 16,
+              "maxItems": 16,
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "axes",
+        "handedness",
+        "units",
+        "scale_assumption"
+      ],
+      "properties": {
+        "axes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "handedness": {
+          "enum": [
+            "right_handed",
+            "left_handed",
+            "unknown"
+          ]
+        },
+        "units": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "scale_assumption": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "space": {
+          "enum": [
+            "input",
+            "canonical",
+            "exploded",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "materials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "artifact_ids"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "none",
+            "present",
+            "unknown"
+          ]
+        },
+        "artifact_ids": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^art_[0-9a-f]{32}$"
+          }
+        },
+        "slots": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "slot",
+              "artifact_id"
+            ],
+            "properties": {
+              "slot": {
+                "enum": [
+                  "albedo",
+                  "metallic",
+                  "roughness",
+                  "metallic_roughness",
+                  "normal",
+                  "ao",
+                  "emissive",
+                  "mtl",
+                  "embedded_pbr"
+                ]
+              },
+              "artifact_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^art_[0-9a-f]{32}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resolved",
+        "input_identities",
+        "effective_seed",
+        "preprocessing_path",
+        "declared_cpu_fallbacks",
+        "intentional_modifications",
+        "conformance_kit_version",
+        "transformations",
+        "reproducibility_limits"
+      ],
+      "properties": {
+        "resolved": {
+          "$ref": "../durable-submission/wire.schema.json#/$defs/resolved"
+        },
+        "input_identities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "../durable-submission/wire.schema.json#/$defs/input_identity"
+          }
+        },
+        "effective_seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preprocessing_path": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pipeline_stages": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "declared_cpu_fallbacks": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "intentional_modifications": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "conformance_kit_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transformations": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "reproducibility_limits": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "validator_id",
+        "validator_revision",
+        "policy",
+        "geometry_valid",
+        "part_count_valid",
+        "segmentation_valid",
+        "partial",
+        "missing_components",
+        "findings"
+      ],
+      "properties": {
+        "validator_id": {
+          "const": "dissect3d.part_set.validator"
+        },
+        "validator_revision": {
+          "const": "1"
+        },
+        "policy": {
+          "const": "part-set-declaration-v1"
+        },
+        "geometry_valid": {
+          "type": "boolean"
+        },
+        "part_count_valid": {
+          "type": "boolean"
+        },
+        "segmentation_valid": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "missing_components": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "findings": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "severity",
+              "code"
+            ],
+            "properties": {
+              "severity": {
+                "enum": [
+                  "info",
+                  "warning",
+                  "error"
+                ]
+              },
+              "code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "component_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "part_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 63
+              }
+            }
+          }
+        }
+      }
+    },
+    "task_extensions": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z0-9._-]+/[0-9]+\\.[0-9]+$"
+      },
+      "additionalProperties": {
+        "type": "object"
+      }
+    }
+  },
+  "$comment": "Scalable part-set result manifest profile under manifest_version 1.0 (CR-ART-01). Legacy test.mesh-copy retains result_publication.rp-0.1 unchanged."
+}

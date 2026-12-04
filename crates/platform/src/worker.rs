@@ -44,7 +44,7 @@ pub const GUARDIAN_VERDICT_ENV: &str = "DISSECT3D_GUARDIAN_VERDICT";
 /// Inherited read-only handles per worker, counting every engine document
 /// (resolution, effective parameters) and every captured input. More are
 /// refused before any process exists.
-pub const MAX_WORKER_INPUTS: usize = 16;
+pub const MAX_WORKER_INPUTS: usize = 18;
 
 /// Engine ends of one worker's private pipes. Control frames use only the two
 /// control pipes; the worker's stdout and stderr share the separate

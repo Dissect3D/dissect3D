@@ -165,6 +165,71 @@ impl ExecutionResourceConfig {
     }
 }
 
+/// FEAT-15 `test-support` adapter host options (`C-06`). The normal engine
+/// has none of them and keeps an empty catalog.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Default)]
+pub struct TestAdapterHostConfig {
+    /// Explicit Python 3 interpreter for `dissect3d_adapter_host`; never
+    /// discovered.
+    pub python_bin: Option<PathBuf>,
+    /// Absolute controlled package directories added to the catalog.
+    pub catalog_packages: Vec<PathBuf>,
+    pub disallow_undeclared_cpu_fallback: bool,
+    pub network_denied: bool,
+    /// A deterministic reference-adapter fault name.
+    pub inject_adapter_fault: Option<String>,
+    /// An extra manifest required feature for fail-closed client checks.
+    pub inject_manifest_required_feature: Option<String>,
+}
+
+#[cfg(feature = "test-support")]
+impl TestAdapterHostConfig {
+    /// Load the packages into the fixture's catalog and prepare every Python
+    /// profile. `None` when no package was given.
+    fn compose(
+        &self,
+        fixture: &mut crate::execution_fixture::preparation::PreparedExecutionFixture,
+    ) -> Result<Option<crate::execution_fixture::attempts::PythonHost>, StartupError> {
+        use crate::execution_fixture::packages;
+        if self.catalog_packages.is_empty() {
+            return Ok(None);
+        }
+        let python_bin = self.python_bin.clone().ok_or(StartupError::Fixture(
+            crate::submission_fixture::FixtureError::Package,
+        ))?;
+        let loaded = self
+            .catalog_packages
+            .iter()
+            .map(|dir| packages::load_package(dir))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StartupError::Fixture)?;
+        let mut all = vec![fixture.package.clone()];
+        all.extend(loaded.iter().map(|package| package.package.clone()));
+        fixture.catalog =
+            crate::support::Catalog::from_packages(all, crate::support::DiscoveryLimits::default())
+                .map_err(|_| StartupError::Discovery)?;
+        let repo_root = packages::repo_root();
+        let host_sha256 =
+            packages::compute_adapter_host_sha256(&repo_root).map_err(StartupError::Fixture)?;
+        let launch = packages::HostLaunch {
+            python_bin,
+            disallow_undeclared_cpu_fallback: self.disallow_undeclared_cpu_fallback,
+            network_denied: self.network_denied,
+            inject_adapter_fault: self.inject_adapter_fault.clone(),
+            inject_manifest_required_feature: self.inject_manifest_required_feature.clone(),
+        };
+        let profiles = packages::python_profiles(&fixture.catalog, &loaded, &launch, &host_sha256)
+            .map_err(StartupError::Fixture)?;
+        Ok(Some(crate::execution_fixture::attempts::PythonHost {
+            profiles,
+            launch,
+            host_sha256,
+            repo_root,
+        }))
+    }
+}
+
 /// Isolated host composition backed by an explicitly prepared CPU fixture.
 #[cfg(feature = "test-support")]
 pub async fn run_submission_test_engine(data_root: &Path) -> Result<(), StartupError> {
@@ -235,6 +300,24 @@ pub async fn run_execution_test_engine_with_config(
     holds: crate::execution::controller::ExecutionTestHolds,
     resources: ExecutionResourceConfig,
 ) -> Result<(), StartupError> {
+    run_execution_test_engine_with_adapters(
+        data_root,
+        holds,
+        resources,
+        TestAdapterHostConfig::default(),
+    )
+    .await
+}
+
+/// Isolated execution host with the FEAT-15 adapter options (`C-06`): the
+/// r2 fixture plus explicitly loaded catalog packages and Python profiles.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_adapters(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
+    adapters: TestAdapterHostConfig,
+) -> Result<(), StartupError> {
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
     if !data_root.is_absolute() {
         return Err(StartupError::Root);
@@ -244,13 +327,19 @@ pub async fn run_execution_test_engine_with_config(
     let diagnostic_path = data_root.to_path_buf();
     let result = async {
         let lease = AuthorityLease::acquire(&root).map_err(|_| StartupError::Authority)?;
-        let fixture =
+        let mut fixture =
             crate::execution_fixture::preparation::load(&root).map_err(StartupError::Fixture)?;
+        let python = adapters.compose(&mut fixture)?;
         run_engine_inner(
             data_root,
             root,
             lease,
-            Composition::Execution(Box::new(fixture), holds, Box::new(resources.clone())),
+            Composition::Execution(
+                Box::new(fixture),
+                holds,
+                Box::new(resources.clone()),
+                python.map(Box::new),
+            ),
             resources.monitor(),
         )
         .await
@@ -319,6 +408,7 @@ enum Composition {
         Box<crate::execution_fixture::preparation::PreparedExecutionFixture>,
         crate::execution::controller::ExecutionTestHolds,
         Box<ExecutionResourceConfig>,
+        Option<Box<crate::execution_fixture::attempts::PythonHost>>,
     ),
 }
 
@@ -380,7 +470,7 @@ async fn run_engine_inner(
     // Only an explicit execution test host may withhold acknowledgements (WE-P11.1).
     #[cfg(feature = "test-support")]
     let ack = match &composition {
-        Composition::Execution(_, holds, _) if holds.drop_authorization_acks > 0 => {
+        Composition::Execution(_, holds, _, _) if holds.drop_authorization_acks > 0 => {
             crate::bootstrap::AckPolicy::DropAuthorization(Arc::new(
                 std::sync::atomic::AtomicU32::new(holds.drop_authorization_acks),
             ))
@@ -421,13 +511,21 @@ async fn run_engine_inner(
             .await
         }
         #[cfg(feature = "test-support")]
-        Composition::Execution(mut fixture, holds, config) => {
+        Composition::Execution(mut fixture, holds, config, python) => {
             let device = config.device();
             let catalog = Arc::new(std::mem::replace(
                 &mut fixture.catalog,
                 crate::support::Catalog::empty(),
             ));
             let readiness = fixture.readiness.clone();
+            let python_readiness: Vec<_> = python
+                .iter()
+                .flat_map(|host| {
+                    host.profiles
+                        .iter()
+                        .map(|profile| profile.readiness.clone())
+                })
+                .collect();
             let attempts_root = Arc::new(
                 OwnedRoot::open(data_root, RootPurpose::EngineData)
                     .map_err(|_| StartupError::Root)?,
@@ -465,7 +563,8 @@ async fn run_engine_inner(
                             attempts_root,
                         )
                         .with_device(gate)
-                        .with_fail_code_once(config.fail_worker_code_once.clone()),
+                        .with_fail_code_once(config.fail_worker_code_once.clone())
+                        .with_python(python.map(|host| *host)),
                     ),
                     limits: crate::execution::controller::ExecutionLimits::CONTROLLED,
                 },
@@ -481,6 +580,7 @@ async fn run_engine_inner(
                 CorePolicy::default(),
                 catalog,
                 readiness,
+                python_readiness,
                 handle,
                 resources,
                 device,

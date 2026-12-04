@@ -364,7 +364,8 @@ pub(super) fn reserve_upload(
     media_type: &str,
     available_space_bytes: u64,
 ) -> Result<UploadReservation, CoreError> {
-    if !(1..=MAX_INPUT_BYTES).contains(&declared_length) || media_type != "application/octet-stream"
+    if !(1..=MAX_INPUT_BYTES).contains(&declared_length)
+        || !crate::domain::input_policy::ACCEPTED_INPUT_MEDIA_TYPES.contains(&media_type)
     {
         return Err(CoreError::Conflict);
     }

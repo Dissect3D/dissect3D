@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "id": "ref.image-part-count.params",
+  "version": "1.0",
+  "required_features": [],
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": [
+      "num_parts"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "num_parts": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 16
+      },
+      "image_preparation": {
+        "type": "string",
+        "enum": [
+          "none",
+          "alpha_crop"
+        ],
+        "default": "none"
+      }
+    }
+  }
+}

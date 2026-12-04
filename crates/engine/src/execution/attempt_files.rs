@@ -84,6 +84,9 @@ pub(crate) fn prepare_attempt_files(
     if root.path_for_native_vfs(&folder_path).exists() {
         return Err(PlatformError::Busy);
     }
+    if !(1..=super::types::PART_SET_ATTEMPT_INPUTS_MAX).contains(&inputs.len()) {
+        return Err(PlatformError::InvalidFile);
+    }
     root.ensure_private_directory(&folder_path)?;
     // The Darwin guardian records its cleanup verdict here (WE-005, CR-WK-01).
     #[cfg(target_os = "macos")]

@@ -425,6 +425,7 @@ async fn info(
     );
     info.submission = Some(capability);
     info.result_publication = Some(crate::publication::capability());
+    info.adapter_platform = Some(dissect3d_api::AdapterPlatformCapability::current());
     // Engine-tracked device memory comes from the controller's workers.
     let tracked = state
         .execution

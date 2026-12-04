@@ -1,0 +1,140 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "support_ref": "ref.image-part-mask@1.0",
+  "family": "reference",
+  "implementation": "ref.image-part-mask",
+  "description": "CPU reference adapter for image plus part-mask generation",
+  "limitations": [
+    "Not production support"
+  ],
+  "test_only": true,
+  "code": {
+    "upstream_repository": "repository:adapters",
+    "upstream_revision": "1.0",
+    "executed_repository": "repository:adapters",
+    "executed_revision": "1.0",
+    "patches": [],
+    "build_provenance": "test-support"
+  },
+  "adapter": {
+    "id": "ref.image-part-mask.adapter",
+    "revision": "1.0",
+    "sha256": "cd9d53c4e117b5d8144155b8c49251d91aebf27494af4d9bfba0bc133af35957",
+    "interface_version": "1.0",
+    "required_worker_features": [],
+    "entrypoint": {
+      "module": "ref_image_part_mask",
+      "class": "Adapter"
+    }
+  },
+  "tasks": [
+    {
+      "task": {
+        "id": "ref.image-to-parts-mask",
+        "version": "1.0"
+      },
+      "pipeline": {
+        "id": "ref.image-to-parts-mask.pipeline",
+        "revision": "1"
+      },
+      "input_schema": {
+        "id": "ref.image-part-mask.input",
+        "version": "1.0",
+        "sha256": "044d9180737531e62915db2ddf24d575c43cf133f4a3af26670e16a733eeb605"
+      },
+      "parameter_schema": {
+        "id": "ref.image-part-mask.params",
+        "version": "1.0",
+        "sha256": "322fc663d4cdfe251edf3b17ac06c35d5dac7b1b5efaa1d52a8c225aa8232546"
+      },
+      "output_schema": {
+        "id": "ref.image-part-mask.output",
+        "version": "1.0",
+        "sha256": "a03f31ea0197000afb54d24fafc2355d34727a87d64c234ac4367f1e5d2e9583"
+      },
+      "constraints": [
+        {
+          "kind": "alignment",
+          "fields": [
+            "inputs.image",
+            "inputs.part_mask"
+          ],
+          "validator": {
+            "id": "dissect3d.part_set.validator",
+            "revision": "1"
+          },
+          "description": "The part mask matches the image size"
+        }
+      ],
+      "preprocessing": [],
+      "required_features": [],
+      "validator": {
+        "id": "dissect3d.part_set.validator",
+        "revision": "1"
+      },
+      "task_shape": "image_part_mask"
+    }
+  ],
+  "assets": [],
+  "runtime_refs": [
+    "test.python-cpu@1.0"
+  ],
+  "default_runtime_ref": "test.python-cpu@1.0",
+  "variants": [
+    {
+      "id": "cpu-ref",
+      "components": [],
+      "offload": false,
+      "task_keys": [
+        {
+          "id": "ref.image-to-parts-mask",
+          "version": "1.0"
+        }
+      ],
+      "runtime_refs": [
+        "test.python-cpu@1.0"
+      ],
+      "constraints": [],
+      "evidence_ids": [
+        "conformance-1-0"
+      ]
+    }
+  ],
+  "default_variant": "cpu-ref",
+  "rights": [],
+  "resources": {
+    "device": "cpu",
+    "ram_bytes": null,
+    "vram_bytes": null,
+    "workload": "reference",
+    "evidence_ids": []
+  },
+  "lifecycle": {
+    "cancellation": "cooperative",
+    "progress": "activity",
+    "reuse": false,
+    "reset": "unsupported",
+    "cleanup": "process_exit"
+  },
+  "tested_profiles": [],
+  "evidence": [
+    {
+      "id": "conformance-1-0",
+      "scope": "test_support_reference",
+      "procedure": "dissect3d_conformance 1.0 against execution_test_host",
+      "observed_result": "recorded for test support; rerun the conformance kit to verify",
+      "observed_at": null,
+      "build": "test-support",
+      "hardware": "CPU",
+      "workload": "reference",
+      "limitations": [
+        "not production support"
+      ],
+      "invalidated_by": [],
+      "conformance_kit_version": "1.0",
+      "runtime_ref": "test.python-cpu@1.0",
+      "conformance_validity_effect": "valid"
+    }
+  ]
+}

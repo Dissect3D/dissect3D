@@ -8,7 +8,10 @@
 
 use super::{AuthorizedRequest, ServiceState, access};
 use crate::CoreError;
-use crate::publication::storage::{ArtifactFault, check_result_availability, read_committed};
+use crate::publication::storage::{
+    ARTIFACT_STREAM_CHUNK_BYTES, ArtifactFault, VerifiedArtifact, check_result_availability,
+    open_verified_artifact, read_committed,
+};
 use crate::store::results::generated_name;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Request, State};
@@ -20,9 +23,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use dissect3d_api::{ErrorCode, MANIFEST_BYTES_MAX, ResultsQuery, validate_result_filename};
+use sha2::{Digest, Sha256};
+use std::io;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-const ARTIFACT_STREAM_CHUNK_BYTES: usize = 65_536;
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
 
 pub(super) fn routes() -> Router<Arc<ServiceState>> {
@@ -77,7 +82,7 @@ async fn list(
         let availabilities = raw
             .rows
             .iter()
-            .map(|row| check_result_availability(&root, &row.files))
+            .map(|row| check_result_availability(&root, row))
             .collect::<Vec<_>>();
         raw.pack(&availabilities)
     })
@@ -206,25 +211,27 @@ async fn artifact(
         );
     }
     // Verify committed length and SHA-256 before sending headers so missing or
-    // corrupted bytes return 410/503 cleanly with zero TOCTOU drift.
+    // corrupted bytes return 410/503 cleanly. Serve verified buffers or
+    // compare each streaming chunk with a witness from that same pass.
     let root = state.diagnostic_root.clone();
-    let file = stored.file.clone();
-    let bytes = match tokio::task::spawn_blocking(move || read_committed(&root, &file)).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(fault)) => return map_artifact_fault(fault),
-        Err(_) => {
-            return access::error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::StorageUnavailable,
-                true,
-            );
-        }
-    };
+    let verified = stored.clone();
+    let content =
+        match tokio::task::spawn_blocking(move || open_verified_artifact(&root, &verified)).await {
+            Ok(Ok(content)) => content,
+            Ok(Err(fault)) => return map_artifact_fault(fault),
+            Err(_) => {
+                return access::error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::StorageUnavailable,
+                    true,
+                );
+            }
+        };
     let digest = hex_sha256(&stored.file.sha256);
     let disposition = format!("attachment; filename=\"{}\"", stored.filename);
     let (Ok(content_type), Ok(content_length), Ok(digest_header), Ok(disposition_header)) = (
         HeaderValue::from_str(&stored.media_type),
-        HeaderValue::from_str(&bytes.len().to_string()),
+        HeaderValue::from_str(&stored.file.byte_length.to_string()),
         HeaderValue::from_str(&digest),
         HeaderValue::from_str(&disposition),
     ) else {
@@ -234,12 +241,29 @@ async fn artifact(
             false,
         );
     };
-    // Backpressure-aware 64 KiB stream with zero background tasks: dropping
-    // the connection drops the stream immediately. Active delivery re-checks
+    // Backpressure-aware 64 KiB stream with no producer queue. Active delivery re-checks
     // credential revocation between chunks so revoked clients stop at bounded
     // boundaries (`RP-004`).
-    let stream = artifact_body_stream(bytes, state.store.clone(), authorized.context);
-    let mut response = Response::new(Body::from_stream(stream));
+    let body = match content {
+        VerifiedArtifact::Buffered(bytes) => Body::from_stream(artifact_body_stream(
+            io::Cursor::new(bytes),
+            stored.file.byte_length,
+            None,
+            state.store.clone(),
+            authorized.context,
+        )),
+        VerifiedArtifact::Chunked {
+            reader,
+            chunk_digests,
+        } => Body::from_stream(artifact_body_stream(
+            tokio::fs::File::from_std(reader),
+            stored.file.byte_length,
+            Some(chunk_digests),
+            state.store.clone(),
+            authorized.context,
+        )),
+    };
+    let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, content_type);
@@ -251,21 +275,25 @@ async fn artifact(
 }
 
 fn artifact_body_stream(
-    bytes: Vec<u8>,
+    reader: impl AsyncRead + Unpin,
+    length: u64,
+    chunk_digests: Option<Vec<[u8; 32]>>,
     store: Arc<crate::Store>,
     auth: crate::AuthContext,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
     let stream_state = StreamState {
-        bytes,
-        offset: 0,
+        reader,
+        remaining: length,
+        chunk_digests: chunk_digests.map(Vec::into_iter),
+        sent: false,
         store,
         auth,
     };
     futures_util::stream::unfold(stream_state, |mut state| async move {
-        if state.offset >= state.bytes.len() {
+        if state.remaining == 0 {
             return None;
         }
-        if state.offset > 0 {
+        if state.sent {
             let store = state.store.clone();
             let auth = state.auth.clone();
             let active = tokio::task::spawn_blocking(move || {
@@ -273,7 +301,7 @@ fn artifact_body_stream(
             })
             .await;
             if !matches!(active, Ok(Ok(()))) {
-                state.offset = state.bytes.len();
+                state.remaining = 0;
                 return Some((
                     Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -283,21 +311,45 @@ fn artifact_body_stream(
                 ));
             }
         }
-        let end = state
-            .offset
-            .saturating_add(ARTIFACT_STREAM_CHUNK_BYTES)
-            .min(state.bytes.len());
-        let chunk = axum::body::Bytes::copy_from_slice(&state.bytes[state.offset..end]);
-        state.offset = end;
-        Some((Ok(chunk), state))
+        let chunk = state.read_verified_chunk().await;
+        if chunk.is_err() {
+            state.remaining = 0;
+        }
+        Some((chunk, state))
     })
 }
 
-struct StreamState {
-    bytes: Vec<u8>,
-    offset: usize,
+struct StreamState<R> {
+    reader: R,
+    remaining: u64,
+    chunk_digests: Option<std::vec::IntoIter<[u8; 32]>>,
+    sent: bool,
     store: Arc<crate::Store>,
     auth: crate::AuthContext,
+}
+
+impl<R: AsyncRead + Unpin> StreamState<R> {
+    async fn read_verified_chunk(&mut self) -> io::Result<axum::body::Bytes> {
+        let len = self.remaining.min(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
+        let mut bytes = vec![0; len];
+        self.reader.read_exact(&mut bytes).await?;
+        let remaining = self.remaining - len as u64;
+        if let Some(digests) = &mut self.chunk_digests {
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            if digests.next() != Some(digest)
+                || (remaining == 0
+                    && (digests.len() != 0 || self.reader.read(&mut [0]).await? != 0))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "committed artifact changed during delivery",
+                ));
+            }
+        }
+        self.remaining = remaining;
+        self.sent = true;
+        Ok(axum::body::Bytes::from(bytes))
+    }
 }
 
 fn map_artifact_fault(fault: ArtifactFault) -> Response {

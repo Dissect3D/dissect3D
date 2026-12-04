@@ -290,7 +290,10 @@ fn coalesced_observations_persist_phase_and_known_progress_for_running_work_only
             attempt: attempt.clone(),
             update: ObservationUpdate {
                 phase,
-                progress: progress.map(|(stage, fraction)| KnownProgress { stage, fraction }),
+                progress: progress.map(|(stage, fraction)| KnownProgress {
+                    stage: std::borrow::Cow::Borrowed(stage),
+                    fraction,
+                }),
             },
         })
     };
@@ -466,6 +469,35 @@ fn validation_findings_persist_and_surface_only_when_present() {
             .get("validation_findings")
             .is_none()
     );
+}
+
+#[test]
+fn invalid_validation_findings_leave_attempt_and_store_untouched() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "invalid-findings");
+    let before = facts(&f, &job);
+    let before_holds = held(&f, &attempt);
+    let before_events = event_count(&f, &job);
+    let mut report = finalization(
+        &attempt,
+        AttemptEnd::ResultValidationFailed,
+        confirmed(&attempt),
+    );
+    report.validation_findings =
+        ValidationFindings::from_invalid_test_input(vec![dissect3d_api::ValidationFinding {
+            severity: "error".into(),
+            code: "x".repeat(129),
+            component_id: None,
+            part_index: None,
+        }]);
+    assert!(matches!(
+        f.store.finalize_attempt(report),
+        Err(CoreError::Conflict)
+    ));
+    assert_eq!(facts(&f, &job), before);
+    assert_eq!(held(&f, &attempt), before_holds);
+    assert_eq!(stored_findings(&f, &job), (None, None));
+    assert_eq!(event_count(&f, &job), before_events);
 }
 
 #[test]

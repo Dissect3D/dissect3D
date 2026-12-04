@@ -26,19 +26,24 @@
 use super::loaded::{LoadedProfile, LoadedWorkers, Reservation};
 use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
 use super::shutdown::ShutdownClock;
+use super::stops::StopRegistry;
 use super::supervisor::{LaunchLedger, WorkerLauncher, WorkerSupervisor};
 use super::types::{
     AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
+    VerifiedAttemptInput,
 };
 use crate::CoreError;
+use crate::domain::{
+    adapter_platform::PartSetPublishContext, publication_policy::PublicationLimitsMode,
+};
 use crate::execution::progress::{AttemptPhase, ObservationUpdate};
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
 use crate::store::cleanup::AttemptRef;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::store::finalize::{AttemptFinalization, AttemptObservation};
-use dissect3d_api::{InputIdentity, JobId};
-use dissect3d_platform::{AttemptRoot, OwnedRoot, PrivateInputReader};
+use dissect3d_api::JobId;
+use dissect3d_platform::{AttemptRoot, OwnedRoot};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,8 +87,8 @@ pub(crate) struct PreparedAttempt<L> {
     pub(crate) plan: AttemptPlan,
     pub(crate) launcher: L,
     pub(crate) staging: AttemptRoot,
-    pub(crate) input: InputIdentity,
-    pub(crate) input_reader: PrivateInputReader,
+    pub(crate) inputs: Vec<VerifiedAttemptInput>,
+    pub(crate) part_set: Option<PartSetPublishContext>,
 }
 
 /// Verified prepared support, readiness and captured inputs, held outside
@@ -148,64 +153,6 @@ impl Report {
         } else {
             self.overflow += 1;
         }
-    }
-}
-
-/// Stop handles of running attempts, keyed by attempt ID.
-#[derive(Default)]
-pub(crate) struct StopRegistry(Mutex<HashMap<String, (JobId, watch::Sender<StopIntent>)>>);
-impl StopRegistry {
-    /// Register before launch; `None` if this attempt is already registered.
-    fn register(&self, record: &DispatchRecord) -> Option<watch::Receiver<StopIntent>> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(&record.attempt_id) {
-            return None;
-        }
-        let (sender, receiver) = watch::channel(StopIntent::Continue);
-        map.insert(record.attempt_id.clone(), (record.job_id.clone(), sender));
-        Some(receiver)
-    }
-    fn remove(&self, attempt_id: &str) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(attempt_id);
-    }
-    /// Deliver a committed stop intent to the job's running attempt. The
-    /// first intent stays; returns whether an attempt was registered.
-    pub(crate) fn signal(&self, job_id: &JobId, intent: StopIntent) -> bool {
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut found = false;
-        for (job, sender) in map.values() {
-            if job == job_id {
-                found = true;
-                sender.send_if_modified(|current| {
-                    let first = *current == StopIntent::Continue && intent != StopIntent::Continue;
-                    if first {
-                        *current = intent;
-                    }
-                    first
-                });
-            }
-        }
-        found
-    }
-    /// Deliver an engine-wide stop intent to every registered attempt; each
-    /// keeps an earlier intent (a user cancellation stays a cancellation).
-    fn signal_all(&self, intent: StopIntent) {
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, sender) in map.values() {
-            sender.send_if_modified(|current| {
-                let first = *current == StopIntent::Continue && intent != StopIntent::Continue;
-                if first {
-                    *current = intent;
-                }
-                first
-            });
-        }
-    }
-    #[cfg(feature = "test-support")]
-    fn has_job(&self, job_id: &JobId) -> bool {
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.values().any(|(job, _)| job == job_id)
     }
 }
 
@@ -721,9 +668,26 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         plan,
         launcher,
         staging,
-        input,
-        input_reader,
+        inputs,
+        part_set,
     } = prepared;
+    let mode = if part_set.is_some() {
+        PublicationLimitsMode::PartSet10
+    } else {
+        PublicationLimitsMode::Rp01
+    };
+    if plan.publication_mode != mode
+        || !super::types::valid_attempt_inputs(&inputs, &plan.inputs, mode)
+    {
+        loaded.cleaned(&record.attempt_id);
+        return finalize(
+            store,
+            &record,
+            AttemptEnd::LaunchFailed,
+            AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+        )
+        .await;
+    }
     let (observed, updates) = watch::channel(None);
     let persisting = tokio::spawn(persist_observations(
         Arc::clone(&store),
@@ -784,8 +748,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 report,
                 cleanup,
                 staging,
-                input,
-                input_reader,
+                inputs,
+                part_set,
             };
             let outcome = publish(store, root, request).await;
             if held_idle && !matches!(outcome, PublishOutcome::Published(_)) {

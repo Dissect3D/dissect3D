@@ -73,12 +73,16 @@ impl Fixture {
     }
 
     fn capture(&self, bytes: &[u8]) -> InputIdentity {
+        self.capture_with_media(bytes, "application/octet-stream")
+    }
+
+    fn capture_with_media(&self, bytes: &[u8], media_type: &str) -> InputIdentity {
         let reservation = self
             .store
             .reserve_upload(
                 self.context.clone(),
                 bytes.len() as u64,
-                "application/octet-stream".to_owned(),
+                media_type.to_owned(),
                 self.root
                     .available_space_bytes()
                     .expect("filesystem capacity"),
@@ -346,7 +350,10 @@ fn fresh_prepared_fixture_builds_owned_candidate_and_resolves_only_declared_defa
         candidate.resolved.effective_parameters["fail_execution"],
         SubmissionValue::Bool(false)
     );
-    assert_eq!(candidate.obj_summaries[input.input_id.as_str()].faces, 4);
+    let ValidatedInputs::Fixture(summaries) = &candidate.validated else {
+        panic!("legacy fixture validation");
+    };
+    assert_eq!(summaries[input.input_id.as_str()].faces, 4);
     assert!(candidate.binding_bytes <= BINDING_BYTES_MAX);
     assert!(candidate.metadata_bytes <= METADATA_BYTES_MAX);
     assert!(candidate.response_bytes <= RESPONSE_BYTES_MAX);
@@ -1192,6 +1199,223 @@ async fn component_request(
         .call(request.body(axum::body::Body::from(body)).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_created() {
+    use crate::submission::media::tests::png;
+    use dissect3d_api::{JobPage, JobsQuery};
+    use std::{sync::Arc, time::Duration};
+
+    let mut fixture = Fixture::new();
+    let valid = png(6, 2, &[0, 10, 20, 30, 0, 10, 20, 30, 255], false);
+    let opaque = png(6, 2, &[0, 10, 20, 30, 255, 10, 20, 30, 255], false);
+    let enormous = png(2, u32::MAX, &[0; 7], false);
+    let good = fixture.capture_with_media(&valid, "image/png");
+    let no_alpha = fixture.capture_with_media(&opaque, "image/png");
+    let rgb = png(2, 2, &[0, 10, 20, 30, 10, 20, 30], false);
+    let same_media_wrong_representation = fixture.capture_with_media(&rgb, "image/png");
+    let too_big = fixture.capture_with_media(&enormous, "image/png");
+    let mislabeled = fixture.capture_with_media(TETRAHEDRON, "image/png");
+    let wrong_media = fixture.capture_with_media(&valid, "image/jpeg");
+    let model = fixture.prepared.catalog.models.values_mut().next().unwrap();
+    model.test_only = false;
+    let binding = &mut model.tasks[0];
+    binding.task_shape = Some(crate::domain::adapter_platform::TaskShape::ImagePartCount);
+    binding.binding["validator"] =
+        serde_json::json!({"id":PART_SET_VALIDATOR_ID,"revision":PART_SET_VALIDATOR_REVISION})
+            .into();
+    binding.binding["constraints"] = serde_json::json!([{
+        "kind":"alpha_valid", "fields":["inputs.image","parameters.prep"],
+        "validator":{"id":PART_SET_VALIDATOR_ID,"revision":PART_SET_VALIDATOR_REVISION},
+        "description":"Validate crop foreground."
+    }])
+    .into();
+    for schema in &mut binding.schemas {
+        match schema.document["id"].as_str().unwrap() {
+            "test.mesh" => {
+                schema.document["schema"] = serde_json::json!({
+                    "type":"object", "required":["image"], "additionalProperties":false,
+                    "properties":{"image":{"type":"array","minItems":1,"maxItems":1,
+                        "items":{"type":"string"},"x-role":"image",
+                        "x-media-types":["image/png"],"x-representations":["rgba"]}}
+                })
+                .into();
+            }
+            "test.parameters" => {
+                schema.document["schema"] = serde_json::json!({
+                    "type":"object", "required":["num_parts"], "additionalProperties":false,
+                    "properties":{"num_parts":{"type":"integer","minimum":1,"maximum":16},
+                        "prep":{"type":"string","enum":["none","alpha_crop"],"default":"none"}}
+                })
+                .into();
+            }
+            _ => {}
+        }
+    }
+    let body = |input: &InputIdentity, parameters: Value| {
+        serde_json::json!({
+            "api_version":"1.0","support_ref":"test.mesh-copy@fixture-r1",
+            "task":{"id":"dissect3d.test.mesh-copy","version":"1.0"},
+            "inputs":{"image":[{"input_id":input.input_id}]},
+            "parameters": parameters, "required_features":[], "evaluation_consent":false
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let valid_request = body(
+        &good,
+        serde_json::json!({"num_parts":2,"prep":"alpha_crop"}),
+    );
+    let request = decode_job_request(&valid_request).unwrap();
+    let resolved = resolve_request(&fixture.prepared.catalog, &request).unwrap();
+    fixture.prepared.readiness.resolved = resolved.clone();
+    let prepared = PreparedAdmission::from_verified_fixture(&fixture.prepared.readiness);
+    let mut unrelated = prepared.clone();
+    unrelated.resolved.variant = "another-variant".into();
+    let profiles: PreparedAdmissionSet = [unrelated, prepared].into_iter().collect();
+    assert_eq!(
+        profiles
+            .for_request(&fixture.prepared.catalog, &request)
+            .unwrap()
+            .resolved,
+        resolved
+    );
+    let mut unknown = fixture.prepared.catalog.clone();
+    unknown.models.values_mut().next().unwrap().tasks[0]
+        .unresolved_paths
+        .push("task_shape".into());
+    assert_eq!(
+        profiles.for_request(&unknown, &request).unwrap_err(),
+        AdmissionError::RequiredFeatureUnsupported
+    );
+    let store = Arc::new(fixture.store);
+    let server = crate::http::HttpServer::bind_with_prepared_catalog(
+        &fixture.root,
+        store.clone(),
+        CorePolicy::default(),
+        Arc::new(fixture.prepared.catalog),
+        fixture.prepared.readiness,
+    )
+    .await
+    .unwrap();
+    let host = server.endpoint().to_string();
+    let router = server.test_router();
+    let (inputs, jobs) = server.test_recovery_states();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(server.run(shutdown));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !inputs.is_reconciled() || !jobs.is_reconciled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for (i, (input, parameters, expected)) in [
+        (&good, serde_json::json!({}), ErrorCode::InvalidInput),
+        (
+            &good,
+            serde_json::json!({"num_parts":17}),
+            ErrorCode::InvalidInput,
+        ),
+        (
+            &good,
+            serde_json::json!({"num_parts":2,"extra":true}),
+            ErrorCode::UnsupportedParameter,
+        ),
+        (
+            &no_alpha,
+            serde_json::json!({"num_parts":2,"prep":"alpha_crop"}),
+            ErrorCode::InvalidInput,
+        ),
+        (
+            &too_big,
+            serde_json::json!({"num_parts":2}),
+            ErrorCode::InvalidInput,
+        ),
+        (
+            &mislabeled,
+            serde_json::json!({"num_parts":2}),
+            ErrorCode::InvalidInput,
+        ),
+        (
+            &wrong_media,
+            serde_json::json!({"num_parts":2}),
+            ErrorCode::InvalidInput,
+        ),
+        (
+            &same_media_wrong_representation,
+            serde_json::json!({"num_parts":2}),
+            ErrorCode::InvalidInput,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = component_request(
+            router.clone(),
+            &host,
+            "POST",
+            "/v1/jobs",
+            body(input, parameters),
+            Some(&format!("invalid-typed-{i}")),
+        )
+        .await;
+        assert_eq!(response.status(), 422);
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["error"]["code"],
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+    let page: JobPage = store
+        .list_jobs(fixture.context.clone(), JobsQuery::default())
+        .unwrap();
+    assert!(page.items.is_empty());
+
+    for (status, replayed) in [(201, false), (200, true)] {
+        let response = component_request(
+            router.clone(),
+            &host,
+            "POST",
+            "/v1/jobs",
+            valid_request.clone(),
+            Some("typed-admission"),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        let receipt: AcceptanceReceipt = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt.replayed, replayed);
+        assert_eq!(
+            receipt.resolved.inputs["image"],
+            std::slice::from_ref(&good)
+        );
+        assert_eq!(
+            receipt.resolved.effective_parameters["num_parts"],
+            SubmissionValue::Integer(2)
+        );
+    }
+    let page = store
+        .list_jobs(fixture.context, JobsQuery::default())
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].state, JobState::Queued);
+    let db = rusqlite::Connection::open(fixture.root.path().join("metadata.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM job_attempts", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -5,7 +5,57 @@
 //! retained event history stays meaningful. Unknown progress is never
 //! fabricated: a null fraction or an unlisted stage clears progress, and a new
 //! phase starts with unknown progress.
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StagePolicy {
+    Fixed(&'static [&'static str]),
+    BoundedSafeCode,
+}
+
+pub(crate) fn safe_stage(stage: &str) -> bool {
+    (1..=64).contains(&stage.len())
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._".contains(&b))
+}
+
+impl StagePolicy {
+    fn resolve(self, stage: &str) -> Option<Cow<'static, str>> {
+        match self {
+            Self::Fixed(stages) => stages
+                .iter()
+                .copied()
+                .find(|&s| s == stage)
+                .map(Cow::Borrowed),
+            Self::BoundedSafeCode if safe_stage(stage) => Some(Cow::Owned(stage.to_owned())),
+            Self::BoundedSafeCode => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn generic_stage_policy_accepts_bounded_owned_codes_only() {
+    let accepted = "adapter.part_1";
+    let mut c = ProgressCoalescer::new(
+        AttemptPhase::Executing,
+        Duration::ZERO,
+        StagePolicy::BoundedSafeCode,
+    );
+    let (class, update) = c.report(accepted, Some(0.25), Instant::now());
+    assert_eq!(class, ProgressClass::Known);
+    assert!(matches!(update.unwrap().progress.unwrap().stage, Cow::Owned(s) if s == accepted));
+    for refused in ["", "relative/path", "Uppercase", &"x".repeat(65)] {
+        assert_eq!(
+            c.report(refused, Some(0.5), Instant::now()).0,
+            ProgressClass::UnlistedStage
+        );
+    }
+}
 
 /// Engine-owned public phases of a running attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +79,7 @@ impl AttemptPhase {
 /// Known progress: an allowlisted stage and a finite fraction in 0..=1.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct KnownProgress {
-    pub(crate) stage: &'static str,
+    pub(crate) stage: Cow<'static, str>,
     pub(crate) fraction: f64,
 }
 
@@ -43,7 +93,7 @@ pub(crate) struct ObservationUpdate {
 #[derive(Debug)]
 pub(super) struct ProgressCoalescer {
     min_interval: Duration,
-    stages: &'static [&'static str],
+    stages: StagePolicy,
     current: ObservationUpdate,
     offered: Option<ObservationUpdate>,
     last_offer: Option<Instant>,
@@ -58,11 +108,7 @@ pub(super) enum ProgressClass {
 }
 
 impl ProgressCoalescer {
-    pub(crate) fn new(
-        phase: AttemptPhase,
-        min_interval: Duration,
-        stages: &'static [&'static str],
-    ) -> Self {
+    pub(crate) fn new(phase: AttemptPhase, min_interval: Duration, stages: StagePolicy) -> Self {
         Self {
             min_interval,
             stages,
@@ -94,7 +140,7 @@ impl ProgressCoalescer {
         fraction: Option<f64>,
         now: Instant,
     ) -> (ProgressClass, Option<ObservationUpdate>) {
-        let listed = self.stages.iter().copied().find(|s| *s == stage);
+        let listed = self.stages.resolve(stage);
         let (class, progress) = match (listed, fraction) {
             (Some(stage), Some(fraction))
                 if fraction.is_finite() && (0.0..=1.0).contains(&fraction) =>
@@ -152,7 +198,11 @@ mod tests {
     #[test]
     fn latest_progress_is_offered_at_a_bounded_rate_and_on_every_phase_change() {
         let t0 = Instant::now();
-        let mut c = ProgressCoalescer::new(AttemptPhase::Executing, Duration::from_secs(1), STAGES);
+        let mut c = ProgressCoalescer::new(
+            AttemptPhase::Executing,
+            Duration::from_secs(1),
+            StagePolicy::Fixed(STAGES),
+        );
         let first = c.report("copy", Some(0.1), t0).1.unwrap();
         assert_eq!(first.progress.unwrap().fraction, 0.1);
         // Within the interval: kept in memory, not offered.
@@ -186,7 +236,11 @@ mod tests {
     #[test]
     fn unknown_fraction_and_unlisted_stages_never_fabricate_progress() {
         let t0 = Instant::now();
-        let mut c = ProgressCoalescer::new(AttemptPhase::Executing, Duration::ZERO, STAGES);
+        let mut c = ProgressCoalescer::new(
+            AttemptPhase::Executing,
+            Duration::ZERO,
+            StagePolicy::Fixed(STAGES),
+        );
         c.report("copy", Some(0.5), t0);
         let (class, update) = c.report("copy", None, t0);
         assert_eq!(class, ProgressClass::UnknownFraction);

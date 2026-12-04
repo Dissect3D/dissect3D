@@ -1,6 +1,8 @@
 //! Isolated execution host for the explicitly prepared r2 package (WE-P06,
 //! WE-P09, WE-P11.1, FEAT-07a). Prepare its data root first with
-//! `execution_fixture_tool`.
+//! `execution_fixture_tool`. FEAT-15 adds the `C-06` flags: `--python-bin`,
+//! `--catalog-package`, the fallback and network guards and the deterministic
+//! fault and manifest-feature injections for the shared Python adapter host.
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,6 +15,21 @@ const PROBE_TIMEOUT_MAX_MS: u64 = 60_000;
 const RECLAMATION_TIMEOUT_MAX_MS: u64 = 60_000;
 const PROBE_ARGS_MAX: usize = 16;
 const FAIL_CODE_MAX_BYTES: usize = 64;
+const CATALOG_PACKAGES_MAX: usize = 16;
+const FEATURE_MAX_BYTES: usize = 128;
+/// Deterministic reference-adapter faults (`C-06`).
+const ADAPTER_FAULTS: &[&str] = &[
+    "missing_part",
+    "placeholder_single_vertex",
+    "zero_area_triangle",
+    "worker_failed_part",
+    "segmentation_overlap",
+    "segmentation_oob_face",
+    "segmentation_omitted_face",
+    "outbound_network_connect",
+    "undeclared_cpu_fallback",
+    "cancel_wait",
+];
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -29,7 +46,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match parse(&args) {
-        Ok((path, holds, resources)) => serve(path, holds, resources),
+        Ok((path, holds, resources, adapters)) => serve(path, holds, resources, adapters),
         Err(message) => {
             if let Some(message) = message {
                 eprintln!("{message}");
@@ -45,6 +62,7 @@ type Parsed = (
     PathBuf,
     dissect3d_engine::ExecutionTestHolds,
     dissect3d_engine::ExecutionResourceConfig,
+    dissect3d_engine::TestAdapterHostConfig,
 );
 
 /// Parse the host flags; `Err(None)` asks for the usage text.
@@ -54,11 +72,23 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
     let mut cancel_wait_hold_ms: Option<u64> = None;
     let mut drop_authorization_acks: Option<u64> = None;
     let mut resources = dissect3d_engine::ExecutionResourceConfig::default();
+    let mut adapters = dissect3d_engine::TestAdapterHostConfig::default();
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         let Some(flag) = flag.to_str() else {
             return Err(None);
         };
+        if flag == "--disallow-undeclared-cpu-fallback" || flag == "--network-denied" {
+            let slot = if flag == "--network-denied" {
+                &mut adapters.network_denied
+            } else {
+                &mut adapters.disallow_undeclared_cpu_fallback
+            };
+            if std::mem::replace(slot, true) {
+                return Err(None);
+            }
+            continue;
+        }
         if flag == "--fixture-hold-idle-loaded" {
             if resources.hold_idle_loaded {
                 return Err(None);
@@ -142,12 +172,50 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
                     ))?;
                 set_once(&mut resources.fail_worker_code_once, code.to_owned())?;
             }
+            "--python-bin" => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    return Err(Some("--python-bin must be an absolute path"));
+                }
+                set_once(&mut adapters.python_bin, path)?;
+            }
+            "--catalog-package" => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() || adapters.catalog_packages.len() == CATALOG_PACKAGES_MAX {
+                    return Err(Some(
+                        "--catalog-package takes at most 16 absolute directories",
+                    ));
+                }
+                adapters.catalog_packages.push(path);
+            }
+            "--inject-adapter-fault" => {
+                let fault = value
+                    .to_str()
+                    .filter(|fault| ADAPTER_FAULTS.contains(fault))
+                    .ok_or(Some("--inject-adapter-fault names an unknown fault"))?;
+                set_once(&mut adapters.inject_adapter_fault, fault.to_owned())?;
+            }
+            "--inject-manifest-required-feature" => {
+                let feature = value
+                    .to_str()
+                    .filter(|feature| is_feature_id(feature))
+                    .ok_or(Some(
+                        "--inject-manifest-required-feature must match [a-z0-9_.-]{1,128}",
+                    ))?;
+                set_once(
+                    &mut adapters.inject_manifest_required_feature,
+                    feature.to_owned(),
+                )?;
+            }
             _ => return Err(None),
         }
     }
     let path = data_root.ok_or(Some(
         "execution test host requires --data-root ABSOLUTE_PATH",
     ))?;
+    if !adapters.catalog_packages.is_empty() && adapters.python_bin.is_none() {
+        return Err(Some("--catalog-package requires --python-bin"));
+    }
     if resources.probe_cmd.is_none() && !resources.probe_args.is_empty() {
         return Err(Some("--device-probe-arg requires --device-probe-cmd"));
     }
@@ -168,7 +236,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0),
     };
-    Ok((path, holds, resources))
+    Ok((path, holds, resources, adapters))
 }
 
 /// Store a flag value given at most once.
@@ -195,6 +263,13 @@ fn is_device_id(value: &str) -> bool {
     })
 }
 
+fn is_feature_id(value: &str) -> bool {
+    (1..=FEATURE_MAX_BYTES).contains(&value.len())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        })
+}
+
 fn is_safe_code(value: &str) -> bool {
     (1..=FAIL_CODE_MAX_BYTES).contains(&value.len())
         && value
@@ -207,8 +282,13 @@ async fn serve(
     path: PathBuf,
     holds: dissect3d_engine::ExecutionTestHolds,
     resources: dissect3d_engine::ExecutionResourceConfig,
+    adapters: dissect3d_engine::TestAdapterHostConfig,
 ) -> ExitCode {
-    match dissect3d_engine::run_execution_test_engine_with_config(&path, holds, resources).await {
+    match dissect3d_engine::run_execution_test_engine_with_adapters(
+        &path, holds, resources, adapters,
+    )
+    .await
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
@@ -227,6 +307,6 @@ fn usage() {
          [--device-probe-cmd ABSOLUTE_PATH [--device-probe-arg ARG]...] \
          [--device-probe-timeout-ms 1..=60000] [--reclamation-timeout-ms 1..=60000] \
          [--fixture-require-device cuda:N|mps:N [--fixture-required-vram-bytes BYTES] \
-         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded]]"
+         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded]]          [--python-bin ABSOLUTE_PATH [--catalog-package ABSOLUTE_DIR]...]          [--disallow-undeclared-cpu-fallback] [--network-denied]          [--inject-adapter-fault NAME] [--inject-manifest-required-feature FEATURE]"
     );
 }

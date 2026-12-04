@@ -55,7 +55,8 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         }],
         output_staging_handle: "out:1".into(),
         effective_parameters_handle: "par:1".into(),
-        stages: &["copy"],
+        stage_policy: crate::execution::progress::StagePolicy::Fixed(&["copy"]),
+        publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         limits,
         device_grant: None,
     }

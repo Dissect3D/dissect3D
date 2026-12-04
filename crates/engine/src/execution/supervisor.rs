@@ -562,11 +562,12 @@ impl WorkerSupervisor {
             plan: &plan,
             control: Control::new(control_from_worker, control_to_worker),
             session: Session::new(identity, plan.expectation.clone())
+                .with_publication_mode(plan.publication_mode)
                 .with_device_grant(plan.device_grant.clone()),
             coalescer: ProgressCoalescer::new(
                 AttemptPhase::Handshake,
                 limits.progress_interval,
-                plan.stages,
+                plan.stage_policy,
             ),
             capture: Arc::clone(&capture),
             stop,
