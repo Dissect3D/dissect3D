@@ -1,0 +1,27 @@
+name: Windows verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    runs-on: windows-2025
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check toolchain
+        shell: powershell
+        run: |
+          cargo --version
+          python --version
+
+      - name: Run Dissect3D verifier
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows.ps1
