@@ -22,16 +22,16 @@ use dissect3d_platform::{ProbeExitStatus, ProbeOutput, RootPurpose};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-const GPU: (&str, u64) = ("cuda:0", 4_000_000_000);
+pub(super) const GPU: (&str, u64) = ("cuda:0", 4_000_000_000);
 
 /// A device whose probes report `free` bytes, or fail while `failing`.
-struct Device {
-    free: AtomicU64,
-    failing: AtomicBool,
-    probes: AtomicUsize,
+pub(super) struct Device {
+    pub(super) free: AtomicU64,
+    pub(super) failing: AtomicBool,
+    pub(super) probes: AtomicUsize,
 }
 
-fn monitor(device: &Arc<Device>, policy: ResourcePolicy) -> Arc<ResourceMonitor> {
+pub(super) fn monitor(device: &Arc<Device>, policy: ResourcePolicy) -> Arc<ResourceMonitor> {
     let device = Arc::clone(device);
     let script = move || {
         device.probes.fetch_add(1, Ordering::SeqCst);
@@ -70,7 +70,7 @@ fn monitor(device: &Arc<Device>, policy: ResourcePolicy) -> Arc<ResourceMonitor>
     monitor
 }
 
-fn device(free: u64) -> Arc<Device> {
+pub(super) fn device(free: u64) -> Arc<Device> {
     Arc::new(Device {
         free: AtomicU64::new(free),
         failing: AtomicBool::new(false),
@@ -78,7 +78,7 @@ fn device(free: u64) -> Arc<Device> {
     })
 }
 
-fn controller(
+pub(super) fn controller(
     shared: &Arc<Shared>,
     source: &Arc<Source>,
     monitor: &Arc<ResourceMonitor>,

@@ -64,8 +64,8 @@ impl DeviceGate {
         match self.resources.device_state(&self.device_id, tracked) {
             DeviceDispatchState::Unavailable => Eligibility::Blocked("device_unavailable"),
             // An escaped or uncertain process may still hold the device. This
-            // precedes `device_unhealthy`, so a recovery probe (armed only by
-            // that blocker) never restores health while the hold remains.
+            // precedes the health check, so a recovery probe that restores
+            // health never lets work dispatch while the hold remains.
             _ if self.loaded.unconfirmed_on(&self.device_id) => {
                 Eligibility::Blocked("cleanup_unconfirmed")
             }

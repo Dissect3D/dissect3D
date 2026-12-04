@@ -29,13 +29,16 @@ pub(crate) fn limits() -> SupervisionLimits {
         progress_interval: Duration::from_millis(50),
     }
 }
-/// Limits for tests that end real native process trees. Whole-tree cleanup
-/// gets the contract's termination bound, since a loaded host (the full suite
-/// in parallel) can take longer than the unit harness's 500 ms. Only headroom:
-/// the tests still require confirmed cleanup, and production bounds are
+/// Limits for tests that start and end real native process trees. Launch and
+/// whole-tree cleanup get the contract's bounds, since a loaded host (the
+/// full suite in parallel) can take longer than the unit harness's values:
+/// the launch bound also covers the durable identity write, which waits on
+/// SQLite alongside every other test. Only headroom: the tests still require
+/// a recorded launch and confirmed cleanup, and production bounds are
 /// unchanged.
 pub(crate) fn process_limits() -> SupervisionLimits {
     SupervisionLimits {
+        launch: SupervisionLimits::CONTRACT.launch,
         termination: SupervisionLimits::CONTRACT.termination,
         ..limits()
     }

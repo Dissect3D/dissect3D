@@ -208,7 +208,7 @@ async fn authorize(
     if is_upload && let Some(signal) = request.extensions().get::<UploadDeadlineSignal>() {
         signal.signal();
     }
-    // A commit-capable job mutation outlives a disconnected caller. Its outer
+    // A commit-capable mutation outlives a disconnected caller. Its outer
     // connection deadline closes the transport; never fabricate a rejection
     // while the engine-owned blocking handoff can still commit.
     if commit_capable(request.method(), request.uri().path()) {
@@ -257,12 +257,15 @@ fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
-/// Job mutations that can commit durably before their reply: submission,
-/// cancellation and linked retry. Their outcome is never replaced by a
-/// fabricated rejection (WE-P06/5).
+/// Mutations that can commit durably before their reply: job submission,
+/// cancellation and linked retry, and every operation kind (CT-OPERATIONS:
+/// durable commit before acknowledgement). Their outcome is never replaced by
+/// a fabricated rejection (WE-P06/5).
 fn commit_capable(method: &Method, path: &str) -> bool {
     *method == Method::POST
-        && (path == "/v1/jobs" || matches!(job_control(path), Some("cancel" | "retry")))
+        && (path == "/v1/jobs"
+            || path == "/v1/operations"
+            || matches!(job_control(path), Some("cancel" | "retry")))
 }
 
 /// The bounded diagnostic label of a request path; the method is recorded
@@ -680,6 +683,10 @@ fn hex_digit(value: u8) -> u8 {
 #[cfg(test)]
 #[path = "access_regressions.rs"]
 mod access_regressions;
+
+#[cfg(test)]
+#[path = "operations_regressions.rs"]
+mod operations_regressions;
 
 #[cfg(test)]
 mod response_limit_tests {

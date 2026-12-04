@@ -357,13 +357,18 @@ impl AttemptSource for Source {
         if self.blocked_for.lock().unwrap().as_ref() == Some(&candidate.job_id) {
             return Eligibility::Blocked("profile_not_executable");
         }
-        if let (Some(health), Some((device_id, _))) = (&self.health, &self.device)
-            && matches!(
-                health.device_state(device_id, 0),
-                crate::resources::DeviceDispatchState::Unhealthy(_)
-            )
-        {
-            return Eligibility::Blocked("device_unhealthy");
+        if let (Some(health), Some((device_id, required))) = (&self.health, &self.device) {
+            use crate::resources::DeviceDispatchState as State;
+            // The live-fact blockers `DeviceGate` reports, for an idle device.
+            match health.device_state(device_id, 0) {
+                State::Unhealthy(_) => return Eligibility::Blocked("device_unhealthy"),
+                State::ProbeFailed => return Eligibility::Blocked("hardware_unknown"),
+                State::Available {
+                    effective_free_bytes: Some(free),
+                    ..
+                } if free < *required => return Eligibility::Blocked("insufficient_memory"),
+                _ => {}
+            }
         }
         Eligibility::Ready {
             resources: vec!["cpu:fixture".into()],
@@ -1100,7 +1105,14 @@ async fn shutdown_phases_are_capped_by_the_shared_deadline() {
     let started = std::time::Instant::now();
     let result = handle.shutdown(started + Duration::from_millis(1500)).await;
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
+    // `Clean` below already proves the attempt drained before the deadline:
+    // the controller waits only until then. The elapsed bound only rules out
+    // a stop costing the uncapped 2-s cooperative bound; a fixed 100 ms past
+    // the deadline measured task wake-up latency on a loaded host instead.
+    assert!(
+        elapsed < SupervisionLimits::CONTRACT.cooperative_cancel,
+        "{elapsed:?}"
+    );
     assert_eq!(result, ShutdownOutcome::Clean);
     assert_eq!(outcome(&shared.f, &job).0, "interrupted");
 }

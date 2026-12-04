@@ -437,8 +437,8 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     // so their stop handles are not dropped (a dropped handle reads as an
     // engine stop the Store never committed).
     let mut closing = false;
-    // A bounded re-probe while queued work waits on an unhealthy device
-    // (AC-07). The deadline survives unrelated wakes, so it always fires.
+    // A bounded re-probe while queued work waits on a device fact (AC-05..07).
+    // The deadline survives unrelated wakes, so it always fires.
     let mut next_recovery_probe: Option<tokio::time::Instant> = None;
     loop {
         if next_recovery_probe.is_none() && !closing {
@@ -571,19 +571,20 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     }
 }
 
-/// The re-probe cooldown when a device is unhealthy and a queued job waits
-/// on it; `None` when no recovery probe is due.
+/// Re-probe cooldown while queued work waits on a device fact only a probe
+/// changes (a release without a launch takes none); `None` if none is due.
 fn recovery_cooldown(owned: &Owned) -> Option<Duration> {
     let resources = owned.resources.as_ref()?;
-    if owned.stopping.load(Ordering::Acquire) || !resources.any_unhealthy() {
+    if owned.stopping.load(Ordering::Acquire) {
         return None;
     }
-    let waiting = owned
-        .blocked
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .any(|code| *code == "device_unhealthy");
+    let unhealthy = resources.any_unhealthy();
+    let blocked = owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = blocked.values().any(|code| match *code {
+        "device_unhealthy" => unhealthy,
+        "insufficient_memory" | "hardware_unknown" => true,
+        _ => false,
+    });
     waiting.then(|| Duration::from_millis(resources.policy().recovery_probe_cooldown_ms))
 }
 

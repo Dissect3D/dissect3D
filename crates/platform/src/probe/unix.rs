@@ -51,14 +51,23 @@ impl Tree {
     fn kill_group(&self) -> Result<(), ProbeError> {
         // SAFETY: a negative pid addresses the process group whose ID the
         // unreaped leader still pins; no pointers are involved.
-        if unsafe { libc::kill(-self.group, libc::SIGKILL) } != 0
-            && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(ProbeError::ContainmentFailed(
-                "probe group could not be signaled",
-            ));
+        if unsafe { libc::kill(-self.group, libc::SIGKILL) } == 0 {
+            return Ok(());
         }
-        Ok(())
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            // Darwin reports EPERM, not ESRCH, when no member can take a
+            // signal: every member is a zombie or already exiting (as in
+            // `worker/guardian_macos.rs`). Accepted only once the leader's own
+            // exit is observed; `group_gone` after the reap still decides
+            // cleanup, so a member that cannot be confirmed gone leaves it
+            // unconfirmed.
+            #[cfg(target_os = "macos")]
+            Some(libc::EPERM) if self.exited()? => Ok(()),
+            _ => Err(ProbeError::ContainmentFailed(
+                "probe group could not be signaled",
+            )),
+        }
     }
 
     fn reap(&mut self) -> Result<ExitStatus, ProbeError> {

@@ -2,7 +2,7 @@
 //! (FEAT-07a C-06). The CLI only asks the engine: it never stops workers or
 //! touches installed files itself.
 
-use super::discovery::connected;
+use super::discovery::connected_mapping;
 use super::*;
 use crate::connection::ControlLease;
 use crate::connection::resources::ResourceAuthorizationFailure;
@@ -109,8 +109,13 @@ pub(crate) fn unload_models(
             ));
         }
     };
-    connected(config, config_path, client_limits, |client| {
-        tokio_runtime().block_on(async {
+    connected_mapping(
+        config,
+        config_path,
+        client_limits,
+        unload_connection_error,
+        |client| {
+            tokio_runtime().block_on(async {
             let info = client.info().await.map_err(unload_error)?;
             if info.resource_management.is_none()
                 || !info
@@ -166,7 +171,8 @@ pub(crate) fn unload_models(
                 }
             }
         })
-    })
+        },
+    )
 }
 
 fn finished(snapshot: MaintenanceOperationSnapshot) -> Result<serde_json::Value, CommandError> {
@@ -202,32 +208,126 @@ fn terminal_failure(snapshot: MaintenanceOperationSnapshot) -> CommandError {
     error
 }
 
+/// Map an engine or client failure into the `models unload` exit set
+/// (CR-CS-06: 0, 2, 3, 4, 5, 19) by the CT-CLI-SURFACE §4 meanings. Failures
+/// §4 would send to 6 or 7 exit 19 and keep their category. Exhaustive: a new
+/// code needs an explicit decision here.
 fn unload_error(error: ClientError) -> CommandError {
-    match error {
-        ClientError::Rejected(ErrorCode::ActiveExecutionProtected) => failure(
-            "active_execution_protected",
-            "A matching job is running; wait for it or cancel it, then unload",
-            19,
-        ),
-        ClientError::Rejected(ErrorCode::CleanupUnconfirmed) => failure(
-            "cleanup_unconfirmed",
-            "Earlier cleanup is unconfirmed on this device; retry after it recovers",
-            19,
-        ),
-        ClientError::Rejected(ErrorCode::NotFound) => {
-            failure("not_found", "No installed model matches that selector", 19)
-        }
-        ClientError::Rejected(ErrorCode::Forbidden) => failure(
+    use ErrorCode as C;
+    let code = match error {
+        ClientError::Rejected(code) => code,
+        ClientError::Transport => return transport_error(),
+        ClientError::Incompatible => return api_error(error),
+        ClientError::InvalidMaterial
+        | ClientError::InvalidResponse
+        | ClientError::TransferLimit => return invalid_error(),
+    };
+    match code {
+        C::Unauthorized => unauthorized(),
+        C::Forbidden => failure(
             "forbidden",
             "This profile lacks models.unload; run `dissect3d auth authorize --resource-access`",
             4,
         ),
-        ClientError::Rejected(ErrorCode::OperationUnavailable) => failure(
+        C::OriginDenied | C::HostDenied => failure(
+            "access_denied",
+            "The engine refused the request's host or origin",
+            4,
+        ),
+        C::InvalidRequest
+        | C::LengthRequired
+        | C::UnsupportedMediaType
+        | C::PayloadTooLarge
+        | C::TransferLimit
+        | C::InvalidInput
+        | C::UnsupportedParameter => failure(
+            "invalid_request",
+            "The engine rejected the unload request as invalid",
+            2,
+        ),
+        C::EngineRecovering | C::EngineStopping => failure(
+            "engine_unavailable",
+            "The engine is not accepting requests now; retry once it is ready",
+            3,
+        ),
+        C::IncompatibleContract
+        | C::IncompatibleProfile
+        | C::StoreIncompatible
+        | C::RequiredFeatureUnsupported => api_error(ClientError::Incompatible),
+        C::OperationUnavailable => failure(
             "operation_unavailable",
             "The selected engine does not offer models.unload",
             5,
         ),
-        other => api_error(other),
+        C::NotFound => failure("not_found", "No installed model matches that selector", 19),
+        C::AmbiguousSelection => failure(
+            "ambiguous_selection",
+            "The selector matches more than one model; use an exact model id",
+            19,
+        ),
+        C::ActiveExecutionProtected => failure(
+            "active_execution_protected",
+            "A matching job is running; wait for it or cancel it, then unload",
+            19,
+        ),
+        C::CleanupUnconfirmed => failure(
+            "cleanup_unconfirmed",
+            "Earlier cleanup is unconfirmed on this device; retry after it recovers",
+            19,
+        ),
+        C::IdempotencyConflict => failure(
+            "idempotency_conflict",
+            "The engine holds a different unload under this request key",
+            19,
+        ),
+        C::Busy | C::CapacityExceeded => failure(
+            "busy",
+            "The engine could not accept the unload now; retry shortly",
+            19,
+        ),
+        C::PersistenceUnavailable
+        | C::StoreUnavailable
+        | C::StorageUnavailable
+        | C::StorageIntegrityFault => failure(
+            "storage_unavailable",
+            "The engine could not record the unload; retry after its storage recovers",
+            19,
+        ),
+        // Job, input and artifact codes no unload route returns.
+        C::InventoryCursorExpired
+        | C::JobCursorExpired
+        | C::InputUnavailable
+        | C::NotPrepared
+        | C::DataDeleted
+        | C::ExecutionDeadlineExceeded
+        | C::WorkerProtocolError
+        | C::WorkerLaunchFailed
+        | C::WorkerFailed
+        | C::JobNotTerminal
+        | C::RetryPrerequisiteUnavailable
+        | C::ArtifactUnavailable => {
+            failure("unload_failed", "The engine could not unload the model", 19)
+        }
+    }
+}
+
+/// The shared connection mapping narrowed to the `models unload` exit set:
+/// local profile storage, a busy profile and enrollment capacity (6 and 7
+/// elsewhere) exit 19 with their category kept.
+fn unload_connection_error(error: ConnectionError) -> CommandError {
+    match error {
+        ConnectionError::Storage | ConnectionError::ProfileBusy | ConnectionError::Capacity => {
+            CommandError {
+                exit_code: 19,
+                ..CommandError::connection(error)
+            }
+        }
+        ConnectionError::Unavailable
+        | ConnectionError::Unauthorized
+        | ConnectionError::Incompatible
+        | ConnectionError::Conflict
+        | ConnectionError::EnrollmentRejected
+        | ConnectionError::Invalid => CommandError::connection(error),
     }
 }
 
@@ -242,7 +342,14 @@ fn with_operation(
 
 fn new_key() -> Result<IdempotencyKey, CommandError> {
     let mut random = [0_u8; 16];
-    getrandom::fill(&mut random).map_err(|_| invalid_error())?;
+    getrandom::fill(&mut random).map_err(|_| {
+        // §4 would exit 6; CR-CS-06 keeps unload within 0/2/3/4/5/19.
+        failure(
+            "entropy_unavailable",
+            "Secure randomness is unavailable; nothing was sent",
+            19,
+        )
+    })?;
     let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
     IdempotencyKey::parse(format!("unload-{hex}")).map_err(|_| invalid_error())
 }
@@ -296,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_and_rejected_outcomes_map_to_safe_categories_and_exit_codes() {
+    fn terminal_failures_map_to_safe_categories_and_exit_19() {
         let error = terminal_failure(snapshot(
             OperationState::Failed,
             "failed",
@@ -316,21 +423,109 @@ mod tests {
             (interrupted.category, interrupted.exit_code),
             ("interrupted", 19)
         );
-        for (code, category, exit) in [
+    }
+
+    /// CR-CS-06 allows `models unload` only exits 0, 2, 3, 4, 5 and 19.
+    /// Expected values follow CT-CLI-SURFACE §4: usage/invalid request 2,
+    /// engine unavailable 3, authorization 4, incompatible/unavailable 5, and
+    /// every other engine, control, lookup or storage failure 19 (the user's
+    /// 2026-12-04 decision for what §4 would send to 6 or 7).
+    #[test]
+    fn every_engine_rejection_maps_to_an_unload_exit_code() {
+        use ErrorCode as C;
+        let table = [
+            (C::Unauthorized, "unauthorized", 4),
+            (C::Forbidden, "forbidden", 4),
+            (C::OriginDenied, "access_denied", 4),
+            (C::HostDenied, "access_denied", 4),
+            (C::InvalidRequest, "invalid_request", 2),
+            (C::LengthRequired, "invalid_request", 2),
+            (C::UnsupportedMediaType, "invalid_request", 2),
+            (C::PayloadTooLarge, "invalid_request", 2),
+            (C::TransferLimit, "invalid_request", 2),
+            (C::InvalidInput, "invalid_request", 2),
+            (C::UnsupportedParameter, "invalid_request", 2),
+            (C::EngineRecovering, "engine_unavailable", 3),
+            (C::EngineStopping, "engine_unavailable", 3),
+            (C::IncompatibleContract, "incompatible", 5),
+            (C::IncompatibleProfile, "incompatible", 5),
+            (C::StoreIncompatible, "incompatible", 5),
+            (C::RequiredFeatureUnsupported, "incompatible", 5),
+            (C::OperationUnavailable, "operation_unavailable", 5),
+            (C::NotFound, "not_found", 19),
+            (C::AmbiguousSelection, "ambiguous_selection", 19),
             (
-                ErrorCode::ActiveExecutionProtected,
+                C::ActiveExecutionProtected,
                 "active_execution_protected",
                 19,
             ),
-            (ErrorCode::CleanupUnconfirmed, "cleanup_unconfirmed", 19),
-            (ErrorCode::NotFound, "not_found", 19),
-            (ErrorCode::Forbidden, "forbidden", 4),
-            (ErrorCode::OperationUnavailable, "operation_unavailable", 5),
-        ] {
+            (C::CleanupUnconfirmed, "cleanup_unconfirmed", 19),
+            (C::IdempotencyConflict, "idempotency_conflict", 19),
+            (C::Busy, "busy", 19),
+            (C::CapacityExceeded, "busy", 19),
+            (C::PersistenceUnavailable, "storage_unavailable", 19),
+            (C::StoreUnavailable, "storage_unavailable", 19),
+            (C::StorageUnavailable, "storage_unavailable", 19),
+            (C::StorageIntegrityFault, "storage_unavailable", 19),
+            (C::InventoryCursorExpired, "unload_failed", 19),
+            (C::JobCursorExpired, "unload_failed", 19),
+            (C::InputUnavailable, "unload_failed", 19),
+            (C::NotPrepared, "unload_failed", 19),
+            (C::DataDeleted, "unload_failed", 19),
+            (C::ExecutionDeadlineExceeded, "unload_failed", 19),
+            (C::WorkerProtocolError, "unload_failed", 19),
+            (C::WorkerLaunchFailed, "unload_failed", 19),
+            (C::WorkerFailed, "unload_failed", 19),
+            (C::JobNotTerminal, "unload_failed", 19),
+            (C::RetryPrerequisiteUnavailable, "unload_failed", 19),
+            (C::ArtifactUnavailable, "unload_failed", 19),
+        ];
+        for (code, category, exit) in table {
             let error = unload_error(ClientError::Rejected(code));
-            assert_eq!((error.category, error.exit_code), (category, exit));
+            assert_eq!(
+                (error.category, error.exit_code),
+                (category, exit),
+                "{code:?}"
+            );
         }
-        assert_eq!(unload_error(ClientError::Transport).exit_code, 3);
+        for (error, category, exit) in [
+            (ClientError::Transport, "engine_unavailable", 3),
+            (ClientError::Incompatible, "incompatible", 5),
+            (ClientError::InvalidMaterial, "invalid_response", 5),
+            (ClientError::InvalidResponse, "invalid_response", 5),
+            (ClientError::TransferLimit, "invalid_response", 5),
+        ] {
+            let mapped = unload_error(error);
+            assert_eq!(
+                (mapped.category, mapped.exit_code),
+                (category, exit),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// Local connection failures keep their category; those §4 would send to
+    /// 6 or 7 exit 19 for `models unload`.
+    #[test]
+    fn every_connection_failure_maps_to_an_unload_exit_code() {
+        for (error, category, exit) in [
+            (ConnectionError::Unavailable, "engine_unavailable", 3),
+            (ConnectionError::Unauthorized, "unauthorized", 4),
+            (ConnectionError::Incompatible, "incompatible", 5),
+            (ConnectionError::Invalid, "invalid_response", 5),
+            (ConnectionError::EnrollmentRejected, "usage_error", 2),
+            (ConnectionError::Conflict, "enrollment_conflict", 19),
+            (ConnectionError::Storage, "storage_error", 19),
+            (ConnectionError::ProfileBusy, "profile_busy", 19),
+            (ConnectionError::Capacity, "capacity_rejected", 19),
+        ] {
+            let mapped = unload_connection_error(error);
+            assert_eq!(
+                (mapped.category, mapped.exit_code),
+                (category, exit),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
