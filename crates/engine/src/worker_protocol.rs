@@ -15,7 +15,7 @@ pub(crate) use frame::FrameDecoder;
 pub(crate) use message::CandidateFile;
 pub(crate) use message::{
     Assignment, CancelReason, CandidateReport, EngineCommand, ExecuteInput, InboundFrame,
-    WorkerReport, decode_inbound, encode_command, random_id,
+    WorkerFailureCode, WorkerReport, decode_inbound, encode_command, random_id,
 };
 
 pub(crate) const PROTOCOL_VERSION: &str = "d3d-worker/1";

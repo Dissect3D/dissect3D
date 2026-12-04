@@ -7,7 +7,7 @@
 use super::UploadDeadlineSignal;
 use super::{AuthorizedRequest, BODY_TIMEOUT, MAX_BODY_BYTES, ServiceState, engine_info};
 use axum::body::{Body, to_bytes};
-use axum::extract::{Extension, Path, Request, State};
+use axum::extract::{Extension, Request, State};
 use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, RANGE, TRANSFER_ENCODING};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode, Version};
@@ -17,8 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use dissect3d_api::{
     ApiError, ApiErrorBody, AuthRevokeRequest, AuthStatus, ClientId, CorrelationId, ErrorCode,
-    IdempotencyKey, OperationId, OperationReceipt, OperationTarget, ShutdownRequest, TokenDigest,
-    decode_json,
+    TokenDigest, decode_json,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -29,8 +28,7 @@ pub(super) fn router(state: Arc<ServiceState>) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/auth/status", get(status))
         .route("/v1/auth/revoke", post(revoke))
-        .route("/v1/operations", post(operation_create))
-        .route("/v1/operations/{operation_id}", get(operation))
+        .merge(super::operations::routes())
         .merge(super::discovery::routes())
         .merge(super::inputs::routes())
         .merge(super::jobs::routes())
@@ -175,12 +173,25 @@ async fn authorize(
             );
         }
     };
-    if let Some(grant) = required_grant(request.method(), request.uri().path())
-        && !authorized
+    let holds = |grant: &str| {
+        authorized
             .context
             .granted_operations()
             .iter()
             .any(|item| item == grant)
+    };
+    if let Some(grant) = required_grant(request.method(), request.uri().path())
+        && !holds(grant)
+    {
+        return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
+    }
+    // `POST /v1/operations` checks its exact grant per kind after strict
+    // decoding (FEAT-07a C-03); a caller holding neither kind's grant is
+    // refused here, before any body is read.
+    if request.method() == Method::POST
+        && request.uri().path() == "/v1/operations"
+        && !holds("engine.shutdown")
+        && !holds(dissect3d_api::RESOURCE_MANAGEMENT_GRANT)
     {
         return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
     }
@@ -197,7 +208,7 @@ async fn authorize(
     if is_upload && let Some(signal) = request.extensions().get::<UploadDeadlineSignal>() {
         signal.signal();
     }
-    // A commit-capable job mutation outlives a disconnected caller. Its outer
+    // A commit-capable mutation outlives a disconnected caller. Its outer
     // connection deadline closes the transport; never fabricate a rejection
     // while the engine-owned blocking handoff can still commit.
     if commit_capable(request.method(), request.uri().path()) {
@@ -225,7 +236,6 @@ fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
         }
         (&Method::GET, "/v1/auth/status") => Some("auth.status"),
         (&Method::POST, "/v1/auth/revoke") => Some("auth.revoke_self"),
-        (&Method::POST, "/v1/operations") => Some("engine.shutdown"),
         (&Method::POST, "/v1/inputs") => Some("inputs.create"),
         (&Method::POST, "/v1/jobs") => Some("jobs.submit"),
         (&Method::GET, "/v1/jobs") => Some("jobs.list"),
@@ -247,12 +257,15 @@ fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
-/// Job mutations that can commit durably before their reply: submission,
-/// cancellation and linked retry. Their outcome is never replaced by a
-/// fabricated rejection (WE-P06/5).
+/// Mutations that can commit durably before their reply: job submission,
+/// cancellation and linked retry, and every operation kind (CT-OPERATIONS:
+/// durable commit before acknowledgement). Their outcome is never replaced by
+/// a fabricated rejection (WE-P06/5).
 fn commit_capable(method: &Method, path: &str) -> bool {
     *method == Method::POST
-        && (path == "/v1/jobs" || matches!(job_control(path), Some("cancel" | "retry")))
+        && (path == "/v1/jobs"
+            || path == "/v1/operations"
+            || matches!(job_control(path), Some("cancel" | "retry")))
 }
 
 /// The bounded diagnostic label of a request path; the method is recorded
@@ -326,7 +339,11 @@ pub(super) fn has_unsupported_read_headers(headers: &HeaderMap) -> bool {
     false
 }
 
-fn exact_single_header(headers: &HeaderMap, name: axum::http::HeaderName, expected: &[u8]) -> bool {
+pub(super) fn exact_single_header(
+    headers: &HeaderMap,
+    name: axum::http::HeaderName,
+    expected: &[u8],
+) -> bool {
     let values = headers.get_all(name);
     values.iter().count() == 1
         && values
@@ -408,6 +425,13 @@ async fn info(
     );
     info.submission = Some(capability);
     info.result_publication = Some(crate::publication::capability());
+    // Engine-tracked device memory comes from the controller's workers.
+    let tracked = state
+        .execution
+        .as_ref()
+        .map(|execution| execution.loaded().tracked_by_device())
+        .unwrap_or_default();
+    info.resources = Some(state.resources.snapshot(&tracked));
     if state.execution.is_some() {
         // Old Stage 3 clients refuse a dispatching engine (WE-001).
         if let Some(submission) = info.submission.as_mut() {
@@ -415,6 +439,10 @@ async fn info(
         }
         info.supported_operations
             .extend(["jobs.cancel", "jobs.retry"].map(str::to_owned));
+        // Resource management is active only on the execution host (C-02).
+        info.supported_operations
+            .push(dissect3d_api::RESOURCE_MANAGEMENT_GRANT.to_owned());
+        info.resource_management = Some(state.resources.capability());
         return Json(ExecutionInfo {
             core: info,
             job_execution: crate::execution::control::capability(),
@@ -434,39 +462,6 @@ async fn status(Extension(authorized): Extension<AuthorizedRequest>) -> Json<Aut
         active: true,
         granted_operations,
     })
-}
-
-async fn operation(
-    State(state): State<Arc<ServiceState>>,
-    Extension(authorized): Extension<AuthorizedRequest>,
-    Path(raw_id): Path<String>,
-) -> Response {
-    let operation_id = match OperationId::parse(raw_id) {
-        Ok(id) => id,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
-    };
-    let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        store.show_operation(authorized.context, operation_id)
-    })
-    .await
-    {
-        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
-        Ok(Err(crate::CoreError::Unauthorized)) => {
-            error_response(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, false)
-        }
-        Ok(Err(crate::CoreError::NotFound)) => {
-            error_response(StatusCode::NOT_FOUND, ErrorCode::NotFound, false)
-        }
-        Ok(Err(crate::CoreError::Busy)) => {
-            error_response(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true)
-        }
-        Ok(Err(_)) | Err(_) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::PersistenceUnavailable,
-            true,
-        ),
-    }
 }
 
 async fn revoke(
@@ -530,120 +525,6 @@ async fn revoke(
             true,
         ),
     }
-}
-
-async fn operation_create(
-    State(state): State<Arc<ServiceState>>,
-    Extension(authorized): Extension<AuthorizedRequest>,
-    request: Request<Body>,
-) -> Response {
-    let keys = request.headers().get_all("Idempotency-Key");
-    if keys.iter().count() != 1 {
-        return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
-    }
-    let Some(key) = keys
-        .iter()
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| IdempotencyKey::parse(value.to_owned()).ok())
-    else {
-        return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
-    };
-    if !exact_single_header(request.headers(), CONTENT_TYPE, b"application/json") {
-        return error_response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ErrorCode::InvalidRequest,
-            false,
-        );
-    }
-    let body =
-        match tokio::time::timeout(BODY_TIMEOUT, to_bytes(request.into_body(), MAX_BODY_BYTES))
-            .await
-        {
-            Ok(Ok(body)) => body,
-            Ok(Err(_)) => {
-                return error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ErrorCode::TransferLimit,
-                    false,
-                );
-            }
-            Err(_) => {
-                return error_response(
-                    StatusCode::REQUEST_TIMEOUT,
-                    ErrorCode::InvalidRequest,
-                    true,
-                );
-            }
-        };
-    let body: ShutdownRequest = match decode_json(&body) {
-        Ok(body) => body,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
-    };
-    if body.api_version != "1.0" {
-        return error_response(StatusCode::CONFLICT, ErrorCode::IncompatibleContract, false);
-    }
-    if !body.required_features.is_empty() {
-        return error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ErrorCode::RequiredFeatureUnsupported,
-            false,
-        );
-    }
-    if body.kind != "engine.shutdown" || body.target.kind != "engine" {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::OperationUnavailable,
-            false,
-        );
-    }
-    let store = state.store.clone();
-    let receipt = match tokio::task::spawn_blocking(move || {
-        store.request_shutdown(authorized.context, body.target.instance_id, key)
-    })
-    .await
-    {
-        Ok(Ok(receipt)) => receipt,
-        Ok(Err(crate::CoreError::Unauthorized)) => {
-            return error_response(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, false);
-        }
-        Ok(Err(crate::CoreError::Conflict)) => {
-            return error_response(StatusCode::CONFLICT, ErrorCode::IdempotencyConflict, false);
-        }
-        Ok(Err(crate::CoreError::LimitReached)) => {
-            return error_response(StatusCode::TOO_MANY_REQUESTS, ErrorCode::Busy, true);
-        }
-        Ok(Err(crate::CoreError::Busy)) => {
-            return error_response(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true);
-        }
-        Ok(Err(_)) | Err(_) => {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::PersistenceUnavailable,
-                true,
-            );
-        }
-    };
-    let status = if receipt.replayed {
-        StatusCode::OK
-    } else {
-        StatusCode::CREATED
-    };
-    (
-        status,
-        Json(OperationReceipt {
-            api_version: receipt.api_version,
-            accepted: true,
-            operation_id: receipt.operation_id,
-            target: OperationTarget {
-                kind: "engine".to_owned(),
-                instance_id: receipt.instance_id,
-            },
-            state: receipt.state,
-            replayed: receipt.replayed,
-        }),
-    )
-        .into_response()
 }
 
 async fn not_found() -> Response {
@@ -764,6 +645,9 @@ fn error_message(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotTerminal => "The source job is not terminal",
         ErrorCode::RetryPrerequisiteUnavailable => "A retry prerequisite is unavailable",
         ErrorCode::ArtifactUnavailable => "Published artifact is unavailable",
+        ErrorCode::ActiveExecutionProtected => {
+            "Cannot unload model while an active job attempt is executing; cancel the job first."
+        }
     }
 }
 
@@ -799,6 +683,10 @@ fn hex_digit(value: u8) -> u8 {
 #[cfg(test)]
 #[path = "access_regressions.rs"]
 mod access_regressions;
+
+#[cfg(test)]
+#[path = "operations_regressions.rs"]
+mod operations_regressions;
 
 #[cfg(test)]
 mod response_limit_tests {

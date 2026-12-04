@@ -73,6 +73,11 @@ fn migrations_execute_under_required_connection_safety_policy() {
             to: 8,
             apply: add_result_tables,
         },
+        MigrationStep {
+            from: 8,
+            to: 9,
+            apply: super::operations::migrate_v8_to_v9,
+        },
     ];
     assert!(open_database_with_migrations(&root, &CorePolicy::default(), &registry).is_ok());
 }

@@ -61,6 +61,21 @@ enum Request {
         authorization_id: String,
         secret_hex: SecretHex,
     },
+    /// FEAT-07a: offered only by a host that enables resource management.
+    ResourceCapabilities {
+        bootstrap_version: String,
+        installation_id: InstallationId,
+        instance_id: InstanceId,
+    },
+    AuthorizeResourceManagement {
+        bootstrap_version: String,
+        resource_contract: String,
+        installation_id: InstallationId,
+        instance_id: InstanceId,
+        client_id: ClientId,
+        authorization_id: String,
+        secret_hex: SecretHex,
+    },
     Enroll {
         bootstrap_version: String,
         installation_id: InstallationId,
@@ -241,6 +256,20 @@ pub(crate) fn serve_bootstrap_once_with_cancel(
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ack: &AckPolicy,
 ) -> Result<(), BootstrapServeError> {
+    serve_bootstrap_once_with_options(listener, store, timeout, cancellation, ack, false)
+}
+
+/// As [`serve_bootstrap_once_with_cancel`]; `resource_management_enabled`
+/// also accepts `resource_capabilities` and `authorize_resource_management`
+/// (FEAT-07a C-03), which are otherwise invalid requests.
+pub(crate) fn serve_bootstrap_once_with_options(
+    listener: &BootstrapListener,
+    store: &Store,
+    timeout: Duration,
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ack: &AckPolicy,
+    resource_management_enabled: bool,
+) -> Result<(), BootstrapServeError> {
     let mut channel = listener
         .accept_with_frame_timeout(timeout, BOOTSTRAP_FRAME_TIMEOUT)
         .map_err(|_| BootstrapServeError::Accept)?;
@@ -254,7 +283,7 @@ pub(crate) fn serve_bootstrap_once_with_cancel(
     let decoded = decode_json::<Request>(&frame);
     frame.fill(0);
     let response = match decoded {
-        Ok(request) => handle_request(request, store, peer),
+        Ok(request) => handle_request(request, store, peer, resource_management_enabled),
         Err(_) => error_response(RequestError::Invalid),
     };
     if ack.withholds(&response) {
@@ -274,7 +303,20 @@ enum Response {
     Enrollment(EnrollmentReceipt),
     ExecutionCapabilities(dissect3d_api::ExecutionEnrollmentCapability),
     Authorization(dissect3d_api::ExecutionAuthorizationReceipt),
+    ResourceCapabilities(ResourceCapabilitiesReceipt),
+    ResourceAuthorization(dissect3d_api::ResourceManagementAuthorizationReceipt),
     Error(ErrorResponse),
+}
+
+/// What a resource-management host offers through native bootstrap.
+#[derive(Serialize)]
+struct ResourceCapabilitiesReceipt {
+    bootstrap_version: &'static str,
+    contract_version: &'static str,
+    installation_id: InstallationId,
+    instance_id: InstanceId,
+    authorization_operations: [&'static str; 1],
+    granted_operations: [&'static str; 1],
 }
 
 impl Serialize for Response {
@@ -288,25 +330,100 @@ impl Serialize for Response {
             Self::Enrollment(receipt) => receipt.serialize(serializer),
             Self::ExecutionCapabilities(receipt) => receipt.serialize(serializer),
             Self::Authorization(receipt) => receipt.serialize(serializer),
+            Self::ResourceCapabilities(receipt) => receipt.serialize(serializer),
+            Self::ResourceAuthorization(receipt) => receipt.serialize(serializer),
             Self::Error(error) => error.serialize(serializer),
         }
     }
 }
 
-fn handle_request(request: Request, store: &Store, peer: OwnerIdentity) -> Response {
-    match process_request(request, store, peer) {
+fn handle_request(
+    request: Request,
+    store: &Store,
+    peer: OwnerIdentity,
+    resource_management_enabled: bool,
+) -> Response {
+    match process_request_with(request, store, peer, resource_management_enabled) {
         Ok(response) => response,
         Err(error) => error_response(error),
     }
 }
 
+#[cfg(test)]
 fn process_request(
     request: Request,
     store: &Store,
     peer: OwnerIdentity,
 ) -> Result<Response, RequestError> {
+    process_request_with(request, store, peer, false)
+}
+
+fn process_request_with(
+    request: Request,
+    store: &Store,
+    peer: OwnerIdentity,
+    resource_management_enabled: bool,
+) -> Result<Response, RequestError> {
     let identity = store.identity().map_err(RequestError::from)?;
     match request {
+        Request::ResourceCapabilities { .. } | Request::AuthorizeResourceManagement { .. }
+            if !resource_management_enabled =>
+        {
+            Err(RequestError::Invalid)
+        }
+        Request::ResourceCapabilities {
+            bootstrap_version,
+            installation_id,
+            instance_id,
+        } => {
+            if bootstrap_version != BOOTSTRAP_VERSION
+                || installation_id != identity.installation_id
+                || instance_id != identity.instance_id
+            {
+                return Err(RequestError::Invalid);
+            }
+            Ok(Response::ResourceCapabilities(
+                ResourceCapabilitiesReceipt {
+                    bootstrap_version: BOOTSTRAP_VERSION,
+                    contract_version: dissect3d_api::RESOURCE_MANAGEMENT_CONTRACT,
+                    installation_id: identity.installation_id,
+                    instance_id: identity.instance_id,
+                    authorization_operations: ["authorize_resource_management"],
+                    granted_operations: [dissect3d_api::RESOURCE_MANAGEMENT_GRANT],
+                },
+            ))
+        }
+        Request::AuthorizeResourceManagement {
+            bootstrap_version,
+            resource_contract,
+            installation_id,
+            instance_id,
+            client_id,
+            authorization_id,
+            secret_hex,
+        } => {
+            if bootstrap_version != BOOTSTRAP_VERSION
+                || resource_contract != dissect3d_api::RESOURCE_MANAGEMENT_CONTRACT
+                || installation_id != identity.installation_id
+                || instance_id != identity.instance_id
+            {
+                return Err(RequestError::Invalid);
+            }
+            let token_digest = secret_hex.digest()?;
+            store
+                .authorize_resource_management(
+                    crate::store::reauthorization::VerifiedAuthorization {
+                        owner: peer,
+                        installation_id,
+                        instance_id,
+                        client_id,
+                        token_digest,
+                        authorization_id,
+                    },
+                )
+                .map(Response::ResourceAuthorization)
+                .map_err(Into::into)
+        }
         Request::ExecutionCapabilities {
             bootstrap_version,
             instance_id,
@@ -524,6 +641,9 @@ fn error_response(error: RequestError) -> Response {
     })
 }
 
+#[cfg(test)]
+#[path = "bootstrap/resource_tests.rs"]
+mod resource_tests;
 #[cfg(test)]
 #[path = "bootstrap/submission_tests.rs"]
 mod submission_tests;

@@ -24,6 +24,8 @@ fn base_info(
         discovery: None,
         submission: None,
         result_publication,
+        resources: None,
+        resource_management: None,
     }
 }
 

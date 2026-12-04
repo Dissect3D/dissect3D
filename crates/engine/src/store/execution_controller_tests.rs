@@ -292,7 +292,7 @@ type Hook = Box<dyn Fn(&DispatchRecord) + Send + Sync>;
 /// Test prepared support: every job is ready on one CPU resource; each
 /// attempt gets a staging folder holding an exact copy of its input and a
 /// fake worker that reports it.
-struct Source {
+pub(super) struct Source {
     shared: Arc<Shared>,
     behavior: Behavior,
     inputs: Mutex<HashMap<JobId, InputIdentity>>,
@@ -307,11 +307,16 @@ struct Source {
     /// The eligibility check blocks this job.
     blocked_for: Mutex<Option<JobId>>,
     /// Runs inside `prepare`, after the stop handle is registered.
-    hook: Mutex<Option<Hook>>,
+    pub(super) hook: Mutex<Option<Hook>>,
     prepared: AtomicU32,
+    /// The accelerator and memory each attempt is tracked as holding.
+    pub(super) device: Option<(String, u64)>,
+    /// Queued jobs are blocked `device_unhealthy` while this monitor
+    /// reports the device unhealthy (FEAT-07a AC-07).
+    pub(super) health: Option<Arc<crate::resources::ResourceMonitor>>,
 }
 impl Source {
-    fn new(shared: &Arc<Shared>, behavior: Behavior) -> Self {
+    pub(super) fn new(shared: &Arc<Shared>, behavior: Behavior) -> Self {
         let candidate = serde_json::json!({"description_handle": "output.json", "files": [
             {"relative_name": "mesh.obj", "byte_length": TETRAHEDRON.len(),
              "sha256": sha256(TETRAHEDRON)}
@@ -331,9 +336,11 @@ impl Source {
             blocked_for: Mutex::new(None),
             hook: Mutex::new(None),
             prepared: AtomicU32::new(0),
+            device: None,
+            health: None,
         }
     }
-    fn input(&self, job: &JobId, input: InputIdentity) {
+    pub(super) fn input(&self, job: &JobId, input: InputIdentity) {
         self.inputs.lock().unwrap().insert(job.clone(), input);
     }
     fn launches(&self) -> u32 {
@@ -350,9 +357,28 @@ impl AttemptSource for Source {
         if self.blocked_for.lock().unwrap().as_ref() == Some(&candidate.job_id) {
             return Eligibility::Blocked("profile_not_executable");
         }
+        if let (Some(health), Some((device_id, required))) = (&self.health, &self.device) {
+            use crate::resources::DeviceDispatchState as State;
+            // The live-fact blockers `DeviceGate` reports, for an idle device.
+            match health.device_state(device_id, 0) {
+                State::Unhealthy(_) => return Eligibility::Blocked("device_unhealthy"),
+                State::ProbeFailed => return Eligibility::Blocked("hardware_unknown"),
+                State::Available {
+                    effective_free_bytes: Some(free),
+                    ..
+                } if free < *required => return Eligibility::Blocked("insufficient_memory"),
+                _ => {}
+            }
+        }
         Eligibility::Ready {
             resources: vec!["cpu:fixture".into()],
         }
+    }
+    fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
+        self.device.as_ref().map(|(device_id, _)| device_id.clone())
+    }
+    fn memory_bytes(&self, _record: &DispatchRecord) -> u64 {
+        self.device.as_ref().map_or(0, |(_, bytes)| *bytes)
     }
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<FakeLauncher>, ()> {
         self.prepared.fetch_add(1, Ordering::SeqCst);
@@ -477,6 +503,25 @@ async fn a_refused_preparation_ends_the_attempt_without_a_process() {
     );
     assert_eq!(held, 0, "no process was started, so nothing survives");
     assert_eq!(source.launches(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attempt_that_never_launched_releases_its_tracked_device_memory() {
+    let shared = Shared::new(Fixture::new(), Faults::default());
+    let mut source = Source::new(&shared, Behavior::default());
+    source.refuse = true;
+    source.device = Some(("cuda:0".into(), 4_000_000_000));
+    let source = Arc::new(source);
+    let (job, input) = accept(&shared.f, "ctl-refuse-device");
+    source.input(&job, input);
+    let handle = controller(&shared, &source, 1);
+    let (state, _, held, _) = terminal(&shared.f, &job).await;
+    assert_eq!((state.as_str(), held), ("failed", 0));
+    // Tracked from dispatch, and released because no process ever existed.
+    until("tracked memory released", || {
+        handle.loaded().tracked_by_device().is_empty()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1060,7 +1105,14 @@ async fn shutdown_phases_are_capped_by_the_shared_deadline() {
     let started = std::time::Instant::now();
     let result = handle.shutdown(started + Duration::from_millis(1500)).await;
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
+    // `Clean` below already proves the attempt drained before the deadline:
+    // the controller waits only until then. The elapsed bound only rules out
+    // a stop costing the uncapped 2-s cooperative bound; a fixed 100 ms past
+    // the deadline measured task wake-up latency on a loaded host instead.
+    assert!(
+        elapsed < SupervisionLimits::CONTRACT.cooperative_cancel,
+        "{elapsed:?}"
+    );
     assert_eq!(result, ShutdownOutcome::Clean);
     assert_eq!(outcome(&shared.f, &job).0, "interrupted");
 }

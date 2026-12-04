@@ -5,7 +5,7 @@ use super::{
 };
 use crate::args::{ModelsCommand, RuntimesCommand, TasksCommand};
 use crate::config::ConfigFile;
-use crate::connection::Profile;
+use crate::connection::{ConnectionError, Profile};
 use dissect3d_api::{
     Client, ClientError, ClientLimits, ModelListQuery, ModelLookup, PageQuery, RuntimeLookup,
     TaskKey, TaskListQuery, TaskLookup,
@@ -70,6 +70,7 @@ pub(crate) fn models(
                 .map_err(discovery_error)?;
             success("models show", detail)
         }),
+        ModelsCommand::Unload { .. } => Err(usage_error()),
         ModelsCommand::Loaded { limit, cursor } => {
             connected(config, config_path, client_limits, |client| {
                 let page = tokio_runtime()
@@ -150,17 +151,33 @@ pub(super) fn connected<T>(
     client_limits: ClientLimits,
     action: impl FnOnce(Client) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
+    connected_mapping(
+        config,
+        config_path,
+        client_limits,
+        CommandError::connection,
+        action,
+    )
+}
+
+/// [`connected`] for a command whose exit set narrows the shared connection
+/// mapping (`models unload`, CR-CS-06).
+pub(super) fn connected_mapping<T>(
+    config: &ConfigFile,
+    config_path: &Path,
+    client_limits: ClientLimits,
+    map_connection: fn(ConnectionError) -> CommandError,
+    action: impl FnOnce(Client) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     let root = data_root(config, config_path).ok_or_else(read_unconfigured("unavailable"))?;
-    let profile = Profile::open(config_path).map_err(CommandError::connection)?;
+    let profile = Profile::open(config_path).map_err(map_connection)?;
     let engine = profile
         .connection(&root, client_limits.connect_timeout, client_limits)
-        .map_err(CommandError::connection)?;
+        .map_err(map_connection)?;
     let credential = profile
         .credential_snapshot(config, &engine)
-        .map_err(CommandError::connection)?;
-    let client = engine
-        .client(credential)
-        .map_err(CommandError::connection)?;
+        .map_err(map_connection)?;
+    let client = engine.client(credential).map_err(map_connection)?;
     action(client)
 }
 

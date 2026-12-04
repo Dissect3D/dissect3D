@@ -9,9 +9,11 @@ mod discovery;
 mod framing;
 mod inputs;
 mod jobs;
+mod operations;
 mod results;
 mod storage;
 
+use crate::resources::ResourceMonitor;
 #[cfg(feature = "test-support")]
 use crate::submission_fixture::PreparedReadiness;
 use crate::{AuthContext, CorePolicy, Store, StoreIdentity, support::Catalog, tls::TlsMaterial};
@@ -70,10 +72,17 @@ struct ServiceState {
     /// Present only in an explicitly composed execution host (WE-001): the
     /// controller that negotiated execution routes drive.
     execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
+    /// Accelerator inventory served on `GET /v1/info` (FEAT-07a C-02).
+    resources: Arc<ResourceMonitor>,
+    /// `models.unload`, present only where resource management is active.
+    unload: Option<Arc<crate::resources::unload::UnloadService>>,
 }
 
 #[cfg(feature = "test-support")]
 type PreparedReadinessOption = Option<PreparedReadiness>;
+/// A fixture profile's required device and optional required memory bytes.
+#[cfg(feature = "test-support")]
+pub(crate) type FixtureDevice = (String, Option<u64>);
 #[cfg(not(feature = "test-support"))]
 type PreparedReadinessOption = ();
 
@@ -115,10 +124,28 @@ impl HttpServer {
         policy: CorePolicy,
         catalog: Arc<Catalog>,
     ) -> Result<Self, HttpError> {
+        Self::bind_with_catalog_and_resources(
+            root,
+            store,
+            policy,
+            catalog,
+            ResourceMonitor::disabled(),
+        )
+        .await
+    }
+
+    /// [`Self::bind_with_catalog`] serving an explicit accelerator inventory.
+    pub(crate) async fn bind_with_catalog_and_resources(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        resources: Arc<ResourceMonitor>,
+    ) -> Result<Self, HttpError> {
         #[cfg(feature = "test-support")]
-        return Self::bind_inner(root, store, policy, catalog, None, None).await;
+        return Self::bind_inner(root, store, policy, catalog, None, None, resources, None).await;
         #[cfg(not(feature = "test-support"))]
-        Self::bind_inner(root, store, policy, catalog, (), None).await
+        Self::bind_inner(root, store, policy, catalog, (), None, resources).await
     }
 
     #[cfg(feature = "test-support")]
@@ -129,11 +156,22 @@ impl HttpServer {
         catalog: Arc<Catalog>,
         readiness: PreparedReadiness,
     ) -> Result<Self, HttpError> {
-        Self::bind_inner(root, store, policy, catalog, Some(readiness), None).await
+        Self::bind_inner(
+            root,
+            store,
+            policy,
+            catalog,
+            Some(readiness),
+            None,
+            ResourceMonitor::disabled(),
+            None,
+        )
+        .await
     }
 
-    /// The explicit execution host: prepared admission plus the controller.
-    #[cfg(feature = "test-support")]
+    /// The explicit execution host: prepared admission plus the controller,
+    /// without a device probe (in-process route tests).
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) async fn bind_with_execution(
         root: &OwnedRoot,
         store: Arc<Store>,
@@ -142,6 +180,37 @@ impl HttpServer {
         readiness: PreparedReadiness,
         execution: Arc<crate::execution::controller::ExecutionHandle>,
     ) -> Result<Self, HttpError> {
+        Self::bind_with_execution_and_resources(
+            root,
+            store,
+            policy,
+            catalog,
+            readiness,
+            execution,
+            ResourceMonitor::disabled(),
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::bind_with_execution`] with the host's accelerator inventory;
+    /// resource-management operations are active on this host. `device`
+    /// names the accelerator (and optional memory) the prepared profile needs.
+    #[cfg(feature = "test-support")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one composition entry for the explicit execution host"
+    )]
+    pub(crate) async fn bind_with_execution_and_resources(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        readiness: PreparedReadiness,
+        execution: Arc<crate::execution::controller::ExecutionHandle>,
+        resources: Arc<ResourceMonitor>,
+        device: Option<FixtureDevice>,
+    ) -> Result<Self, HttpError> {
         Self::bind_inner(
             root,
             store,
@@ -149,10 +218,19 @@ impl HttpServer {
             catalog,
             Some(readiness),
             Some(execution),
+            resources,
+            device,
         )
         .await
     }
 
+    #[cfg_attr(
+        feature = "test-support",
+        expect(
+            clippy::too_many_arguments,
+            reason = "the single composition point of every host variant"
+        )
+    )]
     async fn bind_inner(
         root: &OwnedRoot,
         store: Arc<Store>,
@@ -161,6 +239,8 @@ impl HttpServer {
         #[cfg(feature = "test-support")] prepared_readiness: PreparedReadinessOption,
         #[cfg(not(feature = "test-support"))] _prepared_readiness: PreparedReadinessOption,
         execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
+        resources: Arc<ResourceMonitor>,
+        #[cfg(feature = "test-support")] device: Option<FixtureDevice>,
     ) -> Result<Self, HttpError> {
         let tls = TlsMaterial::load_or_create(root).map_err(|_| HttpError::Tls)?;
         let request_timeout = Duration::from_millis(u64::from(policy.request_timeout_ms));
@@ -189,6 +269,13 @@ impl HttpServer {
                 Some(readiness) => Arc::new(crate::execution_fixture::observations::host_facts(
                     readiness,
                     handle.loaded(),
+                    device.map(|(device_id, required_vram_bytes)| {
+                        crate::support::live_facts::DeviceRequirement {
+                            resources: resources.clone(),
+                            device_id,
+                            required_vram_bytes,
+                        }
+                    }),
                 )),
                 None => Arc::new(crate::support::PhaseTwoFacts),
             },
@@ -206,6 +293,24 @@ impl HttpServer {
             inputs.clone(),
             jobs.clone(),
         ));
+        // Resource management is active only on the explicit execution host.
+        #[cfg(feature = "test-support")]
+        let unload = execution.as_ref().map(|handle| {
+            Arc::new(crate::resources::unload::UnloadService::new(
+                store.clone(),
+                catalog.clone(),
+                handle.loaded(),
+                resources.clone(),
+                {
+                    let wake = handle.wake.clone();
+                    Box::new(move || {
+                        let _ = wake.try_send(());
+                    })
+                },
+            ))
+        });
+        #[cfg(not(feature = "test-support"))]
+        let unload = None;
         let state = Arc::new(ServiceState {
             #[cfg(test)]
             test_hooks: crate::submission::test_support::for_root(root.path()),
@@ -220,6 +325,8 @@ impl HttpServer {
             submissions,
             jobs,
             execution,
+            resources,
+            unload,
         });
         let recovery_state = state.inputs.clone();
         let job_recovery_state = state.jobs.clone();
@@ -503,6 +610,8 @@ async fn engine_info(
         }),
         submission,
         result_publication: None,
+        resources: None,
+        resource_management: None,
     }
 }
 

@@ -7,9 +7,10 @@
 //! permission is issued at most once per session, whatever state follows.
 //! Loaded evidence, responsiveness (pong) and progress are separate facts, and
 //! nothing here renews a phase bound or the attempt deadline.
+use crate::domain::resources::DeviceGrant;
 use crate::worker_protocol::{
     Assignment, CancelReason, CandidateReport, EngineCommand, ExecuteInput, InboundFrame,
-    ProtocolViolation, WorkerReport, encode_command, random_id,
+    ProtocolViolation, WorkerFailureCode, WorkerReport, encode_command, random_id,
 };
 
 /// What the hello must match before configuration (exact identities).
@@ -52,14 +53,14 @@ pub(crate) enum Observation {
     Hello,
     Configured,
     Loaded,
-    LoadFailed,
+    LoadFailed(WorkerFailureCode),
     Progress {
         stage: String,
         fraction: Option<f64>,
     },
     Candidate(CandidateReport),
     Rejected,
-    ExecutionFailed,
+    ExecutionFailed(WorkerFailureCode),
     CancelAcknowledged,
     Released,
     ShutdownAcknowledged,
@@ -81,6 +82,8 @@ pub(crate) struct Session {
     /// An execution report (candidate or typed failure) was accepted.
     reported: bool,
     loaded: bool,
+    /// The accelerator granted to this attempt, sent on `load`/`execute`.
+    device_grant: Option<DeviceGrant>,
 }
 
 impl Session {
@@ -95,7 +98,14 @@ impl Session {
             executed: false,
             reported: false,
             loaded: false,
+            device_grant: None,
         }
+    }
+
+    /// Grant the attempt's one accelerator to the worker (CR-WK-02).
+    pub(crate) fn with_device_grant(mut self, device_grant: Option<DeviceGrant>) -> Self {
+        self.device_grant = device_grant;
+        self
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -151,6 +161,7 @@ impl Session {
             &EngineCommand::Load {
                 resolution_handle,
                 grant_id,
+                device_grant: self.device_grant.clone(),
             },
             Phase::Loading,
         )
@@ -174,6 +185,7 @@ impl Session {
                 inputs,
                 output_staging_handle,
                 effective_parameters_handle,
+                device_grant: self.device_grant.clone(),
             },
             Phase::Executing,
         )?;
@@ -294,10 +306,10 @@ impl Session {
                 self.phase = Phase::Loaded;
                 Ok(Observation::Loaded)
             }
-            WorkerReport::LoadFailed => {
+            WorkerReport::LoadFailed(code) => {
                 self.acknowledge(reply, Phase::Loading)?;
                 self.phase = Phase::Finished;
-                Ok(Observation::LoadFailed)
+                Ok(Observation::LoadFailed(code))
             }
             WorkerReport::Progress { stage, fraction } if executing_or_racing_cancel => {
                 Ok(Observation::Progress { stage, fraction })
@@ -310,9 +322,9 @@ impl Session {
                 self.finish_execution();
                 Ok(Observation::Rejected)
             }
-            WorkerReport::ExecutionFailed if executing_or_racing_cancel => {
+            WorkerReport::ExecutionFailed(code) if executing_or_racing_cancel => {
                 self.finish_execution();
-                Ok(Observation::ExecutionFailed)
+                Ok(Observation::ExecutionFailed(code))
             }
             WorkerReport::CancelAck => {
                 self.acknowledge(reply, Phase::Canceling)?;
@@ -347,7 +359,7 @@ impl Session {
             WorkerReport::Progress { .. }
             | WorkerReport::Candidate(_)
             | WorkerReport::Rejected
-            | WorkerReport::ExecutionFailed => Err(ProtocolViolation::IllegalSequence),
+            | WorkerReport::ExecutionFailed(_) => Err(ProtocolViolation::IllegalSequence),
         }
     }
 

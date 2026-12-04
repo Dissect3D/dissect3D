@@ -13,6 +13,7 @@ mod ipc;
 mod lease;
 #[cfg(feature = "native-test-hooks")]
 pub mod native_test_hooks;
+mod probe;
 mod process;
 mod root;
 #[cfg(test)]
@@ -38,6 +39,10 @@ pub use input_files::{
 pub use ipc::connect as connect_bootstrap;
 pub use ipc::{BootstrapEndpoint, BootstrapListener, MAX_BOOTSTRAP_FRAME_BYTES, PeerChannel};
 pub use lease::AuthorityLease;
+pub use probe::{
+    DEFAULT_PROBE_MAX_OUTPUT_BYTES, NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand,
+    ProbeError, ProbeExitStatus, ProbeOutput, detect_native_accelerators, run_probe_process,
+};
 pub use process::{
     ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,
     launch_engine, process_matches, wait_for_process_exit,

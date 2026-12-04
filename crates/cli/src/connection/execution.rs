@@ -258,7 +258,7 @@ struct AuthorizationRequest<'a> {
     secret_hex: &'a str,
 }
 impl DiscoveredEngine {
-    fn execution_exchange_classified<T: Serialize, R: serde::de::DeserializeOwned>(
+    pub(super) fn execution_exchange_classified<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         request: &T,
     ) -> Result<R, ExchangeFailure> {

@@ -52,6 +52,8 @@ pub enum ErrorCode {
     JobNotTerminal,
     RetryPrerequisiteUnavailable,
     ArtifactUnavailable,
+    /// `models.unload` refused while a matching attempt is executing.
+    ActiveExecutionProtected,
 }
 
 /// Bounded public error details. Fields contain categories, never source strings.

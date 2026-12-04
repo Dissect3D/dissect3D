@@ -187,6 +187,7 @@ async fn the_installed_worker_runs_a_supervised_copy_attempt() {
         output_staging_handle: handles.output_staging_handle.clone(),
         effective_parameters_handle: handles.effective_parameters_handle.clone(),
         stages: STAGES,
+        device_grant: None,
         limits: SupervisionLimits {
             handshake: SupervisionLimits::CONTRACT.handshake,
             load: SupervisionLimits::CONTRACT.load,

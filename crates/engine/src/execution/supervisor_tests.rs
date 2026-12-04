@@ -29,13 +29,16 @@ pub(crate) fn limits() -> SupervisionLimits {
         progress_interval: Duration::from_millis(50),
     }
 }
-/// Limits for tests that end real native process trees. Whole-tree cleanup
-/// gets the contract's termination bound, since a loaded host (the full suite
-/// in parallel) can take longer than the unit harness's 500 ms. Only headroom:
-/// the tests still require confirmed cleanup, and production bounds are
+/// Limits for tests that start and end real native process trees. Launch and
+/// whole-tree cleanup get the contract's bounds, since a loaded host (the
+/// full suite in parallel) can take longer than the unit harness's values:
+/// the launch bound also covers the durable identity write, which waits on
+/// SQLite alongside every other test. Only headroom: the tests still require
+/// a recorded launch and confirmed cleanup, and production bounds are
 /// unchanged.
 pub(crate) fn process_limits() -> SupervisionLimits {
     SupervisionLimits {
+        launch: SupervisionLimits::CONTRACT.launch,
         termination: SupervisionLimits::CONTRACT.termination,
         ..limits()
     }
@@ -54,6 +57,7 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         effective_parameters_handle: "par:1".into(),
         stages: &["copy"],
         limits,
+        device_grant: None,
     }
 }
 pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
@@ -362,6 +366,46 @@ async fn declared_failures_and_early_exit_are_typed_worker_failures() {
         // The worker's own `code` text never reaches diagnostics.
         let rendered = format!("{:?}", r.exit);
         assert!(!rendered.contains("secret") && !rendered.contains("models"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_accelerator_failures_keep_only_their_typed_end() {
+    for (behavior, expected) in [
+        (
+            Behavior {
+                on_load: OnLoad::FailWith("out_of_memory"),
+                ..Behavior::default()
+            },
+            AttemptEnd::OutOfMemory,
+        ),
+        (
+            Behavior {
+                on_execute: OnExecute::FailWith("device_lost"),
+                ..Behavior::default()
+            },
+            AttemptEnd::DeviceLost,
+        ),
+        (
+            Behavior {
+                on_execute: OnExecute::FailWith("out_of_memory"),
+                ..Behavior::default()
+            },
+            AttemptEnd::OutOfMemory,
+        ),
+        (
+            Behavior {
+                on_execute: OnExecute::FailWith("custom_err"),
+                ..Behavior::default()
+            },
+            AttemptEnd::WorkerFailed,
+        ),
+    ] {
+        let r = run(behavior, None).await;
+        let (end, cleanup) = ended(&r.exit);
+        assert_eq!(end, expected);
+        assert!(matches!(cleanup, AttemptCleanup::Confirmed(_)));
+        assert!(!format!("{:?}", r.exit).contains("custom_err"));
     }
 }
 

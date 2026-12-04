@@ -73,6 +73,7 @@ pub(crate) mod finalize;
     )
 )]
 pub(crate) mod launch_identity;
+pub(crate) mod operations;
 pub(crate) mod reauthorization;
 // WE-P07/4 restart reconciliation reads; only the execution host uses them.
 #[cfg_attr(
@@ -114,7 +115,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4431;
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // `recovery/metadata-upgrade.sqlite3` is a legacy artifact and is never opened
 // or replaced by this migration. Keep the v3 pre-upgrade image distinct.
@@ -296,6 +297,13 @@ impl Store {
     }
 
     /// Read an operation only after rechecking this creator's active grant.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "HTTP reads operations through show_maintenance_operation (FEAT-07a C-03)"
+        )
+    )]
     pub(crate) fn show_operation(
         &self,
         context: AuthContext,

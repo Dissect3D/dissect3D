@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 mod auth;
 mod authorize;
 mod engine;
+pub(crate) mod resources;
 use auth::*;
 use engine::*;
 
@@ -308,7 +309,7 @@ pub(crate) fn auth(
     {
         return Err(CommandError {
             category: "usage_error",
-            message: "Clear the explicit credential reference before execution authorization",
+            message: "Clear the explicit credential reference before reauthorization",
             exit_code: 2,
             context: None,
         });
@@ -362,12 +363,15 @@ pub(crate) fn auth(
         }
         AuthCommand::Authorize {
             execution_access: true,
+            resource_access: false,
         } => authorize::authorize_execution(&profile, &profile_control, &engine),
         AuthCommand::Authorize {
             execution_access: false,
-        } => Err(CommandError {
+            resource_access: true,
+        } => resources::authorize_resources(&profile, &profile_control, &engine),
+        AuthCommand::Authorize { .. } => Err(CommandError {
             category: "usage_error",
-            message: "Specify --execution-access to authorize execution grants",
+            message: "Specify exactly one of --execution-access or --resource-access",
             exit_code: 2,
             context: None,
         }),

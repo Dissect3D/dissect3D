@@ -45,6 +45,8 @@ fn terminal_for(end: AttemptEnd) -> Option<(&'static str, &'static str)> {
         AttemptEnd::ProtocolError => ("failed", "worker_protocol_error"),
         AttemptEnd::LaunchFailed => ("failed", "worker_launch_failed"),
         AttemptEnd::WorkerFailed => ("failed", "worker_failed"),
+        AttemptEnd::OutOfMemory => ("failed", "out_of_memory"),
+        AttemptEnd::DeviceLost => ("failed", "device_lost"),
         AttemptEnd::CleanupUnconfirmed => ("failed", "cleanup_unconfirmed"),
         AttemptEnd::ResultValidationFailed => ("failed", "result_validation_failed"),
         AttemptEnd::ResultStorageFailed => ("failed", "result_storage_failed"),
@@ -226,4 +228,25 @@ pub(super) fn observe(
         snapshot_revision: facts.revision + 1,
         changed: true,
     })
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn accelerator_failures_have_their_own_failed_outcomes() {
+        assert_eq!(
+            terminal_for(AttemptEnd::OutOfMemory),
+            Some(("failed", "out_of_memory"))
+        );
+        assert_eq!(
+            terminal_for(AttemptEnd::DeviceLost),
+            Some(("failed", "device_lost"))
+        );
+        assert_eq!(
+            terminal_for(AttemptEnd::WorkerFailed),
+            Some(("failed", "worker_failed"))
+        );
+    }
 }

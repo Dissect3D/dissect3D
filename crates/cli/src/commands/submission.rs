@@ -702,6 +702,7 @@ fn rejected_error(
         ErrorCode::JobNotTerminal => "job_not_terminal",
         ErrorCode::RetryPrerequisiteUnavailable => "retry_prerequisite_unavailable",
         ErrorCode::ArtifactUnavailable => "artifact_unavailable",
+        ErrorCode::ActiveExecutionProtected => "active_execution_protected",
     };
     let exit = match code {
         ErrorCode::Unauthorized

@@ -1446,6 +1446,18 @@ mod dispatch_turn_tests;
 // 2026-11-23 WE-P06 execution controller.
 #[path = "execution_controller_tests.rs"]
 mod execution_controller_tests;
+// 2026-12-03 FEAT-07a T-06 reclamation, device faults and recovery probes.
+#[path = "execution_resource_tests.rs"]
+mod execution_resource_tests;
+// 2026-12-04 FEAT-07a gate reopen: memory and hardware blockers re-probed.
+#[path = "execution_resource_regressions.rs"]
+mod execution_resource_regressions;
+// 2026-12-03 FEAT-07a T-08 models.unload orchestration.
+#[path = "unload_service_tests.rs"]
+mod unload_service_tests;
+// 2026-12-03 FEAT-07a T-08 models.unload routes over real HTTPS.
+#[path = "unload_routes_tests.rs"]
+mod unload_routes_tests;
 // 2026-11-23 WE-P06/3 real attempt source for the prepared r2 package.
 #[path = "fixture_attempts_tests.rs"]
 mod fixture_attempts_tests;

@@ -4,7 +4,9 @@
 //! state; both come from their engine owners.
 use crate::execution::loaded::{LoadedProfile, LoadedWorkers};
 use crate::submission_fixture::PreparedReadiness;
-use crate::support::live_facts::{ExecutionHostFacts, LoadedFacts, LoadedLookup, PreparedProfile};
+use crate::support::live_facts::{
+    DeviceRequirement, ExecutionHostFacts, LoadedFacts, LoadedLookup, PreparedProfile,
+};
 use std::sync::Arc;
 
 impl LoadedLookup for LoadedWorkers {
@@ -36,15 +38,24 @@ impl LoadedLookup for LoadedWorkers {
             }
         }
     }
+
+    fn tracked_bytes(&self, device_id: &str) -> u64 {
+        self.tracked_by_device()
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
-/// The execution host's observation source.
+/// The execution host's observation source; `device` is the accelerator its
+/// prepared profile requires, if any.
 pub(crate) fn host_facts(
     readiness: &PreparedReadiness,
     loaded: Arc<LoadedWorkers>,
+    device: Option<DeviceRequirement>,
 ) -> ExecutionHostFacts {
     let resolved = &readiness.resolved;
-    ExecutionHostFacts::new(
+    ExecutionHostFacts::with_resources(
         PreparedProfile {
             support_ref: resolved.support_ref.clone(),
             task: resolved.task.clone(),
@@ -55,5 +66,6 @@ pub(crate) fn host_facts(
             fingerprint: readiness.snapshot.fingerprint.as_str().to_owned(),
         },
         loaded,
+        device,
     )
 }

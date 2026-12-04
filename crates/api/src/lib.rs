@@ -11,6 +11,19 @@ mod discovery;
 mod error;
 mod execution;
 pub use execution::*;
+mod operations;
+pub use operations::{
+    MODELS_UNLOAD_KIND, MaintenanceOperationReceipt, MaintenanceOperationSnapshot,
+    MaintenanceOperationTarget, ModelsUnloadOptions, ModelsUnloadRequest,
+};
+mod resources;
+pub use resources::{
+    AcceleratorKind, DeviceHealth, DeviceInventoryEntry, DeviceMemoryInventory, MemoryModel,
+    ProbeDeviceDescriptor, ProbeMemoryObservation, ProbeProvenance, ProbeReport, ProbeStatus,
+    ProbeVersion, RESOURCE_MANAGEMENT_CAPABILITY_VERSION, RESOURCE_MANAGEMENT_CONTRACT,
+    RESOURCE_MANAGEMENT_GRANT, ResourceInventory, ResourceManagementAuthorizationReceipt,
+    ResourceManagementCapability, ResourceManagementLimits,
+};
 mod results;
 pub use results::*;
 mod submission;

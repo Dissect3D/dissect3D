@@ -28,6 +28,7 @@ mod policy;
     reason = "RP-P02/03 integrate private candidate capture and publication"
 )]
 mod publication;
+mod resources;
 mod startup;
 mod store;
 mod submission;
@@ -55,15 +56,19 @@ pub use execution_fixture::provider_export::{
 pub use execution_fixture::run_execution_fixture_worker;
 pub use http::{HttpError, HttpServer};
 pub use policy::CorePolicy;
+pub use resources::probe::{INTERNAL_DEVICE_PROBE_FLAG, run_internal_device_probe};
 #[cfg(feature = "test-support")]
 pub use startup::run_discovery_test_engine;
 #[cfg(feature = "test-support")]
 pub use startup::run_selection_test_engine;
 #[cfg(feature = "test-support")]
 pub use startup::run_submission_test_engine;
-pub use startup::{StartupError, run_engine};
 #[cfg(feature = "test-support")]
-pub use startup::{run_execution_test_engine, run_execution_test_engine_with_holds};
+pub use startup::{
+    ExecutionResourceConfig, run_execution_test_engine, run_execution_test_engine_with_config,
+    run_execution_test_engine_with_holds,
+};
+pub use startup::{StartupError, run_engine, run_engine_with_native_probe};
 pub use store::{CoreError, Store, StoreIdentity};
 #[cfg(feature = "test-support")]
 pub use submission_fixture::{

@@ -55,10 +55,10 @@ dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
 | Crate | Path | Role |
 | --- | --- | --- |
 | `dissect3d-api` | `crates/api/` | Shared wire types, public error codes and strict JSON decoding. The optional `client` feature adds the HTTP client (`Client`) that the CLI and tests use. It has no project dependencies. |
-| `dissect3d-platform` | `crates/platform/` | Operating-system boundary: owned root and files, durable writes, authority lease, private bootstrap IPC, process lifetime, console Ctrl+C delivery and the interactive `Esc` terminal guard (`console.rs`, `console/{unix,windows}.rs`), worker containment and restart reconciliation of a previous engine's worker by verified identity (`reconcile_survivors`), and the Darwin guardian's durable, nonce-bound cleanup verdict with its strict restart read (`worker/verdict_macos.rs`, `confirm_guardian_verdict`). All `unsafe` and native flag handling lives here, in per-OS modules (`windows.rs`, `worker/linux.rs`, `worker/macos.rs`, ...). Also builds the `dissect3d-worker-guardian` helper binary. It has no project dependencies. |
+| `dissect3d-platform` | `crates/platform/` | Operating-system boundary: owned root and files, durable writes, authority lease, private bootstrap IPC, process lifetime, console Ctrl+C delivery and the interactive `Esc` terminal guard (`console.rs`, `console/{unix,windows}.rs`), worker containment and restart reconciliation of a previous engine's worker by verified identity (`reconcile_survivors`), and the Darwin guardian's durable, nonce-bound cleanup verdict with its strict restart read (`worker/verdict_macos.rs`, `confirm_guardian_verdict`), and the bounded, contained device-probe process runner and native accelerator detection (`probe.rs`, `probe/{native,unix,windows}.rs`). All `unsafe` and native flag handling lives here, in per-OS modules (`windows.rs`, `worker/linux.rs`, `worker/macos.rs`, ...). Also builds the `dissect3d-worker-guardian` helper binary. It has no project dependencies. |
 | `dissect3d-connection` | `crates/connection/` | Engine discovery validation, process identity checks and native readiness probes shared by the CLI and engine test hosts. |
 | `dissect3d-engine` | `crates/engine/` | The engine library and the `dissect3d-engine` binary: access control, HTTP service, durable store, submission, execution supervision and result publication. |
-| `dissect3d-cli` | `crates/cli/` | The `dissect3d` command-line client: argument parsing, profiles and configuration, connection setup (including native execution authorization in `connection/execution.rs`), pending recovery records (`submissions.rs`, `submissions/execution.rs`), command handlers (`commands/{auth,authorize,discovery,engine,execution,foreground,job_control,job_outcome,jobs,observe,results,submission}.rs`, with `commands/execution/{request,submit}.rs`, `commands/foreground/interrupt.rs`, and `commands/observe/{renderer,reconnect,signals}.rs` (transport-agnostic observation rendering; bounded reconnect and termination-signal listeners, not yet wired into the observation loop)), and output rendering. |
+| `dissect3d-cli` | `crates/cli/` | The `dissect3d` command-line client: argument parsing, profiles and configuration, connection setup (including native execution authorization in `connection/execution.rs` and resource-management reauthorization in `connection/resources.rs`), pending recovery records (`submissions.rs`, `submissions/execution.rs`), command handlers (`commands/{auth,authorize,discovery,engine,execution,foreground,job_control,job_outcome,jobs,observe,resources,results,submission}.rs`, where `resources` is `models unload` and `auth authorize --resource-access`, with `commands/execution/{request,submit}.rs`, `commands/foreground/interrupt.rs`, and `commands/observe/{renderer,reconnect,signals}.rs` (transport-agnostic observation rendering; bounded reconnect and termination-signal listeners, not yet wired into the observation loop)), and output rendering. |
 
 Feature flags:
 
@@ -83,18 +83,19 @@ its children live in `foo/`. All core engine modules (`inputs`, `jobs`,
 | `startup` | Engine entry: root and authority, metadata recovery, listeners, ready descriptor. Also the `test-support` test-engine entry points. |
 | `bootstrap` | Private same-owner enrollment over native IPC, before any HTTP credential exists. |
 | `credentials` | Credential and grant records passed into the store actor (`AuthContext`, `VerifiedEnrollment`, grant policies). Raw tokens never appear here. |
-| `http` | Loopback listener, TLS, bounded HTTP/1 parsing, Host/Origin policy, authentication and error mapping. Feature routes are in `http/{access,discovery,inputs,jobs,results,storage}.rs`; `http/framing.rs` holds shared response framing. |
+| `http` | Loopback listener, TLS, bounded HTTP/1 parsing, Host/Origin policy, authentication and error mapping. Feature routes are in `http/{access,discovery,inputs,jobs,operations,results,storage}.rs` (`operations` is `POST /v1/operations`, dispatching `engine.shutdown` and `models.unload` by `kind`, and `GET /v1/operations/{id}`); `http/framing.rs` holds shared response framing. |
 | `tls` | Installation certificate authority and the per-run loopback HTTPS identity. |
 | `support` | The support catalog: declaration decoding and validation (`support/declarations.rs`), resolution, compatibility, observations and paginated discovery reads. Observations read their operational facts through `ObservationSource`: the Phase 2 values, or in the explicit execution host `support/live_facts.rs`, fed by the prepared profile and the controller's loaded workers. |
 | `submission` | Bounded admission, request equivalence, durable submission orchestration and the bounded OBJ fixture validator. |
 | `inputs` | Input upload capture and publication, budgets, policy limits and conservative recovery. |
 | `jobs` | Private job inspection. Polling reads retained snapshots only. |
-| `execution` | Worker supervision: attempt files, launcher, session legality, progress, the supervisor and the central dispatch turn (`scheduler`: FIFO among eligible queued jobs over the Store's reservation transaction) and the `controller`, the single owner of turns that launches each committed attempt once and routes a candidate to `publication::service` and an ended attempt to finalization. `loaded` records the workers the controller holds loaded (load acknowledged until confirmed cleanup), `control` is job cancellation, `shutdown` the shared core shutdown deadline that caps every stop phase, and `recovery` the restart reconciliation of earlier instances' workers before dispatch (on macOS it confirms cleanup only from the guardian's durable `CLEAN` verdict for the attempt, `guardian_clean_verdict`; otherwise it records a cleanup fault). Only the explicit `test-support` execution host composes the controller and its negotiated routes; the normal engine keeps dispatch inactive. |
+| `execution` | Worker supervision: attempt files, launcher, session legality, progress, the supervisor and the central dispatch turn (`scheduler`: FIFO among eligible queued jobs over the Store's reservation transaction) and the `controller`, the single owner of turns that launches each committed attempt once and routes a candidate to `publication::service` and an ended attempt to finalization. `loaded` records the workers the controller holds loaded (load acknowledged until confirmed cleanup; in the explicit host also idle-held and unloading allocations, whose memory stays tracked until reclaimed), `reclamation` the bounded post-exit memory reclamation wait shared by attempt finalization and unload, `control` is job cancellation, `shutdown` the shared core shutdown deadline that caps every stop phase, and `recovery` the restart reconciliation of earlier instances' workers before dispatch (on macOS it confirms cleanup only from the guardian's durable `CLEAN` verdict for the attempt, `guardian_clean_verdict`; otherwise it records a cleanup fault). Only the explicit `test-support` execution host composes the controller and its negotiated routes; the normal engine keeps dispatch inactive. |
+| `resources` | Device memory: the crash-isolated probe (`resources/probe.rs`, run as a bounded child process, never touching SQLite or the authority lease), the `ResourceMonitor` inventory, device health and the recovery re-probe gate, and `resources/unload.rs`, the `UnloadService` that accepts a `models.unload` durably and releases idle allocations on an engine-owned task. The normal engine reports inventory only; only the explicit `test-support` execution host composes the unload service. |
 | `worker_protocol` | The private engine–worker frame and message codec. |
 | `publication` | Validation of captured result candidates, private durable storage, publication policy limits, the publish service and committed-result reads. The normal engine mounts the read-only result and storage routes over it (`http/results.rs`, `http/storage.rs`). Only the explicit `test-support` execution host runs the `controller` that calls `publication::service::publish`, so normal builds publish nothing. |
-| `store` | The `Store` handle, the SQL actor thread, schema and migrations, and all durable records. `store.rs` holds the handle, its records and `CoreError`. `store/actor.rs` has the command enum and actor loop, `store/schema.rs` database open, migrations and recovery backups, `store/credentials.rs` and `store/shutdown.rs` those operations, and `store/ids.rs` id and time helpers. The other files in `store/` hold one record family each (`submission`, `jobs`, `retry`, `execution`, `finalize`, `cleanup`, `recovery`, `results`, `inputs`, ...). |
+| `store` | The `Store` handle, the SQL actor thread, schema and migrations, and all durable records. `store.rs` holds the handle, its records and `CoreError`. `store/actor.rs` has the command enum and actor loop, `store/schema.rs` database open, migrations and recovery backups, `store/credentials.rs`, `store/shutdown.rs` and `store/operations.rs` (durable `models.unload` operations and the v8→v9 migration) and `store/reauthorization.rs` (same-client execution and resource-management reauthorization) those operations, and `store/ids.rs` id and time helpers. The other files in `store/` hold one record family each (`submission`, `jobs`, `retry`, `execution`, `finalize`, `cleanup`, `recovery`, `results`, `inputs`, ...). |
 | `diagnostics` | Bounded startup diagnostics with fixed codes. No paths, request data or secrets. |
-| `domain` | Shared vocabulary below the store: `SubmissionError` and the enforced input-capture and publication storage limits. Depends only on `dissect3d-api`. The old paths (`submission::SubmissionError`, `inputs::policy`) re-export these items. |
+| `domain` | Shared vocabulary below the store: `SubmissionError`, the enforced input-capture and publication storage limits, resource policy and reclamation arithmetic (`domain/resources.rs`) and unload operation records (`domain/operations.rs`). Depends only on `dissect3d-api`. The old paths (`submission::SubmissionError`, `inputs::policy`) re-export these items. |
 | `policy` | `CorePolicy`, the engine-wide bounds. |
 | `submission_fixture`, `execution_fixture` | `test-support` only (`execution_fixture` also in plain `cargo test`). Explicit prepared test support and a fixture worker, used by the `examples/` test hosts. |
 
@@ -130,7 +131,7 @@ http ──▶ services (submission, inputs, jobs, execution, publication, suppo
 - `domain` must not use `store` or any service. Put a type there only when both
   the store and a service need it and moving it changes no behaviour or
   construction rule.
-- `worker_protocol` is a leaf codec. `execution` may use it.
+- `worker_protocol` is a codec that uses only `domain` (the `device_grant` type, `domain::resources::DeviceGrant`). `execution` may use it.
 - `submission_fixture` and `execution_fixture` may use anything. Production
   modules may refer to them only behind `#[cfg(feature = "test-support")]`.
 - Tests (`*_tests.rs`, `*_regressions.rs`, inline `mod tests`) may reach across
@@ -145,16 +146,18 @@ by grepping `crate::<module>`:
 | From | To | Production edges |
 | --- | --- | --- |
 | bootstrap | credentials, store | |
-| execution | publication, store, submission, worker_protocol | `submission` for `SubmissionError` in `control` |
-| execution_fixture | execution, store, submission_fixture, support, worker_protocol | test-support only |
-| http | bootstrap, diagnostics, domain, execution, execution_fixture, inputs, jobs, publication, store, submission, submission_fixture, support, tls | `execution_fixture` test-support only |
+| execution | domain, publication, resources, store, submission, worker_protocol | `submission` for `SubmissionError` in `control`; `resources` for `ResourceMonitor` in `controller` and `reclamation` |
+| execution_fixture | domain, execution, resources, store, submission, submission_fixture, support, worker_protocol | test-support only |
+| http | bootstrap, diagnostics, domain, execution, execution_fixture, inputs, jobs, publication, resources, store, submission, submission_fixture, support, tls | `execution_fixture` test-support only |
 | inputs | diagnostics, domain, store, submission | `submission` only for `#[cfg(test)]` hooks |
 | jobs | diagnostics, domain, execution, store, submission | `submission` only for `#[cfg(test)]` hooks; `execution` for the controller's queued blockers |
 | publication | domain, execution, inputs, store, submission, worker_protocol | `execution` in `publication/service.rs` (`AttemptCleanup`, `AttemptEnd`, `StopIntent`); `inputs` only in a test; `submission::obj` OBJ parser |
-| startup | bootstrap, diagnostics, execution, execution_fixture, submission_fixture, support | `execution`/`execution_fixture` only in the test-support execution engine |
+| resources | domain, execution, store, support | `resources/unload.rs` only: `execution::{loaded, reclamation}` and `support::Catalog` |
+| startup | bootstrap, diagnostics, domain, execution, execution_fixture, resources, submission_fixture, support | `execution`/`execution_fixture` only in the test-support execution engine |
 | store | credentials, domain, execution, submission | see below |
 | submission | domain, inputs, jobs, store, submission_fixture, support | |
 | submission_fixture | submission, support | test-support only |
+| support | domain, resources | `resources` in `support/live_facts.rs` (device health for observations) |
 
 - TODO: `store → submission`. The store names `AdmissionCandidate`,
   `PreparedAdmission`, `SubmittedJobRequest` and `VerifiedInputMap`, and it calls
@@ -174,6 +177,12 @@ by grepping `crate::<module>`:
   `StopIntent` from `execution::types`) remain. `submission ↔ inputs` and
   `submission ↔ jobs` remain only through test hooks, and
   `submission ↔ submission_fixture` is test-support code.
+- TODO (FEAT-07a): the cycles `resources ↔ execution` (`resources/unload.rs`
+  uses `execution::{loaded, reclamation}`; `execution` reads the
+  `ResourceMonitor`) and `resources ↔ support` (`resources/unload.rs` resolves
+  selectors through `support::Catalog`; `support/live_facts.rs` reads device
+  health). Neither touches `store`, whose `store/operations.rs` depends only on
+  `domain`. Moving `UnloadService` out of `resources` would remove both.
 - Removed on 2026-11-23: `store → inputs` and `store → publication` (limits now
   in `domain`), `jobs → submission` in production (`SubmissionError`), and
   `submission → http`, which existed only in admission tests.
@@ -206,8 +215,8 @@ variables and the Windows independent-host runner.
 - A parent module is `foo.rs`, with children in `foo/`. Do not use `mod.rs`.
 - Soft cap: about 800 production lines per file, not counting tests. Above that,
   split by responsibility. No file needs to be split just to reach a number.
-  Files still over the cap are `platform/src/windows.rs`, `platform/src/ipc.rs`
-  and the test-support module `engine/src/submission_fixture.rs`.
+  Files still over the cap are `platform/src/windows.rs`, `platform/src/ipc.rs`,
+  `cli/src/commands.rs` and the test-support module `engine/src/submission_fixture.rs`.
 - Default to private. Use `pub(super)` before `pub(crate)`, and `pub(crate)`
   before `pub`. Items reach other crates only through re-exports in `lib.rs`.
 - Keep wire types (`dissect3d-api`), SQLite rows (`store`) and OS handles

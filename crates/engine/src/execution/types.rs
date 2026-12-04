@@ -69,6 +69,8 @@ pub(crate) struct AttemptPlan {
     /// Allowlisted progress stage identifiers for this adapter.
     pub(crate) stages: &'static [&'static str],
     pub(crate) limits: SupervisionLimits,
+    /// The one accelerator the worker may use, if the attempt holds one.
+    pub(crate) device_grant: Option<crate::domain::resources::DeviceGrant>,
 }
 
 /// Proof that the supervisor never started a process for this attempt.
@@ -108,6 +110,10 @@ pub(crate) enum AttemptEnd {
     LaunchFailed,
     /// Declared load/execution failure, rejection, crash or early exit.
     WorkerFailed,
+    /// The worker declared `out_of_memory` on its granted device (CR-WK-02).
+    OutOfMemory,
+    /// The worker declared `device_lost` on its granted device (CR-WK-02).
+    DeviceLost,
     /// A candidate arrived but termination could not be established.
     CleanupUnconfirmed,
     Stopped(StopIntent),
@@ -118,6 +124,26 @@ pub(crate) enum AttemptEnd {
     /// preparation or commit storage failed with no committed result
     /// (decision 2026-11-23: `result_storage_failed`).
     ResultStorageFailed,
+}
+
+impl AttemptEnd {
+    /// The end of a declared load or execution failure.
+    pub(crate) fn declared(code: crate::worker_protocol::WorkerFailureCode) -> Self {
+        use crate::worker_protocol::WorkerFailureCode;
+        match code {
+            WorkerFailureCode::OutOfMemory => Self::OutOfMemory,
+            WorkerFailureCode::DeviceLost => Self::DeviceLost,
+            WorkerFailureCode::Other => Self::WorkerFailed,
+        }
+    }
+    /// The unhealthy reason a device takes from this end, if any.
+    pub(crate) fn device_fault(self) -> Option<&'static str> {
+        match self {
+            Self::OutOfMemory => Some("out_of_memory"),
+            Self::DeviceLost => Some("device_lost"),
+            _ => None,
+        }
+    }
 }
 
 /// The supervisor's only result. No callback or worker message publishes.

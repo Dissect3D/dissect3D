@@ -7,7 +7,9 @@
 //! publication callers import `domain::publication_policy` directly.
 
 pub(crate) mod input_policy;
+pub(crate) mod operations;
 pub(crate) mod publication_policy;
+pub(crate) mod resources;
 mod submission_error;
 
 pub(crate) use submission_error::SubmissionError;
