@@ -82,7 +82,7 @@ fn a_fresh_v9_store_admits_unload_rows_and_resource_authorizations() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let ddl = |table: &str| -> String {
         db.query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",

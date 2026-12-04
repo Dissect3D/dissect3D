@@ -78,6 +78,11 @@ fn migrations_execute_under_required_connection_safety_policy() {
             to: 9,
             apply: super::operations::migrate_v8_to_v9,
         },
+        MigrationStep {
+            from: 9,
+            to: 10,
+            apply: super::adapter_platform::migrate_v9_to_v10,
+        },
     ];
     assert!(open_database_with_migrations(&root, &CorePolicy::default(), &registry).is_ok());
 }

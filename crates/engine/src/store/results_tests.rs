@@ -4,6 +4,7 @@
     reason = "Fault and migration tests open the SQLite file directly to plant or inspect states \
               the store API cannot express; production opens only via store/schema.rs"
 )]
+use super::super::adapter_platform::DROP_V10_COLUMNS;
 use super::super::results_schema::DROP_V8_TABLES;
 use super::*;
 use crate::domain::publication_policy::{
@@ -44,7 +45,8 @@ pub(crate) fn seed_running(db: &Connection, job: &str, attempt: &str, sequence: 
     )
     .unwrap();
     db.execute(
-        "INSERT INTO job_attempts VALUES(?1,?2,
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+            dispatched_at_ms,native_identity_json,cleanup_status) VALUES(?1,?2,
             (SELECT instance_id FROM service_sessions WHERE termination='active'),
             'ses_'||substr(?1,5),'grt_'||substr(?1,5),1,NULL,'pending')",
         [attempt, job],
@@ -82,6 +84,7 @@ fn request(
         publication_id: format!("pub_{}", hex32(n)),
         job_id: job.to_owned(),
         attempt_id: attempt.to_owned(),
+        limits_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         files: vec![
             file(
                 format!("art_{}", hex32(n)),
@@ -134,8 +137,21 @@ fn legacy_dump(db: &Connection) -> Vec<String> {
         "job_events",
         "job_sequence",
     ] {
+        // v10 adds `validation_findings_json`; compare only the v7 columns.
+        let columns = match table {
+            "job_execution" => {
+                "job_id,snapshot_revision,state,phase,progress_json,timeout_ms,\
+                 cancel_requested_at_ms,cleanup_status,cleanup_reason,outcome_code,retry_of,\
+                 updated_at_ms"
+            }
+            "job_attempts" => {
+                "attempt_id,job_id,instance_id,session_id,grant_id,dispatched_at_ms,\
+                 native_identity_json,cleanup_status"
+            }
+            _ => "*",
+        };
         let mut statement = db
-            .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
+            .prepare(&format!("SELECT {columns} FROM {table} ORDER BY 1"))
             .unwrap();
         let columns = statement.column_count();
         let rows = statement
@@ -184,6 +200,7 @@ fn v7_store() -> V7Store {
     let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).unwrap();
     let db = open_database(&root, &CorePolicy::default()).unwrap();
     db.execute_batch(DROP_V8_TABLES).unwrap();
+    db.execute_batch(DROP_V10_COLUMNS).unwrap();
     db.pragma_update(None, "user_version", 7).unwrap();
     running(&db, 1);
     db.execute_batch(
@@ -214,7 +231,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         fresh
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     let mut old = v7_store();
     let before = legacy_dump(&old.db);
@@ -225,7 +242,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         old.db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     assert_eq!(v8_schema(&old.db), v8_schema(&fresh));
     assert_eq!(v8_schema(&fresh).len(), 6, "4 tables + 2 explicit indexes");
@@ -243,11 +260,11 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         b"earlier image"
     );
     assert_eq!(
-        recovery_backup_for_version(9).unwrap().as_str(),
-        "recovery/metadata-v9-upgrade.sqlite3"
+        recovery_backup_for_version(10).unwrap().as_str(),
+        "recovery/metadata-v10-upgrade.sqlite3"
     );
     let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v9-upgrade.sqlite3"),
+        old.path.join("recovery/metadata-v10-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -280,11 +297,16 @@ fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
                 Err(CoreError::StoreUnavailable)
             },
         },
-        // The chain targets the current version, so its v9 image is retained.
+        // The chain targets the current version, so its v10 image is retained.
         MigrationStep {
             from: 8,
             to: 9,
             apply: super::super::operations::migrate_v8_to_v9,
+        },
+        MigrationStep {
+            from: 9,
+            to: 10,
+            apply: super::super::adapter_platform::migrate_v9_to_v10,
         },
     ];
     assert_eq!(
@@ -308,7 +330,7 @@ fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
         b"v 0 0 0"
     );
     let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v9-upgrade.sqlite3"),
+        old.path.join("recovery/metadata-v10-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();

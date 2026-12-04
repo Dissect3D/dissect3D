@@ -9,7 +9,7 @@ use dissect3d_api::{EnrollmentId, TokenDigest};
 use dissect3d_platform::RootPurpose;
 use tempfile::{TempDir, tempdir};
 
-const UPGRADE_BACKUP: &str = "recovery/metadata-v9-upgrade.sqlite3";
+const UPGRADE_BACKUP: &str = "recovery/metadata-v10-upgrade.sqlite3";
 const LEGACY_BACKUP: &str = "recovery/metadata-upgrade.sqlite3";
 
 #[test]
@@ -649,6 +649,11 @@ fn failed_upgrade_second_start_preserves_both_images_until_explicit_archive_and_
                 from: 8,
                 to: 9,
                 apply: super::operations::migrate_v8_to_v9,
+            },
+            MigrationStep {
+                from: 9,
+                to: 10,
+                apply: super::adapter_platform::migrate_v9_to_v10,
             },
         ];
         let result = if sync_failure {

@@ -26,6 +26,7 @@ fn base_info(
         result_publication,
         resources: None,
         resource_management: None,
+        adapter_platform: None,
     }
 }
 

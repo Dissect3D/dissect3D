@@ -18,6 +18,7 @@ fn reservation(job: &JobId, attempt: &str) -> PublicationReservation {
         publication_id: format!("pub_{}", "a".repeat(32)),
         job_id: job.as_str().to_owned(),
         attempt_id: attempt.to_owned(),
+        limits_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         files: vec![
             file(
                 format!("art_{}", "a".repeat(32)),

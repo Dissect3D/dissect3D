@@ -18,7 +18,7 @@ fn fresh_execution_metadata_is_present_without_widening_credentials() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     for name in [
         "job_execution",
@@ -612,7 +612,7 @@ fn actual_v6_upgrade_keeps_old_backup_and_exact_rows_with_external_input_referen
         "{exact captured resolution}"
     );
     let backup = Connection::open_with_flags(
-        path.join("recovery/metadata-v9-upgrade.sqlite3"),
+        path.join("recovery/metadata-v10-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();

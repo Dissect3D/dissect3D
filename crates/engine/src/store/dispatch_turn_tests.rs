@@ -55,6 +55,7 @@ fn finish(f: &Fixture, record: &execution::DispatchRecord) {
             attempt: attempt.clone(),
             end: AttemptEnd::WorkerFailed,
             cleanup: AttemptCleanup::Confirmed(evidence(&attempt)),
+            validation_findings: crate::domain::adapter_platform::ValidationFindings::default(),
         })
         .unwrap();
 }

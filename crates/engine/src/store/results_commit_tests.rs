@@ -47,6 +47,7 @@ pub(super) fn prepared(f: &Fixture, attempt: &AttemptRef, c: char) -> Publicatio
             publication_id: format!("pub_{}", hex(c)),
             job_id: attempt.job_id.as_str().to_owned(),
             attempt_id: attempt.attempt_id.clone(),
+            limits_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             files: reserved.clone(),
             available_space_bytes: u64::MAX / 4,
         })
@@ -187,6 +188,67 @@ fn an_eligible_commit_publishes_once_releases_with_cleanup_and_replays_its_recei
     assert_eq!(
         f.store.attempt_timing(attempt.attempt_id.clone()).err(),
         Some(CoreError::NotFound)
+    );
+}
+
+#[test]
+fn a_part_set_allocation_commits_all_sixty_five_files_and_sixty_six_are_refused() {
+    use crate::domain::publication_policy::PublicationLimitsMode;
+    let f = Fixture::new();
+    let attempt = running(&f, "part-set-65");
+    let mut reserved: Vec<ReservedFile> = (0..64_u32)
+        .map(|i| ReservedFile {
+            object_name: format!("art_{:032x}", 0x100 + i),
+            role: FileRole::Artifact,
+            filename: format!("part_{i}.obj"),
+            media_type: "model/obj".into(),
+            byte_length: 64,
+            sha256: [3; 32],
+        })
+        .collect();
+    reserved.push(ReservedFile {
+        object_name: format!("pub_{}", hex('c')),
+        role: FileRole::Manifest,
+        filename: "manifest.json".into(),
+        media_type: "application/json".into(),
+        byte_length: 8,
+        sha256: [4; 32],
+    });
+    f.store
+        .reserve_publication(PublicationReservation {
+            result_id: format!("res_{}", hex('c')),
+            publication_id: format!("pub_{}", hex('c')),
+            job_id: attempt.job_id.as_str().to_owned(),
+            attempt_id: attempt.attempt_id.clone(),
+            limits_mode: PublicationLimitsMode::PartSet10,
+            files: reserved.clone(),
+            available_space_bytes: u64::MAX / 4,
+        })
+        .unwrap();
+    f.store
+        .mark_publication_prepared(format!("res_{}", hex('c')))
+        .unwrap();
+    let commit = commit_for(&attempt, 'c', &reserved);
+    assert_eq!(commit.files.len(), 65);
+    let mut oversized = commit.clone();
+    oversized.files.push(CommittedFile {
+        object_name: format!("art_{:032x}", 0x200),
+        role: FileRole::Artifact,
+        byte_length: 64,
+        sha256: [3; 32],
+    });
+    assert_eq!(
+        f.store.commit_publication(oversized),
+        Err(CoreError::Conflict)
+    );
+    let Ok(CommitOutcome::Committed(receipt)) = f.store.commit_publication(commit) else {
+        panic!("a 65-file part-set commit was refused")
+    };
+    assert_eq!(receipt.snapshot_revision, 3);
+    let usage = f.store.result_usage().unwrap();
+    assert_eq!(
+        (usage.private_bytes, usage.published_bytes),
+        (0, 64 * 64 + 8)
     );
 }
 

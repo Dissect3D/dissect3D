@@ -11,6 +11,7 @@ use super::finalize::{AttemptFinalization, AttemptObservation, FinalizationPath}
 use super::launch_identity_tests::{evidence, launched};
 use super::retry_tests::{accept, authorize, db, dispatch};
 use super::*;
+use crate::domain::adapter_platform::ValidationFindings;
 use crate::execution::progress::{AttemptPhase, KnownProgress, ObservationUpdate};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
@@ -72,6 +73,7 @@ fn finalization(
         attempt: attempt.clone(),
         end,
         cleanup,
+        validation_findings: ValidationFindings::default(),
     }
 }
 fn confirmed(attempt: &AttemptRef) -> AttemptCleanup {
@@ -385,4 +387,121 @@ fn ad05_restart_never_recreates_a_live_timer_or_accepts_a_late_outcome() {
     ));
     assert_eq!(facts(&f, &job), interrupted);
     assert_eq!(held(&f, &attempt), 1);
+}
+
+fn stored_findings(f: &Fixture, job: &JobId) -> (Option<String>, Option<String>) {
+    db(f)
+        .query_row(
+            "SELECT e.validation_findings_json,a.validation_findings_json
+             FROM job_execution e JOIN job_attempts a USING(job_id) WHERE e.job_id=?1",
+            [job.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn validation_findings_persist_and_surface_only_when_present() {
+    let f = Fixture::new();
+    let findings = vec![
+        dissect3d_api::ValidationFinding {
+            severity: "error".into(),
+            code: "degenerate_geometry".into(),
+            component_id: Some("part_1".into()),
+            part_index: Some(1),
+        },
+        dissect3d_api::ValidationFinding {
+            severity: "warning".into(),
+            code: "thin_part".into(),
+            component_id: None,
+            part_index: None,
+        },
+    ];
+    let (job, attempt) = running(&f, "findings");
+    let mut report = finalization(
+        &attempt,
+        AttemptEnd::ResultValidationFailed,
+        confirmed(&attempt),
+    );
+    report.validation_findings = ValidationFindings::new(findings.clone()).unwrap();
+    f.store.finalize_attempt(report).unwrap();
+    let (job_json, attempt_json) = stored_findings(&f, &job);
+    assert!(job_json.is_some());
+    assert_eq!(job_json, attempt_json);
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    assert_eq!(snapshot.validation_findings, findings);
+    let outcome = snapshot.summary.outcome.clone().unwrap();
+    assert_eq!(
+        (outcome.code.as_str(), outcome.retryable),
+        ("result_validation_failed", true)
+    );
+    assert!(
+        serde_json::to_value(&snapshot)
+            .unwrap()
+            .get("validation_findings")
+            .is_some()
+    );
+
+    // No findings: both columns stay NULL and the key is omitted.
+    let (job, attempt) = running(&f, "no-findings");
+    f.store
+        .finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::ResultValidationFailed,
+            confirmed(&attempt),
+        ))
+        .unwrap();
+    assert_eq!(stored_findings(&f, &job), (None, None));
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    assert!(snapshot.validation_findings.is_empty());
+    assert!(
+        serde_json::to_value(&snapshot)
+            .unwrap()
+            .get("validation_findings")
+            .is_none()
+    );
+}
+
+#[test]
+fn an_undeclared_cpu_fallback_fails_without_retry() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "fallback");
+    f.store
+        .finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::UndeclaredCpuFallback,
+            confirmed(&attempt),
+        ))
+        .unwrap();
+    assert_eq!(
+        facts(&f, &job),
+        (
+            "failed".into(),
+            "failed".into(),
+            Some("undeclared_cpu_fallback".into()),
+            "confirmed".into(),
+            None,
+            "confirmed".into(),
+            3
+        )
+    );
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    let outcome = snapshot.summary.outcome.unwrap();
+    assert_eq!(
+        (outcome.code.as_str(), outcome.retryable),
+        ("undeclared_cpu_fallback", false)
+    );
+    // `AttemptEnd` stays `Copy` with the new variant.
+    let end = AttemptEnd::UndeclaredCpuFallback;
+    let copied = end;
+    assert_eq!(end, copied);
 }

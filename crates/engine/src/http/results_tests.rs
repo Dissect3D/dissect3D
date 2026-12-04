@@ -326,7 +326,8 @@ fn seed_committed_result(db_path: &Path, root: &OwnedRoot, spec: SeedSpec<'_>) -
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO job_attempts
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+         dispatched_at_ms,native_identity_json,cleanup_status)
          VALUES(?1,?2,?3,?4,?5,150,200,'confirmed')",
         rusqlite::params![
             attempt_id,
@@ -442,7 +443,8 @@ fn seed_uncommitted_prepared(
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO job_attempts
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+         dispatched_at_ms,native_identity_json,cleanup_status)
          VALUES(?1,?2,?3,?4,?5,150,NULL,'pending')",
         rusqlite::params![
             attempt_id,
@@ -990,7 +992,8 @@ async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair
     )
     .unwrap();
     db.execute(
-        "INSERT INTO job_attempts
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+         dispatched_at_ms,native_identity_json,cleanup_status)
          VALUES(?1,?2,?3,'ses_a0000000000000000000000000000001',1,150,200,'confirmed')",
         rusqlite::params![att_id, job_id, instance_id],
     )

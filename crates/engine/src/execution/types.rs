@@ -124,6 +124,9 @@ pub(crate) enum AttemptEnd {
     /// preparation or commit storage failed with no committed result
     /// (decision 2026-11-23: `result_storage_failed`).
     ResultStorageFailed,
+    /// The worker used an accelerator CPU fallback its runtime did not declare
+    /// (`MI-012`, `CR-JL-02`): `undeclared_cpu_fallback`, never retryable.
+    UndeclaredCpuFallback,
 }
 
 impl AttemptEnd {

@@ -35,7 +35,7 @@ fn v5_upgrade_preserves_prior_backup_and_creates_distinct_v6_image() {
         b"immutable earlier upgrade image"
     );
     let backup = Connection::open_with_flags(
-        path.join("recovery/metadata-v9-upgrade.sqlite3"),
+        path.join("recovery/metadata-v10-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();

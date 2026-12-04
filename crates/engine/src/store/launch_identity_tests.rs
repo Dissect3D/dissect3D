@@ -129,6 +129,7 @@ fn finalization(
         attempt: attempt.clone(),
         end,
         cleanup,
+        validation_findings: crate::domain::adapter_platform::ValidationFindings::default(),
     }
 }
 fn running(f: &Fixture, key: &str) -> AttemptRef {

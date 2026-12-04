@@ -260,6 +260,8 @@ pub(super) fn initialize_schema_with_hook(
     // The live v9 `core_operations` and `client_authorizations` CHECKs come
     // from this step, so fresh and upgraded stores share one definition.
     super::operations::migrate_v8_to_v9(&transaction)?;
+    // Likewise the v10 result-table bounds and `validation_findings_json`.
+    super::adapter_platform::migrate_v9_to_v10(&transaction)?;
     transaction
         .execute(
             "INSERT INTO engine_clock(singleton,last_observed_ms) VALUES(1,?1)",
@@ -340,7 +342,7 @@ pub(super) struct MigrationStep {
     pub(super) apply: fn(&Transaction<'_>) -> Result<(), CoreError>,
 }
 
-pub(super) const CORE_MIGRATIONS: [MigrationStep; 8] = [
+pub(super) const CORE_MIGRATIONS: [MigrationStep; 9] = [
     MigrationStep {
         from: 1,
         to: 2,
@@ -380,6 +382,11 @@ pub(super) const CORE_MIGRATIONS: [MigrationStep; 8] = [
         from: 8,
         to: 9,
         apply: super::operations::migrate_v8_to_v9,
+    },
+    MigrationStep {
+        from: 9,
+        to: 10,
+        apply: super::adapter_platform::migrate_v9_to_v10,
     },
 ];
 

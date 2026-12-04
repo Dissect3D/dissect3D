@@ -12,6 +12,9 @@ pub use local::*;
 pub const JOB_CONTRACT_HEADER: &str = "Dissect3D-Job-Contract";
 pub const JOB_CONTRACT: &str = "we-0.1";
 pub const EXECUTION_FEATURE: &str = "job_execution.we-0.1";
+/// Safe job outcome for a worker that used an undeclared accelerator CPU
+/// fallback (`MI-012`, `CR-JL-02`); never retryable.
+pub const UNDECLARED_CPU_FALLBACK_CODE: &str = "undeclared_cpu_fallback";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +212,10 @@ pub struct ExecutionJobSnapshot {
     #[serde(flatten)]
     pub summary: ExecutionJobSummary,
     pub resolved: ResolvedJob,
+    /// Part-set validation findings (`CR-JL-02`); omitted when empty and never
+    /// part of the closed `ExecutionJobSummary`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_findings: Vec<crate::ValidationFinding>,
 }
 
 impl<'de> Deserialize<'de> for ExecutionJobSnapshot {
@@ -223,6 +230,7 @@ impl<'de> Deserialize<'de> for ExecutionJobSnapshot {
         let resolved = fields
             .remove("resolved")
             .ok_or_else(|| serde::de::Error::custom("missing resolution"))?;
+        let findings = fields.remove("validation_findings");
         let decode =
             |value: &SubmissionValue| serde_json::to_vec(value).map_err(serde::de::Error::custom);
         Ok(Self {
@@ -230,6 +238,11 @@ impl<'de> Deserialize<'de> for ExecutionJobSnapshot {
                 .map_err(serde::de::Error::custom)?,
             summary: crate::decode_submission_json(&decode(&value)?, 262_144)
                 .map_err(serde::de::Error::custom)?,
+            validation_findings: match findings {
+                Some(findings) => crate::decode_submission_json(&decode(&findings)?, 262_144)
+                    .map_err(serde::de::Error::custom)?,
+                None => Vec::new(),
+            },
         })
     }
 }
@@ -367,6 +380,7 @@ impl ExecutionRecord for ExecutionJobSummary {
 impl ExecutionRecord for ExecutionJobSnapshot {
     fn validate(&self) -> Result<(), crate::ValidationError> {
         self.summary.validate()?;
+        require(crate::validation_findings_valid(&self.validation_findings))?;
         self.resolved.validate()
     }
 }

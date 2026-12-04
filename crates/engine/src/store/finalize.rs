@@ -13,6 +13,7 @@ use super::cleanup::{
 use super::execution::{ExecutionCommand, LiveAttempts, is_safe_code, record_event};
 use super::launch_identity::CleanupBasis;
 use super::*;
+use crate::domain::adapter_platform::ValidationFindings;
 use crate::execution::progress::ObservationUpdate;
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
@@ -22,6 +23,8 @@ pub(crate) struct AttemptFinalization {
     pub(crate) attempt: AttemptRef,
     pub(crate) end: AttemptEnd,
     pub(crate) cleanup: AttemptCleanup,
+    /// Part-set validation findings, persisted only when non-empty.
+    pub(crate) validation_findings: ValidationFindings,
 }
 
 /// Which transition a finalization took.
@@ -50,6 +53,9 @@ fn terminal_for(end: AttemptEnd) -> Option<(&'static str, &'static str)> {
         AttemptEnd::CleanupUnconfirmed => ("failed", "cleanup_unconfirmed"),
         AttemptEnd::ResultValidationFailed => ("failed", "result_validation_failed"),
         AttemptEnd::ResultStorageFailed => ("failed", "result_storage_failed"),
+        AttemptEnd::UndeclaredCpuFallback => {
+            ("failed", dissect3d_api::UNDECLARED_CPU_FALLBACK_CODE)
+        }
         // The worker schema's `engine_shutdown` reason (WE-005: interrupted).
         AttemptEnd::Stopped(StopIntent::EngineShutdown) => ("interrupted", "engine_shutdown"),
         // A user stop follows committed cancellation: never a running outcome.
@@ -66,8 +72,14 @@ fn cleanup_basis(cleanup: &AttemptCleanup) -> CleanupBasis<'_> {
 }
 
 impl AttemptFinalization {
+    fn findings_json(&self) -> Result<Option<String>, CoreError> {
+        self.validation_findings
+            .to_json_opt()
+            .map_err(|_| CoreError::Conflict)
+    }
     fn validate(&self) -> Result<(), CoreError> {
         self.attempt.validate()?;
+        self.findings_json()?;
         match self.cleanup {
             AttemptCleanup::Fault(code) if !is_safe_code(code) => Err(CoreError::Conflict),
             _ => Ok(()),
@@ -154,6 +166,16 @@ pub(super) fn finalize(
                  WHERE job_id=?1 AND state='running'",
                 rusqlite::params![attempt.job_id.as_str(), state, code, now_ms()?],
             ))?;
+            if let Some(findings) = finalization.findings_json()? {
+                sql(tx.execute(
+                    "UPDATE job_execution SET validation_findings_json=?2 WHERE job_id=?1",
+                    rusqlite::params![attempt.job_id.as_str(), findings],
+                ))?;
+                sql(tx.execute(
+                    "UPDATE job_attempts SET validation_findings_json=?2 WHERE attempt_id=?1",
+                    rusqlite::params![attempt.attempt_id.as_str(), findings],
+                ))?;
+            }
             record_event(&tx, attempt.job_id.as_str())?;
             FinalizationReceipt {
                 receipt: CleanupReceipt {

@@ -7,9 +7,8 @@
 //! A reference lookup that fails is reported as an error, never as absence.
 use super::*;
 use crate::domain::publication_policy::{
-    ARTIFACT_BYTES_PER_ATTEMPT_MAX, MANIFEST_BYTES_PER_ATTEMPT_MAX, PRIVATE_BYTES_MAX,
-    PUBLISHED_BYTES_MAX, RECLAIM_BYTES_PER_TURN, RECLAIM_ENTRIES_PER_TURN, RESULT_RECORDS_MAX,
-    STORAGE_FREE_RESERVE_BYTES,
+    MANIFEST_BYTES_PER_ATTEMPT_MAX, PublicationLimitsMode, RECLAIM_BYTES_PER_TURN,
+    RECLAIM_ENTRIES_PER_TURN, RESULT_RECORDS_MAX, STORAGE_FREE_RESERVE_BYTES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +43,8 @@ pub(crate) struct PublicationReservation {
     pub(crate) publication_id: String,
     pub(crate) job_id: String,
     pub(crate) attempt_id: String,
+    /// Which publication's caps this allocation is held to (`CR-SM-02`).
+    pub(crate) limits_mode: PublicationLimitsMode,
     pub(crate) files: Vec<ReservedFile>,
     /// Observed by the caller just before the request, as for input uploads.
     pub(crate) available_space_bytes: u64,
@@ -166,6 +167,7 @@ pub(crate) fn generated_name(value: &str, prefix: &str) -> bool {
 }
 
 fn validate(request: &PublicationReservation) -> Result<u64, CoreError> {
+    let limits = request.limits_mode.limits();
     let manifests = request
         .files
         .iter()
@@ -187,11 +189,13 @@ fn validate(request: &PublicationReservation) -> Result<u64, CoreError> {
         || manifests[0].object_name != request.publication_id
         || !(1..=MANIFEST_BYTES_PER_ATTEMPT_MAX).contains(&manifests[0].byte_length)
         || artifacts.is_empty()
-        || artifacts.len() > crate::domain::publication_policy::ARTIFACT_FILES_PER_ATTEMPT_MAX
-        || artifacts
-            .iter()
-            .any(|f| !generated_name(&f.object_name, "art_") || f.byte_length == 0)
-        || artifact_bytes.is_none_or(|bytes| bytes > ARTIFACT_BYTES_PER_ATTEMPT_MAX)
+        || artifacts.len() > limits.artifact_files
+        || artifacts.iter().any(|f| {
+            !generated_name(&f.object_name, "art_")
+                || f.byte_length == 0
+                || f.byte_length > limits.file_bytes
+        })
+        || artifact_bytes.is_none_or(|bytes| bytes > limits.artifact_bytes)
         || request.files.iter().any(|f| {
             f.filename.is_empty()
                 || f.filename.len() > 255
@@ -270,11 +274,12 @@ pub(crate) fn reserve(
         "SELECT coalesce(sum(declared_length),0) FROM input_upload_reservations",
     )?;
     let add = |a: u64, b: u64| a.checked_add(b).ok_or(CoreError::InvalidStore);
-    if add(current.private_bytes, charge)? > PRIVATE_BYTES_MAX {
+    let limits = request.limits_mode.limits();
+    if add(current.private_bytes, charge)? > limits.private_bytes {
         return Err(CoreError::CapacityExceeded("result_private_bytes_max"));
     }
     // Every charged private byte may become published; count it now.
-    if add(add(current.published_bytes, current.private_bytes)?, charge)? > PUBLISHED_BYTES_MAX {
+    if add(add(current.published_bytes, current.private_bytes)?, charge)? > limits.published_bytes {
         return Err(CoreError::CapacityExceeded("result_published_bytes_max"));
     }
     if add(current.records, 1)? > RESULT_RECORDS_MAX {

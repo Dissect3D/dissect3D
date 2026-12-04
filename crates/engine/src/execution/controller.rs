@@ -637,6 +637,7 @@ async fn finalize<S: ControllerStore>(
         attempt: AttemptRef::from(record),
         end,
         cleanup,
+        validation_findings: crate::domain::adapter_platform::ValidationFindings::default(),
     };
     match tokio::task::spawn_blocking(move || store.finalize(finalization)).await {
         Ok(Ok(receipt)) => PublishOutcome::Ended(receipt),

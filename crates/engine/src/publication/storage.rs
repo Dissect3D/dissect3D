@@ -342,6 +342,7 @@ fn prepare_publication_with(
             publication_id: publication_id.clone(),
             job_id: candidate.job_id.as_str().to_owned(),
             attempt_id: candidate.attempt_id.clone(),
+            limits_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             files: files.iter().map(|(file, _)| file.clone()).collect(),
             available_space_bytes,
         })

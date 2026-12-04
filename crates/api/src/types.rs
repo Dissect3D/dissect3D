@@ -120,6 +120,41 @@ pub struct EngineInfo {
     /// is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_management: Option<crate::ResourceManagementCapability>,
+    /// Optional model-adapter platform capability (`CR-AC-02`), ignored by
+    /// older clients; `result_publication` stays unchanged beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_platform: Option<AdapterPlatformCapability>,
+}
+
+pub const ADAPTER_PLATFORM_CONTRACT_VERSION: &str = "ap-1.0";
+pub const SUPPORTED_TASK_SHAPES: [&str; 4] = [
+    "image_part_count",
+    "image_part_mask",
+    "mesh_part_segmentation",
+    "mesh_part_completion",
+];
+
+/// Versioned adapter-platform capability advertised on `GET /v1/info`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterPlatformCapability {
+    pub contract_version: String,
+    pub supported_manifest_features: Vec<String>,
+    pub supported_task_shapes: Vec<String>,
+}
+
+impl AdapterPlatformCapability {
+    /// The exact `ap-1.0` block this build implements.
+    pub fn current() -> Self {
+        Self {
+            contract_version: ADAPTER_PLATFORM_CONTRACT_VERSION.to_owned(),
+            supported_manifest_features: vec![
+                crate::RESULT_FEATURE.to_owned(),
+                crate::PART_SET_MANIFEST_FEATURE.to_owned(),
+            ],
+            supported_task_shapes: SUPPORTED_TASK_SHAPES.map(str::to_owned).to_vec(),
+        }
+    }
 }
 
 /// Versioned, optional Stage 3 capability advertised only by an active composition.

@@ -33,6 +33,7 @@ use crate::domain::input_policy::{
     UPLOAD_METADATA_RESERVE_BYTES, UPLOAD_TTL_MS,
 };
 use inputs::{abandon_upload, complete_upload, reserve_upload};
+mod adapter_platform;
 pub(crate) mod admission;
 pub(crate) mod jobs;
 pub(crate) mod retry;
@@ -115,7 +116,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4431;
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // `recovery/metadata-upgrade.sqlite3` is a legacy artifact and is never opened
 // or replaced by this migration. Keep the v3 pre-upgrade image distinct.

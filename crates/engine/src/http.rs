@@ -612,6 +612,7 @@ async fn engine_info(
         result_publication: None,
         resources: None,
         resource_management: None,
+        adapter_platform: None,
     }
 }
 

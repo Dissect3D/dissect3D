@@ -6,9 +6,10 @@
 
 use super::*;
 use crate::{
-    ContentDigest, MANIFEST_BYTES_MAX, RESULT_FEATURE, ResultManifest, ResultPage,
-    ResultPublicationCapability, ResultsQuery, StorageSnapshot, decode_result_manifest,
-    decode_result_page, decode_storage_snapshot,
+    ContentDigest, MANIFEST_BYTES_MAX, ManifestDecodeError, ParsedResultManifest, RESULT_FEATURE,
+    ResultManifest, ResultPage, ResultPublicationCapability, ResultsQuery, StorageSnapshot,
+    decode_any_result_manifest, decode_result_manifest, decode_result_page,
+    decode_storage_snapshot,
 };
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use std::collections::VecDeque;
@@ -25,6 +26,15 @@ const X_CONTENT_SHA256: &str = "x-content-sha256";
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedManifest {
     pub manifest: ResultManifest,
+    pub raw_bytes: Vec<u8>,
+    pub sha256: ContentDigest,
+}
+
+/// Either supported manifest interpretation (`rp-0.1` or `part-set-1.0`),
+/// verified against its exact wire bytes like [`VerifiedManifest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedAnyManifest {
+    pub manifest: ParsedResultManifest,
     pub raw_bytes: Vec<u8>,
     pub sha256: ContentDigest,
 }
@@ -178,6 +188,53 @@ impl Client {
 
     /// Read one creator-scoped canonical manifest (`GET /v1/results/{id}/manifest`).
     pub async fn result_manifest(&self, result_id: &str) -> Result<VerifiedManifest, ClientError> {
+        let (raw_bytes, sha256) = self.result_manifest_bytes(result_id).await?;
+        let manifest = match decode_result_manifest(&raw_bytes) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                if has_unsupported_manifest_feature(&raw_bytes) {
+                    return Err(ClientError::Incompatible);
+                }
+                return Err(ClientError::InvalidResponse);
+            }
+        };
+        if manifest.result_id != result_id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(VerifiedManifest {
+            manifest,
+            raw_bytes,
+            sha256,
+        })
+    }
+
+    /// Read one manifest of either supported interpretation. Any
+    /// `manifest_version` or `required_features` entry this client does not
+    /// implement fails closed with [`ClientError::Incompatible`] (`CR-AC-02`).
+    pub async fn result_manifest_any(
+        &self,
+        result_id: &str,
+    ) -> Result<VerifiedAnyManifest, ClientError> {
+        let (raw_bytes, sha256) = self.result_manifest_bytes(result_id).await?;
+        let manifest = decode_any_result_manifest(&raw_bytes).map_err(|error| match error {
+            ManifestDecodeError::UnsupportedFeature => ClientError::Incompatible,
+            ManifestDecodeError::Invalid => ClientError::InvalidResponse,
+        })?;
+        if manifest.result_id() != result_id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(VerifiedAnyManifest {
+            manifest,
+            raw_bytes,
+            sha256,
+        })
+    }
+
+    /// Fetch exact manifest bytes with media-type, length and digest checks.
+    async fn result_manifest_bytes(
+        &self,
+        result_id: &str,
+    ) -> Result<(Vec<u8>, ContentDigest), ClientError> {
         if !valid_result_id(result_id, "res_") {
             return Err(ClientError::InvalidMaterial);
         }
@@ -207,23 +264,7 @@ impl Client {
                 return Err(ClientError::InvalidResponse);
             }
         }
-        let manifest = match decode_result_manifest(&raw_bytes) {
-            Ok(manifest) => manifest,
-            Err(_) => {
-                if has_unsupported_manifest_feature(&raw_bytes) {
-                    return Err(ClientError::Incompatible);
-                }
-                return Err(ClientError::InvalidResponse);
-            }
-        };
-        if manifest.result_id != result_id {
-            return Err(ClientError::InvalidResponse);
-        }
-        Ok(VerifiedManifest {
-            manifest,
-            raw_bytes,
-            sha256,
-        })
+        Ok((raw_bytes, sha256))
     }
 
     /// Open a bounded, verified stream for one published artifact

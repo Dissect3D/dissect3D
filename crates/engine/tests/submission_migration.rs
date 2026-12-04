@@ -19,7 +19,7 @@ const CORE_GRANTS: [&str; 5] = [
     "engine.shutdown",
     "operation.show_own",
 ];
-const UPGRADE_BACKUP: &str = "recovery/metadata-v9-upgrade.sqlite3";
+const UPGRADE_BACKUP: &str = "recovery/metadata-v10-upgrade.sqlite3";
 const LEGACY_BACKUP: &str = "recovery/metadata-upgrade.sqlite3";
 
 struct CredentialSeed {

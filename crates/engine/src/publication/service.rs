@@ -148,6 +148,7 @@ fn finalize_with(
         attempt: AttemptRef::from(dispatch),
         end,
         cleanup: AttemptCleanup::Confirmed(cleanup),
+        validation_findings: crate::domain::adapter_platform::ValidationFindings::default(),
     }) {
         Ok(receipt) => PublishOutcome::Ended(receipt),
         // Already terminal with another outcome, or not this attempt.
