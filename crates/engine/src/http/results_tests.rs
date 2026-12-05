@@ -38,6 +38,7 @@ struct TestHost {
     ca_sha256: [u8; 32],
     shutdown: Option<oneshot::Sender<()>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
+    result_read_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl TestHost {
@@ -59,6 +60,7 @@ impl TestHost {
         let (ca_der, ca_sha256) = server.trust_anchor();
         let ca_der = ca_der.to_vec();
         let ca_sha256 = *ca_sha256;
+        let result_read_slots = server.result_read_slots.clone();
         let (tx, rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
             let _ = server.run(rx).await;
@@ -73,6 +75,7 @@ impl TestHost {
             ca_sha256,
             shutdown: Some(tx),
             server_task: Some(server_task),
+            result_read_slots,
         }
     }
 
@@ -983,11 +986,12 @@ async fn revocation_blocks_subsequent_requests_and_aborts_active_stream() {
     // Deterministic mid-stream revocation: pull chunk 1 (64 KiB), revoke
     // credential through HTTP, then pull chunk 2 -> must abort with PermissionDenied.
     let mut stream = Box::pin(super::artifact_body_stream(
-        std::io::Cursor::new(&large_obj),
+        std::io::Cursor::new(large_obj.clone()),
         large_obj.len() as u64,
         None,
         host.store().clone(),
         auth,
+        read_budget(),
     ));
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.len(), 65_536);
@@ -1078,11 +1082,12 @@ async fn changing_a_verified_file_chunk_aborts_delivery_before_emitting_it() {
         .map(|chunk| Sha256::digest(chunk).into())
         .collect();
     let mut stream = Box::pin(super::artifact_body_stream(
-        tokio::fs::File::from_std(reader),
+        reader,
         original.len() as u64,
         Some(chunk_digests),
         host.store().clone(),
         auth,
+        read_budget(),
     ));
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(&first[..], &original[..65_536]);
@@ -1241,4 +1246,81 @@ async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair
         StorageMeasurementStatus::Current
     );
     assert_eq!(recovered.usage.private_staging_bytes, Some(0));
+}
+
+fn read_budget() -> super::ReadBudget {
+    super::ReadBudget {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        permit: Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn saturated_result_page_is_unavailable_and_capacity_recovers() {
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let client = host.client(CLIENT_A, SECRET_A);
+    let slots = host.result_read_slots.clone();
+    let all = slots.available_permits() as u32;
+    let held = slots.try_acquire_many_owned(all).unwrap();
+    assert_eq!(
+        client.results(ResultsQuery::default()).await.err(),
+        Some(ClientError::Rejected(ErrorCode::StorageUnavailable))
+    );
+    drop(held);
+    let (left, right) = tokio::join!(
+        client.results(ResultsQuery::default()),
+        client.results(ResultsQuery::default())
+    );
+    assert!(left.is_ok());
+    assert!(right.is_ok());
+}
+
+#[tokio::test]
+async fn expired_verification_refuses_work_and_disconnected_work_retains_its_slot() {
+    use super::{ArtifactFault, ReadBudget};
+    use std::time::{Duration, Instant};
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let expired = ReadBudget {
+        deadline: Instant::now(),
+        permit: Arc::new(slots.clone().try_acquire_owned().unwrap()),
+    };
+    assert_eq!(
+        expired
+            .blocking(|_| panic!("expired verification ran"))
+            .await,
+        Err::<(), _>(ArtifactFault::VerificationUnavailable)
+    );
+    drop(expired);
+
+    let ready = ReadBudget {
+        deadline: Instant::now() + Duration::from_secs(5),
+        permit: Arc::new(slots.clone().try_acquire_owned().unwrap()),
+    };
+    let (started, observed) = oneshot::channel();
+    let (resume, release) = std::sync::mpsc::sync_channel(1);
+    let reader = tokio::spawn(async move {
+        ready
+            .blocking(move |_| {
+                let _ = started.send(());
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), 0);
+    resume.send(()).unwrap();
+    let _permit = tokio::time::timeout(Duration::from_secs(3), slots.acquire_owned())
+        .await
+        .unwrap()
+        .unwrap();
 }

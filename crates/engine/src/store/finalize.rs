@@ -14,7 +14,7 @@ use super::execution::{ExecutionCommand, LiveAttempts, is_safe_code, record_even
 use super::launch_identity::CleanupBasis;
 use super::*;
 use crate::domain::adapter_platform::ValidationFindings;
-use crate::execution::progress::{ObservationUpdate, safe_stage};
+use crate::domain::attempt_observation::{ObservationUpdate, safe_stage};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
 /// Typed failure/interruption report for one attempt. Never success.

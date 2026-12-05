@@ -57,6 +57,7 @@ pub(crate) struct PythonHost {
     pub(crate) launch: HostLaunch,
     pub(crate) host_sha256: String,
     pub(crate) repo_root: PathBuf,
+    pub(crate) evidence: Option<crate::domain::conformance::EvidenceObserver>,
 }
 
 /// The accelerator a fixture host's profile requires.
@@ -233,8 +234,11 @@ impl FixtureAttempts {
         let (host, _) = self.python.as_ref().ok_or(())?;
         let parameters = serde_json::to_vec(&resolved.effective_parameters).map_err(|_| ())?;
         let mut roles = Vec::new();
-        for (role, identities) in resolved.inputs {
-            let [identity] = <[_; 1]>::try_from(identities).map_err(|_| ())?;
+        for (role, identity) in resolved.inputs.into_iter().flat_map(|(role, identities)| {
+            identities
+                .into_iter()
+                .map(move |input| (role.clone(), input))
+        }) {
             let path =
                 RelativePath::parse(format!("inputs/data/{}.bin", identity.input_id.as_str()))
                     .map_err(|_| ())?;
@@ -293,6 +297,8 @@ impl FixtureAttempts {
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::PartSet10,
             limits: self.limits,
             device_grant: None,
+            #[cfg(feature = "test-support")]
+            evidence: host.evidence.clone(),
         };
         let inputs = roles
             .into_iter()
@@ -399,6 +405,8 @@ impl AttemptSource for FixtureAttempts {
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             limits: self.limits,
             device_grant: self.device.as_ref().and_then(DeviceGate::grant),
+            #[cfg(feature = "test-support")]
+            evidence: None,
         };
         if fail_code.is_some() {
             // Prepared: this attempt launches with the one-shot code.
@@ -550,6 +558,7 @@ mod device_gate_tests {
                 launch,
                 host_sha256,
                 repo_root,
+                evidence: None,
             }))
             .with_device(Some(gate(Arc::clone(&monitor), device, Some(budget))));
 

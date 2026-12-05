@@ -1212,6 +1212,10 @@ async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_create
     let opaque = png(6, 2, &[0, 10, 20, 30, 255, 10, 20, 30, 255], false);
     let enormous = png(2, u32::MAX, &[0; 7], false);
     let good = fixture.capture_with_media(&valid, "image/png");
+    let peer = fixture.capture_with_media(
+        &png(6, 2, &[0, 20, 30, 40, 255, 20, 30, 40, 0], false),
+        "image/png",
+    );
     let no_alpha = fixture.capture_with_media(&opaque, "image/png");
     let rgb = png(2, 2, &[0, 10, 20, 30, 10, 20, 30], false);
     let same_media_wrong_representation = fixture.capture_with_media(&rgb, "image/png");
@@ -1236,8 +1240,11 @@ async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_create
             "test.mesh" => {
                 schema.document["schema"] = serde_json::json!({
                     "type":"object", "required":["image"], "additionalProperties":false,
-                    "properties":{"image":{"type":"array","minItems":1,"maxItems":1,
+                    "properties":{"image":{"type":"array","minItems":2,"maxItems":2,
                         "items":{"type":"string"},"x-role":"image",
+                        "x-media-types":["image/png"],"x-representations":["rgba"]},
+                        "context":{"type":"array","minItems":1,"maxItems":16,
+                        "items":{"type":"string"},"x-role":"context",
                         "x-media-types":["image/png"],"x-representations":["rgba"]}}
                 })
                 .into();
@@ -1253,18 +1260,29 @@ async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_create
             _ => {}
         }
     }
-    let body = |input: &InputIdentity, parameters: Value| {
+    let body = |images: &[&InputIdentity], contexts: &[&InputIdentity], parameters: Value| {
+        let refs = |identities: &[&InputIdentity]| {
+            identities
+                .iter()
+                .map(|input| serde_json::json!({"input_id": input.input_id}))
+                .collect::<Vec<_>>()
+        };
+        let mut inputs = serde_json::json!({"image":refs(images)});
+        if !contexts.is_empty() {
+            inputs["context"] = serde_json::json!(refs(contexts));
+        }
         serde_json::json!({
             "api_version":"1.0","support_ref":"test.mesh-copy@fixture-r1",
             "task":{"id":"dissect3d.test.mesh-copy","version":"1.0"},
-            "inputs":{"image":[{"input_id":input.input_id}]},
+            "inputs":inputs,
             "parameters": parameters, "required_features":[], "evaluation_consent":false
         })
         .to_string()
         .into_bytes()
     };
     let valid_request = body(
-        &good,
+        &[&peer, &good],
+        &[],
         serde_json::json!({"num_parts":2,"prep":"alpha_crop"}),
     );
     let request = decode_job_request(&valid_request).unwrap();
@@ -1358,7 +1376,7 @@ async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_create
             &host,
             "POST",
             "/v1/jobs",
-            body(input, parameters),
+            body(&[&good, input], &[], parameters),
             Some(&format!("invalid-typed-{i}")),
         )
         .await;
@@ -1371,6 +1389,28 @@ async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_create
             error["error"]["code"],
             serde_json::to_value(expected).unwrap()
         );
+    }
+    for (label, images, contexts) in [
+        ("below-role-min", vec![&good], vec![]),
+        ("above-role-max", vec![&peer, &good, &good], vec![]),
+        ("above-attempt-max", vec![&peer, &good], vec![&good; 15]),
+    ] {
+        let response = component_request(
+            router.clone(),
+            &host,
+            "POST",
+            "/v1/jobs",
+            body(&images, &contexts, serde_json::json!({"num_parts":2})),
+            Some(label),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 422, "{label}: {error}");
+        assert_eq!(error["error"]["code"], "invalid_input", "{label}");
     }
     let page: JobPage = store
         .list_jobs(fixture.context.clone(), JobsQuery::default())
@@ -1395,7 +1435,7 @@ async fn typed_part_set_requests_reach_normal_admission_before_any_job_is_create
         assert_eq!(receipt.replayed, replayed);
         assert_eq!(
             receipt.resolved.inputs["image"],
-            std::slice::from_ref(&good)
+            [peer.clone(), good.clone()]
         );
         assert_eq!(
             receipt.resolved.effective_parameters["num_parts"],

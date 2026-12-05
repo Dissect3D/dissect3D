@@ -12,11 +12,10 @@ use super::{
     CandidateFileRef, ClosedCandidate, PublicationError, VerifiedInputSet, budget, digest_hex, hex,
     stream_digest,
 };
-use crate::domain::publication_policy::PublicationLimitsMode;
-use crate::execution::types::{PART_SET_ATTEMPT_INPUTS_MAX, VerifiedAttemptInput};
+use crate::domain::input_policy::PART_SET_ATTEMPT_INPUTS_MAX;
+use crate::domain::publication_policy::{ARTIFACT_BYTES_PER_ATTEMPT_MAX, PublicationLimitsMode};
 use crate::store::cleanup::CleanupEvidence;
 use crate::store::execution::DispatchRecord;
-use crate::submission::obj::MAX_BYTES;
 use crate::worker_protocol::CandidateReport;
 use dissect3d_api::{InputIdentity, validate_result_filename};
 use dissect3d_platform::{AttemptRoot, PlatformError, PrivateInputReader, RelativePath};
@@ -27,6 +26,13 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
 };
+
+/// A captured role and the fresh immutable reader reserved for publication.
+pub(crate) struct VerifiedAttemptInput {
+    pub(crate) role: String,
+    pub(crate) identity: InputIdentity,
+    pub(crate) reader: PrivateInputReader,
+}
 
 /// Bound on the worker's output description, which is captured to close the
 /// folder but never trusted for mesh-copy semantics.
@@ -68,7 +74,7 @@ pub(super) fn capture_candidate(
     for (name, claim) in files.iter().zip(&report.files) {
         budget(deadline)?;
         let artifact = closed
-            .capture_candidate(name, MAX_BYTES as u64)
+            .capture_candidate(name, ARTIFACT_BYTES_PER_ATTEMPT_MAX)
             .map_err(refused)?;
         let bytes: Arc<[u8]> = Arc::from(artifact.into_bytes());
         if bytes.len() as u64 != claim.byte_length || digest_hex(&bytes, deadline)? != claim.sha256
@@ -243,10 +249,10 @@ pub(super) fn verified_input(
     let deadline = Instant::now() + CAPTURE_BUDGET;
     let mut bytes = Vec::new();
     reader
-        .take(MAX_BYTES as u64 + 1)
+        .take(ARTIFACT_BYTES_PER_ATTEMPT_MAX + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| PublicationError::Storage)?;
-    if bytes.len() > MAX_BYTES
+    if bytes.len() as u64 > ARTIFACT_BYTES_PER_ATTEMPT_MAX
         || bytes.len() as u64 != identity.byte_length
         || digest_hex(&bytes, deadline)? != identity.sha256.as_str()
     {

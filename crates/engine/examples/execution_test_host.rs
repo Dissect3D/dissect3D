@@ -78,6 +78,12 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
         let Some(flag) = flag.to_str() else {
             return Err(None);
         };
+        if flag == "--conformance-evidence" {
+            if std::mem::replace(&mut adapters.conformance_evidence, true) {
+                return Err(None);
+            }
+            continue;
+        }
         if flag == "--disallow-undeclared-cpu-fallback" || flag == "--network-denied" {
             let slot = if flag == "--network-denied" {
                 &mut adapters.network_denied

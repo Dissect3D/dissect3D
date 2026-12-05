@@ -232,6 +232,8 @@ pub(super) fn publication_job(f: &Fixture) -> (JobId, AttemptRef, PublishRequest
             identity: input,
             reader: input_reader,
         }],
+        #[cfg(feature = "test-support")]
+        evidence: None,
         part_set: None,
     };
     (job, attempt, request)

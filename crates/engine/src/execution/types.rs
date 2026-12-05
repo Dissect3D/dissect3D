@@ -3,8 +3,6 @@
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::store::cleanup::CleanupEvidence;
 use crate::worker_protocol::{CandidateReport, DiagnosticSummary, ExecuteInput};
-use dissect3d_api::InputIdentity;
-use dissect3d_platform::PrivateInputReader;
 use std::time::Duration;
 
 /// External stop request delivered on a `watch` channel. A deadline is not a
@@ -75,16 +73,14 @@ pub(crate) struct AttemptPlan {
     pub(crate) limits: SupervisionLimits,
     /// The one accelerator the worker may use, if the attempt holds one.
     pub(crate) device_grant: Option<crate::domain::resources::DeviceGrant>,
+    #[cfg(feature = "test-support")]
+    pub(crate) evidence: Option<crate::domain::conformance::EvidenceObserver>,
 }
 
-/// A captured role and the fresh immutable reader reserved for publication.
-pub(crate) struct VerifiedAttemptInput {
-    pub(crate) role: String,
-    pub(crate) identity: InputIdentity,
-    pub(crate) reader: PrivateInputReader,
-}
+pub(crate) use crate::domain::input_policy::PART_SET_ATTEMPT_INPUTS_MAX;
+pub(crate) use crate::publication::capture::VerifiedAttemptInput;
 
-pub(crate) const PART_SET_ATTEMPT_INPUTS_MAX: usize = dissect3d_platform::MAX_WORKER_INPUTS - 2;
+const _: () = assert!(PART_SET_ATTEMPT_INPUTS_MAX + 2 == dissect3d_platform::MAX_WORKER_INPUTS);
 
 pub(super) fn attempt_inputs_max(mode: PublicationLimitsMode) -> usize {
     match mode {

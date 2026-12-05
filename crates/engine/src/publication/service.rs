@@ -21,17 +21,22 @@
 //! guessed. The whole sequence runs on one blocking task that owns its
 //! inputs, so a caller that stops waiting cancels none of it.
 use super::capture::{
-    capture_candidate, capture_part_set_candidate, verified_input, verified_part_set_inputs,
+    VerifiedAttemptInput, capture_candidate, capture_part_set_candidate, verified_input,
+    verified_part_set_inputs,
 };
 use super::part_set::validate_part_set;
 use super::storage::{ResultLedger, prepare_validated_publication};
 use super::{PublicationError, ValidatedPublication, validate_candidate};
 use crate::CoreError;
+#[cfg(feature = "test-support")]
+use crate::domain::conformance::{AttemptEvidence, AttemptFact, EvidenceObserver};
 use crate::domain::{
     adapter_platform::{PartSetPublishContext, ValidationFindings},
     publication_policy::PART_SET_VALIDATION_BUDGET_MS,
 };
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent, VerifiedAttemptInput};
+use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
+#[cfg(feature = "test-support")]
+use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence};
 use crate::store::execution::DispatchRecord;
 use crate::store::finalize::{AttemptFinalization, FinalizationReceipt};
@@ -95,6 +100,8 @@ pub(crate) struct PublishRequest {
     pub(crate) staging: AttemptRoot,
     pub(crate) inputs: Vec<VerifiedAttemptInput>,
     pub(crate) part_set: Option<PartSetPublishContext>,
+    #[cfg(feature = "test-support")]
+    pub(crate) evidence: Option<EvidenceObserver>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -179,6 +186,31 @@ pub(crate) fn publish_blocking(
     root: &OwnedRoot,
     request: PublishRequest,
 ) -> PublishOutcome {
+    #[cfg(feature = "test-support")]
+    let end = request.evidence.as_ref().map(|observer| {
+        (
+            observer.clone(),
+            AttemptEvidence {
+                job_id: request.dispatch.job_id.clone(),
+                attempt_id: request.dispatch.attempt_id.clone(),
+                launch_id: conformance_launch_id(request.cleanup.identity()),
+                fact: AttemptFact::End,
+            },
+        )
+    });
+    let outcome = prepare_and_commit(store, root, request);
+    #[cfg(feature = "test-support")]
+    if let Some((observer, end)) = end {
+        observer.observe(end);
+    }
+    outcome
+}
+
+fn prepare_and_commit(
+    store: &impl PublicationStore,
+    root: &OwnedRoot,
+    request: PublishRequest,
+) -> PublishOutcome {
     let PublishRequest {
         dispatch,
         report,
@@ -186,12 +218,16 @@ pub(crate) fn publish_blocking(
         staging,
         inputs,
         part_set,
+        #[cfg(feature = "test-support")]
+        evidence,
     } = request;
     if dispatch.timing.expired() {
         return finalize_with(store, &dispatch, cleanup, AttemptEnd::DeadlineExceeded);
     }
     let candidate_error = |error| (error, Step::Candidate, ValidationFindings::default());
     let storage_error = |error| (error, Step::Storage, ValidationFindings::default());
+    #[cfg(feature = "test-support")]
+    let mut omitted_face = None;
     let validated = if let Some(context) = part_set {
         let limit = Instant::now() + Duration::from_millis(PART_SET_VALIDATION_BUDGET_MS);
         let deadline = dispatch
@@ -204,7 +240,13 @@ pub(crate) fn publish_blocking(
                 let inputs = verified_part_set_inputs(inputs, deadline).map_err(storage_error)?;
                 validate_part_set(&dispatch, closed, inputs, &context, deadline)
                     .map(|validated| ValidatedPublication::PartSet10(Box::new(validated)))
-                    .map_err(|e| (e.cause, Step::Candidate, e.findings))
+                    .map_err(|e| {
+                        #[cfg(feature = "test-support")]
+                        {
+                            omitted_face = e.lowest_omitted_face;
+                        }
+                        (e.cause, Step::Candidate, e.findings)
+                    })
             })
     } else {
         let attempt_inputs: Result<[_; 1], _> = inputs.try_into();
@@ -228,7 +270,22 @@ pub(crate) fn publish_blocking(
         Err((error, step, findings)) => {
             let end = end_for(error, step, &dispatch);
             if end == AttemptEnd::ResultValidationFailed {
-                return finalize_with_findings(store, &dispatch, cleanup, end, findings);
+                #[cfg(feature = "test-support")]
+                let observation = omitted_face.map(|index| AttemptEvidence {
+                    job_id: dispatch.job_id.clone(),
+                    attempt_id: dispatch.attempt_id.clone(),
+                    launch_id: conformance_launch_id(cleanup.identity()),
+                    fact: AttemptFact::LowestOmittedFace { index },
+                });
+                let receipt = finalize_with_findings(store, &dispatch, cleanup, end, findings);
+                #[cfg(feature = "test-support")]
+                if let (Some(observer), Some(observation), PublishOutcome::Ended(finalized)) =
+                    (evidence, observation, &receipt)
+                    && finalized.path == crate::store::finalize::FinalizationPath::Finalized
+                {
+                    observer.observe(observation);
+                }
+                return receipt;
             }
             return finalize_with(store, &dispatch, cleanup, end);
         }

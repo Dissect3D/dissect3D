@@ -1,5 +1,6 @@
 """One-shot d3d-worker/1 adapter lifecycle."""
 
+from contextlib import closing
 import hashlib
 import importlib
 from importlib.machinery import ModuleSpec, SourceFileLoader
@@ -22,6 +23,9 @@ from .protocol import (
     BUFFERED_FRAMES, FRAME_BYTES, VERSION, Reporter, decode, is_id, open_control,
     read_frame,
 )
+
+# CT-JOB-LIFECYCLE bounds every uploaded input received by the worker.
+MAX_INPUT_BYTES = 268_435_456
 
 
 class Adapter(Protocol):
@@ -117,7 +121,7 @@ def _check_command(command, session):
                     or not isinstance(entry["sha256"], str)
                     or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
                     or type(entry["byte_length"]) is not int
-                    or not 1 <= entry["byte_length"] < 2**63 - 1):
+                    or not 1 <= entry["byte_length"] <= MAX_INPUT_BYTES):
                 raise ValueError("invalid input entry")
 
 
@@ -266,13 +270,21 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial):
                         or payload["grant_id"] != grant_id
                         or payload.get("device_grant") != context.device_grant):
                     raise ValueError("invalid execution assignment")
-                roles = {entry["role"]: entry for entry in payload["inputs"]}
-                if not 1 <= len(roles) == len(payload["inputs"]) <= 16:
-                    raise ValueError("invalid input roles")
+                roles = {}
+                parameters_handle = payload["effective_parameters_handle"]
+                handles = {resolution_handle, parameters_handle}
+                if len(handles) != 2:
+                    raise ValueError("resolution overlaps effective parameters")
+                for entry in payload["inputs"]:
+                    handle = entry["handle"]
+                    if handle in handles or (inputs.inherited and handle not in inputs.sources):
+                        raise ValueError("input handle is not distinct and available")
+                    handles.add(handle)
+                    roles.setdefault(entry["role"], []).append(entry)
                 context.roles = roles
                 context.staging_dir = Path(payload["output_staging_handle"])
                 attempt = dict(payload, effective_parameters=decode(
-                    inputs.read(payload["effective_parameters_handle"], FRAME_BYTES)
+                    inputs.read(parameters_handle, FRAME_BYTES)
                 ))
                 context.progress = lambda stage, fraction: reporter.send(
                     "progress", {"stage": stage, "fraction": fraction}, assignment=assignment
@@ -300,11 +312,10 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial):
             fallback_already_denied = context.denied_fallback
             if adapter.release(context).get("released") is not True:
                 raise ValueError("adapter failed to release")
-            if cancel is None:
-                if not network_already_denied:
-                    _check_network(network_denial)
-                if not fallback_already_denied:
-                    _check_fallback(context)
+            if cancel is not None or not network_already_denied:
+                _check_network(network_denial)
+            if cancel is not None or not fallback_already_denied:
+                _check_fallback(context)
         if cancel is not None:
             reporter.send("cancel_ack", {"observed": True}, reply=cancel, assignment=assignment)
         else:
@@ -390,8 +401,8 @@ def run(module, cls, source_path=None, expected_digest=None):
                           if os.environ.get("DISSECT3D_NETWORK_DENIED") == "1" else None)
         if os.environ.get("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK") == "1":
             os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
-        with TemporaryDirectory(prefix="d3d-adapter-") as scratch, reports:
-            inputs = AttemptInputs()
+        with TemporaryDirectory(prefix="d3d-adapter-") as scratch, reports, \
+                closing(AttemptInputs()) as inputs:
             if source_path is None:
                 adapter_module = importlib.import_module(module)
             else:

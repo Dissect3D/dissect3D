@@ -85,6 +85,44 @@ def input_plan(input_schema):
     return plan
 
 
+ATTEMPT_INPUTS_MAX = 16
+
+
+def role_count(input_schema, role):
+    role_schema = input_schema["properties"][role]
+    lower, upper = role_schema.get("minItems"), role_schema.get("maxItems")
+    if (type(lower) is not int or type(upper) is not int
+            or not 0 <= lower <= upper or lower > ATTEMPT_INPUTS_MAX):
+        raise ValueError("input role has unsupported multiplicity")
+    return min(upper, max(1, lower))
+
+
+def multiplicity_vectors(input_schema, available, chosen):
+    """Use role limits and the part-set attempt limit independently."""
+    properties = input_schema["properties"]
+    for role, members in chosen.items():
+        lower = properties[role]["minItems"]
+        upper = properties[role]["maxItems"]
+        if lower > 0:
+            yield f"below_role_minimum:{role}", dict(chosen, **{role: members[:lower - 1]})
+        if upper <= ATTEMPT_INPUTS_MAX:
+            yield f"above_role_maximum:{role}", dict(chosen, **{role: [members[0]] * (upper + 1)})
+    combined = dict(chosen)
+    count = sum(map(len, combined.values()))
+    for role, members in available.items():
+        if not members:
+            continue
+        existing = combined.get(role, [])
+        capacity = min(properties[role]["maxItems"],
+                       len(existing) + ATTEMPT_INPUTS_MAX + 1 - count)
+        if len(existing) < capacity:
+            combined[role] = list(existing) + [members[0]] * (capacity - len(existing))
+            count += capacity - len(existing)
+        if count == ATTEMPT_INPUTS_MAX + 1:
+            yield "above_aggregate_maximum", combined
+            break
+
+
 def _valid_number(spec):
     low, high = spec.get("minimum"), spec.get("maximum")
     if low is None and high is None:
@@ -185,7 +223,7 @@ def nominal_request(available, input_schema, parameter_schema, constraints):
 
 
 def constraint_vectors(kind, fields, available, chosen, values, parameter_schema,
-                       required_roles=()):
+                       required_roles=(), companions=False):
     """Isolate every independently violable operand or pair, within a fixed bound."""
     parameters = parameter_schema["properties"]
     chosen, values = dict(chosen), dict(values)
@@ -209,7 +247,8 @@ def constraint_vectors(kind, fields, available, chosen, values, parameter_schema
         for missing in optional:
             requested, settings = dict(chosen), dict(values)
             omit(missing, requested, settings)
-            yield f"missing:{missing}", requested, settings
+            negative = (f"missing:{missing}", requested, settings)
+            yield (*negative, (dict(chosen), dict(values))) if companions else negative
     elif kind == "mutually_exclusive":
         compulsory = [field for field in fields if fixed(field)]
         if len(compulsory) > 1:
@@ -229,7 +268,13 @@ def constraint_vectors(kind, fields, available, chosen, values, parameter_schema
             requested, settings = dict(chosen), dict(values)
             _materialize(left, requested, settings, available, parameters)
             _materialize(right, requested, settings, available, parameters)
-            yield f"pair:{left},{right}", requested, settings
+            negative = (f"pair:{left},{right}", requested, settings)
+            if companions:
+                control = (dict(requested), dict(settings))
+                omit(right, *control)
+                yield (*negative, control)
+            else:
+                yield negative
     elif kind == "range_relation":
         left, right = [field.split(".", 1)[1] for field in fields]
         low = _numeric_extreme(parameters[right], False, -1)
@@ -239,7 +284,16 @@ def constraint_vectors(kind, fields, available, chosen, values, parameter_schema
             low = _numeric_extreme(parameters[right], False, high - 1)
         if low is not None and high is not None and high > low:
             values[left], values[right] = high, low
-            yield "reversed_bounds", chosen, values
+            negative = ("reversed_bounds", chosen, values)
+            if companions:
+                valid_values = dict(values)
+                valid_values[left] = _numeric_extreme(parameters[left], False, low)
+                valid_values[right] = _numeric_extreme(parameters[right], True, high)
+                if valid_values[left] is None or valid_values[right] is None or valid_values[left] > valid_values[right]:
+                    raise ValueError("range relation has no valid companion")
+                yield (*negative, (dict(chosen), valid_values))
+            else:
+                yield negative
 
 
 def parameter_vectors(parameter_schema, base=None):

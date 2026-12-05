@@ -6,14 +6,19 @@ length, the same rule the test-support engine host applies when it loads a
 """
 
 import hashlib
-import json
+import os
 import re
+import stat
+import time
 from dataclasses import dataclass, field
-from itertools import chain
 from pathlib import Path
+
+from dissect3d_adapter_host.protocol import decode
 
 PACKAGE_DOCUMENTS_MAX = 64
 PACKAGE_DOCUMENT_BYTES_MAX = 262_144
+PACKAGE_SCANNED_ENTRIES_MAX = 256
+PACKAGE_BYTES_MAX = (PACKAGE_DOCUMENTS_MAX + 1) * PACKAGE_DOCUMENT_BYTES_MAX
 ADAPTER_SOURCE_BYTES_MAX = 1_048_576
 
 
@@ -25,14 +30,72 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_bounded(path, limit):
-    if not path.is_file():
+def _check_time(deadline):
+    if time.monotonic() >= deadline:
+        raise TargetError("package verification deadline expired")
+
+
+def _regular(info, mode):
+    return mode(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _open_regular(path, limit, deadline):
+    _check_time(deadline)
+    entry = path.lstat()
+    if not _regular(entry, stat.S_ISREG):
         raise TargetError("package file is missing or is not regular")
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
+    if entry.st_size > limit:
+        raise TargetError("package file exceeds its size limit")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    stream = os.fdopen(os.open(path, flags), "rb")
+    try:
+        opened = os.fstat(stream.fileno())
+        if (not _regular(opened, stat.S_ISREG)
+                or (opened.st_dev, opened.st_ino) != (entry.st_dev, entry.st_ino)):
+            raise TargetError("package file changed while opening")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _read_bounded(path, limit, deadline):
+    with _open_regular(path, limit, deadline) as stream:
+        data = bytearray()
+        while len(data) <= limit:
+            _check_time(deadline)
+            chunk = stream.read(min(65_536, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+    _check_time(deadline)
     if len(data) > limit:
         raise TargetError("package file exceeds its size limit")
-    return data
+    return bytes(data)
+
+
+def _documents(root, deadline):
+    scans = 0
+    for folder in (root, root / "schemas"):
+        try:
+            directory = folder.lstat()
+        except FileNotFoundError:
+            if folder != root:
+                continue
+            raise
+        if not _regular(directory, stat.S_ISDIR):
+            raise TargetError("package document directory is not a real directory")
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                _check_time(deadline)
+                scans += 1
+                if scans > PACKAGE_SCANNED_ENTRIES_MAX:
+                    raise TargetError("package exceeds its enumeration limit")
+                if entry.name.endswith(".json") and entry.name != "index.json":
+                    yield Path(entry.path)
 
 
 @dataclass
@@ -88,10 +151,11 @@ class Target:
     def adapter_sha256(self):
         return self.support["adapter"]["sha256"]
 
-    def verified_module_path(self):
+    def verified_module_path(self, deadline=None):
         path = self.module_path
         try:
-            source = _read_bounded(path, ADAPTER_SOURCE_BYTES_MAX)
+            source = _read_bounded(path, ADAPTER_SOURCE_BYTES_MAX,
+                                   time.monotonic() + 5 if deadline is None else deadline)
         except OSError as error:
             raise TargetError("adapter module could not be read") from error
         if sha256(source) != self.adapter_sha256:
@@ -128,32 +192,40 @@ class Target:
                 "runtime_ref": self.runtime_ref, "variant": self.variant}
 
 
-def load_target(package_dir, support_ref, task_id, task_version, runtime_ref, variant):
+def load_target(package_dir, support_ref, task_id, task_version, runtime_ref, variant, deadline=None):
     """Read a controlled package and find the requested exact selection."""
-    package_dir = Path(package_dir).resolve()
+    deadline = time.monotonic() + 5 if deadline is None else deadline
     try:
-        index = json.loads(_read_bounded(package_dir / "index.json", PACKAGE_DOCUMENT_BYTES_MAX))
+        package_dir = Path(package_dir).resolve(strict=True)
+        index_bytes = _read_bounded(package_dir / "index.json", PACKAGE_DOCUMENT_BYTES_MAX, deadline)
+        index = decode(index_bytes)
+        remaining = PACKAGE_BYTES_MAX - len(index_bytes)
         candidates = {}
         indexed = index["documents"]
         if not isinstance(indexed, list) or len(indexed) > PACKAGE_DOCUMENTS_MAX:
             raise TargetError("package index exceeds its document count limit")
-        paths = (path for path in chain(package_dir.glob("*.json"),
-                                        package_dir.glob("schemas/*.json"))
-                 if path.name != "index.json")
-        for count, path in enumerate(paths, 1):
+        for count, path in enumerate(_documents(package_dir, deadline), 1):
             if count > PACKAGE_DOCUMENTS_MAX:
                 raise TargetError("package exceeds its document count limit")
-            data = _read_bounded(path, PACKAGE_DOCUMENT_BYTES_MAX)
+            data = _read_bounded(path, min(remaining, PACKAGE_DOCUMENT_BYTES_MAX), deadline)
+            remaining -= len(data)
             candidates.setdefault((sha256(data), len(data)), []).append(data)
         documents = []
         by_kind = {}
         for entry in indexed:
+            _check_time(deadline)
+            if (not isinstance(entry, dict) or type(entry.get("byte_length")) is not int
+                    or not 1 <= entry["byte_length"] <= PACKAGE_DOCUMENT_BYTES_MAX
+                    or not isinstance(entry.get("sha256"), str)
+                    or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
+                    or not isinstance(entry.get("kind"), str) or not isinstance(entry.get("ref"), str)):
+                raise TargetError("package index contains an invalid document identity")
             matches = candidates.get((entry["sha256"], entry["byte_length"]), [])
             if len(matches) != 1:
-                raise TargetError(f"indexed document {entry['ref']} has no unique file")
-            document = json.loads(matches[0])
+                raise TargetError("indexed document has no unique file")
+            document = decode(matches[0])
             if not isinstance(document, dict):
-                raise TargetError(f"indexed document {entry['ref']} is not an object")
+                raise TargetError("indexed document is not an object")
             documents.append((entry, document))
             by_kind.setdefault(entry["kind"], {})[entry["ref"]] = document
         support = by_kind.get("support", {}).get(support_ref)
@@ -169,7 +241,7 @@ def load_target(package_dir, support_ref, task_id, task_version, runtime_ref, va
                    for d in by_kind.get("schema", {}).values()}
     except TargetError:
         raise
-    except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError) as error:
         raise TargetError(f"package index is unreadable: {type(error).__name__}") from None
     return Target(package_dir, support_ref, task_id, task_version, runtime_ref, variant,
                   support, binding, runtime, schemas, documents)

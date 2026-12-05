@@ -59,6 +59,8 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         limits,
         device_grant: None,
+        #[cfg(feature = "test-support")]
+        evidence: None,
     }
 }
 pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
@@ -155,6 +157,64 @@ fn ended(exit: &AttemptExit) -> (AttemptEnd, &AttemptCleanup) {
     match exit {
         AttemptExit::Ended { end, cleanup, .. } => (*end, cleanup),
         AttemptExit::Candidate { .. } => panic!("unexpected candidate"),
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cancellation_ack_and_native_cleanup_are_distinct_launcher_bound_facts() {
+    use crate::domain::conformance::{AttemptFact, EvidenceObserver};
+    for (ack, cleanup) in [
+        (true, Ok(())),
+        (false, Ok(())),
+        (true, Err(CleanupFault::OwnershipLost)),
+    ] {
+        let mut attempt = plan(limits());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(3);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        attempt.evidence = Some(EvidenceObserver {
+            sender,
+            lost: lost.clone(),
+        });
+        let (mut launcher, _) = FakeLauncher::new(Behavior {
+            on_execute: OnExecute::Hang,
+            cancel_ack: ack,
+            ..Behavior::default()
+        });
+        launcher.cleanup = cleanup;
+        let dispatch = dispatch(Some(Duration::from_millis(100)));
+        let ledger = TestLedger::observing(LedgerMode::Accept, None);
+        let (_stop_tx, stop) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch,
+            attempt,
+            launcher,
+            ledger,
+            stop,
+            &observations,
+        ))
+        .await;
+        assert_eq!(ended(&exit).0, AttemptEnd::DeadlineExceeded);
+        let evidence = receiver.try_iter().collect::<Vec<_>>();
+        let mut expected = Vec::new();
+        if ack {
+            expected.push(AttemptFact::CancelAcknowledged);
+        }
+        expected.push(AttemptFact::NativeCleanup {
+            confirmed: cleanup.is_ok(),
+        });
+        expected.push(AttemptFact::End);
+        assert_eq!(
+            evidence.iter().map(|entry| entry.fact).collect::<Vec<_>>(),
+            expected
+        );
+        for entry in &evidence {
+            assert_eq!(entry.job_id, dispatch.job_id);
+            assert_eq!(entry.attempt_id, dispatch.attempt_id);
+            assert_eq!(entry.launch_id, evidence[0].launch_id);
+        }
+        assert!(!lost.load(std::sync::atomic::Ordering::Acquire));
     }
 }
 fn categories(exit: &AttemptExit) -> Vec<&'static str> {

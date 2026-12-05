@@ -14,16 +14,23 @@ use super::admission::{
 use super::submission::{ActorTurn, event_bytes, lifecycle_bytes, snapshot_bytes};
 use super::*;
 use crate::domain::SubmissionError;
-use crate::submission::admission::PreparedAdmissionSet;
 use dissect3d_api::{
-    ErrorCode, ExecutionAcceptance, ExecutionPolicy, JOB_CONTRACT, JobId, ResolvedJob,
+    ErrorCode, ExecutionAcceptance, ExecutionPolicy, JOB_CONTRACT, JobId, PreparedReadiness,
+    ResolvedJob, SelectionSnapshot,
 };
+
+/// Verified selection and readiness observed by the admission caller.
+#[derive(Clone)]
+pub(crate) struct PreparedRetrySelection {
+    pub(crate) selection: SelectionSnapshot,
+    pub(crate) readiness: PreparedReadiness,
+}
 
 /// Engine facts a fresh retry needs beyond SQL; replay never consults them.
 #[derive(Clone)]
 pub(crate) struct RetryPrerequisites {
-    /// The currently prepared, verified support resolution, if any.
-    pub(crate) prepared: PreparedAdmissionSet,
+    /// The currently prepared, verified support resolutions.
+    pub(crate) prepared: Vec<PreparedRetrySelection>,
     /// Startup input/job reconciliation has finished.
     pub(crate) reconciled: bool,
 }
@@ -294,7 +301,9 @@ fn fresh(
         return Err(unavailable());
     }
     // The exact retained resolution must be the one currently prepared.
-    if !prerequisites.prepared.covers(&resolved) {
+    if !prerequisites.prepared.iter().any(|prepared| {
+        prepared.selection == resolved.selection && prepared.readiness == resolved.readiness
+    }) {
         return Err(unavailable());
     }
     // The actor assigns the sequence; budgets use the maximum width.

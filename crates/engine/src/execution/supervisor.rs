@@ -16,6 +16,10 @@ use super::shutdown::ShutdownClock;
 use super::types::{
     AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
 };
+#[cfg(feature = "test-support")]
+use crate::domain::conformance::{AttemptEvidence, AttemptFact};
+#[cfg(feature = "test-support")]
+use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence, fault_code};
 use crate::store::execution::DispatchRecord;
 use crate::store::launch_identity::LaunchRecord;
@@ -351,7 +355,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
 
     /// Cooperative stop within its own bound; then external termination
     /// always follows. Late reports (including a candidate) are ignored.
-    async fn cooperate(&mut self, verdict: &Verdict) {
+    async fn cooperate(&mut self, verdict: &Verdict) -> bool {
         let mut limits = self.plan.limits;
         limits.shutdown = self.shutdown.cap_cooperative(limits.shutdown);
         limits.cooperative_cancel = self.shutdown.cap_cooperative(limits.cooperative_cancel);
@@ -366,26 +370,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                     )
                     .await;
                 }
-                return;
+                return false;
             }
             Verdict::End(AttemptEnd::DeadlineExceeded) => CancelReason::Deadline,
             Verdict::End(AttemptEnd::Stopped(StopIntent::UserCancel)) => CancelReason::UserCancel,
             Verdict::End(AttemptEnd::Stopped(_)) => CancelReason::EngineShutdown,
             // Protocol errors and failures are contained without cooperation.
-            Verdict::End(_) => return,
+            Verdict::End(_) => return false,
         };
         if let Ok(frame) = self.session.cancel(reason)
             && self.control.send(frame, limits.cooperative_cancel).await
         {
-            self.await_ack(
-                |o| matches!(o, Observation::CancelAcknowledged),
-                limits.cooperative_cancel,
-            )
-            .await;
+            return self
+                .await_ack(
+                    |o| matches!(o, Observation::CancelAcknowledged),
+                    limits.cooperative_cancel,
+                )
+                .await;
         }
+        false
     }
 
-    async fn await_ack(&mut self, wanted: fn(&Observation) -> bool, bound: Duration) {
+    async fn await_ack(&mut self, wanted: fn(&Observation) -> bool, bound: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + bound;
         while let Ok(Inbound::Frame(text)) =
             tokio::time::timeout_at(deadline, self.control.next()).await
@@ -394,9 +400,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
             if let Ok(observation) = decode_inbound(&text).and_then(|f| self.session.accept(f))
                 && wanted(&observation)
             {
-                return;
+                return tokio::time::Instant::now() < deadline;
             }
         }
+        false
     }
 }
 
@@ -525,6 +532,8 @@ impl WorkerSupervisor {
             attempt: AttemptRef::from(dispatch),
             identity: launched.process.identity(),
         };
+        #[cfg(feature = "test-support")]
+        let observed_identity = plan.evidence.as_ref().map(|_| record.identity.clone());
         let write = tokio::task::spawn_blocking(move || ledger.record_launch(record));
         if !matches!(
             tokio::time::timeout_at(launch_deadline, write).await,
@@ -578,9 +587,36 @@ impl WorkerSupervisor {
         attempt.publish(initial);
         let verdict = attempt.drive().await;
         attempt.phase(AttemptPhase::Stopping);
-        attempt.cooperate(&verdict).await;
+        let _cancel_acknowledged = attempt.cooperate(&verdict).await;
         drop(attempt);
+        #[cfg(feature = "test-support")]
+        let emit = |fact| {
+            if let (Some(observer), Some(identity)) = (&plan.evidence, &observed_identity) {
+                observer.observe(AttemptEvidence {
+                    job_id: dispatch.job_id.clone(),
+                    attempt_id: dispatch.attempt_id.clone(),
+                    launch_id: conformance_launch_id(identity),
+                    fact,
+                });
+            }
+        };
+        #[cfg(feature = "test-support")]
+        if _cancel_acknowledged {
+            emit(AttemptFact::CancelAcknowledged);
+        }
         let cleanup = terminate(process, shutdown.cap(limits.termination)).await;
+        #[cfg(feature = "test-support")]
+        emit(AttemptFact::NativeCleanup {
+            confirmed: matches!(&cleanup, AttemptCleanup::Confirmed(evidence)
+                if Some(evidence.identity()) == observed_identity.as_ref()),
+        });
+        #[cfg(feature = "test-support")]
+        if !matches!(
+            (&verdict, &cleanup),
+            (Verdict::Candidate(_), AttemptCleanup::Confirmed(_))
+        ) {
+            emit(AttemptFact::End);
+        }
         drain.abort();
         if matches!(cleanup, AttemptCleanup::Fault(_)) {
             note(DiagnosticCategory::CleanupFault);

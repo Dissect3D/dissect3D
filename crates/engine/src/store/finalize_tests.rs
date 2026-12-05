@@ -12,7 +12,7 @@ use super::launch_identity_tests::{evidence, launched};
 use super::retry_tests::{accept, authorize, db, dispatch};
 use super::*;
 use crate::domain::adapter_platform::ValidationFindings;
-use crate::execution::progress::{AttemptPhase, KnownProgress, ObservationUpdate};
+use crate::domain::attempt_observation::{AttemptPhase, KnownProgress, ObservationUpdate};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
 /// (state, phase, outcome, job cleanup, reason, attempt cleanup, revision)

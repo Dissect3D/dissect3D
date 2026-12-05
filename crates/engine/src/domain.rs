@@ -7,7 +7,11 @@
 //! publication callers import `domain::publication_policy` directly.
 
 pub(crate) mod adapter_platform;
+pub(crate) mod attempt_observation;
+#[cfg(feature = "test-support")]
+pub(crate) mod conformance;
 pub(crate) mod input_policy;
+pub(crate) mod media;
 pub(crate) mod operations;
 pub(crate) mod publication_policy;
 pub(crate) mod resources;

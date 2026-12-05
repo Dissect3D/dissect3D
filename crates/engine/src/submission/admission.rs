@@ -7,7 +7,7 @@ use super::constraints::{
 #[cfg(all(test, feature = "test-support"))]
 use super::equivalence::CanonicalizationVersion;
 use super::equivalence::{CanonicalSubmission, VerifiedInputMap};
-use super::media::{InspectedMedia, MediaError, inspect_input_bytes};
+use super::media::{InspectedMedia, inspect_input_bytes};
 use super::obj::{
     ObjError, ObjSummary, VALIDATION_WALL_BUDGET, ValidationPermit, check_deadline, validate_obj_in,
 };
@@ -15,7 +15,8 @@ use super::schema::{
     fixture_schema_for_binding, resolve_parameters, schema_for_binding, validate_fixture_inputs,
     validate_known_schemas,
 };
-use crate::store::inputs::PinnedInputSet;
+use crate::domain::media::MediaError;
+use crate::store::{inputs::PinnedInputSet, retry::PreparedRetrySelection};
 #[cfg(feature = "test-support")]
 use crate::submission_fixture::PreparedReadiness as FixtureReadiness;
 use crate::support::{Catalog, DiscoveryError, ResolvedSelection, Selection};
@@ -37,7 +38,7 @@ const REQUEST_BYTES_MAX: usize = 65_536;
 const CANONICAL_BYTES_MAX: usize = 262_144;
 pub(super) const METADATA_BYTES_MAX: usize = 262_144;
 const BINDING_BYTES_MAX: usize = 16_384;
-use crate::domain::input_policy::MAX_INPUT_BYTES;
+use crate::domain::input_policy::{MAX_INPUT_BYTES, PART_SET_ATTEMPT_INPUTS_MAX};
 const JOB_INPUT_BYTES_MAX: u64 = 1_073_741_824;
 const ROLES_MAX: usize = 16;
 const INPUT_OCCURRENCES_MAX: usize = 64;
@@ -109,9 +110,17 @@ impl PreparedAdmission {
 
     /// Whether a retained resolution is exactly the one currently prepared:
     /// the same selection snapshot and readiness. Nothing is re-resolved.
+    #[cfg(feature = "test-support")]
     pub(crate) fn covers(&self, resolved: &ResolvedJob) -> bool {
         resolved.selection == selection_snapshot(&self.resolved)
             && resolved.readiness == self.readiness
+    }
+
+    pub(crate) fn retry_selection(&self) -> PreparedRetrySelection {
+        PreparedRetrySelection {
+            selection: selection_snapshot(&self.resolved),
+            readiness: self.readiness.clone(),
+        }
     }
 }
 
@@ -142,8 +151,11 @@ impl PreparedAdmissionSet {
             .ok_or(AdmissionError::NotPrepared)
     }
 
-    pub(crate) fn covers(&self, resolved: &ResolvedJob) -> bool {
-        self.0.iter().any(|profile| profile.covers(resolved))
+    pub(super) fn retry_selections(&self) -> Vec<PreparedRetrySelection> {
+        self.0
+            .iter()
+            .map(PreparedAdmission::retry_selection)
+            .collect()
     }
 }
 
@@ -253,6 +265,9 @@ fn build_candidate_inner(
     let part_set = validator["id"] == PART_SET_VALIDATOR_ID
         && validator["revision"] == PART_SET_VALIDATOR_REVISION;
     let effective_parameters = if part_set {
+        if occurrence_count > PART_SET_ATTEMPT_INPUTS_MAX {
+            return Err(AdmissionError::InvalidInput);
+        }
         let schema = schema_for_binding(task_binding, "parameter_schema")?;
         validate_and_resolve_parameters(schema, &request.parameters)
             .map_err(map_constraint_error)?

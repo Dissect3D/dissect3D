@@ -5,20 +5,26 @@ the FEAT-15 acceptance scenarios S-06..S-08.
 """
 
 import hashlib
+import io
+import queue
 import json
 from contextlib import nullcontext
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import venv
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from dissect3d_conformance import CHECK_IDS, KIT_VERSION, REPORT_VERSION
-from dissect3d_conformance import checks, evidence, inputs, wire_schema
+from dissect3d_conformance import checks, evidence, harness, inputs, wire_schema
 from dissect3d_conformance.__main__ import main, parse_arguments
 
 REPO = Path(__file__).resolve().parents[2]
@@ -82,7 +88,7 @@ class ReportTests(unittest.TestCase):
         report = checks.build_report(self.TARGET, results)
         self.assertEqual(report["conformance_report_version"], REPORT_VERSION)
         self.assertEqual(report["conformance_kit_version"], KIT_VERSION)
-        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.0", "1.0"))
+        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.1", "1.0"))
         for key, value in self.TARGET.items():
             self.assertEqual(report[key], value)
         self.assertEqual([c["id"] for c in report["checks"]], list(CHECK_IDS))
@@ -113,6 +119,7 @@ class ReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, \
                 patch("dissect3d_conformance.harness.Binaries"), \
                 patch("dissect3d_conformance.checks.Run"), \
+                patch("dissect3d_conformance.checks.inspect_declaration", return_value=([], {})), \
                 patch("dissect3d_conformance.checks.load_target",
                       return_value=SimpleNamespace(summary=lambda: self.TARGET)), \
                 patch("dissect3d_conformance.checks.run_checks",
@@ -124,6 +131,243 @@ class ReportTests(unittest.TestCase):
             report = json.loads(output.read_bytes())
             self.assertFalse(report["overall_passed"])
             self.assertEqual(report["selected_checks"], [selected])
+
+    def test_cli_writes_complete_redacted_failure_report_for_rejected_packages(self):
+        for defect in ("missing", "malformed", "oversized", "digest", "schema", "selection",
+                       "index-type", "nonfinite"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                package = root / "do-not-copy-private-path"
+                output = root / "report.json"
+                if defect != "missing":
+                    shutil.copytree(REFERENCE / "image-part-count", package)
+                    index = package / "index.json"
+                    if defect == "malformed":
+                        index.write_bytes(b"{")
+                    elif defect == "oversized":
+                        index.write_bytes(b" " * (262_144 + 1))
+                    elif defect == "digest":
+                        with (package / "support.json").open("ab") as stream:
+                            stream.write(b" ")
+                    elif defect == "schema":
+                        self._malform_indexed_schema(package)
+                    elif defect == "index-type":
+                        contents = json.loads(index.read_bytes())
+                        row = contents["documents"][0]
+                        row["byte_length"] = float(row["byte_length"])
+                        index.write_text(json.dumps(contents), encoding="utf-8")
+                    elif defect == "nonfinite":
+                        data = index.read_bytes()
+                        index.write_bytes(data.replace(b"{", b'{"untrusted":NaN,', 1))
+                variant = "absent" if defect == "selection" else "cpu-ref"
+                run = subprocess.run(
+                    [sys.executable, "-B", "-m", "dissect3d_conformance",
+                     "--engine-host", str(root / "do-not-launch"),
+                     "--python-bin", sys.executable, "--package-dir", str(package),
+                     "--support-ref", "ref.image-part-count@1.0",
+                     "--task", "ref.image-to-parts-count@1.0",
+                     "--runtime-ref", "test.python-cpu@1.0", "--variant", variant,
+                     "--output-report", str(output), "--only-check", "admission_rejection"],
+                    cwd=REPO, capture_output=True, timeout=5, check=False,
+                )
+                self.assertNotEqual(run.returncode, 0)
+                self.assertTrue(output.is_file(), "missing failed report")
+                data = output.read_bytes()
+                self.assertLess(len(data), 16_384)
+                self.assertNotIn(b"do-not-copy-private-path", data + run.stderr)
+                report = json.loads(data)
+                self.assertFalse(report["overall_passed"])
+                self.assertEqual(report["selected_checks"], ["admission_rejection"])
+                self.assertEqual(report["variant"], variant)
+                rows = report["checks"]
+                self.assertEqual([row["id"] for row in rows], list(CHECK_IDS))
+                self.assertTrue(all(not row["passed"] for row in rows))
+                self.assertEqual(rows[1]["status"], "failed")
+
+    def _malform_indexed_schema(self, package):
+        schema = package / "schemas" / "input.json"
+        index_path = package / "index.json"
+        doc = json.loads(schema.read_bytes())
+        doc["schema"] = {"type": "string"}
+        changed = json.dumps(doc).encode()
+        schema.write_bytes(changed)
+        index = json.loads(index_path.read_bytes())
+        entry = next(row for row in index["documents"] if row["ref"] == "ref.image-part-count.input@1.0")
+        entry.update(byte_length=len(changed), sha256=hashlib.sha256(changed).hexdigest())
+        support_path = package / "support.json"
+        support = json.loads(support_path.read_bytes())
+        support["tasks"][0]["input_schema"]["sha256"] = entry["sha256"]
+        support_data = json.dumps(support).encode()
+        support_path.write_bytes(support_data)
+        support_entry = next(row for row in index["documents"] if row["kind"] == "support")
+        support_entry.update(byte_length=len(support_data), sha256=hashlib.sha256(support_data).hexdigest())
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+
+
+class NativeEvidenceTests(unittest.TestCase):
+    def test_mismatched_lost_or_malformed_evidence_cannot_complete(self):
+        job = "job_" + "1" * 32
+        attempt = "att_" + "2" * 32
+        def row(ordinal, fact, launch="a" * 64):
+            return json.dumps({"version": "1.0", "job_id": job, "attempt_id": attempt,
+                               "launch_id": launch, "ordinal": ordinal, "fact": fact}).encode() + b"\n"
+        ack = row(1, {"kind": "cancel_acknowledged"})
+        clean = row(2, {"kind": "native_cleanup", "confirmed": True})
+        end = row(3, {"kind": "end", "complete": True})
+        self.assertEqual(harness.PrivateEvidenceReader(io.BytesIO(ack + clean + end)).collect(job, attempt),
+                         [{"kind": "cancel_acknowledged"}, {"kind": "native_cleanup", "confirmed": True}])
+        duplicate_job = ack.replace(b'{', b'{"job_id":"injected",', 1)
+        for body in (ack + clean, ack + clean + end[:-1], duplicate_job + clean + end,
+                     ack + clean + row(3, {"kind": "end", "complete": False}),
+                     ack + row(2, {"kind": "native_cleanup", "confirmed": True}, launch="b" * 64) + end,
+                     ack + row(2, {"kind": "native_cleanup", "confirmed": 1}) + end):
+            with self.subTest(size=len(body)):
+                with self.assertRaises(harness.HarnessError):
+                    harness.PrivateEvidenceReader(io.BytesIO(body)).collect(job, attempt, timeout=0.2)
+
+
+class HarnessBoundsTests(unittest.TestCase):
+    def test_direct_host_teardown_closes_a_descendants_inherited_pipes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            python = sys.executable
+            if sys.platform == "win32":
+                environment = root / "venv"
+                venv.EnvBuilder(with_pip=False).create(environment)
+                python = str(environment / "Scripts" / "python.exe")
+            probe = root / "descendant_probe.py"
+            probe.write_text(
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'], "
+                "stdin=0, stdout=1)\n"
+                "Path('ready').touch()\n"
+                "if Path('stall').exists():\n"
+                "    time.sleep(4)\n",
+                encoding="utf-8",
+            )
+            target = SimpleNamespace(package_dir=root, module="unused", adapter_class="Unused",
+                                     adapter_sha256="unused", verified_module_path=lambda _: probe)
+            for stalled in (False, True):
+                with self.subTest(stalled=stalled), patch.object(harness, "ADAPTER_HOST_MODULE",
+                                                                probe.stem), patch.object(
+                    sys, "path", [str(root), *sys.path]
+                ):
+                    (root / "ready").unlink(missing_ok=True)
+                    if stalled:
+                        (root / "stall").touch()
+                    host = harness.DirectHost(python, target, "unused", root)
+                    try:
+                        deadline = time.monotonic() + 2
+                        while not (root / "ready").exists():
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        if not stalled:
+                            self.assertEqual(host.finish(), 0)
+                        host.close()
+                        self.assertFalse(host._reader.is_alive())
+                        self.assertIsNotNone(host.process.returncode)
+                    finally:
+                        host.close()
+
+    def test_direct_host_reaps_and_closes_pipes_if_reader_start_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = SimpleNamespace(package_dir=root, module="unused", adapter_class="Unused",
+                                     adapter_sha256="unused", verified_module_path=lambda _: root)
+            scopes = []
+            original = harness.DirectProcess
+
+            def capture_scope(*args, **kwargs):
+                scope = original(*args, **kwargs)
+                scopes.append(scope)
+                return scope
+
+            with patch.object(harness, "DirectProcess", side_effect=capture_scope), patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("reader unavailable")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "reader unavailable"):
+                    harness.DirectHost(sys.executable, target, "unused", root)
+            self.assertEqual(len(scopes), 1)
+            process = scopes[0].process
+            try:
+                self.assertIsNotNone(process.returncode)
+                self.assertTrue(process.stdin.closed)
+                self.assertTrue(process.stdout.closed)
+            finally:
+                scopes[0].terminate(time.monotonic() + 1)
+                process.stdin.close()
+                process.stdout.close()
+
+    def test_staged_candidate_description_requires_strict_worker_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            staging = Path(temp)
+            description = staging / "description.json"
+            target = SimpleNamespace(task_shape="image_part_count")
+            for malformed in (b'{"task_shape":"wrong","task_shape":"image_part_count"}',
+                              '{"task_shape":"image_part_count"}'.encode("utf-16")):
+                description.write_bytes(malformed)
+                with self.assertRaises(ValueError):
+                    checks._check_candidate(target, staging, {"description_handle": description.name},
+                                            [], time.monotonic() + 1)
+
+    def test_direct_reader_refuses_duplicate_fields_and_nonfinite_payloads(self):
+        host = harness.DirectHost.__new__(harness.DirectHost)
+        host._deadline = time.monotonic() + 1
+        host._lines = queue.Queue()
+        host.received = []
+        host._lines.put(b'{"kind":"candidate","kind":"progress","payload":{"p":NaN}}\n')
+        with self.assertRaises(ValueError):
+            host.read()
+
+    def test_subprocess_output_overflow_and_stall_fail_within_bounds(self):
+        with self.assertRaisesRegex(harness.HarnessError, "output"):
+            harness._run([sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'x' * 1048577)"],
+                         timeout=3)
+        began = time.monotonic()
+        with self.assertRaisesRegex(harness.HarnessError, "deadline"):
+            harness._run([sys.executable, "-c", "import time; time.sleep(20)"], timeout=0.1)
+        self.assertLess(time.monotonic() - began, 2)
+
+    def test_https_control_reads_reject_oversize_truncation_and_drip(self):
+        interrupted = threading.Event()
+        for length, chunks, delay, expected in [
+            (harness.CONTROL_BYTES_MAX + 1, [], False, "byte limit"),
+            (3, [b"a", b""], False, "truncated"),
+            (None, [], True, "deadline"),
+        ]:
+            with self.subTest(length=length, delay=delay):
+                interrupted.clear()
+                iterator = iter(chunks)
+                def read(_):
+                    if delay:
+                        self.assertTrue(interrupted.wait(timeout=0.5))
+                        return b""
+                    return next(iterator)
+                response = SimpleNamespace(length=length, status=200, read1=read, close=lambda: None)
+                host = harness.EngineHost(None, sys.executable, [], deadline=time.monotonic() + 0.1)
+                host.host, host.port, host.context, host.token = "127.0.0.1", 9, None, "test"
+                with patch("dissect3d_conformance.harness.http.client.HTTPSConnection") as constructor:
+                    connection = constructor.return_value
+                    connection.sock.shutdown.side_effect = lambda _: interrupted.set()
+                    connection.getresponse.return_value = response
+                    with self.assertRaisesRegex(harness.HarnessError, expected):
+                        host.request("GET", "/v1/results")
+
+    def test_artifact_digest_and_truncation_are_checked_while_streaming(self):
+        expected = hashlib.sha256(b"abc").hexdigest()
+        descriptor = {"artifact_id": "art_" + "a" * 32, "byte_length": 3, "sha256": expected}
+        host = harness.EngineHost(None, sys.executable, [])
+        host.host, host.port, host.context, host.token = "127.0.0.1", 9, None, "test"
+        for data, error in [(b"abc", None), (b"abd", "digest"), (b"ab", "truncated")]:
+            with self.subTest(data=data):
+                chunks = io.BytesIO(data)
+                response = SimpleNamespace(length=3, status=200, read1=chunks.read,
+                                           getheader=lambda _: expected, close=lambda: None)
+                with patch("dissect3d_conformance.harness.http.client.HTTPSConnection") as constructor:
+                    constructor.return_value.getresponse.return_value = response
+                    with self.assertRaisesRegex(harness.HarnessError, error) if error else nullcontext():
+                        host.verify_artifact(descriptor)
 
 
 class ArgumentTests(unittest.TestCase):
@@ -354,6 +598,13 @@ class InputTests(unittest.TestCase):
             checks.load_target(REFERENCE / "image-part-count", "ref.other@1.0",
                                "ref.image-to-parts-count", "1.0",
                                "test.python-cpu@1.0", "cpu-ref")
+
+    def test_kit_versioned_package_evidence_must_name_a_declared_runtime(self):
+        target = checks.load_target(REFERENCE / "image-part-count", "ref.image-part-count@1.0",
+                                    "ref.image-to-parts-count", "1.0", "test.python-cpu@1.0", "cpu-ref")
+        del target.support["evidence"][0]["runtime_ref"]
+        problems, _ = checks.inspect_declaration(target)
+        self.assertIn("kit-versioned evidence does not identify a declared runtime", problems)
 
     def test_rejection_vectors_cover_every_declared_bound(self):
         target = checks.load_target(REFERENCE / "image-part-count", "ref.image-part-count@1.0",

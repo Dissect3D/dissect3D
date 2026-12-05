@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
@@ -34,6 +35,8 @@ use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 const MAX_CONNECTIONS: usize = 32;
+const MAX_RESULT_READS: usize = 2;
+const RESULT_ERROR_WRITE_GRACE: Duration = Duration::from_millis(100);
 const MAX_HEADER_BYTES: usize = 16_384;
 const MAX_HEADERS: usize = 32;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,6 +54,8 @@ pub struct HttpServer {
     request_timeout: Duration,
     recovery_state: Arc<crate::inputs::InputService>,
     job_recovery_state: Arc<crate::jobs::JobsService>,
+    #[cfg(test)]
+    result_read_slots: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -62,6 +67,7 @@ struct ServiceState {
     policy: CorePolicy,
     diagnostic_root: Arc<OwnedRoot>,
     diagnostic_permit: Arc<Semaphore>,
+    result_read_slots: Arc<Semaphore>,
     inputs: Arc<crate::inputs::InputService>,
     catalog: Arc<Catalog>,
     /// The facts discovery observations explain: Phase 2 values, or the
@@ -329,6 +335,7 @@ impl HttpServer {
             policy,
             diagnostic_root,
             diagnostic_permit: Arc::new(Semaphore::new(1)),
+            result_read_slots: Arc::new(Semaphore::new(MAX_RESULT_READS)),
             inputs,
             catalog,
             observations,
@@ -340,6 +347,8 @@ impl HttpServer {
         });
         let recovery_state = state.inputs.clone();
         let job_recovery_state = state.jobs.clone();
+        #[cfg(test)]
+        let result_read_slots = state.result_read_slots.clone();
         let router = access::router(state);
         Ok(Self {
             listener,
@@ -351,6 +360,8 @@ impl HttpServer {
             request_timeout,
             recovery_state,
             job_recovery_state,
+            #[cfg(test)]
+            result_read_slots,
         })
     }
 
@@ -427,11 +438,23 @@ impl HttpServer {
                 let _permit = permit;
                 let (upload_signal_tx, mut upload_signal_rx) = oneshot::channel();
                 let signal = UploadDeadlineSignal(Arc::new(Mutex::new(Some(upload_signal_tx))));
-                let router = router.layer(axum::Extension(signal));
+                let deadline = RequestDeadline {
+                    at: request_deadline,
+                    result_read: Arc::new(AtomicBool::new(false)),
+                };
+                let router = router
+                    .layer(axum::Extension(signal))
+                    .layer(axum::Extension(deadline.clone()));
                 let serving = serve_connection(stream, acceptor, router);
                 tokio::pin!(serving);
                 tokio::select! {
-                    _ = tokio::time::sleep_until(request_deadline.into()) => {}
+                    _ = tokio::time::sleep_until(request_deadline.into()) => {
+                        if deadline.result_read.load(Ordering::Acquire) {
+                            // Let the handler write its unavailable response. The
+                            // original deadline still ends every result read.
+                            let _ = tokio::time::timeout(RESULT_ERROR_WRITE_GRACE, serving).await;
+                        }
+                    }
                     _ = &mut serving => {}
                     signal = &mut upload_signal_rx => {
                         if signal.is_ok() {
@@ -475,6 +498,19 @@ pub enum HttpError {
 
 /// Per-connection signal for the one authorized route allowed to exceed the
 /// short core request deadline.
+#[derive(Clone)]
+struct RequestDeadline {
+    at: Instant,
+    result_read: Arc<AtomicBool>,
+}
+
+impl RequestDeadline {
+    fn for_result_read(&self) -> Instant {
+        self.result_read.store(true, Ordering::Release);
+        self.at
+    }
+}
+
 #[derive(Clone)]
 struct UploadDeadlineSignal(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 

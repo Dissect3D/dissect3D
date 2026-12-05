@@ -1,11 +1,13 @@
 //! Bounded inspection of the typed input formats admitted by the engine.
 
+use crate::domain::media::{
+    MediaError, ParsedMeshStats, check_deadline, parse_glb_reader_until,
+    parse_part_set_obj_reader_until,
+};
 use std::time::Instant;
 
 mod deflate;
-mod glb;
 mod img_headers;
-mod part_obj;
 mod png;
 
 pub(crate) use crate::domain::input_policy::ACCEPTED_INPUT_MEDIA_TYPES;
@@ -40,18 +42,6 @@ pub(crate) enum InspectedMedia {
     },
     OctetStream,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedMeshStats {
-    pub(crate) vertex_count: usize,
-    pub(crate) face_count: usize,
-    pub(crate) has_non_degenerate_triangle: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MediaError {
-    Invalid,
-    Deadline,
-}
-
 pub(crate) fn inspect_input_bytes(
     media_type: &str,
     bytes: &[u8],
@@ -87,22 +77,11 @@ pub(crate) fn parse_glb_until(
     parse_glb_reader_until(std::io::Cursor::new(bytes), bytes.len() as u64, deadline)
 }
 
-pub(crate) use glb::parse_reader_until as parse_glb_reader_until;
-pub(crate) use part_obj::parse_reader_until as parse_part_set_obj_reader_until;
-
 fn mesh(stats: ParsedMeshStats) -> InspectedMedia {
     InspectedMedia::Mesh {
         vertex_count: stats.vertex_count,
         face_count: stats.face_count,
         has_non_degenerate_triangle: stats.has_non_degenerate_triangle,
-    }
-}
-
-fn check_deadline(deadline: Instant) -> Result<(), MediaError> {
-    if Instant::now() >= deadline {
-        Err(MediaError::Deadline)
-    } else {
-        Ok(())
     }
 }
 
@@ -133,16 +112,6 @@ fn raster(
     })
 }
 
-fn non_degenerate([a, b, c]: [[f64; 3]; 3]) -> bool {
-    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let cross = [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    ];
-    cross.iter().all(|axis| axis.is_finite()) && cross.iter().any(|axis| *axis != 0.0)
-}
 #[cfg(test)]
 #[path = "media_tests.rs"]
 pub(crate) mod tests;

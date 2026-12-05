@@ -112,7 +112,7 @@ impl SubmissionService {
         source: dissect3d_api::JobId,
     ) -> Result<dissect3d_api::ExecutionAcceptance, SubmissionError> {
         let prerequisites = crate::store::retry::RetryPrerequisites {
-            prepared: self.prepared.clone(),
+            prepared: self.prepared.retry_selections(),
             reconciled: self.inputs.is_reconciled() && self.jobs.is_reconciled(),
         };
         let store = self.store.clone();

@@ -627,6 +627,8 @@ pub(crate) enum ArtifactFault {
     /// The file is present but is not exactly its committed bytes, or cannot
     /// be read safely: `storage_integrity_fault`.
     Integrity,
+    /// Verification ran out of time. This says nothing about stored integrity.
+    VerificationUnavailable,
 }
 
 /// Read one committed file through a fresh confined, no-follow private
@@ -634,11 +636,12 @@ pub(crate) enum ArtifactFault {
 /// reported as found: nothing is re-hashed into the record, rebuilt,
 /// rewritten or run as another attempt. A reference that is not a generated
 /// object name is never opened.
-pub(crate) fn read_committed(
+pub(crate) fn read_committed_until(
     root: &OwnedRoot,
     file: &CommittedFile,
+    deadline: Instant,
 ) -> Result<Vec<u8>, ArtifactFault> {
-    let deadline = read_deadline();
+    check_read_deadline(deadline)?;
     let mut reader = open_committed(root, file, PublicationLimitsMode::Rp01)?;
     let mut bytes = vec![0; file.byte_length as usize];
     reader
@@ -648,7 +651,7 @@ pub(crate) fn read_committed(
         .read(&mut [0])
         .map_err(|_| ArtifactFault::Integrity)?
         != 0
-        || digest(&bytes, deadline).map_err(|_| ArtifactFault::Integrity)? != file.sha256
+        || digest(&bytes, deadline).map_err(verification_fault)? != file.sha256
     {
         return Err(ArtifactFault::Integrity);
     }
@@ -679,19 +682,29 @@ fn open_committed(
         .map_err(|_| ArtifactFault::Integrity)
 }
 
-fn read_deadline() -> Instant {
-    Instant::now() + std::time::Duration::from_secs(30)
+fn verification_fault(error: PublicationError) -> ArtifactFault {
+    match error {
+        PublicationError::Deadline => ArtifactFault::VerificationUnavailable,
+        _ => ArtifactFault::Integrity,
+    }
+}
+
+fn check_read_deadline(deadline: Instant) -> Result<(), ArtifactFault> {
+    budget(deadline).map_err(verification_fault)
 }
 
 fn check_committed(
     root: &OwnedRoot,
     file: &CommittedFile,
     mode: PublicationLimitsMode,
+    deadline: Instant,
 ) -> Result<(), ArtifactFault> {
+    check_read_deadline(deadline)?;
     let reader = open_committed(root, file, mode)?;
-    match stream_digest(reader, file.byte_length, read_deadline()) {
+    match stream_digest(reader, file.byte_length, deadline) {
         Ok(digest) if digest == file.sha256 => Ok(()),
-        _ => Err(ArtifactFault::Integrity),
+        Ok(_) => Err(ArtifactFault::Integrity),
+        Err(error) => Err(verification_fault(error)),
     }
 }
 
@@ -699,8 +712,9 @@ fn extended_profile(
     root: &OwnedRoot,
     result_id: &str,
     manifest_file: &CommittedFile,
+    deadline: Instant,
 ) -> Result<Box<PartSetManifest>, ArtifactFault> {
-    let bytes = read_committed(root, manifest_file)?;
+    let bytes = read_committed_until(root, manifest_file, deadline)?;
     match dissect3d_api::decode_any_result_manifest(&bytes) {
         Ok(ParsedResultManifest::PartSet10(manifest))
             if manifest.result_id == result_id
@@ -740,25 +754,26 @@ pub(crate) enum VerifiedArtifact {
     },
 }
 
-pub(crate) fn open_verified_artifact(
+pub(crate) fn open_verified_artifact_until(
     root: &OwnedRoot,
     stored: &StoredResultFile,
+    deadline: Instant,
 ) -> Result<VerifiedArtifact, ArtifactFault> {
+    check_read_deadline(deadline)?;
     let file = &stored.file;
     if file.byte_length <= ARTIFACT_BYTES_PER_ATTEMPT_MAX {
-        return read_committed(root, file).map(VerifiedArtifact::Buffered);
+        return read_committed_until(root, file, deadline).map(VerifiedArtifact::Buffered);
     }
     let (result_id, manifest_file) = stored
         .extended_artifact_profile
         .as_ref()
         .ok_or(ArtifactFault::Integrity)?;
-    let manifest = extended_profile(root, result_id, manifest_file)?;
+    let manifest = extended_profile(root, result_id, manifest_file, deadline)?;
     require_matching_descriptor(&manifest, stored)?;
     let mut reader = open_committed(root, file, PublicationLimitsMode::PartSet10)?;
 
     // Hash each boundary from the same bytes used for the committed SHA-256.
     // The accepted 256 MiB cap permits at most 4096 32-byte witnesses.
-    let deadline = read_deadline();
     let mut buffer = [0; ARTIFACT_STREAM_CHUNK_BYTES];
     let mut hash = Sha256::new();
     let mut chunk_digests = Vec::with_capacity(
@@ -767,7 +782,7 @@ pub(crate) fn open_verified_artifact(
     );
     let mut remaining = file.byte_length;
     while remaining != 0 {
-        budget(deadline).map_err(|_| ArtifactFault::Integrity)?;
+        check_read_deadline(deadline)?;
         let length = remaining.min(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
         let chunk = &mut buffer[..length];
         reader
@@ -785,7 +800,7 @@ pub(crate) fn open_verified_artifact(
     {
         return Err(ArtifactFault::Integrity);
     }
-    budget(deadline).map_err(|_| ArtifactFault::Integrity)?;
+    check_read_deadline(deadline)?;
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|_| ArtifactFault::Integrity)?;
@@ -798,14 +813,16 @@ pub(crate) fn open_verified_artifact(
 /// Verify all committed files of one result for `GET /v1/results` availability
 /// reporting (`RP-003`, `RP-004`, `RP-S09`). Integrity faults take precedence
 /// over missing files; nothing is mutated or regenerated.
-pub(crate) fn check_result_availability(
+pub(crate) fn check_result_availability_until(
     root: &OwnedRoot,
     row: &RawResultRow,
-) -> dissect3d_api::ResultAvailability {
+    deadline: Instant,
+) -> Result<dissect3d_api::ResultAvailability, ArtifactFault> {
     use dissect3d_api::ResultAvailability;
+    check_read_deadline(deadline)?;
     let files = &row.files;
     if files.is_empty() {
-        return ResultAvailability::IntegrityFault;
+        return Ok(ResultAvailability::IntegrityFault);
     }
     let mut missing = false;
     let mut profile = None;
@@ -820,29 +837,33 @@ pub(crate) fn check_result_availability(
                     .map(|stored| &stored.file)
                     .find(|f| f.role == FileRole::Manifest && f.object_name == row.publication_id)
                     .ok_or(ArtifactFault::Integrity)?;
-                extended_profile(root, &row.result_id, manifest_file)
+                extended_profile(root, &row.result_id, manifest_file, deadline)
             });
             profile
                 .as_ref()
                 .map_err(|fault| *fault)
                 .and_then(|manifest| {
                     require_matching_descriptor(manifest, stored)?;
-                    check_committed(root, file, PublicationLimitsMode::PartSet10)
+                    check_committed(root, file, PublicationLimitsMode::PartSet10, deadline)
                 })
         } else {
-            check_committed(root, file, PublicationLimitsMode::Rp01)
+            check_committed(root, file, PublicationLimitsMode::Rp01, deadline)
         };
         match checked {
             Ok(_) => {}
             Err(ArtifactFault::Unavailable) => missing = true,
-            Err(ArtifactFault::Integrity) => return ResultAvailability::IntegrityFault,
+            Err(ArtifactFault::Integrity) => return Ok(ResultAvailability::IntegrityFault),
+            Err(ArtifactFault::VerificationUnavailable) => {
+                return Err(ArtifactFault::VerificationUnavailable);
+            }
         }
     }
-    if missing {
+    check_read_deadline(deadline)?;
+    Ok(if missing {
         ResultAvailability::Unavailable
     } else {
         ResultAvailability::Available
-    }
+    })
 }
 
 fn remove_everywhere(root: &OwnedRoot, name: &str) -> Result<(), PublicationError> {

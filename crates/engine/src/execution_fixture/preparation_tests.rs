@@ -268,6 +268,8 @@ async fn the_installed_worker_runs_a_supervised_copy_attempt() {
         stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
         publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         device_grant: None,
+        #[cfg(feature = "test-support")]
+        evidence: None,
         limits: SupervisionLimits {
             handshake: SupervisionLimits::CONTRACT.handshake,
             load: SupervisionLimits::CONTRACT.load,

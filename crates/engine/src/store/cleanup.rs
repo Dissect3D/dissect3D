@@ -47,6 +47,21 @@ pub(crate) struct CleanupEvidence {
     identity: dissect3d_platform::WorkerIdentity,
     kind: EvidenceKind,
 }
+
+/// Redacted private evidence key for the native launch, including its creation
+/// marker and session binding. This does not confer any cleanup authority.
+#[cfg(feature = "test-support")]
+pub(crate) fn conformance_launch_id(identity: &dissect3d_platform::WorkerIdentity) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(identity.session_nonce);
+    for process in std::iter::once(&identity.process).chain(identity.guardian.as_ref()) {
+        digest.update(process.pid.to_le_bytes());
+        digest.update((process.start_marker.len() as u64).to_le_bytes());
+        digest.update(process.start_marker.as_bytes());
+    }
+    digest.finalize().into()
+}
 /// What established the termination. Restart evidence stays distinguishable
 /// from a live witness in the recorded cleanup reason (decision 2026-11-24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

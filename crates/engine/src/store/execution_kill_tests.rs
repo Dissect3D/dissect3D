@@ -31,10 +31,10 @@ use super::results::{PublicationReservation, ReclaimBatch};
 use super::results_commit::{CommitOutcome, PublicationCommit, PublicationReceipt};
 use super::retry_tests::authorize;
 use super::*;
+use crate::domain::attempt_observation::AttemptPhase;
 use crate::execution::controller::{
     ControllerStore, ExecutionDependencies, ExecutionLimits, start,
 };
-use crate::execution::progress::AttemptPhase;
 use crate::execution::scheduler::DispatchStore;
 use crate::execution::supervisor::LaunchLedger;
 use crate::execution::types::StopIntent;

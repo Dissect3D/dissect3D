@@ -9,8 +9,8 @@
 use super::{AuthorizedRequest, ServiceState, access};
 use crate::CoreError;
 use crate::publication::storage::{
-    ARTIFACT_STREAM_CHUNK_BYTES, ArtifactFault, VerifiedArtifact, check_result_availability,
-    open_verified_artifact, read_committed,
+    ARTIFACT_STREAM_CHUNK_BYTES, ArtifactFault, VerifiedArtifact, check_result_availability_until,
+    open_verified_artifact_until, read_committed_until,
 };
 use crate::store::results::generated_name;
 use axum::body::Body;
@@ -24,9 +24,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use dissect3d_api::{ErrorCode, MANIFEST_BYTES_MAX, ResultsQuery, validate_result_filename};
 use sha2::{Digest, Sha256};
-use std::io;
+use std::io::{self, Read};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
 
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
 
@@ -35,6 +36,66 @@ pub(super) fn routes() -> Router<Arc<ServiceState>> {
         .route("/v1/results", get(list))
         .route("/v1/results/{result_id}/manifest", get(manifest))
         .route("/v1/artifacts/{artifact_id}", get(artifact))
+}
+
+/// Admission covers queued and running work, including abandoned requests.
+#[derive(Clone)]
+struct ReadBudget {
+    deadline: Instant,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl ReadBudget {
+    fn admit(state: &ServiceState, request: &Request<Body>) -> Result<Self, ArtifactFault> {
+        let deadline = request
+            .extensions()
+            .get::<super::RequestDeadline>()
+            .map_or_else(
+                || {
+                    Instant::now()
+                        + Duration::from_millis(u64::from(state.policy.request_timeout_ms))
+                },
+                super::RequestDeadline::for_result_read,
+            );
+        let permit = state
+            .result_read_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ArtifactFault::VerificationUnavailable)?;
+        let budget = Self {
+            deadline,
+            permit: Arc::new(permit),
+        };
+        budget.check()?;
+        Ok(budget)
+    }
+
+    fn check(&self) -> Result<(), ArtifactFault> {
+        if Instant::now() >= self.deadline {
+            Err(ArtifactFault::VerificationUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Instant) -> T + Send + 'static,
+    ) -> Result<T, ArtifactFault> {
+        self.check()?;
+        let owner = self.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            owner.check()?;
+            let _permit = owner.permit;
+            Ok(work(owner.deadline))
+        });
+        let result = tokio::time::timeout_at(self.deadline.into(), task)
+            .await
+            .map_err(|_| ArtifactFault::VerificationUnavailable)?
+            .map_err(|_| ArtifactFault::VerificationUnavailable)??;
+        self.check()?;
+        Ok(result)
+    }
 }
 
 async fn list(
@@ -61,42 +122,34 @@ async fn list(
                 );
             }
         };
+    let budget = match ReadBudget::admit(&state, &request) {
+        Ok(budget) => budget,
+        Err(fault) => return map_artifact_fault(fault),
+    };
     let store = state.store.clone();
-    let raw = match tokio::task::spawn_blocking(move || {
-        store.list_results_raw(authorized.context, query)
-    })
-    .await
+    let raw = match budget
+        .blocking(move |_| store.list_results_raw(authorized.context, query))
+        .await
     {
         Ok(Ok(raw)) => raw,
         Ok(Err(problem)) => return super::jobs::error(problem),
-        Err(_) => {
-            return access::error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::StoreUnavailable,
-                true,
-            );
-        }
+        Err(fault) => return map_artifact_fault(fault),
     };
     let root = state.diagnostic_root.clone();
-    let page = match tokio::task::spawn_blocking(move || {
-        let availabilities = raw
-            .rows
-            .iter()
-            .map(|row| check_result_availability(&root, row))
-            .collect::<Vec<_>>();
-        raw.pack(&availabilities)
-    })
-    .await
+    let page = match budget
+        .blocking(move |deadline| {
+            let availabilities = raw
+                .rows
+                .iter()
+                .map(|row| check_result_availability_until(&root, row, deadline))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(raw.pack(&availabilities))
+        })
+        .await
     {
-        Ok(Ok(page)) => page,
-        Ok(Err(problem)) => return super::jobs::error(problem),
-        Err(_) => {
-            return access::error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::StorageUnavailable,
-                true,
-            );
-        }
+        Ok(Ok(Ok(page))) => page,
+        Ok(Ok(Err(problem))) => return super::jobs::error(problem),
+        Ok(Err(fault)) | Err(fault) => return map_artifact_fault(fault),
     };
     Json(page).into_response()
 }
@@ -113,21 +166,18 @@ async fn manifest(
     if !generated_name(&result_id, "res_") {
         return access::error_response(StatusCode::NOT_FOUND, ErrorCode::NotFound, false);
     }
+    let budget = match ReadBudget::admit(&state, &request) {
+        Ok(budget) => budget,
+        Err(fault) => return map_artifact_fault(fault),
+    };
     let store = state.store.clone();
-    let stored = match tokio::task::spawn_blocking(move || {
-        store.result_manifest_file(authorized.context, result_id)
-    })
-    .await
+    let stored = match budget
+        .blocking(move |_| store.result_manifest_file(authorized.context, result_id))
+        .await
     {
         Ok(Ok(stored)) => stored,
         Ok(Err(error)) => return map_store_error(error),
-        Err(_) => {
-            return access::error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::StoreUnavailable,
-                true,
-            );
-        }
+        Err(fault) => return map_artifact_fault(fault),
     };
     if stored.file.byte_length > MANIFEST_BYTES_MAX as u64 {
         return access::error_response(
@@ -138,16 +188,12 @@ async fn manifest(
     }
     let root = state.diagnostic_root.clone();
     let file = stored.file.clone();
-    let bytes = match tokio::task::spawn_blocking(move || read_committed(&root, &file)).await {
+    let bytes = match budget
+        .blocking(move |deadline| read_committed_until(&root, &file, deadline))
+        .await
+    {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(fault)) => return map_artifact_fault(fault),
-        Err(_) => {
-            return access::error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::StorageUnavailable,
-                true,
-            );
-        }
+        Ok(Err(fault)) | Err(fault) => return map_artifact_fault(fault),
     };
     let digest = hex_sha256(&stored.file.sha256);
     let Ok(length_header) = HeaderValue::from_str(&bytes.len().to_string()) else {
@@ -186,22 +232,19 @@ async fn artifact(
     if !generated_name(&artifact_id, "art_") {
         return access::error_response(StatusCode::NOT_FOUND, ErrorCode::NotFound, false);
     }
+    let budget = match ReadBudget::admit(&state, &request) {
+        Ok(budget) => budget,
+        Err(fault) => return map_artifact_fault(fault),
+    };
     let store = state.store.clone();
     let auth_for_lookup = authorized.context.clone();
-    let stored = match tokio::task::spawn_blocking(move || {
-        store.result_artifact_file(auth_for_lookup, artifact_id)
-    })
-    .await
+    let stored = match budget
+        .blocking(move |_| store.result_artifact_file(auth_for_lookup, artifact_id))
+        .await
     {
         Ok(Ok(stored)) => stored,
         Ok(Err(error)) => return map_store_error(error),
-        Err(_) => {
-            return access::error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::StoreUnavailable,
-                true,
-            );
-        }
+        Err(fault) => return map_artifact_fault(fault),
     };
     if validate_result_filename(&stored.filename).is_err() || !safe_media_type(&stored.media_type) {
         return access::error_response(
@@ -215,18 +258,13 @@ async fn artifact(
     // compare each streaming chunk with a witness from that same pass.
     let root = state.diagnostic_root.clone();
     let verified = stored.clone();
-    let content =
-        match tokio::task::spawn_blocking(move || open_verified_artifact(&root, &verified)).await {
-            Ok(Ok(content)) => content,
-            Ok(Err(fault)) => return map_artifact_fault(fault),
-            Err(_) => {
-                return access::error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    ErrorCode::StorageUnavailable,
-                    true,
-                );
-            }
-        };
+    let content = match budget
+        .blocking(move |deadline| open_verified_artifact_until(&root, &verified, deadline))
+        .await
+    {
+        Ok(Ok(content)) => content,
+        Ok(Err(fault)) | Err(fault) => return map_artifact_fault(fault),
+    };
     let digest = hex_sha256(&stored.file.sha256);
     let disposition = format!("attachment; filename=\"{}\"", stored.filename);
     let (Ok(content_type), Ok(content_length), Ok(digest_header), Ok(disposition_header)) = (
@@ -251,16 +289,18 @@ async fn artifact(
             None,
             state.store.clone(),
             authorized.context,
+            budget,
         )),
         VerifiedArtifact::Chunked {
             reader,
             chunk_digests,
         } => Body::from_stream(artifact_body_stream(
-            tokio::fs::File::from_std(reader),
+            reader,
             stored.file.byte_length,
             Some(chunk_digests),
             state.store.clone(),
             authorized.context,
+            budget,
         )),
     };
     let mut response = Response::new(body);
@@ -275,11 +315,12 @@ async fn artifact(
 }
 
 fn artifact_body_stream(
-    reader: impl AsyncRead + Unpin,
+    reader: impl Read + Send + 'static,
     length: u64,
     chunk_digests: Option<Vec<[u8; 32]>>,
     store: Arc<crate::Store>,
     auth: crate::AuthContext,
+    budget: ReadBudget,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
     let stream_state = StreamState {
         reader,
@@ -289,33 +330,28 @@ fn artifact_body_stream(
         store,
         auth,
     };
-    futures_util::stream::unfold(stream_state, |mut state| async move {
+    futures_util::stream::unfold(Some((stream_state, budget)), |state| async move {
+        let (mut state, budget) = state?;
         if state.remaining == 0 {
             return None;
         }
-        if state.sent {
-            let store = state.store.clone();
-            let auth = state.auth.clone();
-            let active = tokio::task::spawn_blocking(move || {
-                store.check_active_grant(auth, "artifacts.read")
+        let read = budget
+            .blocking(move |deadline| {
+                let chunk = state.read_verified_chunk(deadline)?;
+                Ok((chunk, state))
             })
             .await;
-            if !matches!(active, Ok(Ok(()))) {
-                state.remaining = 0;
-                return Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "credential revoked",
-                    )),
-                    state,
-                ));
-            }
-        }
-        let chunk = state.read_verified_chunk().await;
-        if chunk.is_err() {
-            state.remaining = 0;
-        }
-        Some((chunk, state))
+        Some(match read {
+            Ok(Ok((chunk, state))) => (Ok(chunk), Some((state, budget))),
+            Ok(Err(error)) => (Err(error), None),
+            Err(_) => (
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "result verification unavailable",
+                )),
+                None,
+            ),
+        })
     })
 }
 
@@ -328,17 +364,30 @@ struct StreamState<R> {
     auth: crate::AuthContext,
 }
 
-impl<R: AsyncRead + Unpin> StreamState<R> {
-    async fn read_verified_chunk(&mut self) -> io::Result<axum::body::Bytes> {
+impl<R: Read> StreamState<R> {
+    fn read_verified_chunk(&mut self, deadline: Instant) -> io::Result<axum::body::Bytes> {
+        if self.sent
+            && self
+                .store
+                .check_active_grant(self.auth.clone(), "artifacts.read")
+                .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "credential revoked",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let len = self.remaining.min(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
         let mut bytes = vec![0; len];
-        self.reader.read_exact(&mut bytes).await?;
+        self.reader.read_exact(&mut bytes)?;
         let remaining = self.remaining - len as u64;
         if let Some(digests) = &mut self.chunk_digests {
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             if digests.next() != Some(digest)
-                || (remaining == 0
-                    && (digests.len() != 0 || self.reader.read(&mut [0]).await? != 0))
+                || (remaining == 0 && (digests.len() != 0 || self.reader.read(&mut [0])? != 0))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -357,6 +406,11 @@ fn map_artifact_fault(fault: ArtifactFault) -> Response {
         ArtifactFault::Unavailable => {
             access::error_response(StatusCode::GONE, ErrorCode::ArtifactUnavailable, false)
         }
+        ArtifactFault::VerificationUnavailable => access::error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::StorageUnavailable,
+            true,
+        ),
         ArtifactFault::Integrity => access::error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::StorageIntegrityFault,

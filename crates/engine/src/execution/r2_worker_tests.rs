@@ -135,6 +135,8 @@ impl Attempt {
             stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             device_grant: None,
+            #[cfg(feature = "test-support")]
+            evidence: None,
             limits: SupervisionLimits {
                 // The worker hashes its own executable before `hello`; a large
                 // unoptimized test binary needs the contract's handshake bound.

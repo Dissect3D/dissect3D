@@ -695,6 +695,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         Arc::clone(&loaded),
         updates,
     ));
+    #[cfg(feature = "test-support")]
+    let evidence = plan.evidence.clone();
     let exit = WorkerSupervisor::run_until(
         &record,
         plan,
@@ -750,6 +752,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 staging,
                 inputs,
                 part_set,
+                #[cfg(feature = "test-support")]
+                evidence,
             };
             let outcome = publish(store, root, request).await;
             if held_idle && !matches!(outcome, PublishOutcome::Published(_)) {

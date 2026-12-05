@@ -19,6 +19,8 @@ mod adapter;
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/attempts.rs"]
 pub(crate) mod attempts;
+#[cfg(feature = "test-support")]
+pub(crate) mod conformance_stdout;
 // Discovery facts of the execution host (WE-P06/6).
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/observations.rs"]

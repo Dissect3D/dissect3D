@@ -177,6 +177,8 @@ pub struct TestAdapterHostConfig {
     pub catalog_packages: Vec<PathBuf>,
     pub disallow_undeclared_cpu_fallback: bool,
     pub network_denied: bool,
+    /// Emit private observations on the explicit test host's stdout.
+    pub conformance_evidence: bool,
     /// A deterministic reference-adapter fault name.
     pub inject_adapter_fault: Option<String>,
     /// An extra manifest required feature for fail-closed client checks.
@@ -226,6 +228,9 @@ impl TestAdapterHostConfig {
             launch,
             host_sha256,
             repo_root,
+            evidence: self
+                .conformance_evidence
+                .then(crate::execution_fixture::conformance_stdout::observe_one_attempt),
         }))
     }
 }

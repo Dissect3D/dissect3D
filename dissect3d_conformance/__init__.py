@@ -7,7 +7,7 @@ passing report is conformance evidence for that exact configuration, not
 production support or hardware validation.
 """
 
-KIT_VERSION = "1.0"
+KIT_VERSION = "1.1"
 REPORT_VERSION = "1.0"
 CHECK_IDS = (
     "protocol_legality_and_wire_fixtures",

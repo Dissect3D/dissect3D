@@ -192,6 +192,8 @@ impl Case {
                 identity: inputs.identities[0].clone(),
                 reader: self.root.open_immutable_input(&input_name).unwrap(),
             }],
+            #[cfg(feature = "test-support")]
+            evidence: None,
             part_set: None,
         }
     }

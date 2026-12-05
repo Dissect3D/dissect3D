@@ -562,6 +562,8 @@ fn a_refused_candidate_finalizes_through_the_real_store() {
                 identity,
                 reader: f.root.open_immutable_input(&probe).unwrap(),
             }],
+            #[cfg(feature = "test-support")]
+            evidence: None,
             part_set: None,
         },
     );
@@ -693,6 +695,8 @@ fn part_set_request(
                 reader: f.root.open_immutable_input(&path).unwrap(),
             })
             .collect(),
+        #[cfg(feature = "test-support")]
+        evidence: None,
         part_set: Some(PartSetPublishContext {
             task_shape: TaskShape::ImagePartCount,
             output_policy: PartSetOutputPolicy {
@@ -717,8 +721,8 @@ fn part_set_request(
 fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
     use crate::publication::service::{PublishOutcome, publish_blocking};
     use crate::publication::storage::{
-        ARTIFACT_STREAM_CHUNK_BYTES, VerifiedArtifact, check_result_availability,
-        open_verified_artifact, read_committed,
+        ARTIFACT_STREAM_CHUNK_BYTES, VerifiedArtifact, check_result_availability_until,
+        open_verified_artifact_until, read_committed_until,
     };
     use dissect3d_api::{ResultAvailability, ResultsQuery};
     use sha2::Digest;
@@ -758,7 +762,12 @@ fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
         .result_manifest_file(results_auth.clone(), receipt.result_id)
         .unwrap();
     let manifest = dissect3d_api::decode_part_set_manifest(
-        &read_committed(&f.root, &manifest_file.file).unwrap(),
+        &read_committed_until(
+            &f.root,
+            &manifest_file.file,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(manifest.files.len(), 18);
@@ -775,7 +784,8 @@ fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
     let VerifiedArtifact::Chunked {
         mut reader,
         chunk_digests,
-    } = open_verified_artifact(&f.root, &stored).unwrap()
+    } = open_verified_artifact_until(&f.root, &stored, Instant::now() + Duration::from_secs(5))
+        .unwrap()
     else {
         panic!("oversized artifact must use chunk verification");
     };
@@ -794,7 +804,12 @@ fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
         .unwrap();
     assert_eq!(page.rows.len(), 1);
     assert_eq!(
-        check_result_availability(&f.root, &page.rows[0]),
+        check_result_availability_until(
+            &f.root,
+            &page.rows[0],
+            Instant::now() + Duration::from_secs(5)
+        )
+        .unwrap(),
         ResultAvailability::Available
     );
     for (column, invalid) in [("filename", "different.json"), ("media_type", "text/plain")] {
@@ -817,11 +832,16 @@ fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
             .result_artifact_file(auth, detail.artifact_id.clone())
             .unwrap();
         assert!(matches!(
-            open_verified_artifact(&f.root, &stored),
+            open_verified_artifact_until(&f.root, &stored, Instant::now() + Duration::from_secs(5)),
             Err(crate::publication::storage::ArtifactFault::Integrity)
         ));
         assert_eq!(
-            check_result_availability(&f.root, &page.rows[0]),
+            check_result_availability_until(
+                &f.root,
+                &page.rows[0],
+                Instant::now() + Duration::from_secs(5)
+            )
+            .unwrap(),
             ResultAvailability::IntegrityFault
         );
         db.execute(&sql, [original, &detail.artifact_id]).unwrap();

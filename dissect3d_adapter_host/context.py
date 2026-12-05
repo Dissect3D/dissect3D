@@ -1,5 +1,6 @@
 """Attempt-scoped adapter services."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -47,12 +48,22 @@ class AttemptInputs:
         listed = os.environ.get("DISSECT3D_WORKER_INPUTS", "")
         if self.inherited and listed:
             handles = listed.split(",")
-            if len(handles) > 18 or len(set(handles)) != len(handles):
+            if (len(handles) > 18 or len(set(handles)) != len(handles)
+                    or any(not re.fullmatch(r"[1-9][0-9]{0,19}", handle) for handle in handles)):
                 raise ValueError("invalid inherited input list")
             if set(handles) & set(os.environ["DISSECT3D_WORKER_CONTROL"].split(":")):
                 raise ValueError("input overlaps control pipe")
-            for handle in handles:
-                self.sources[handle] = adopt(handle, "rb")
+            try:
+                for handle in handles:
+                    self.sources[handle] = adopt(handle, "rb")
+            except (OSError, ValueError, OverflowError):
+                self.close()
+                raise
+
+    def close(self):
+        while self.sources:
+            _, source = self.sources.popitem()
+            source.close()
 
     def read(self, handle, limit):
         if self.inherited:
@@ -85,14 +96,26 @@ class AdapterContext:
         self._cache = {}
         self.progress = None
 
-    def read_input(self, role):
-        if role not in self._cache:
-            entry = self.roles[role]
+    def read_input(self, role, index=None):
+        members = self.roles.get(role)
+        if members is None:
+            raise ValueError("unknown input role")
+        if index is None:
+            if len(members) != 1:
+                raise ValueError("repeated input role requires an index")
+            index = 0
+        if type(index) is not int or not 0 <= index < len(members):
+            raise ValueError("input member index is out of range")
+        key = (role, index)
+        if key not in self._cache:
+            entry = members[index]
             data = self._inputs.read(entry["handle"], entry["byte_length"])
             if len(data) != entry["byte_length"]:
                 raise ValueError("input length mismatch")
-            self._cache[role] = data
-        return self._cache[role]
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise ValueError("input digest mismatch")
+            self._cache[key] = data
+        return self._cache[key]
 
     def is_canceled(self):
         return self.cancel_event.is_set()

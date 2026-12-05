@@ -37,11 +37,9 @@ pub(super) fn authorize(f: &Fixture) -> AuthContext {
 }
 pub(super) fn prerequisites(f: &Fixture) -> RetryPrerequisites {
     RetryPrerequisites {
-        prepared: [PreparedAdmission::from_verified_fixture(
-            &f.prepared.readiness,
-        )]
-        .into_iter()
-        .collect(),
+        prepared: vec![
+            PreparedAdmission::from_verified_fixture(&f.prepared.readiness).retry_selection(),
+        ],
         reconciled: true,
     }
 }
@@ -557,9 +555,7 @@ fn unavailable_input_storage_fault_or_unprepared_resolution_is_refused() {
     let mut other = prerequisites(&f);
     let mut readiness = f.prepared.readiness.clone();
     readiness.snapshot.check_id = "another-prepared-check".into();
-    other.prepared = [PreparedAdmission::from_verified_fixture(&readiness)]
-        .into_iter()
-        .collect();
+    other.prepared = vec![PreparedAdmission::from_verified_fixture(&readiness).retry_selection()];
     assert_eq!(
         unavailable("other-readiness", other),
         ErrorCode::RetryPrerequisiteUnavailable

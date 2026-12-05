@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -9,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from dissect3d_adapter_host.context import (
-    AdapterContext, NetworkDeniedError, UndeclaredFallbackError,
+    AdapterContext, AttemptInputs, NetworkDeniedError, UndeclaredFallbackError,
     diagnostic_environment, deny_network,
 )
 from dissect3d_adapter_host.host import (
@@ -108,6 +110,53 @@ class HostTests(unittest.TestCase):
     def test_lifecycle_on_direct_pipes(self):
         self._exercise_cancel(during_load=False)
 
+    def test_repeated_role_order_and_held_release(self):
+        self._exercise_cancel(during_load=False, repeated=True)
+
+    def test_guard_denials_caught_during_cancel_release_prevent_ack(self):
+        for guard in ("network", "fallback"):
+            with self.subTest(guard=guard):
+                self._exercise_cancel(during_load=False, guard_in_release=guard)
+
+    def test_unused_and_partially_adopted_handles_close(self):
+        first = io.BytesIO(b"abc")
+        env = {"DISSECT3D_WORKER_CONTROL": "3:4", "DISSECT3D_WORKER_INPUTS": "5,6"}
+        with patch.dict(os.environ, env), patch(
+            "dissect3d_adapter_host.context.adopt", side_effect=[first, ValueError("invalid")]
+        ):
+            with self.assertRaises(ValueError):
+                AttemptInputs()
+            self.assertTrue(first.closed)
+        first = io.BytesIO(b"abc")
+        second = io.BytesIO(b"def")
+        with patch.dict(os.environ, env), patch(
+            "dissect3d_adapter_host.context.adopt", side_effect=[first, second]
+        ):
+            with closing(AttemptInputs()) as inputs:
+                self.assertEqual(inputs.read("5", 3), b"abc")
+                self.assertTrue(first.closed)
+                self.assertFalse(second.closed)
+            self.assertTrue(second.closed)
+
+    def test_input_member_checks_declared_length_and_digest_before_caching(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True):
+            path = Path(tmp) / "image"
+            path.write_bytes(b"abc")
+            context = AdapterContext(Path(tmp), [], AttemptInputs())
+            entry = {"handle": str(path), "byte_length": 3, "sha256": "0" * 64}
+            context.roles = {"image": [entry]}
+            with self.assertRaisesRegex(ValueError, "digest"):
+                context.read_input("image")
+            entry["sha256"] = hashlib.sha256(b"abc").hexdigest()
+            entry["byte_length"] = 2
+            with self.assertRaisesRegex(ValueError, "bound"):
+                context.read_input("image")
+            entry["byte_length"] = 4
+            with self.assertRaisesRegex(ValueError, "length"):
+                context.read_input("image")
+            entry["byte_length"] = 3
+            self.assertEqual(context.read_input("image"), b"abc")
+
     def test_cancel_interrupts_cooperative_load(self):
         self._exercise_cancel(during_load=True)
 
@@ -120,10 +169,14 @@ class HostTests(unittest.TestCase):
                 payload={"extra": True},
             ), session)
 
-    def _exercise_cancel(self, during_load):
+    def _exercise_cancel(self, during_load, repeated=False, guard_in_release=None):
         adapter = """
 import os
+from pathlib import Path
+import socket
 import time
+
+from dissect3d_adapter_host.context import NetworkDeniedError, UndeclaredFallbackError
 
 class Probe:
     def describe(self):
@@ -141,14 +194,45 @@ class Probe:
         return {"loaded": True}
 
     def execute(self, attempt, context):
-        assert context.read_input("mesh") == context.read_input("mesh") == b"abc"
+        if len(attempt["inputs"]) == 2:
+            assert context.read_input("mesh", 1) == b"def"
+            assert context.read_input("mesh", 0) == context.read_input("mesh", 0) == b"abc"
+            for role, index in [("mesh", None), ("mesh", -1), ("mesh", 2),
+                                ("mesh", True), ("missing", 0)]:
+                try:
+                    context.read_input(role, index)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("ambiguous or invalid role lookup succeeded")
+        else:
+            assert context.read_input("mesh") == context.read_input("mesh") == b"abc"
         context.report_progress("running", 0.25)
         while not context.is_canceled():
             time.sleep(0.01)
+        (Path(__file__).parent / "execute_returned").touch()
 
     def release(self, context):
-        from pathlib import Path
-        (Path(__file__).parent / "released").touch()
+        root = Path(__file__).parent
+        if (root / "hold_release").exists():
+            assert (root / "execute_returned").exists()
+            (root / "release_entered").touch()
+            until = time.monotonic() + 4
+            while not (root / "resume_release").exists():
+                if time.monotonic() >= until:
+                    raise AssertionError("held release timed out")
+                time.sleep(0.005)
+        if (root / "network").exists():
+            try:
+                socket.create_connection(("127.0.0.1", 1))
+            except NetworkDeniedError:
+                pass
+        if (root / "fallback").exists():
+            try:
+                context.record_fallback("ordinary-op", "test")
+            except UndeclaredFallbackError:
+                pass
+        (root / "released").touch()
         return {"released": True}
 
     def reset(self, context):
@@ -164,21 +248,36 @@ class Probe:
             params.write_text("{}", encoding="utf-8")
             source = root / "mesh"
             source.write_bytes(b"abc")
+            entries = [dict(handle=str(source), role="mesh", byte_length=3,
+                            sha256=hashlib.sha256(b"abc").hexdigest())]
+            if repeated:
+                second = root / "second"
+                second.write_bytes(b"def")
+                entries.append(dict(handle=str(second), role="mesh", byte_length=3,
+                                    sha256=hashlib.sha256(b"def").hexdigest()))
+                (root / "hold_release").touch()
+            if guard_in_release:
+                (root / guard_in_release).touch()
             session = "ses_" + "1" * 32
             env = dict(os.environ, PYTHONPATH=tmp, DISSECT3D_WORKER_SESSION=session,
                        DISSECT3D_FAKE_SECRET="private-marker")
             env.pop("DISSECT3D_WORKER_CONTROL", None)
+            if guard_in_release:
+                env.update(DISSECT3D_NETWORK_DENIED="1", DISSECT3D_DISALLOW_UNDECLARED_FALLBACK="1")
             with subprocess.Popen(
                 [sys.executable, "-m", "dissect3d_adapter_host", "--adapter-module",
                  "probe", "--adapter-class", "Probe"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
             ) as worker:
                 try:
-                    frames = queue.Queue()
+                    frames = queue.Queue(maxsize=16)
 
                     def read_reports():
-                        while line := worker.stdout.readline():
-                            frames.put(line)
+                        for _ in range(16):
+                            line = worker.stdout.readline(65537)
+                            frames.put_nowait(line)
+                            if not line:
+                                break
 
                     reader = threading.Thread(target=read_reports, daemon=True)
                     reader.start()
@@ -213,17 +312,30 @@ class Probe:
                                          hashlib.sha256(resolution.read_bytes()).hexdigest())
                         send("execute", dict(grant_id=grant, output_staging_handle=tmp,
                                              effective_parameters_handle=str(params),
-                                             inputs=[dict(handle=str(source), role="mesh", byte_length=3,
-                                                          sha256=hashlib.sha256(b"abc").hexdigest())]), 3, True)
+                                             inputs=entries), 3, True)
                         self.assertEqual(receive("progress"), dict(stage="running", fraction=0.25))
                     send("ping", {}, 4)
                     receive("pong")
                     send("cancel", {"reason": "user_cancel"}, 5, True)
+                    if repeated:
+                        deadline = time.monotonic() + 2
+                        while not (root / "release_entered").exists():
+                            self.assertLess(time.monotonic(), deadline, "release was never entered")
+                            time.sleep(0.005)
+                        with self.assertRaises(queue.Empty):
+                            frames.get(timeout=0.1)
+                        (root / "resume_release").touch()
+                    if guard_in_release:
+                        self.assertEqual(worker.wait(timeout=5), 1)
+                        reader.join(timeout=5)
+                        self.assertTrue((root / "released").is_file())
+                        self.assertEqual(frames.get(timeout=5), b"", "guard denial emitted a report")
+                        return
                     receive("cancel_ack")
                     self.assertTrue((root / "released").is_file())
                     self.assertEqual(worker.wait(timeout=5), 0)
                     reader.join(timeout=5)
-                    self.assertTrue(frames.empty())
+                    self.assertEqual(frames.get(timeout=5), b"", "trailing report")
                     diagnostics = worker.stderr.read()
                     self.assertIn(b"load diagnostic", diagnostics)
                     self.assertIn(b"native diagnostic", diagnostics)

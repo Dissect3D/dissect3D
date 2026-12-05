@@ -9,10 +9,8 @@ use crate::domain::adapter_platform::{
     PartCountRule, PartSetOutputPolicy, PartSetPublishContext, SegmentationFaceRefs, TaskShape,
     ValidationFindings,
 };
+use crate::domain::media::{MediaError, parse_glb_reader_until, parse_part_set_obj_reader_until};
 use crate::store::execution::DispatchRecord;
-use crate::submission::media::{
-    MediaError, parse_glb_reader_until, parse_part_set_obj_reader_until,
-};
 use dissect3d_api::*;
 mod description;
 mod media;
@@ -29,6 +27,8 @@ use std::{
 pub(super) struct PartSetValidationError {
     pub(super) cause: PublicationError,
     pub(super) findings: ValidationFindings,
+    #[cfg(feature = "test-support")]
+    pub(super) lowest_omitted_face: Option<u32>,
 }
 
 impl From<PublicationError> for PartSetValidationError {
@@ -36,6 +36,8 @@ impl From<PublicationError> for PartSetValidationError {
         Self {
             cause,
             findings: ValidationFindings::default(),
+            #[cfg(feature = "test-support")]
+            lowest_omitted_face: None,
         }
     }
 }
@@ -59,6 +61,8 @@ fn finding(
                 .filter(|index| *index < 64),
         }])
         .unwrap_or_default(),
+        #[cfg(feature = "test-support")]
+        lowest_omitted_face: None,
     }
 }
 
@@ -620,7 +624,13 @@ fn segmentation(
     let unassigned = unassigned.ok_or_else(|| finding("missing_unassigned_faces", None, None))?;
     mark_face_indices(unassigned, &mut seen, None, deadline)?;
     if assigned + unassigned.len() != count {
-        return Err(finding("segmentation_incomplete_face_coverage", None, None));
+        let error = finding("segmentation_incomplete_face_coverage", None, None);
+        #[cfg(feature = "test-support")]
+        let error = PartSetValidationError {
+            lowest_omitted_face: Some(lowest_omitted_face(&seen, deadline)?),
+            ..error
+        };
+        return Err(error);
     }
     Ok(Some(PartSetSegmentation {
         input_role: source.role.clone(),
@@ -629,6 +639,18 @@ fn segmentation(
         assigned_face_count: assigned as u64,
         unassigned_input_faces: unassigned.to_vec(),
     }))
+}
+
+#[cfg(feature = "test-support")]
+fn lowest_omitted_face(seen: &[bool], deadline: Instant) -> Result<u32, PublicationError> {
+    for (block, covered) in seen.chunks(1024).enumerate() {
+        budget(deadline)?;
+        if let Some(offset) = covered.iter().position(|assigned| !assigned) {
+            budget(deadline)?;
+            return u32::try_from(block * 1024 + offset).map_err(|_| PublicationError::Limit);
+        }
+    }
+    Err(PublicationError::InvalidCandidate)
 }
 
 fn mark_face_indices(

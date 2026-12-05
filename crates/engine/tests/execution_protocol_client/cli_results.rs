@@ -170,6 +170,7 @@ async fn serve_cli(
         for chunk in body.chunks(65_536) {
             stream.write_all(chunk).await.unwrap();
         }
+        stream.flush().await.unwrap();
         if request_line != "GET /v1/info HTTP/1.1" {
             sent += 1;
             next = replies.next();

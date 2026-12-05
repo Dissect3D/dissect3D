@@ -13,7 +13,7 @@ Evidence validity::
         --recorded-kit-version MAJOR.MINOR --active-kit-version MAJOR.MINOR
 
 Exit status: 0 all selected checks passed, 1 a check failed, 2 usage error,
-3 the package or engine build could not be used (no report is written).
+3 a required package or engine build was rejected.
 """
 
 import argparse
@@ -21,11 +21,14 @@ import json
 import os
 import re
 import sys
+from tempfile import NamedTemporaryFile
+import time
 from pathlib import Path
 
-from . import CHECK_IDS, checks, evidence, harness
+from . import CHECK_IDS, KIT_VERSION, checks, evidence, harness
 
 FAULT = re.compile(r"[a-z0-9_]{1,64}")
+SELECTOR = re.compile(r"[A-Za-z0-9_.@+-]{1,128}")
 
 
 def _fault(value):
@@ -36,7 +39,7 @@ def _fault(value):
 
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(prog="python -m dissect3d_conformance",
-                                     description="Dissect3D model conformance kit 1.0")
+                                     description=f"Dissect3D model conformance kit {KIT_VERSION}")
     for name in ("--engine-host", "--python-bin", "--package-dir", "--output-report"):
         parser.add_argument(name, required=True, type=Path)
     for name in ("--support-ref", "--task", "--runtime-ref", "--variant"):
@@ -65,27 +68,61 @@ def _evaluate(argv):
     return 0
 
 
+def _report(output, report):
+    partial = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                dir=output.parent, prefix=".conformance-", delete=False) as stream:
+            partial = Path(stream.name)
+            json.dump(report, stream, indent=2)
+            stream.write("\n")
+        os.replace(partial, output)
+    finally:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+
+
+def _rejected_package(output, summary, selected):
+    declared = "declaration_validity"
+    rows = [checks.result(check, False, [
+        "package declaration is invalid or unavailable" if check == declared
+        else "blocked by the rejected package declaration"
+    ]) for check in CHECK_IDS]
+    _report(output, checks.build_report(summary, rows, selected))
+    print("error: package declaration rejected", file=sys.stderr)
+    return 3
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["evaluate-evidence"]:
         return _evaluate(argv[1:])
     args = parse_arguments(argv)
+    deadline = time.monotonic() + harness.INVOCATION_SECONDS
+    selected = list(dict.fromkeys(args.only_check or CHECK_IDS))
+    summary = {name: value if SELECTOR.fullmatch(value) else "[REDACTED]"
+               for name in ("support_ref", "task", "runtime_ref", "variant")
+               for value in (getattr(args, name),)}
+    if "[REDACTED]" in summary.values():
+        return _rejected_package(args.output_report, summary, selected)
+    try:
+        target = checks.load_target(args.package_dir, args.support_ref, args.task_id,
+                                    args.task_version, args.runtime_ref, args.variant, deadline=deadline)
+        problems, _ = checks.inspect_declaration(target)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, RecursionError, StopIteration):
+        return _rejected_package(args.output_report, summary, selected)
+    if problems:
+        return _rejected_package(args.output_report, summary, selected)
     try:
         binaries = harness.Binaries(Path(os.path.abspath(args.engine_host)))
         binaries.check()
-        target = checks.load_target(args.package_dir, args.support_ref, args.task_id,
-                                    args.task_version, args.runtime_ref, args.variant)
-    except (harness.HarnessError, checks.TargetError) as error:
+    except harness.HarnessError as error:
         print(f"error: {error}", file=sys.stderr)
         return 3
-    selected = list(dict.fromkeys(args.only_check or CHECK_IDS))
     run = checks.Run(target, binaries, os.path.abspath(args.python_bin),
-                     args.inject_adapter_fault)
+                     args.inject_adapter_fault, deadline=deadline)
     report = checks.build_report(target.summary(), checks.run_checks(run, selected))
-    output = Path(args.output_report)
-    partial = output.with_name(output.name + ".partial")
-    partial.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    os.replace(partial, output)
+    _report(args.output_report, report)
     for item in report["checks"]:
         if item["status"] != "not_selected":
             print(f"{item['status'].upper():6} {item['id']}: {'; '.join(item['details'])[:300]}")

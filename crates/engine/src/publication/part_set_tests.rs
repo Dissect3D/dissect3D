@@ -274,10 +274,39 @@ fn segmentation_refuses_overlap_unsorted_indices_and_missing_or_out_of_bounds_fa
 }
 
 #[test]
+#[cfg(feature = "test-support")]
+fn segmentation_omission_names_only_the_lowest_face_in_private_evidence() {
+    let shape = TaskShape::MeshPartSegmentation;
+    for (assigned, lowest) in [(json!([0, 1, 2]), 3), (json!([0, 2]), 1)] {
+        let mut desc = description(shape, 1);
+        desc["parts"][0]["source_face_indices"] = assigned;
+        desc["unassigned_input_faces"] = json!([]);
+        let error = validate(&context(shape, 1), &desc, &[("part_0.obj", MESH)])
+            .err()
+            .unwrap();
+        assert_eq!(error.lowest_omitted_face, Some(lowest));
+        let findings = error.findings.into_vec();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "segmentation_incomplete_face_coverage");
+        assert_eq!(findings[0].component_id, None);
+        assert_eq!(findings[0].part_index, None);
+    }
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+fn expired_part_set_validation_cannot_mint_an_omitted_face_witness() {
+    assert_eq!(
+        lowest_omitted_face(&[true, false, false], Instant::now()),
+        Err(PublicationError::Deadline)
+    );
+}
+
+#[test]
 fn parent_graph_auxiliary_geometry_and_description_are_verified_before_writes() {
     let shape = TaskShape::MeshPartSegmentation;
     let mut desc = description(shape, 1);
-    desc["parts"][0]["source_face_indices"] = json!([0]);
+    desc["parts"][0]["source_face_indices"] = json!([0, 1, 2]);
     desc["parts"][0]["bounds_aabb"] = json!([0, 0, 0, 1, 1, 1]);
     desc["parts"][0]["appearance"] =
         json!({"has_uvs":false,"has_vertex_colors":false,"has_textures":false});
@@ -288,7 +317,7 @@ fn parent_graph_auxiliary_geometry_and_description_are_verified_before_writes() 
     desc["coordinates"]["space"] = json!("input");
     desc["materials"]["slots"] = json!([{"slot":"embedded_pbr","filename":null}]);
     desc["task_extensions"] = json!({"test.experimental/1.0":{"mode":"fixture"}});
-    let clean: &[u8] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let clean: &[u8] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\nf 1 3 4\n";
     let artifacts = &[("part_0.obj", MESH), ("clean.obj", clean)];
     let manifest = manifest(&validate(&context(shape, 1), &desc, artifacts).unwrap(), 2);
     let cleaned = manifest
@@ -302,7 +331,7 @@ fn parent_graph_auxiliary_geometry_and_description_are_verified_before_writes() 
         Some(Some(cleaned.artifact_id.clone()))
     );
     assert_eq!(segmentation.input_role, "mesh");
-    assert_eq!(segmentation.input_face_count, 1);
+    assert_eq!(segmentation.input_face_count, 3);
     assert_eq!(manifest.coordinates.space.as_deref(), Some("input"));
     assert!(manifest.task_extensions.is_some());
     let ambiguous = validate_with_roles(
