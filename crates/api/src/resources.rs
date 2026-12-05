@@ -19,6 +19,9 @@ pub const RESOURCE_MANAGEMENT_CAPABILITY_VERSION: &str = "rm-0.1";
 const MAX_PROBE_DEVICES: usize = 64;
 /// Longest accepted device text field, in bytes.
 const MAX_PROBE_TEXT_BYTES: usize = 256;
+/// Bound on a probe-reported physical device identity; the engine applies the
+/// exact format.
+const MAX_PHYSICAL_DEVICE_ID_BYTES: usize = 64;
 
 /// The only probe protocol version this engine reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +98,10 @@ pub struct ProbeDeviceDescriptor {
     pub driver_or_os_version: String,
     pub memory_model: MemoryModel,
     pub memory: ProbeMemoryObservation,
+    /// Private stable whole-GPU identity read from the same device handle as
+    /// `memory`. Only CUDA devices carry one; it is never served to clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_device_id: Option<String>,
 }
 
 /// The single strict JSON object a probe child writes to stdout
@@ -157,7 +164,17 @@ impl ProbeDeviceDescriptor {
             }
             _ => false,
         };
-        id_valid && model_valid && text_valid(&self.name) && text_valid(&self.driver_or_os_version)
+        let identity_valid = self.physical_device_id.as_deref().is_none_or(|identity| {
+            self.accelerator_kind == AcceleratorKind::Cuda
+                && !identity.is_empty()
+                && identity.len() <= MAX_PHYSICAL_DEVICE_ID_BYTES
+                && identity.bytes().all(|byte| byte.is_ascii_graphic())
+        });
+        id_valid
+            && model_valid
+            && identity_valid
+            && text_valid(&self.name)
+            && text_valid(&self.driver_or_os_version)
     }
 }
 

@@ -8,6 +8,7 @@ use std::os::windows::{
     ffi::OsStrExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -160,7 +161,11 @@ fn environment_block(command: &ProbeCommand) -> Vec<u16> {
     block
 }
 
-pub(super) fn run(command: &ProbeCommand, deadline: Instant) -> Result<ProbeOutput, ProbeError> {
+pub(super) fn run(
+    command: &ProbeCommand,
+    deadline: Instant,
+    canceled: Option<&AtomicBool>,
+) -> Result<ProbeOutput, ProbeError> {
     let job = private_job()?;
     let (stdout, child_stdout) = output_pipe()?;
     let (stderr, child_stderr) = output_pipe()?;
@@ -244,7 +249,7 @@ pub(super) fn run(command: &ProbeCommand, deadline: Instant) -> Result<ProbeOutp
     }
     drop(thread);
 
-    let exit = wait_exit(&child, deadline)?;
+    let exit = wait_exit(&child, deadline, canceled)?;
     let cleanup_confirmed = terminate(&job, &child, Instant::now() + CLEANUP_GRACE);
     let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = capture.finish(Instant::now())?;
     Ok(ProbeOutput {
@@ -258,10 +263,22 @@ pub(super) fn run(command: &ProbeCommand, deadline: Instant) -> Result<ProbeOutp
 }
 
 /// The direct child's exit code, or `None` when the deadline expired first.
-fn wait_exit(child: &OwnedHandle, deadline: Instant) -> Result<Option<i32>, ProbeError> {
+fn wait_exit(
+    child: &OwnedHandle,
+    deadline: Instant,
+    canceled: Option<&AtomicBool>,
+) -> Result<Option<i32>, ProbeError> {
     let handle: HANDLE = child.as_raw_handle().cast();
     loop {
+        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = if canceled.is_some() {
+            remaining.min(Duration::from_millis(15))
+        } else {
+            remaining
+        };
         // INFINITE is u32::MAX; longer waits loop.
         let millis = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: a bounded wait on the live owned process handle.

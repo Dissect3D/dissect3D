@@ -1,4 +1,7 @@
-use super::{CleanupFault, WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand};
+use super::{
+    CleanupFault, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV, WorkerChannels,
+    WorkerCommand,
+};
 #[cfg(feature = "native-test-hooks")]
 use crate::native_test_hooks::{self as hooks, Action, Stage};
 use crate::{PlatformError, ProcessIdentity};
@@ -77,6 +80,13 @@ impl Worker {
             .collect::<Vec<_>>()
             .join(",");
         environment.push((WORKER_INPUTS_ENV.into(), names.into()));
+        // The start gate, when present, follows the inputs: the guardian at
+        // 6 + inputs, the worker at 5 + inputs.
+        let gate = command.gate_reader;
+        if gate.is_some() {
+            let value = FIRST_INPUT_FD + inputs.len() as u64;
+            environment.push((WORKER_GATE_ENV.into(), value.to_string().into()));
+        }
         let (worker_commands, to_worker) = pipe()?;
         let (from_worker, worker_reports) = pipe()?;
         let (diagnostics, worker_diagnostics) = pipe()?;
@@ -94,6 +104,7 @@ impl Worker {
             worker_diagnostics.as_raw_fd(),
         ];
         sources.extend(inputs.iter().map(|input| input.as_raw_fd()));
+        sources.extend(gate.iter().map(|gate| gate.as_raw_fd()));
         exec_linux::map_descriptor_list(&mut launch, &sources, 3)
             .map_err(|_| PlatformError::InvalidPath)?;
         exec_linux::configure(&mut launch, environment, 3 + sources.len() as u32)
@@ -103,7 +114,13 @@ impl Worker {
         let spawned = launch.spawn();
         // The guardian (if any) holds its copies; ours close now so worker exit
         // is observable as end-of-file on the engine ends.
-        drop((worker_commands, worker_reports, worker_diagnostics, inputs));
+        drop((
+            worker_commands,
+            worker_reports,
+            worker_diagnostics,
+            inputs,
+            gate,
+        ));
         let mut guardian = spawned.map_err(|_| PlatformError::Io)?;
         let lifeline = guardian.stdin.take();
         let output = guardian.stdout.take().ok_or(PlatformError::Io)?;

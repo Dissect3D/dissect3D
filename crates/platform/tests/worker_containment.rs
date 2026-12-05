@@ -42,6 +42,9 @@ fn worker_child() {
     if let Some(root) = std::env::var_os("D3D_WORKER_INPUT_ROOT") {
         input_worker(std::path::PathBuf::from(root));
     }
+    if let Some(root) = std::env::var_os("D3D_WORKER_GATE_ROOT") {
+        gate_worker(std::path::PathBuf::from(root));
+    }
     if let Some(root) = std::env::var_os("D3D_WORKER_STORM") {
         let root = std::path::PathBuf::from(root);
         if std::env::var_os("D3D_STORM_CHILD").is_some() {
@@ -207,6 +210,123 @@ fn input_worker(root: std::path::PathBuf) -> ! {
     loop {
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Worker side of the start-gate checks (FEAT-07b T-02): wait at the gate
+/// before any other work, then report what it delivered.
+fn gate_worker(root: std::path::PathBuf) -> ! {
+    let outcome = match dissect3d_platform::worker_wait_start_gate() {
+        Ok(Some(opened)) => format!("opened device={}", opened.expected_device().unwrap_or("-")),
+        Ok(None) => "ungated".into(),
+        Err(error) => format!("refused {error:?}"),
+    };
+    let again = dissect3d_platform::worker_wait_start_gate().err();
+    let listed = std::env::var(dissect3d_platform::WORKER_INPUTS_ENV).unwrap_or_default();
+    let report = format!(
+        "{outcome}
+again:{again:?}
+inputs={listed}
+"
+    );
+    std::fs::write(root.join("report.tmp"), report).unwrap();
+    std::fs::rename(root.join("report.tmp"), root.join("report")).unwrap();
+    if outcome.starts_with("refused") {
+        std::process::exit(0);
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn gate_command(root: &std::path::Path, device: Option<&str>) -> WorkerCommand {
+    let mut command = command();
+    command
+        .environment
+        .push(("D3D_WORKER_GATE_ROOT".into(), root.as_os_str().into()));
+    command.start_gate(device).unwrap();
+    command
+}
+
+fn wait_for(path: &std::path::Path, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return Some(text);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+#[test]
+fn a_gated_worker_waits_until_the_gate_opens_once_with_its_device() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    std::fs::write(&input, b"x").unwrap();
+    let mut command = gate_command(
+        root.path(),
+        Some("GPU-0a1b2c3d-0000-1111-2222-333344445555"),
+    );
+    command
+        .inherit_read_only(&std::fs::File::open(&input).unwrap())
+        .unwrap();
+    let mut worker = WorkerProcess::launch(command, [21; 16]).unwrap();
+    // Held: nothing happens before the engine opens the gate.
+    assert_eq!(
+        wait_for(&root.path().join("report"), Duration::from_millis(500)),
+        None
+    );
+    worker.open_start_gate().unwrap();
+    let report = wait_for(&root.path().join("report"), Duration::from_secs(10)).unwrap();
+    let mut lines = report.lines();
+    assert_eq!(
+        lines.next(),
+        Some("opened device=GPU-0a1b2c3d-0000-1111-2222-333344445555")
+    );
+    assert_eq!(lines.next(), Some("again:Some(Busy)"));
+    // The gate is not listed as an input.
+    let listed = lines.next().unwrap().strip_prefix("inputs=").unwrap();
+    assert_eq!(listed.split(',').count(), 1, "{listed}");
+    // Single use: a second open is refused.
+    assert_eq!(
+        worker.open_start_gate(),
+        Err(dissect3d_platform::PlatformError::Busy)
+    );
+    worker
+        .terminate_tree(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+}
+
+#[test]
+fn an_abandoned_gate_ends_the_worker_without_work() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = WorkerProcess::launch(gate_command(root.path(), None), [22; 16]).unwrap();
+    let process = worker.identity().process;
+    worker.abandon_start_gate();
+    let report = wait_for(&root.path().join("report"), Duration::from_secs(10)).unwrap();
+    assert!(
+        report.starts_with(
+            "refused InvalidFile
+"
+        ),
+        "{report}"
+    );
+    // The worker exits on its own; the gate can never open afterwards.
+    let watcher = match ProcessWatcher::new(&process) {
+        Ok(watcher) => Some(watcher),
+        Err(dissect3d_platform::PlatformError::NotFound) => None,
+        Err(error) => panic!("{error:?}"),
+    };
+    if let Some(watcher) = watcher {
+        assert!(watcher.wait(Duration::from_secs(10)).unwrap());
+    }
+    assert_eq!(
+        worker.open_start_gate(),
+        Err(dissect3d_platform::PlatformError::Busy)
+    );
+    worker
+        .terminate_tree(Instant::now() + Duration::from_secs(5))
+        .unwrap();
 }
 
 /// Read until end of file on a helper thread, bounded by `timeout`.

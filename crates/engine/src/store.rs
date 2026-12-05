@@ -35,6 +35,14 @@ use crate::domain::input_policy::{
 use inputs::{abandon_upload, complete_upload, reserve_upload};
 mod adapter_platform;
 pub(crate) mod admission;
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "FEAT-07b T-04/T-05/T-06 wire dispatch evidence, recovery and unload"
+    )
+)]
+pub(crate) mod allocations;
 pub(crate) mod jobs;
 pub(crate) mod retry;
 pub(crate) mod submission;
@@ -116,6 +124,12 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4431;
+/// v11 adds durable accelerator allocations (CR-SM-03). While the C-01
+/// retained-data gate is open only test and `test-support` builds create or
+/// migrate to it; the normal engine stays on v10 and refuses v11 stores.
+#[cfg(any(test, feature = "test-support"))]
+const SCHEMA_VERSION: i64 = 11;
+#[cfg(not(any(test, feature = "test-support")))]
 const SCHEMA_VERSION: i64 = 10;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // `recovery/metadata-upgrade.sqlite3` is a legacy artifact and is never opened

@@ -76,6 +76,8 @@ pub(crate) struct DispatchRecord {
     pub(crate) resources: Vec<String>,
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) timing: Arc<AttemptTiming>,
+    /// The evidence-backed grant, when dispatch carried fresh evidence.
+    pub(crate) allocation: Option<super::allocations::AllocationGrant>,
 }
 /// One queued job as the dispatcher sees it, in acceptance order. Reading it
 /// reserves nothing; the dispatch transaction rechecks everything.
@@ -103,6 +105,12 @@ pub(super) struct LiveAttempts(
 pub(super) enum ExecutionCommand {
     Dispatch(
         DispatchRequest,
+        SyncSender<Result<DispatchRecord, CoreError>>,
+    ),
+    /// Dispatch with fresh device evidence (FEAT-07b CR-RM-01).
+    DispatchWithEvidence(
+        DispatchRequest,
+        Box<super::allocations::DispatchEvidence>,
         SyncSender<Result<DispatchRecord, CoreError>>,
     ),
     Timing(String, SyncSender<Result<Arc<AttemptTiming>, CoreError>>),
@@ -155,6 +163,23 @@ impl Store {
     ) -> Result<DispatchRecord, CoreError> {
         request.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::Dispatch(request, reply)))
+    }
+    /// Dispatch with a fresh sample of one requested device (CR-RM-01). The
+    /// attempt, its reservations and the allocation commit together; the
+    /// record's `resources` keep their public-safe IDs.
+    pub(crate) fn dispatch_attempt_with_evidence(
+        &self,
+        request: DispatchRequest,
+        evidence: super::allocations::DispatchEvidence,
+    ) -> Result<DispatchRecord, CoreError> {
+        request.validate()?;
+        self.request(|reply| {
+            Command::Execution(ExecutionCommand::DispatchWithEvidence(
+                request,
+                Box::new(evidence),
+                reply,
+            ))
+        })
     }
     pub(crate) fn cancel_execution_job(
         &self,
@@ -234,6 +259,11 @@ impl LiveAttempts {
                 } else {
                     dispatch(connection, self, request)
                 };
+                // Receiver loss cannot remove the committed attempt or its clock.
+                let _ = reply.send(result);
+            }
+            ExecutionCommand::DispatchWithEvidence(request, evidence, reply) => {
+                let result = dispatch_with(connection, self, request, Some(&evidence), stopping);
                 // Receiver loss cannot remove the committed attempt or its clock.
                 let _ = reply.send(result);
             }
@@ -365,7 +395,17 @@ fn queued_candidates(
 pub(super) fn dispatch(
     db: &mut Connection,
     live: &mut LiveAttempts,
+    request: DispatchRequest,
+) -> Result<DispatchRecord, CoreError> {
+    dispatch_with(db, live, request, None, false)
+}
+/// One transaction for the attempt, its reservations and any allocation.
+pub(super) fn dispatch_with(
+    db: &mut Connection,
+    live: &mut LiveAttempts,
     mut request: DispatchRequest,
+    evidence: Option<&super::allocations::DispatchEvidence>,
+    stopping: bool,
 ) -> Result<DispatchRecord, CoreError> {
     request.validate()?;
     let set: BTreeSet<_> = request.resources.iter().collect();
@@ -408,6 +448,9 @@ pub(super) fn dispatch(
     if state != "queued" || revision != request.expected_revision {
         return Err(CoreError::Conflict);
     }
+    if stopping {
+        return Err(CoreError::Busy);
+    }
     if live.0.len() >= 128 {
         return Err(CoreError::LimitReached);
     }
@@ -429,10 +472,12 @@ pub(super) fn dispatch(
             now
         ],
     ))?;
-    for resource in &request.resources {
+    // Allocation checks see every held grant, independent of any projection.
+    let allocation = super::allocations::grant_job(&tx, &attempt, &request.resources, evidence)?;
+    for (_, key) in &allocation.keys {
         let held: bool = sql(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)",
-            [resource],
+            [key],
             |r| r.get(0),
         ))?;
         if held {
@@ -440,7 +485,7 @@ pub(super) fn dispatch(
         }
         sql(tx.execute(
             "INSERT INTO resource_reservations(attempt_id,resource_id) VALUES(?1,?2)",
-            rusqlite::params![attempt, resource],
+            rusqlite::params![attempt, key],
         ))?;
     }
     sql(tx.execute(
@@ -451,6 +496,14 @@ pub(super) fn dispatch(
         rusqlite::params![request.job_id.as_str(), now],
     ))?;
     record_event(&tx, request.job_id.as_str())?;
+    let arbitrated_at = Instant::now();
+    if evidence.is_some_and(|e| {
+        e.sample.started > e.sample.observed
+            || e.sample.observed > arbitrated_at
+            || arbitrated_at >= e.deadline
+    }) {
+        return Err(CoreError::Conflict);
+    }
     sql(tx.commit())?;
     // The successful durable COMMIT is the linearization boundary. Do nothing
     // between it and sampling the clock; replies/launch never create a new timer.
@@ -468,6 +521,7 @@ pub(super) fn dispatch(
         resources: request.resources,
         timeout_ms: timeout,
         timing,
+        allocation: allocation.grant,
     };
     live.0.insert(attempt, record.clone());
     Ok(record)

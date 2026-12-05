@@ -20,10 +20,11 @@ use std::path::{Path, PathBuf};
 
 /// Core host files hashed into `hello.worker_build_sha256`, in sorted order,
 /// each fed as `<name>\n<bytes>\n` (plan Approach, `T-03`).
-const HOST_FILES: [&str; 5] = [
+const HOST_FILES: [&str; 6] = [
     "__init__.py",
     "__main__.py",
     "context.py",
+    "gate.py",
     "host.py",
     "protocol.py",
 ];
@@ -148,7 +149,32 @@ pub(crate) struct HostLaunch {
     pub(crate) network_denied: bool,
     pub(crate) inject_adapter_fault: Option<String>,
     pub(crate) inject_manifest_required_feature: Option<String>,
+    pub(crate) fixture_cuda_mismatch: bool,
 }
+
+// Only the explicit test host runs this entry point. It uses the generic
+// host's gate and witnesses verification and any unexpected adapter import.
+const CUDA_MISMATCH_FIXTURE: &str = r#"
+from functools import partial
+from pathlib import Path
+from tempfile import gettempdir
+from dissect3d_adapter_host import __main__ as entry, host
+
+scratch = Path(gettempdir())
+load_adapter = host._load_adapter_module
+
+def track_import(*args):
+    (scratch / 'adapter-imported').touch()
+    return load_adapter(*args)
+
+def mismatched_device():
+    (scratch / 'cuda-gate-checked').touch()
+    return 'GPU-ffffffff-ffff-ffff-ffff-ffffffffffff'
+
+host._load_adapter_module = track_import
+entry.run = partial(entry.run, visible_uuid=mismatched_device)
+raise SystemExit(entry.main())
+"#;
 
 /// One prepared Python adapter profile.
 #[derive(Clone, Debug)]
@@ -198,11 +224,16 @@ impl PythonProfile {
         let source_path = self.verified_module()?;
         let mut command = WorkerCommand::new(launch.python_bin.clone());
         command.guardian = guardian;
+        let entry = if launch.fixture_cuda_mismatch {
+            ["-c", CUDA_MISMATCH_FIXTURE]
+        } else {
+            ["-m", HOST_PACKAGE]
+        };
         command.args = [
             "-B",
             "-s",
-            "-m",
-            HOST_PACKAGE,
+            entry[0],
+            entry[1],
             "--adapter-module",
             &self.module,
             "--adapter-class",

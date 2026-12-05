@@ -4,22 +4,42 @@
 //! tree termination) is capped by the time remaining before it, never by its
 //! own full bound. Running out of time is reported as unconfirmed cleanup,
 //! never as a clean stop and never by extending the deadline.
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Time kept back for the outcome write and the final store/session
 /// completion after the workers are stopped.
 pub(crate) const COMPLETION_RESERVE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
-pub(crate) struct ShutdownClock(OnceLock<Instant>);
+pub(crate) struct ShutdownClock(watch::Sender<Option<Instant>>);
 impl ShutdownClock {
     /// Start shutdown with the core deadline. The first deadline stays.
     pub(crate) fn begin(&self, deadline: Instant) {
-        let _ = self.0.set(deadline);
+        self.0.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(deadline);
+            true
+        });
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.0.get().copied()
+        *self.0.borrow()
+    }
+    pub(crate) async fn started(&self) -> Instant {
+        let mut change = self.0.subscribe();
+        loop {
+            if let Some(deadline) = *change.borrow_and_update() {
+                return deadline;
+            }
+            let _ = change.changed().await;
+        }
+    }
+    pub(crate) fn cap_deadline(&self, deadline: Instant) -> Instant {
+        self.deadline().map_or(deadline, |shutdown| {
+            deadline.min(shutdown.checked_sub(COMPLETION_RESERVE).unwrap_or(shutdown))
+        })
     }
     /// `bound`, capped by what remains before the deadline minus the
     /// completion reserve. Without a shutdown it is `bound` unchanged.

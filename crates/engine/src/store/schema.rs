@@ -16,6 +16,20 @@ pub(super) fn open_internal_database(path: &Path) -> Result<Connection, CoreErro
         .map_err(|_| CoreError::StoreUnavailable)
 }
 
+/// Read-only open of a retained recovery image: verification must not create
+/// or write anything beside it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Read-only verification of a retained backup; it cannot write metadata."
+)]
+pub(super) fn open_read_only_image(path: &Path) -> Result<Connection, CoreError> {
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| CoreError::StoreUnavailable)
+}
+
 pub(super) fn open_database(
     root: &OwnedRoot,
     policy: &CorePolicy,
@@ -262,6 +276,9 @@ pub(super) fn initialize_schema_with_hook(
     super::operations::migrate_v8_to_v9(&transaction)?;
     // Likewise the v10 result-table bounds and `validation_findings_json`.
     super::adapter_platform::migrate_v9_to_v10(&transaction)?;
+    // And the v11 allocation tables (CR-SM-03), in gated builds only.
+    #[cfg(any(test, feature = "test-support"))]
+    super::allocations::migrate_v10_to_v11(&transaction)?;
     transaction
         .execute(
             "INSERT INTO engine_clock(singleton,last_observed_ms) VALUES(1,?1)",
@@ -342,7 +359,12 @@ pub(super) struct MigrationStep {
     pub(super) apply: fn(&Transaction<'_>) -> Result<(), CoreError>,
 }
 
-pub(super) const CORE_MIGRATIONS: [MigrationStep; 9] = [
+#[cfg(any(test, feature = "test-support"))]
+const CORE_MIGRATION_COUNT: usize = 10;
+#[cfg(not(any(test, feature = "test-support")))]
+const CORE_MIGRATION_COUNT: usize = 9;
+
+pub(super) const CORE_MIGRATIONS: [MigrationStep; CORE_MIGRATION_COUNT] = [
     MigrationStep {
         from: 1,
         to: 2,
@@ -387,6 +409,12 @@ pub(super) const CORE_MIGRATIONS: [MigrationStep; 9] = [
         from: 9,
         to: 10,
         apply: super::adapter_platform::migrate_v9_to_v10,
+    },
+    #[cfg(any(test, feature = "test-support"))]
+    MigrationStep {
+        from: 10,
+        to: 11,
+        apply: super::allocations::migrate_v10_to_v11,
     },
 ];
 
@@ -517,7 +545,14 @@ pub(super) fn run_migrations(
     root: &OwnedRoot,
     migrations: &[MigrationStep],
 ) -> Result<(), CoreError> {
-    run_migrations_with_backup_at(connection, root, migrations, retain_verified_backup_at)
+    run_migrations_with_backup_at(connection, root, migrations, |connection, root, backup| {
+        // A chain ending at v11 takes the CR-SM-03 staged, reusable backup.
+        #[cfg(any(test, feature = "test-support"))]
+        if backup.as_str() == super::allocations::V11_BACKUP {
+            return super::allocations::retain_v11_backup(connection, root);
+        }
+        retain_verified_backup_at(connection, root, backup)
+    })
 }
 
 pub(super) fn run_migrations_with_backup_at(

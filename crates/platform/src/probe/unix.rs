@@ -10,6 +10,7 @@ use super::{CLEANUP_GRACE, Capture, ProbeCommand, ProbeError, ProbeExitStatus, P
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The probe's direct child, leader of its own process group. Dropping an
@@ -106,7 +107,11 @@ impl Drop for Tree {
     }
 }
 
-pub(super) fn run(command: &ProbeCommand, deadline: Instant) -> Result<ProbeOutput, ProbeError> {
+pub(super) fn run(
+    command: &ProbeCommand,
+    deadline: Instant,
+    canceled: Option<&AtomicBool>,
+) -> Result<ProbeOutput, ProbeError> {
     let mut launch = Command::new(&command.executable);
     launch
         .args(&command.args)
@@ -153,6 +158,9 @@ pub(super) fn run(command: &ProbeCommand, deadline: Instant) -> Result<ProbeOutp
     )?;
 
     let exited = loop {
+        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            break false;
+        }
         if tree.exited()? {
             break true;
         }

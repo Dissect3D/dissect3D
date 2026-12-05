@@ -1,7 +1,7 @@
 //! Darwin guardian client. Forked-descendant closure remains fail-closed.
 use super::{
-    CleanupFault, GUARDIAN_VERDICT_ENV, WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels,
-    WorkerCommand,
+    CleanupFault, GUARDIAN_VERDICT_ENV, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV,
+    WorkerChannels, WorkerCommand,
 };
 use crate::{PlatformError, ProcessIdentity};
 use std::io::{BufRead, BufReader};
@@ -88,11 +88,19 @@ impl Worker {
             .collect::<Vec<_>>()
             .join(",");
         environment.push((WORKER_INPUTS_ENV.into(), names.into()));
+        // The start gate, when present, follows the inputs: the guardian at
+        // 6 + inputs, the worker at 5 + inputs.
+        let gate = command.gate_reader;
+        if gate.is_some() {
+            let value = FIRST_INPUT_FD + inputs.len() as u64;
+            environment.push((WORKER_GATE_ENV.into(), value.to_string().into()));
+        }
         // The verdict directory reaches only the guardian, right after the
-        // inputs; the guardian strips this name from the worker's environment.
+        // inputs and gate; the guardian strips this name from the worker's
+        // environment.
         let verdict = command.verdict_directory;
         if verdict.is_some() {
-            let descriptor = 6 + inputs.len();
+            let descriptor = 6 + inputs.len() + gate.iter().len();
             let descriptor = i32::try_from(descriptor).map_err(|_| PlatformError::InvalidPath)?;
             environment.push((
                 GUARDIAN_VERDICT_ENV.into(),
@@ -109,6 +117,7 @@ impl Worker {
         ]
         .into_iter()
         .chain(inputs.iter().map(|file| file.as_raw_fd()))
+        .chain(gate.iter().map(|file| file.as_raw_fd()))
         .chain(verdict.iter().map(|directory| directory.as_raw_fd()))
         .map(spawn_macos::relocate)
         .collect::<Result<Vec<_>, _>>()?;
@@ -126,6 +135,7 @@ impl Worker {
             worker_reports,
             worker_diagnostics,
             inputs,
+            gate,
             verdict,
         ));
         let (send, reports) = mpsc::sync_channel(2);

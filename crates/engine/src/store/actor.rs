@@ -11,6 +11,7 @@ pub(super) enum Command {
         expect(dead_code, reason = "private execution consumers follow in WE-P04/06")
     )]
     Execution(execution::ExecutionCommand),
+    Allocation(allocations::AllocationCommand),
     #[cfg_attr(
         not(all(test, feature = "test-support")),
         expect(dead_code, reason = "private result consumers follow in RP-P03/WE-P06")
@@ -275,6 +276,7 @@ pub(super) fn actor(
             }
             Command::Execution(command) => live_attempts.handle(&mut connection, command, stopping),
             Command::Results(command) => results::handle(&mut connection, command, stopping),
+            Command::Allocation(command) => allocations::handle(&mut connection, command, stopping),
             Command::AuthorizeResourceManagement(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)

@@ -98,6 +98,7 @@ fn host_digest_follows_the_shared_sorted_file_formula() {
         "__init__.py",
         "__main__.py",
         "context.py",
+        "gate.py",
         "host.py",
         "protocol.py",
     ] {

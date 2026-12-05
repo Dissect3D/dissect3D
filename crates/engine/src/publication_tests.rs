@@ -23,6 +23,7 @@ pub(super) fn fixture() -> (DispatchRecord, ClosedCandidate, VerifiedInputSet) {
         resources: vec!["cpu:controlled".into()],
         timeout_ms: None,
         timing: Arc::new(crate::store::execution::AttemptTiming::for_validation_test()),
+        allocation: None,
     };
     let candidate = ClosedCandidate {
         job_id: dispatch.job_id.clone(),

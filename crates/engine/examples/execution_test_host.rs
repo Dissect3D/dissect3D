@@ -95,6 +95,18 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
             }
             continue;
         }
+        if flag == "--device-probe-strict-identity" {
+            if std::mem::replace(&mut resources.strict_probe_identity, true) {
+                return Err(None);
+            }
+            continue;
+        }
+        if flag == "--fixture-python-cuda-mismatch" {
+            if std::mem::replace(&mut adapters.fixture_cuda_mismatch, true) {
+                return Err(None);
+            }
+            continue;
+        }
         if flag == "--fixture-hold-idle-loaded" {
             if resources.hold_idle_loaded {
                 return Err(None);
@@ -225,6 +237,23 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
     if resources.probe_cmd.is_none() && !resources.probe_args.is_empty() {
         return Err(Some("--device-probe-arg requires --device-probe-cmd"));
     }
+    if resources.probe_cmd.is_none() && resources.strict_probe_identity {
+        return Err(Some(
+            "--device-probe-strict-identity requires --device-probe-cmd",
+        ));
+    }
+    if adapters.fixture_cuda_mismatch
+        && (!resources.strict_probe_identity
+            || !resources
+                .require_device
+                .as_deref()
+                .is_some_and(|id| id.starts_with("cuda:"))
+            || adapters.catalog_packages.is_empty())
+    {
+        return Err(Some(
+            "--fixture-python-cuda-mismatch requires a strict synthetic CUDA probe and a Python package",
+        ));
+    }
     let resource_fixture = resources.required_vram_bytes.is_some()
         || resources.fail_worker_code_once.is_some()
         || resources.hold_idle_loaded;
@@ -310,9 +339,9 @@ fn usage() {
     println!(
         "Usage: execution_test_host --data-root ABSOLUTE_PATH [--pre-receipt-hold-ms 1..=4500] \
          [--cancel-wait-hold-ms 1..=10000] [--drop-authorization-acks 1..=4] \
-         [--device-probe-cmd ABSOLUTE_PATH [--device-probe-arg ARG]...] \
+         [--device-probe-cmd ABSOLUTE_PATH [--device-probe-arg ARG]... [--device-probe-strict-identity]] \
          [--device-probe-timeout-ms 1..=60000] [--reclamation-timeout-ms 1..=60000] \
          [--fixture-require-device cuda:N|mps:N [--fixture-required-vram-bytes BYTES] \
-         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded]]          [--python-bin ABSOLUTE_PATH [--catalog-package ABSOLUTE_DIR]...]          [--disallow-undeclared-cpu-fallback] [--network-denied]          [--inject-adapter-fault NAME] [--inject-manifest-required-feature FEATURE]"
+         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded]]          [--python-bin ABSOLUTE_PATH [--catalog-package ABSOLUTE_DIR]...]          [--disallow-undeclared-cpu-fallback] [--network-denied]          [--inject-adapter-fault NAME] [--inject-manifest-required-feature FEATURE]          [--fixture-python-cuda-mismatch]"
     );
 }

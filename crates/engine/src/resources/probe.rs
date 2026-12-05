@@ -7,13 +7,14 @@
 //! stderr is captured within its bound and dropped: it is never protocol and
 //! never reaches an API response or log.
 
+use crate::domain::resources::PhysicalDeviceId;
 use dissect3d_api::{
     AcceleratorKind, MemoryModel, ProbeDeviceDescriptor, ProbeMemoryObservation, ProbeProvenance,
     ProbeReport, ProbeStatus, ProbeVersion, decode_json,
 };
 use dissect3d_platform::{
     NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand, ProbeError, ProbeExitStatus,
-    ProbeOutput, detect_native_accelerators, run_probe_process,
+    ProbeOutput, detect_native_accelerators, run_probe_process, run_probe_process_cancellable,
 };
 use std::ffi::OsString;
 use std::io::Write;
@@ -45,6 +46,7 @@ pub(crate) enum ProbeConfig {
     FixtureCommand {
         executable: PathBuf,
         args: Vec<OsString>,
+        identity: FixtureIdentity,
     },
     /// Unit tests: a canned probe result in place of a child process.
     #[cfg(test)]
@@ -63,8 +65,20 @@ impl ProbeConfig {
     }
 }
 
+/// How an explicit probe fixture's CUDA devices obtain physical identity.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FixtureIdentity {
+    /// Older fixtures report none: each CUDA device without one receives a
+    /// fixed test identity derived from its ordinal.
+    Legacy,
+    /// Use exactly what the fixture reports, including a missing identity,
+    /// as native probes do.
+    Strict,
+}
+
 /// One probe run reduced to a validated report or a safe failure code.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeOutcome {
     /// A validated report whose status is `ok` or `no_supported_accelerator`.
     Report(ProbeReport),
@@ -77,7 +91,10 @@ pub(crate) fn run(
     config: &ProbeConfig,
     timeout: Duration,
     max_stdout_bytes: usize,
+    canceled: Option<&std::sync::atomic::AtomicBool>,
 ) -> ProbeOutcome {
+    #[cfg(feature = "test-support")]
+    let mut legacy_identity = false;
     let (executable, args) = match config {
         ProbeConfig::Disabled => return ProbeOutcome::Failed("probe_disabled".to_owned()),
         ProbeConfig::NativeSelfExec => match std::env::current_exe() {
@@ -85,7 +102,14 @@ pub(crate) fn run(
             Err(_) => return ProbeOutcome::Failed("probe_failed".to_owned()),
         },
         #[cfg(feature = "test-support")]
-        ProbeConfig::FixtureCommand { executable, args } => (executable.clone(), args.clone()),
+        ProbeConfig::FixtureCommand {
+            executable,
+            args,
+            identity,
+        } => {
+            legacy_identity = *identity == FixtureIdentity::Legacy;
+            (executable.clone(), args.clone())
+        }
         #[cfg(test)]
         ProbeConfig::Scripted(script) => return classify(script()),
     };
@@ -97,7 +121,33 @@ pub(crate) fn run(
         max_stdout_bytes,
         max_stderr_bytes: MAX_PROBE_STDERR_BYTES,
     };
-    classify(run_probe_process(&command))
+    let outcome = classify(match canceled {
+        Some(canceled) => run_probe_process_cancellable(&command, canceled),
+        None => run_probe_process(&command),
+    });
+    #[cfg(feature = "test-support")]
+    if legacy_identity {
+        return with_legacy_identities(outcome);
+    }
+    outcome
+}
+
+/// Give each CUDA device of a legacy fixture report that carries no identity
+/// the fixed test identity of its ordinal.
+#[cfg(feature = "test-support")]
+pub(super) fn with_legacy_identities(outcome: ProbeOutcome) -> ProbeOutcome {
+    let ProbeOutcome::Report(mut report) = outcome else {
+        return outcome;
+    };
+    for device in &mut report.devices {
+        if device.accelerator_kind != AcceleratorKind::Cuda || device.physical_device_id.is_some() {
+            continue;
+        }
+        // Validation bounds the ordinal to three digits.
+        let ordinal = device.device_id.strip_prefix("cuda:").unwrap_or_default();
+        device.physical_device_id = Some(format!("GPU-00000000-0000-4000-8000-{ordinal:0>12}"));
+    }
+    ProbeOutcome::Report(report)
 }
 
 /// The probe inherits no environment except, on Windows, the system
@@ -222,6 +272,12 @@ fn native_device(device: NativeDeviceSnapshot) -> Option<ProbeDeviceDescriptor> 
             recommended_working_set_bytes: device.recommended_working_set_bytes,
             current_allocated_bytes: device.current_allocated_bytes,
         },
+        // Normalized here, in the probe child; anything invalid is dropped.
+        physical_device_id: device
+            .physical_id
+            .as_deref()
+            .and_then(PhysicalDeviceId::parse)
+            .map(|identity| identity.as_str().to_owned()),
     })
 }
 

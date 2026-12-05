@@ -6,7 +6,7 @@ use super::fake_worker::{
 };
 use super::legality_tests::expectation;
 use super::progress::{AttemptPhase, ObservationUpdate};
-use super::supervisor::{IDENTITY_UNRECORDED, WorkerSupervisor};
+use super::supervisor::{IDENTITY_UNRECORDED, StartGateFailed, WorkerSupervisor};
 use super::types::*;
 use crate::store::execution::{AttemptTiming, DispatchRecord};
 use crate::worker_protocol::{ExecuteInput, random_id};
@@ -73,6 +73,7 @@ pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
         resources: vec!["cpu:fixture".into()],
         timeout_ms: timeout.map(|t| t.as_millis() as u64),
         timing: Arc::new(AttemptTiming::for_supervision_test(timeout)),
+        allocation: None,
     }
 }
 
@@ -660,6 +661,68 @@ async fn an_unrecorded_launch_identity_terminates_the_worker_without_any_command
             "{categories:?}"
         );
         assert!(categories.contains(&"cleanup_fault"), "{categories:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_gate_opens_only_after_a_recorded_identity() {
+    // Recorded: opened exactly once, then the attempt runs.
+    let (launcher, record) = FakeLauncher::new(Behavior::default());
+    let r = run_with(&dispatch(None), launcher, record, limits(), None).await;
+    assert_eq!(Record::count(&r.record.gate_opens), 1);
+    assert_eq!(Record::count(&r.record.gate_abandons), 0);
+    assert_eq!(Record::count(&r.record.executes), 1);
+    // Unrecorded or still pending at the bound: abandoned, never opened.
+    for mode in [LedgerMode::Reject, LedgerMode::Stall] {
+        let mut short = limits();
+        short.launch = Duration::from_millis(500);
+        let (launcher, record) = FakeLauncher::new(Behavior::default());
+        let ledger = TestLedger::observing(mode, Some(Arc::clone(&record)));
+        let r = run_with_ledger(&dispatch(None), launcher, record, ledger, short, None).await;
+        assert_eq!(Record::count(&r.record.gate_opens), 0, "{mode:?}");
+        assert_eq!(Record::count(&r.record.gate_abandons), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_gate_write_ends_the_launch_with_normal_cleanup_and_no_command() {
+    // Injected fault (the OS behavior is covered by the platform tests).
+    for cleanup in [Ok(()), Err(CleanupFault::OwnershipLost)] {
+        let (mut launcher, record) = FakeLauncher::new(Behavior::default());
+        launcher.gate = Err(StartGateFailed);
+        launcher.cleanup = cleanup;
+        let r = run_with(&dispatch(None), launcher, record, limits(), None).await;
+        let (end, attempt_cleanup) = ended(&r.exit);
+        assert_eq!(end, AttemptEnd::LaunchFailed);
+        // The identity was recorded, so confirmed termination releases; a
+        // native fault keeps its own code.
+        match cleanup {
+            Ok(()) => assert!(
+                matches!(attempt_cleanup, AttemptCleanup::Confirmed(_)),
+                "{attempt_cleanup:?}"
+            ),
+            Err(_) => assert!(
+                matches!(
+                    attempt_cleanup,
+                    AttemptCleanup::Fault("cleanup_ownership_lost")
+                ),
+                "{attempt_cleanup:?}"
+            ),
+        }
+        assert_eq!(r.ledger.identities().len(), 1);
+        assert_eq!(Record::count(&r.record.terminations), 1);
+        assert_eq!(Record::count(&r.record.executes), 0);
+        assert_eq!(Record::count(&r.record.shutdowns), 0);
+        let categories = categories(&r.exit);
+        assert!(
+            categories.contains(&"worker_launch_failed"),
+            "{categories:?}"
+        );
+        assert_eq!(
+            categories.contains(&"cleanup_fault"),
+            cleanup.is_err(),
+            "{categories:?}"
+        );
     }
 }
 

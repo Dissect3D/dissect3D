@@ -18,6 +18,8 @@ use super::types::{
 };
 #[cfg(feature = "test-support")]
 use crate::domain::conformance::{AttemptEvidence, AttemptFact};
+use crate::domain::resources::DeviceSample;
+use crate::resources::ResourceMonitor;
 #[cfg(feature = "test-support")]
 use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence, fault_code};
@@ -40,7 +42,19 @@ pub(crate) trait SupervisedProcess: Send + 'static {
     /// The native identity established at spawn (creation evidence, not PID alone).
     fn identity(&self) -> WorkerIdentity;
     fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupEvidence, CleanupFault>;
+    /// Let a gated worker start, once, after its identity is durably
+    /// recorded (FEAT-07b T-02). An ungated process has nothing to open.
+    fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
+        Ok(())
+    }
+    /// Close an unopened gate so the worker exits without starting work.
+    fn abandon_start_gate(&mut self) {}
 }
+
+/// The start gate could not be opened: the worker is gone or the gate was
+/// already spent. The worker never received permission to start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartGateFailed;
 
 /// Launch failures: whether any OS process may exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,6 +436,11 @@ async fn terminate<P: SupervisedProcess>(mut process: P, bound: Duration) -> Att
 
 pub(crate) struct WorkerSupervisor;
 
+pub(crate) struct Supervision<'a> {
+    pub(crate) shutdown: &'a ShutdownClock,
+    pub(crate) occupied: Option<(&'a Arc<ResourceMonitor>, &'a mut Option<DeviceSample>)>,
+}
+
 impl WorkerSupervisor {
     /// Supervise one attempt end to end. `ledger` durably records the launch
     /// identity; `observations` receives coalesced phase/progress snapshots
@@ -435,7 +454,19 @@ impl WorkerSupervisor {
         observations: &watch::Sender<Option<ObservationUpdate>>,
     ) -> AttemptExit {
         let clock = ShutdownClock::default();
-        Self::run_until(dispatch, plan, launcher, ledger, stop, observations, &clock).await
+        Self::run_until(
+            dispatch,
+            plan,
+            launcher,
+            ledger,
+            stop,
+            observations,
+            Supervision {
+                shutdown: &clock,
+                occupied: None,
+            },
+        )
+        .await
     }
 
     /// `run`, with every stop phase capped by the engine's shared shutdown
@@ -447,8 +478,9 @@ impl WorkerSupervisor {
         ledger: Arc<K>,
         stop: watch::Receiver<StopIntent>,
         observations: &watch::Sender<Option<ObservationUpdate>>,
-        shutdown: &ShutdownClock,
+        supervision: Supervision<'_>,
     ) -> AttemptExit {
+        let Supervision { shutdown, occupied } = supervision;
         let capture = Arc::new(Mutex::new(DiagnosticCapture::default()));
         let summary = |capture: &Arc<Mutex<DiagnosticCapture>>| {
             capture
@@ -541,11 +573,41 @@ impl WorkerSupervisor {
         ) {
             note(DiagnosticCategory::LaunchFailed);
             note(DiagnosticCategory::CleanupFault);
-            let Launched { process, .. } = launched;
+            let Launched { mut process, .. } = launched;
+            // The worker never starts work; it exits at end-of-file.
+            process.abandon_start_gate();
             let cleanup = match terminate(process, shutdown.cap(limits.termination)).await {
                 AttemptCleanup::Confirmed(_) => AttemptCleanup::Fault(IDENTITY_UNRECORDED),
                 other => other,
             };
+            return ended(AttemptEnd::LaunchFailed, cleanup, &capture);
+        }
+        // Only a durably recorded identity lets a gated worker start. A
+        // failed write means it never started; the recorded identity lets
+        // confirmed termination release normally.
+        let mut launched = launched;
+        let stopped = *stop.borrow();
+        let before_gate = if stopped != StopIntent::Continue {
+            Some(AttemptEnd::Stopped(stopped))
+        } else if shutdown.deadline().is_some() {
+            Some(AttemptEnd::Stopped(StopIntent::EngineShutdown))
+        } else if dispatch.timing.expired() {
+            Some(AttemptEnd::DeadlineExceeded)
+        } else {
+            None
+        };
+        if let Some(end) = before_gate {
+            launched.process.abandon_start_gate();
+            let cleanup = terminate(launched.process, shutdown.cap(limits.termination)).await;
+            return ended(end, cleanup, &capture);
+        }
+        if launched.process.open_start_gate().is_err() {
+            note(DiagnosticCategory::LaunchFailed);
+            let Launched { process, .. } = launched;
+            let cleanup = terminate(process, shutdown.cap(limits.termination)).await;
+            if !matches!(cleanup, AttemptCleanup::Confirmed(_)) {
+                note(DiagnosticCategory::CleanupFault);
+            }
             return ended(AttemptEnd::LaunchFailed, cleanup, &capture);
         }
         let Launched {
@@ -554,6 +616,13 @@ impl WorkerSupervisor {
             control_to_worker,
             mut diagnostics,
         } = launched;
+        let occupied = occupied.and_then(|(resources, anchor)| {
+            let grant = dispatch.allocation.as_ref()?;
+            grant.physical_id.as_ref()?;
+            let root = dissect3d_platform::ProcessWatcher::new(&process.identity().process).ok()?;
+            Some((resources, grant, root, anchor))
+        });
+        let mut stop_observation = stop.clone();
         // Drain diagnostics separately so a full pipe cannot block the worker;
         // bytes past the cap are counted and discarded. Aborted after cleanup:
         // a surviving descendant may keep the pipe open.
@@ -585,7 +654,35 @@ impl WorkerSupervisor {
         };
         let initial = attempt.coalescer.flush(Instant::now());
         attempt.publish(initial);
-        let verdict = attempt.drive().await;
+        let verdict = if let Some((resources, grant, root, anchor)) = occupied {
+            let mut boundary = None;
+            let verdict = {
+                let drive = attempt.drive();
+                tokio::pin!(drive);
+                tokio::select! {
+                    biased;
+                    verdict = &mut drive => verdict,
+                    () = async {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.started() => boundary = Some(Instant::now()),
+                            _ = stop_observation.wait_for(|intent| *intent != StopIntent::Continue) => {
+                                boundary = Some(Instant::now());
+                            }
+                            exit_observed = super::reclamation::observe_occupied(
+                                resources, grant, root, observations.subscribe(), anchor,
+                            ) => boundary = exit_observed,
+                        }
+                    } => drive.await,
+                }
+            };
+            let boundary = boundary.unwrap_or_else(Instant::now);
+            let window = Duration::from_millis(resources.policy().reclamation_timeout_ms);
+            super::reclamation::freeze_occupied(anchor, boundary, window);
+            verdict
+        } else {
+            attempt.drive().await
+        };
         attempt.phase(AttemptPhase::Stopping);
         let _cancel_acknowledged = attempt.cooperate(&verdict).await;
         drop(attempt);

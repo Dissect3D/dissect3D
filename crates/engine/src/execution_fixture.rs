@@ -21,6 +21,10 @@ mod adapter;
 pub(crate) mod attempts;
 #[cfg(feature = "test-support")]
 pub(crate) mod conformance_stdout;
+// FEAT-07b T-02 contained idle-tree barrier (test-only until T-06).
+#[cfg(all(test, feature = "test-support"))]
+#[path = "execution_fixture/idle_tree_tests.rs"]
+mod idle_tree_tests;
 // Discovery facts of the execution host (WE-P06/6).
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/observations.rs"]

@@ -23,6 +23,7 @@
 //! a head-of-line scheduler, a blocked oldest job does not hold back eligible
 //! work behind it, and nothing is retried automatically.
 use crate::CoreError;
+use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{CANDIDATE_PAGE, DispatchRecord, DispatchRequest, QueuedCandidate};
 use dissect3d_api::JobId;
 
@@ -34,6 +35,13 @@ pub(crate) trait DispatchStore {
         limit: usize,
     ) -> Result<Vec<QueuedCandidate>, CoreError>;
     fn dispatch(&self, request: DispatchRequest) -> Result<DispatchRecord, CoreError>;
+    fn dispatch_with_evidence(
+        &self,
+        _request: DispatchRequest,
+        _evidence: DispatchEvidence,
+    ) -> Result<DispatchRecord, CoreError> {
+        Err(CoreError::Conflict)
+    }
 }
 
 impl DispatchStore for crate::Store {
@@ -47,6 +55,13 @@ impl DispatchStore for crate::Store {
     fn dispatch(&self, request: DispatchRequest) -> Result<DispatchRecord, CoreError> {
         self.dispatch_attempt(request)
     }
+    fn dispatch_with_evidence(
+        &self,
+        request: DispatchRequest,
+        evidence: DispatchEvidence,
+    ) -> Result<DispatchRecord, CoreError> {
+        self.dispatch_attempt_with_evidence(request, evidence)
+    }
 }
 
 /// The caller's verdict on one queued job, from verified prepared support,
@@ -55,6 +70,10 @@ impl DispatchStore for crate::Store {
 pub(crate) enum Eligibility {
     /// Executable now, needing exactly this resource set.
     Ready { resources: Vec<String> },
+    /// A fresh accelerator observation for this dispatch only.
+    Observed(Box<DispatchEvidence>),
+    /// The shared shutdown barrier ended this turn.
+    Stopping,
     /// Not executable now, with a safe blocker code; nothing is reserved.
     Blocked(&'static str),
 }
@@ -102,13 +121,17 @@ pub(crate) fn dispatch_turn(
             if turn.dispatched.len() >= max_dispatch {
                 return turn;
             }
-            let resources = if !candidate.storage_verified {
+            let (resources, evidence) = if !candidate.storage_verified {
                 turn.blocked
                     .push((candidate.job_id, "storage_integrity_fault"));
                 continue;
             } else {
                 match eligibility(&candidate) {
-                    Eligibility::Ready { resources } => resources,
+                    Eligibility::Ready { resources } => (resources, None),
+                    Eligibility::Observed(evidence) => {
+                        (vec![evidence.sample.device_id.clone()], Some(*evidence))
+                    }
+                    Eligibility::Stopping => return turn,
                     Eligibility::Blocked(code) => {
                         turn.blocked.push((candidate.job_id, code));
                         continue;
@@ -121,13 +144,17 @@ pub(crate) fn dispatch_turn(
                 resolved_json: candidate.resolved_json,
                 resources,
             };
-            let mut outcome = store.dispatch(request.clone());
+            let submit = |request| match &evidence {
+                Some(evidence) => store.dispatch_with_evidence(request, evidence.clone()),
+                None => store.dispatch(request),
+            };
+            let mut outcome = submit(request.clone());
             if let Err(first) = outcome
                 && may_have_committed(first)
             {
                 // Only a returned record settles it. A refusal may mean the
                 // first COMMIT landed without reaching the live set.
-                match store.dispatch(request) {
+                match submit(request) {
                     Ok(record) => outcome = Ok(record),
                     Err(_) => {
                         turn.uncertain = Some(candidate.job_id);

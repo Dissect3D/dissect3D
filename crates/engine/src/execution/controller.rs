@@ -27,7 +27,7 @@ use super::loaded::{LoadedProfile, LoadedWorkers, Reservation};
 use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
 use super::shutdown::ShutdownClock;
 use super::stops::StopRegistry;
-use super::supervisor::{LaunchLedger, WorkerLauncher, WorkerSupervisor};
+use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher, WorkerSupervisor};
 use super::types::{
     AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
     VerifiedAttemptInput,
@@ -36,10 +36,12 @@ use crate::CoreError;
 use crate::domain::{
     adapter_platform::PartSetPublishContext,
     publication_policy::{DEFAULT_PART_SET_VALIDATION_BUDGET_MS, PublicationLimitsMode},
+    resources::DeviceSample,
 };
 use crate::execution::progress::{AttemptPhase, ObservationUpdate};
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
+use crate::store::allocations::AllocationId;
 use crate::store::cleanup::AttemptRef;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::store::finalize::{AttemptFinalization, AttemptObservation};
@@ -103,6 +105,13 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     type Launcher: WorkerLauncher;
     /// Blocking eligibility of one queued job; reserves nothing.
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility;
+    fn dispatch_eligibility(
+        &self,
+        candidate: &QueuedCandidate,
+        _clock: &ShutdownClock,
+    ) -> Eligibility {
+        self.eligibility(candidate)
+    }
     /// Blocking: create this attempt's private files and verified launch.
     /// A refusal means no process was started.
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()>;
@@ -124,6 +133,13 @@ pub(crate) trait ControllerStore:
     fn observe(&self, observation: AttemptObservation) -> Result<(), CoreError>;
     /// The committed stop intent of this instance's running attempt.
     fn stop_intent(&self, attempt: AttemptRef) -> Result<StopIntent, CoreError>;
+    fn seal_occupied(
+        &self,
+        _allocation: AllocationId,
+        _sample: DeviceSample,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Conflict)
+    }
 }
 impl ControllerStore for crate::Store {
     fn observe(&self, observation: AttemptObservation) -> Result<(), CoreError> {
@@ -131,6 +147,13 @@ impl ControllerStore for crate::Store {
     }
     fn stop_intent(&self, attempt: AttemptRef) -> Result<StopIntent, CoreError> {
         self.attempt_stop_intent(attempt)
+    }
+    fn seal_occupied(
+        &self,
+        allocation: AllocationId,
+        sample: DeviceSample,
+    ) -> Result<(), CoreError> {
+        self.record_occupied_anchor(allocation, sample)
     }
 }
 
@@ -412,7 +435,11 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             }, if recovery_at.is_some() && !closing => {
                 next_recovery_probe = None;
                 if let Some(resources) = &owned.resources {
-                    resources.refresh().await;
+                    tokio::select! {
+                        biased;
+                        _ = owned.clock.started() => {}
+                        _ = resources.refresh() => {}
+                    }
                 }
             }
             Some((attempt_id, unsettled)) = endings.recv() => {
@@ -436,8 +463,18 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             continue;
         }
         let free = max_active - active;
+        let dispatching = free > 0
+            && owned.active.send_if_modified(|count| {
+                if owned.stopping.load(Ordering::Acquire) {
+                    return false;
+                }
+                // A committed record can be in flight before its stop is registered.
+                *count = active + 1;
+                true
+            });
         let store = Arc::clone(&deps.store);
         let source = Arc::clone(&deps.source);
+        let turn_owned = Arc::clone(&owned);
         let turn = tokio::task::spawn_blocking(move || {
             // A failing eligibility check blocks that job; it never unwinds
             // through the turn, which would drop records already committed.
@@ -448,15 +485,37 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
                 .unwrap_or(Eligibility::Blocked("eligibility_failed"))
             };
             // At capacity nothing is dispatched, but blockers stay current.
-            let turn = (free > 0).then(|| dispatch_turn(&*store, eligibility, free));
-            (turn, queued_blockers(&*store, eligibility))
+            let turn = dispatching.then(|| {
+                dispatch_turn(
+                    &*store,
+                    |candidate| {
+                        if turn_owned.clock.deadline().is_some() {
+                            return Eligibility::Stopping;
+                        }
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            source.dispatch_eligibility(candidate, &turn_owned.clock)
+                        }))
+                        .unwrap_or(Eligibility::Blocked("eligibility_failed"))
+                    },
+                    free,
+                )
+            });
+            let blockers = turn_owned
+                .clock
+                .deadline()
+                .is_none()
+                .then(|| queued_blockers(&*store, eligibility));
+            (turn, blockers)
         })
         .await;
         let turn = match turn {
             Ok((turn, scanned)) => {
-                if let Ok(scanned) = scanned {
-                    *blocked.lock().unwrap_or_else(|e| e.into_inner()) =
-                        scanned.into_iter().collect();
+                if let Some(Ok(scanned)) = scanned {
+                    let mut combined: HashMap<_, _> = scanned.into_iter().collect();
+                    if let Some(turn) = &turn {
+                        combined.extend(turn.blocked.iter().cloned());
+                    }
+                    *blocked.lock().unwrap_or_else(|e| e.into_inner()) = combined;
                 }
                 match turn {
                     Some(turn) => Ok(turn),
@@ -470,6 +529,7 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Unreconciled::Turn);
+            owned.active.send_replace(active);
             continue;
         };
         if let Some(job) = turn.uncertain {
@@ -486,7 +546,6 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             // Tracked from dispatch, before any worker can allocate (AC-05).
             reserve(&owned, &*deps.source, &record);
             active += 1;
-            owned.active.send_replace(active);
             let attempt_id = record.attempt_id.clone();
             let ended = ended.clone();
             let store = Arc::clone(&deps.store);
@@ -530,6 +589,7 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
                 let _ = ended.send((attempt_id, unsettled)).await;
             });
         }
+        owned.active.send_replace(active);
     }
 }
 
@@ -556,10 +616,19 @@ fn reserve<A: AttemptSource>(owned: &Owned, source: &A, record: &DispatchRecord)
     let Some(profile) = LoadedProfile::of_resolution(&record.resolved_json) else {
         return;
     };
-    let device_id = source.device_id(record);
-    let memory_bytes = source.memory_bytes(record);
-    let observed = match (&owned.resources, &device_id) {
-        (Some(resources), Some(device_id)) => {
+    let device_id = record
+        .allocation
+        .as_ref()
+        .map(|grant| grant.device_id.clone())
+        .or_else(|| source.device_id(record));
+    let memory_bytes = record
+        .allocation
+        .as_ref()
+        .and_then(|grant| grant.tracked_bytes)
+        .unwrap_or_else(|| source.memory_bytes(record));
+    let observed = match (&record.allocation, &owned.resources, &device_id) {
+        (Some(grant), _, _) => Some((grant.baseline.map(|(_, free)| free), grant.memory_model)),
+        (None, Some(resources), Some(device_id)) => {
             let tracked = owned
                 .loaded
                 .tracked_by_device()
@@ -580,6 +649,7 @@ fn reserve<A: AttemptSource>(owned: &Owned, source: &A, record: &DispatchRecord)
         profile,
         record.resources.clone(),
         Reservation {
+            allocation: record.allocation.clone(),
             device_id,
             memory_bytes,
             baseline_free_bytes: observed.and_then(|(free, _)| free),
@@ -668,10 +738,6 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
             return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
         }
     }
-    // Committed and owned: observe the reserved device just before launch.
-    if let Some(resources) = &owned.resources {
-        super::reclamation::observe_baseline(resources, &loaded, &record.attempt_id).await;
-    }
     let prepare_record = record.clone();
     let prepared = tokio::task::spawn_blocking(move || source.prepare(&prepare_record)).await;
     let Ok(Ok(prepared)) = prepared else {
@@ -713,6 +779,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     ));
     #[cfg(feature = "test-support")]
     let evidence = plan.evidence.clone();
+    let mut occupied = None;
     let exit = WorkerSupervisor::run_until(
         &record,
         plan,
@@ -720,7 +787,13 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         Arc::clone(&store),
         stop,
         &observed,
-        &owned.clock,
+        Supervision {
+            shutdown: &owned.clock,
+            occupied: owned
+                .resources
+                .as_ref()
+                .map(|resources| (resources, &mut occupied)),
+        },
     )
     .await;
     // The last observation lands before the outcome is written.
@@ -731,10 +804,36 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     // written (AC-07).
     let exit = match (&owned.resources, loaded.reservation(&record.attempt_id)) {
         (Some(resources), Some(reservation)) => {
-            let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-            let timeout = owned.clock.cap(bound);
-            let exit =
-                super::reclamation::gate_cleanup(resources, &reservation, timeout, exit).await;
+            let exit = if let Some(grant) = &reservation.allocation {
+                if let Some(sample) = occupied.clone() {
+                    let store = Arc::clone(&store);
+                    let id = grant.allocation_id.clone();
+                    if !matches!(
+                        tokio::task::spawn_blocking(move || store.seal_occupied(id, sample)).await,
+                        Ok(Ok(()))
+                    ) {
+                        occupied = None;
+                    }
+                }
+                super::reclamation::gate_evidenced_cleanup(
+                    resources,
+                    grant,
+                    occupied.as_ref(),
+                    &owned.clock,
+                    &record.timing,
+                    exit,
+                )
+                .await
+            } else {
+                let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
+                super::reclamation::gate_cleanup(
+                    resources,
+                    &reservation,
+                    owned.clock.cap(bound),
+                    exit,
+                )
+                .await
+            };
             super::reclamation::mark_device_fault(resources, &reservation, &exit);
             exit
         }

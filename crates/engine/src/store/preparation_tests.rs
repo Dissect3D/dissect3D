@@ -1458,6 +1458,9 @@ mod unload_service_tests;
 // 2026-12-03 FEAT-07a T-08 models.unload routes over real HTTPS.
 #[path = "unload_routes_tests.rs"]
 mod unload_routes_tests;
+// 2026-12-05 FEAT-07b T-03 durable allocations and the v10 to v11 upgrade.
+#[path = "allocations_tests.rs"]
+mod allocations_tests;
 // 2026-11-23 WE-P06/3 real attempt source for the prepared r2 package.
 #[path = "fixture_attempts_tests.rs"]
 mod fixture_attempts_tests;

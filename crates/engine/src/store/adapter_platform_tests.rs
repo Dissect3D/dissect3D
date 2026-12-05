@@ -32,7 +32,7 @@ fn version(db: &Connection) -> i64 {
 fn downgrade_to_v9(db: &mut Connection) {
     let tx = db.transaction().unwrap();
     tx.execute_batch(
-        "DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations;
+        "DROP TABLE IF EXISTS unload_operation_allocations; DROP TABLE IF EXISTS accelerator_allocations; DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations;
          DROP TABLE publication_sequence;",
     )
     .unwrap();
@@ -181,7 +181,7 @@ fn a_populated_v9_store_upgrades_to_v10_under_foreign_keys_and_keeps_every_row()
     drop(db);
 
     let db = open_database(&root, &CorePolicy::default()).unwrap();
-    assert_eq!(version(&db), 10);
+    assert_eq!(version(&db), SCHEMA_VERSION);
     assert_eq!(
         db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -204,7 +204,7 @@ fn a_populated_v9_store_upgrades_to_v10_under_foreign_keys_and_keeps_every_row()
         .unwrap();
     assert_eq!(leftovers, 0);
     let other = fresh(&parent.path().join("fresh.sqlite3"));
-    assert_eq!(version(&other), 10);
+    assert_eq!(version(&other), SCHEMA_VERSION);
     assert_eq!(schema_of(&db), schema_of(&other));
     for table in REBUILT {
         assert!(
@@ -218,7 +218,7 @@ fn a_populated_v9_store_upgrades_to_v10_under_foreign_keys_and_keeps_every_row()
         "recovery/metadata-v10-upgrade.sqlite3"
     );
     let backup = Connection::open_with_flags(
-        path.join("recovery/metadata-v10-upgrade.sqlite3"),
+        path.join("recovery/metadata-v11-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();

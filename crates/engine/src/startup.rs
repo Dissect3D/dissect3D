@@ -127,6 +127,9 @@ pub struct ExecutionResourceConfig {
     pub probe_cmd: Option<PathBuf>,
     pub probe_args: Vec<OsString>,
     pub probe_timeout_ms: Option<u64>,
+    /// Use the probe fixture's physical identities verbatim, as native
+    /// probes do, instead of giving legacy CUDA reports fixed test ones.
+    pub strict_probe_identity: bool,
     pub reclamation_timeout_ms: Option<u64>,
     /// The device the fixture profile requires, such as `cuda:0`.
     pub require_device: Option<String>,
@@ -151,6 +154,11 @@ impl ExecutionResourceConfig {
             Some(executable) => ProbeConfig::FixtureCommand {
                 executable: executable.clone(),
                 args: self.probe_args.clone(),
+                identity: if self.strict_probe_identity {
+                    crate::resources::FixtureIdentity::Strict
+                } else {
+                    crate::resources::FixtureIdentity::Legacy
+                },
             },
             None => ProbeConfig::NativeSelfExec,
         };
@@ -183,6 +191,8 @@ pub struct TestAdapterHostConfig {
     pub inject_adapter_fault: Option<String>,
     /// An extra manifest required feature for fail-closed client checks.
     pub inject_manifest_required_feature: Option<String>,
+    /// Drive the managed Python start gate with a synthetic mismatched UUID.
+    pub fixture_cuda_mismatch: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -220,6 +230,7 @@ impl TestAdapterHostConfig {
             network_denied: self.network_denied,
             inject_adapter_fault: self.inject_adapter_fault.clone(),
             inject_manifest_required_feature: self.inject_manifest_required_feature.clone(),
+            fixture_cuda_mismatch: self.fixture_cuda_mismatch,
         };
         let profiles = packages::python_profiles(&fixture.catalog, &loaded, &launch, &host_sha256)
             .map_err(StartupError::Fixture)?;
@@ -323,6 +334,17 @@ pub async fn run_execution_test_engine_with_adapters(
     resources: ExecutionResourceConfig,
     adapters: TestAdapterHostConfig,
 ) -> Result<(), StartupError> {
+    if adapters.fixture_cuda_mismatch
+        && (resources.probe_cmd.is_none()
+            || !resources.strict_probe_identity
+            || adapters.catalog_packages.is_empty()
+            || !resources
+                .require_device
+                .as_deref()
+                .is_some_and(|id| id.starts_with("cuda:")))
+    {
+        return Err(StartupError::Runtime);
+    }
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
     if !data_root.is_absolute() {
         return Err(StartupError::Root);

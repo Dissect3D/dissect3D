@@ -7,7 +7,10 @@
 //! endpoint variable. No ambient environment, public credential or database
 //! authority reaches the worker. Inactive until WE-P06 composes it.
 use super::legality::SessionIdentity;
-use super::supervisor::{LaunchFailure, Launched, SupervisedProcess, WorkerLauncher};
+use super::supervisor::{
+    LaunchFailure, Launched, StartGateFailed, SupervisedProcess, WorkerLauncher,
+};
+use crate::domain::resources::PhysicalDeviceId;
 use crate::store::cleanup::CleanupEvidence;
 use crate::store::launch_identity::session_nonce;
 use dissect3d_platform::{
@@ -28,6 +31,26 @@ impl PlatformLauncher {
     pub(crate) fn new(command: WorkerCommand) -> Self {
         Self { command }
     }
+
+    /// Hold the worker at its single-use start gate until the supervisor has
+    /// durably recorded its launch identity (FEAT-07b T-02). A CUDA grant
+    /// passes its physical device privately through the gate, never through
+    /// the environment, so neither client nor ambient settings can replace
+    /// it and it never reaches diagnostics. CPU and MPS launches stay ungated
+    /// unless a fixture needs the barrier.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(dead_code, reason = "composed with evidence-backed dispatch in T-04")
+    )]
+    pub(crate) fn with_start_gate(
+        mut self,
+        expected_device: Option<&PhysicalDeviceId>,
+    ) -> Result<Self, LaunchFailure> {
+        self.command
+            .start_gate(expected_device.map(PhysicalDeviceId::as_str))
+            .map_err(|_| LaunchFailure::NotStarted)?;
+        Ok(self)
+    }
 }
 
 /// The contained native tree. Only the platform's `CleanupConfirmed` witness
@@ -42,6 +65,12 @@ impl SupervisedProcess for PlatformProcess {
         self.0
             .terminate_tree(deadline)
             .map(CleanupEvidence::from_witness)
+    }
+    fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
+        self.0.open_start_gate().map_err(|_| StartGateFailed)
+    }
+    fn abandon_start_gate(&mut self) {
+        self.0.abandon_start_gate();
     }
 }
 

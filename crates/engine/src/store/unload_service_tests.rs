@@ -133,6 +133,7 @@ impl Host {
             },
             vec!["cuda:0".into()],
             Reservation {
+                allocation: None,
                 device_id: Some("cuda:0".into()),
                 memory_bytes: HELD,
                 baseline_free_bytes: Some(BASELINE),

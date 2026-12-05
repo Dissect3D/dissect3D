@@ -1,4 +1,7 @@
-use super::{CleanupFault, WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand};
+use super::{
+    CleanupFault, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV, WorkerChannels,
+    WorkerCommand,
+};
 #[cfg(feature = "native-test-hooks")]
 use crate::native_test_hooks::{self as hooks, Action, Stage};
 use crate::{PlatformError, ProcessIdentity};
@@ -125,6 +128,13 @@ impl Worker {
             inputs
                 .iter()
                 .map(|input| input.as_raw_handle().cast::<std::ffi::c_void>()),
+        );
+        // The start gate, when present, is the last inherited value.
+        let inputs_end = inherited.len();
+        let gate = command.gate_reader;
+        inherited.extend(
+            gate.iter()
+                .map(|gate| gate.as_raw_handle().cast::<std::ffi::c_void>()),
         );
 
         let mut size = 0usize;
@@ -260,7 +270,10 @@ impl Worker {
             WORKER_CONTROL_ENV.into(),
             format!("{}:{}", inherited[0] as usize, inherited[1] as usize).into(),
         ));
-        let names = inherited[3..]
+        if let Some(&gate) = inherited.get(inputs_end) {
+            entries.push((WORKER_GATE_ENV.into(), (gate as usize).to_string().into()));
+        }
+        let names = inherited[3..inputs_end]
             .iter()
             .map(|handle| (*handle as usize).to_string())
             .collect::<Vec<_>>()
@@ -321,7 +334,13 @@ impl Worker {
             )
         };
         // The child (if any) holds its copies; ours close now, ending the window.
-        drop((worker_commands, worker_reports, worker_diagnostics, inputs));
+        drop((
+            worker_commands,
+            worker_reports,
+            worker_diagnostics,
+            inputs,
+            gate,
+        ));
         drop(window);
         if created == 0 {
             #[cfg(feature = "native-test-hooks")]

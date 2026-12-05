@@ -104,6 +104,7 @@ pub(crate) enum UnloadConflict {
 /// The pre-attempt accelerator facts the post-exit reclamation gate needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reservation {
+    pub(crate) allocation: Option<crate::store::allocations::AllocationGrant>,
     pub(crate) device_id: Option<String>,
     pub(crate) memory_bytes: u64,
     pub(crate) baseline_free_bytes: Option<u64>,
@@ -190,6 +191,7 @@ impl LoadedWorkers {
                 load_acknowledged: false,
             },
             reservation: Reservation {
+                allocation: None,
                 device_id: None,
                 memory_bytes: 0,
                 baseline_free_bytes: None,
@@ -339,25 +341,6 @@ impl LoadedWorkers {
             .values()
             .any(|entry| entry.kind == LoadedKind::Unconfirmed)
     }
-    /// Fold a fresher pre-attempt observation into the attempt's baseline.
-    /// It may only raise the baseline: a stale-low cache is corrected, but a
-    /// reading taken once the job is visible as running, which may already
-    /// include the attempt's own allocation, never lowers it.
-    pub(crate) fn observe_baseline(
-        &self,
-        attempt_id: &str,
-        free_bytes: Option<u64>,
-        memory_model: MemoryModel,
-    ) {
-        if let Some(entry) = self.map().get_mut(attempt_id) {
-            let reservation = &mut entry.reservation;
-            reservation.baseline_free_bytes = match (reservation.baseline_free_bytes, free_bytes) {
-                (Some(cached), Some(fresh)) => Some(cached.max(fresh)),
-                (cached, fresh) => cached.or(fresh),
-            };
-            reservation.memory_model.get_or_insert(memory_model);
-        }
-    }
     /// Whether an attempt on `device_id` ended with unconfirmed cleanup.
     pub(crate) fn unconfirmed_on(&self, device_id: &str) -> bool {
         self.map().values().any(|entry| {
@@ -441,6 +424,7 @@ mod tests {
 
     fn gpu(memory_bytes: u64) -> Reservation {
         Reservation {
+            allocation: None,
             device_id: Some("cuda:0".into()),
             memory_bytes,
             baseline_free_bytes: Some(15_000_000_000),
@@ -506,30 +490,6 @@ mod tests {
         // A late acknowledgement never hides an unconfirmed hold.
         workers.loaded("a1", profile("v"), vec![]);
         assert!(workers.for_profile(&profile("v"))[0].cleanup_unconfirmed);
-    }
-
-    #[test]
-    fn a_fresh_observation_only_raises_the_baseline() {
-        let workers = LoadedWorkers::default();
-        let baseline = |workers: &LoadedWorkers| {
-            workers
-                .reservation("a1")
-                .and_then(|reservation| reservation.baseline_free_bytes)
-        };
-        workers.reserve_active(
-            "a1",
-            profile("v"),
-            vec!["cuda:0".into()],
-            gpu(4_000_000_000),
-        );
-        // A low reading once running (perhaps our own allocation) is ignored.
-        workers.observe_baseline("a1", Some(1_000_000_000), MemoryModel::DiscreteVram);
-        assert_eq!(baseline(&workers), Some(15_000_000_000));
-        // A stale-low cache is corrected upwards.
-        workers.observe_baseline("a1", Some(16_000_000_000), MemoryModel::DiscreteVram);
-        assert_eq!(baseline(&workers), Some(16_000_000_000));
-        workers.observe_baseline("a1", None, MemoryModel::DiscreteVram);
-        assert_eq!(baseline(&workers), Some(16_000_000_000));
     }
 
     fn idle_host(attempts: &[(&str, &str)]) -> LoadedWorkers {
@@ -644,6 +604,7 @@ mod tests {
             profile("v"),
             vec!["cpu:fixture".into()],
             Reservation {
+                allocation: None,
                 device_id: None,
                 memory_bytes: 0,
                 baseline_free_bytes: None,

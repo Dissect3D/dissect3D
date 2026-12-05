@@ -16,21 +16,24 @@
 use super::packages::{HostLaunch, PythonProfile};
 use super::preparation::PreparedExecutionFixture;
 use super::{ADAPTER_ID, ADAPTER_REVISION, FEATURES, FixtureParameters, STAGES};
-use crate::domain::resources::DeviceGrant;
+use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::execution::attempt_files::{AttemptInput, prepare_attempt_files};
 use crate::execution::controller::{AttemptSource, PreparedAttempt};
 use crate::execution::launcher::PlatformLauncher;
 use crate::execution::legality::WorkerExpectation;
 use crate::execution::loaded::LoadedWorkers;
 use crate::execution::scheduler::Eligibility;
+use crate::execution::shutdown::ShutdownClock;
 use crate::execution::types::{AttemptPlan, SupervisionLimits};
-use crate::resources::{DeviceDispatchState, ResourceMonitor};
+use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
+use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::submission::admission::PreparedAdmission;
 use dissect3d_api::{AcceleratorKind, InputIdentity, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The one resource the CPU fixture profile reserves (WE-002).
 pub(crate) const CPU_RESOURCE: &str = "cpu:fixture";
@@ -70,6 +73,62 @@ pub(crate) struct DeviceGate {
 }
 
 impl DeviceGate {
+    async fn observe_dispatch(&self, model_id: String, shutdown: &ShutdownClock) -> Eligibility {
+        if self.loaded.unconfirmed_on(&self.device_id) {
+            return Eligibility::Blocked("cleanup_unconfirmed");
+        }
+        if self.loaded.is_unloading_for_device(&self.device_id) {
+            return Eligibility::Blocked("insufficient_memory");
+        }
+        if matches!(
+            self.resources.device_state(&self.device_id, 0),
+            DeviceDispatchState::Unhealthy(_)
+        ) {
+            return Eligibility::Blocked("device_unhealthy");
+        }
+        let policy = self.resources.policy();
+        let deadline = Instant::now()
+            + Duration::from_millis(policy.probe_timeout_ms.min(policy.reclamation_timeout_ms));
+        let selector = DeviceSelector::Ordinal(self.device_id.clone());
+        let sample = tokio::select! {
+            biased;
+            _ = shutdown.started() => return Eligibility::Stopping,
+            sample = self.resources.fresh_sample(&selector, deadline) => sample,
+        };
+        let Ok(sample) = sample else {
+            return Eligibility::Blocked("hardware_unknown");
+        };
+        let tracked_on_device = self
+            .loaded
+            .tracked_by_device()
+            .get(&self.device_id)
+            .copied()
+            .unwrap_or(0);
+        match &sample.memory {
+            SampledMemory::Discrete {
+                total_bytes,
+                free_bytes,
+                ..
+            } if self.device_id.starts_with("cuda:") => {
+                if self.required_vram_bytes.is_some_and(|required| {
+                    effective_free_bytes(Some(*total_bytes), Some(*free_bytes), tracked_on_device)
+                        .is_some_and(|free| free < required)
+                }) {
+                    return Eligibility::Blocked("insufficient_memory");
+                }
+            }
+            SampledMemory::Unified if self.device_id.starts_with("mps:") => {}
+            _ => return Eligibility::Blocked("hardware_unknown"),
+        }
+        Eligibility::Observed(Box::new(DispatchEvidence {
+            model_id,
+            sample,
+            deadline,
+            required_bytes: self.required_vram_bytes,
+            tracked_on_device,
+        }))
+    }
+
     /// Whether the device can take this attempt now, from live facts.
     fn eligibility(&self) -> Eligibility {
         let tracked = self
@@ -219,6 +278,12 @@ impl FixtureAttempts {
         let device = self.device.as_ref()?;
         self.captured(resolved_json).map(|_| device)
     }
+
+    fn python_cuda_mismatch(&self) -> bool {
+        self.python
+            .as_ref()
+            .is_some_and(|(host, _)| host.launch.fixture_cuda_mismatch)
+    }
 }
 
 impl FixtureAttempts {
@@ -281,6 +346,23 @@ impl FixtureAttempts {
         self.root
             .ensure_private_directory(&scratch)
             .map_err(|_| ())?;
+        let mut launcher = PlatformLauncher::new(command);
+        // The shared Python host recognizes the CUDA gate. The legacy CPU
+        // executable never receives it, even when testing synthetic VRAM.
+        let device_grant = if let Some(grant) = &record.allocation {
+            if let Some(physical) = &grant.physical_id {
+                launcher = launcher.with_start_gate(Some(physical)).map_err(|_| ())?;
+                Some(DeviceGrant {
+                    device_id: grant.device_id.clone(),
+                    accelerator_kind: AcceleratorKind::Cuda,
+                    memory_budget_bytes: grant.tracked_bytes,
+                })
+            } else {
+                return Err(());
+            }
+        } else {
+            None
+        };
         let plan = AttemptPlan {
             expectation: WorkerExpectation {
                 worker_build_sha256: host.host_sha256.clone(),
@@ -296,7 +378,7 @@ impl FixtureAttempts {
             stage_policy: crate::execution::progress::StagePolicy::BoundedSafeCode,
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::PartSet10,
             limits: self.limits,
-            device_grant: None,
+            device_grant,
             #[cfg(feature = "test-support")]
             evidence: host.evidence.clone(),
         };
@@ -312,7 +394,7 @@ impl FixtureAttempts {
             .collect();
         Ok(PreparedAttempt {
             plan,
-            launcher: PlatformLauncher::new(command),
+            launcher,
             staging: handles.staging,
             inputs,
             part_set: Some(profile.part_set.clone()),
@@ -327,10 +409,33 @@ impl AttemptSource for FixtureAttempts {
         match (self.profile(&candidate.resolved_json), &self.device) {
             (None, _) => Eligibility::Blocked(NOT_EXECUTABLE),
             (Some(Profile::Fixture(_)), Some(device)) => device.eligibility(),
+            (Some(Profile::Python(..)), Some(device)) if self.python_cuda_mismatch() => {
+                device.eligibility()
+            }
             (Some(_), _) => Eligibility::Ready {
                 resources: vec![CPU_RESOURCE.to_owned()],
             },
         }
+    }
+
+    fn dispatch_eligibility(
+        &self,
+        candidate: &QueuedCandidate,
+        clock: &ShutdownClock,
+    ) -> Eligibility {
+        let uses_fixture_device = match self.profile(&candidate.resolved_json) {
+            Some(Profile::Fixture(_)) => true,
+            Some(Profile::Python(..)) => self.python_cuda_mismatch(),
+            None => false,
+        };
+        let Some(device) = self.device.as_ref().filter(|_| uses_fixture_device) else {
+            return self.eligibility(candidate);
+        };
+        let Ok(resolved) = serde_json::from_str::<ResolvedJob>(&candidate.resolved_json) else {
+            return Eligibility::Blocked(NOT_EXECUTABLE);
+        };
+        tokio::runtime::Handle::current()
+            .block_on(device.observe_dispatch(resolved.selection.support_id, clock))
     }
 
     fn device_id(&self, record: &DispatchRecord) -> Option<String> {
@@ -483,6 +588,9 @@ mod device_gate_tests {
                 assert_eq!(resources, vec![gate.device_id.clone()], "the device itself");
                 None
             }
+            Eligibility::Observed(_) | Eligibility::Stopping => {
+                panic!("expected cached eligibility")
+            }
         }
     }
 
@@ -499,6 +607,7 @@ mod device_gate_tests {
             profile,
             vec![gate.device_id.clone()],
             Reservation {
+                allocation: None,
                 device_id: Some(gate.device_id.clone()),
                 memory_bytes: bytes,
                 baseline_free_bytes: Some(16_000_000_000),

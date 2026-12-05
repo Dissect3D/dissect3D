@@ -231,7 +231,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         fresh
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        SCHEMA_VERSION
     );
     let mut old = v7_store();
     let before = legacy_dump(&old.db);
@@ -242,7 +242,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         old.db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        SCHEMA_VERSION
     );
     assert_eq!(v8_schema(&old.db), v8_schema(&fresh));
     assert_eq!(v8_schema(&fresh).len(), 6, "4 tables + 2 explicit indexes");
@@ -264,7 +264,7 @@ fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
         "recovery/metadata-v10-upgrade.sqlite3"
     );
     let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v10-upgrade.sqlite3"),
+        old.path.join("recovery/metadata-v11-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -297,7 +297,7 @@ fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
                 Err(CoreError::StoreUnavailable)
             },
         },
-        // The chain targets the current version, so its v10 image is retained.
+        // The chain targets the current version, so its v11 image is retained.
         MigrationStep {
             from: 8,
             to: 9,
@@ -307,6 +307,11 @@ fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
             from: 9,
             to: 10,
             apply: super::super::adapter_platform::migrate_v9_to_v10,
+        },
+        MigrationStep {
+            from: 10,
+            to: 11,
+            apply: super::super::allocations::migrate_v10_to_v11,
         },
     ];
     assert_eq!(
@@ -330,15 +335,22 @@ fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
         b"v 0 0 0"
     );
     let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v10-upgrade.sqlite3"),
+        old.path.join("recovery/metadata-v11-upgrade.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
     assert_eq!(legacy_dump(&backup), before);
-    // The retained image blocks an unattended retry, as for earlier versions.
+    drop(backup);
+    // CR-SM-03: a v11 retry reuses the retained image only because it is
+    // equivalent to the unchanged source; it is never rewritten.
+    let image = std::fs::read(old.path.join("recovery/metadata-v11-upgrade.sqlite3")).unwrap();
     assert_eq!(
         run_migrations(&mut old.db, &old.root, &CORE_MIGRATIONS),
-        Err(CoreError::StoreIncompatible)
+        Ok(())
+    );
+    assert_eq!(
+        std::fs::read(old.path.join("recovery/metadata-v11-upgrade.sqlite3")).unwrap(),
+        image
     );
 }
 

@@ -1117,6 +1117,17 @@ pub(crate) fn begin_input(root: &OwnedRoot, path: &RelativePath) -> Result<File,
     Ok(file)
 }
 
+/// Repeat file and namespace barriers for an existing owned file, root first.
+pub(crate) fn sync_published(root: &OwnedRoot, path: &RelativePath) -> Result<(), PlatformError> {
+    // FlushFileBuffers needs a writable handle; nothing is truncated or created.
+    let file = open_relative_file(root, path, false, true, false)?;
+    flush_file(&file, &root.path().join(path.as_path()))?;
+    drop(file);
+    flush_owned_chain(root, path)?;
+    drop(verify_root_identity(root)?);
+    Ok(())
+}
+
 pub(crate) fn open_input(root: &OwnedRoot, path: &RelativePath) -> Result<File, PlatformError> {
     open_relative_file(root, path, false, false, false)
 }

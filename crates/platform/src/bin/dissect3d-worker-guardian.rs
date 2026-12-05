@@ -39,9 +39,11 @@ fn main() {
         std::process::exit(1);
     }
     // The worker's private pipe ends arrive at 3, 4 and 5 and its read-only
-    // inputs at 6.. (listed for the worker as 5..). Move them above every
-    // target as CLOEXEC copies before anything else opens.
-    let Some(input_count) = input_count() else {
+    // inputs at 6.. (listed for the worker as 5..), then the start gate if
+    // any. Move them above every target as CLOEXEC copies before anything
+    // else opens.
+    let Some(input_count) = input_count().and_then(|inputs| Some(inputs + gate_count(inputs)?))
+    else {
         std::process::exit(1);
     };
     let Some((channels, inputs)) = relocate_channels(input_count) else {
@@ -193,6 +195,16 @@ fn input_count() -> Option<usize> {
         .enumerate()
         .all(|(index, value)| *value == (5 + index).to_string());
     contiguous.then_some(values.len())
+}
+
+/// One if the platform named a start gate, which must be the worker
+/// descriptor right after the `inputs` inputs; it is forwarded with them.
+#[cfg(target_os = "linux")]
+fn gate_count(inputs: usize) -> Option<usize> {
+    match std::env::var_os(dissect3d_platform::WORKER_GATE_ENV) {
+        None => Some(0),
+        Some(value) => (value.to_str()? == (5 + inputs).to_string()).then_some(1),
+    }
 }
 
 /// Move the three channel ends (3, 4, 5) and `inputs` input descriptors

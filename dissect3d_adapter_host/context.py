@@ -85,6 +85,8 @@ class AdapterContext:
         self.scratch_dir = scratch_dir
         self.staging_dir = None
         self.device_grant = None
+        # "cuda:0" when the launch bound its granted GPU (FEAT-07b T-02).
+        self.logical_device = None
         self.disallow_undeclared_fallback = (
             os.environ.get("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK") == "1"
         )

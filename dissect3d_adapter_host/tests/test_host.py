@@ -22,10 +22,29 @@ from dissect3d_adapter_host.context import (
 from dissect3d_adapter_host.host import (
     _check_command, _execute, _load_adapter_module, compute_host_build_sha256,
 )
+from dissect3d_adapter_host.gate import (
+    DeviceVerificationError, StartGateError, bind_granted_device, parse_start_gate,
+    verify_granted_device, wait_start_gate,
+)
 from dissect3d_adapter_host.protocol import read_frame
+
+GRANTED = "GPU-0a1b2c3d-0000-1111-2222-333344445555"
+OTHER = "GPU-99999999-0000-1111-2222-333344445555"
 
 
 class HostTests(unittest.TestCase):
+    def test_consumed_gate_is_removed_from_environment(self):
+        for message in (b"d3d-gate/1 open\n", b""):
+            with self.subTest(message=message):
+                environment = {"DISSECT3D_WORKER_GATE": "42"}
+                with patch("dissect3d_adapter_host.gate.adopt", return_value=io.BytesIO(message)):
+                    if message:
+                        self.assertEqual(wait_start_gate(environment), (True, None))
+                    else:
+                        with self.assertRaises(StartGateError):
+                            wait_start_gate(environment)
+                self.assertNotIn("DISSECT3D_WORKER_GATE", environment)
+
     def test_frame_bounds_and_json(self):
         self.assertEqual(read_frame(io.BytesIO(b'{}' + b' ' * 65533 + b'\n')), {})
         for frame in (b'{}' + b' ' * 65534 + b'\n', b'{}', b'\xff\n',
@@ -342,5 +361,179 @@ class Probe:
                     self.assertIn(b'"DISSECT3D_FAKE_SECRET": "[REDACTED]"', diagnostics)
                     self.assertNotIn(b"private-marker", diagnostics)
                 finally:
+                    if worker.poll() is None:
+                        worker.kill()
+
+
+class GateTests(unittest.TestCase):
+    """FEAT-07b T-02: start gate and runtime device identity check."""
+
+    def test_only_the_complete_open_message_opens_the_gate(self):
+        self.assertIsNone(parse_start_gate(b"d3d-gate/1 open\n"))
+        self.assertEqual(parse_start_gate(b"d3d-gate/1 open device=" + GRANTED.encode() + b"\n"),
+                         GRANTED)
+        # Empty is the engine closing the gate after an identity-write failure.
+        for message in (b"", b"d3d-gate/1 open", b"d3d-gate/2 open\n", b"d3d-gate/1 opened\n",
+                        b"d3d-gate/1 open device=\n", b"d3d-gate/1 open device=GPU 1\n",
+                        b"d3d-gate/1 open device=" + b"a" * 120 + b"\n"):
+            with self.subTest(message=message[:30]):
+                with self.assertRaises(StartGateError):
+                    parse_start_gate(message)
+
+    def test_client_and_ambient_selection_cannot_override_the_grant(self):
+        environ = {"CUDA_VISIBLE_DEVICES": "1", "NVIDIA_VISIBLE_DEVICES": "all",
+                   "CUDA_DEVICE_ORDER": "FASTEST_FIRST", "OTHER": "kept"}
+        bind_granted_device(environ, GRANTED)
+        self.assertEqual(environ, {"CUDA_VISIBLE_DEVICES": GRANTED,
+                                   "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "OTHER": "kept"})
+        for invalid in ("1", "GPU-1", "MIG-0a1b2c3d-0000-1111-2222-333344445555"):
+            with self.assertRaises(DeviceVerificationError):
+                bind_granted_device({}, invalid)
+
+    def test_wrong_or_missing_identity_is_rejected_without_naming_a_device(self):
+        def broken():
+            raise OSError(GRANTED)
+
+        for visible in (lambda: OTHER, lambda: None, lambda: 7, broken):
+            with self.assertRaises(DeviceVerificationError) as raised:
+                verify_granted_device(GRANTED, visible)
+            self.assertNotIn("0a1b2c3d", str(raised.exception))
+            self.assertNotIn("99999999", str(raised.exception))
+        verify_granted_device(GRANTED, lambda: GRANTED.upper())
+
+    def test_gated_host_binds_verifies_then_enters_the_adapter(self):
+        report = self._run_gated(GRANTED, observed=GRANTED, grant_kind="cuda")
+        self.assertEqual(report["code"], None)
+        self.assertEqual(report["imported"], {"CUDA_VISIBLE_DEVICES": GRANTED,
+                                              "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                                              "NVIDIA_VISIBLE_DEVICES": None})
+        # The engine's cuda:3 is the only visible device: logical cuda:0.
+        self.assertEqual(report["logical_device"], "cuda:0")
+        self.assertNotIn(b"0a1b2c3d", report["stderr"])
+
+    def test_gate_failures_never_enter_adapter_hooks(self):
+        cases = {
+            "identity unrecorded": dict(device=None, observed=None, message=b""),
+            "wrong device": dict(device=GRANTED, observed=OTHER),
+            "missing device": dict(device=GRANTED, observed=""),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                report = self._run_gated(case["device"], observed=case["observed"],
+                                         message=case.get("message"))
+                self.assertEqual(report["code"], 1)
+                self.assertIsNone(report["imported"])
+                self.assertIsNone(report["hello"])
+                self.assertNotIn(b"0a1b2c3d", report["stderr"])
+                self.assertNotIn(b"99999999", report["stderr"])
+
+    def test_a_bound_launch_rejects_a_non_cuda_grant(self):
+        report = self._run_gated(GRANTED, observed=GRANTED, grant_kind="mps")
+        self.assertEqual(report["code"], 1)
+        self.assertIsNone(report["logical_device"])
+
+    def _run_gated(self, device, observed, message=None, grant_kind=None):
+        """Run the real host behind an inherited gate pipe; returns what happened."""
+        adapter = """
+import json, os
+from pathlib import Path
+ROOT = Path(__file__).parent
+(ROOT / "imported.json").write_text(json.dumps({name: os.environ.get(name) for name in (
+    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES")}))
+
+class Gated:
+    def describe(self):
+        return dict(adapter_id="gated", adapter_revision="1.0", features=["cooperative_cancel"])
+    def validate(self, request, context):
+        return []
+    def load(self, resolution, resources, context):
+        (ROOT / "logical.txt").write_text(str(context.logical_device))
+        return {"loaded": True}
+    def execute(self, attempt, context):
+        return None
+    def release(self, context):
+        return {"released": True}
+"""
+        driver = ("import sys\n"
+                  "from dissect3d_adapter_host.host import run\n"
+                  "sys.exit(run('gated', 'Gated', visible_uuid=lambda: sys.argv[1] or None))\n")
+        if message is None:
+            message = b"d3d-gate/1 open" + (b" device=" + device.encode() if device else b"")
+            message += b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "gated.py").write_text(adapter, encoding="utf-8")
+            resolution = root / "resolution.json"
+            resolution.write_text(json.dumps({"lifecycle": {"reuse": False}}), encoding="utf-8")
+            session = "ses_" + "1" * 32
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join([tmp, str(Path(__file__).parents[2])]),
+                       DISSECT3D_WORKER_SESSION=session, CUDA_VISIBLE_DEVICES="1",
+                       NVIDIA_VISIBLE_DEVICES="all")
+            env.pop("DISSECT3D_WORKER_CONTROL", None)
+            read_end, write_end = os.pipe()
+            options = {}
+            if os.name == "nt":
+                import msvcrt
+
+                handle = msvcrt.get_osfhandle(read_end)
+                os.set_handle_inheritable(handle, True)
+                env["DISSECT3D_WORKER_GATE"] = str(handle)
+                info = subprocess.STARTUPINFO()
+                info.lpAttributeList = {"handle_list": [handle]}
+                options["startupinfo"] = info
+            else:
+                os.set_inheritable(read_end, True)
+                env["DISSECT3D_WORKER_GATE"] = str(read_end)
+                options["pass_fds"] = (read_end,)
+            with subprocess.Popen([sys.executable, "-c", driver, observed or ""],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env, **options) as worker:
+                os.close(read_end)
+                try:
+                    # Held at the gate: nothing is imported before it opens.
+                    time.sleep(0.3)
+                    self.assertFalse((root / "imported.json").exists())
+                    os.write(write_end, message)
+                    os.close(write_end)
+                    write_end = None
+                    hello = worker.stdout.readline(65537) or None
+                    if hello is not None and grant_kind is not None:
+                        def send(kind, payload, number):
+                            frame = dict(kind=kind, payload=payload, session_id=session,
+                                         protocol_version="d3d-worker/1",
+                                         message_id=f"msg_{number:032x}",
+                                         command_id=f"cmd_{number:032x}",
+                                         job_id="job_" + "2" * 32, attempt_id="att_" + "3" * 32)
+                            if kind == "configure":
+                                del frame["job_id"], frame["attempt_id"]
+                            worker.stdin.write(json.dumps(frame).encode() + b"\n")
+                            worker.stdin.flush()
+
+                        send("configure", dict(resolution_handle=str(resolution), features=[],
+                                               limits=dict(frame_bytes=65536,
+                                                           buffered_frames=32)), 1)
+                        worker.stdout.readline(65537)
+                        send("load", dict(grant_id="grt_" + "4" * 32,
+                                          resolution_handle=str(resolution),
+                                          device_grant=dict(device_id="cuda:3",
+                                                            accelerator_kind=grant_kind,
+                                                            memory_budget_bytes=None)), 2)
+                        loaded = json.loads(worker.stdout.readline(65537) or b"null")
+                        if loaded is not None and loaded["kind"] == "loaded":
+                            worker.kill()
+                    worker.stdin.close()
+                    code = worker.wait(timeout=10)
+                    imported = root / "imported.json"
+                    logical = root / "logical.txt"
+                    return {
+                        "code": None if grant_kind == "cuda" and logical.exists() else code,
+                        "hello": hello,
+                        "imported": json.loads(imported.read_text()) if imported.exists() else None,
+                        "logical_device": logical.read_text() if logical.exists() else None,
+                        "stderr": worker.stderr.read(),
+                    }
+                finally:
+                    if write_end is not None:
+                        os.close(write_end)
                     if worker.poll() is None:
                         worker.kill()

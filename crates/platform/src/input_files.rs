@@ -360,6 +360,40 @@ impl OwnedRoot {
         }
     }
 
+    /// Repeat the publication durability barriers for an existing owned file:
+    /// its bytes, then every directory from the root down to it. Used when an
+    /// earlier publication's outcome is ambiguous, so its name and bytes may
+    /// not yet be durable.
+    pub fn sync_published(&self, relative: &RelativePath) -> Result<(), PlatformError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            let (parent, name) = self.open_parent(relative, false)?;
+            let descriptor = openat(
+                &parent,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(crate::root::map_errno)?;
+            let file = File::from(descriptor);
+            crate::files::validate_private_file(&file)?;
+            file.sync_all().map_err(|_| PlatformError::Io)?;
+            full_sync(&file)?;
+            sync_ancestors(self, relative)?;
+            sync_root_ancestors(self)
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::sync_published(self, relative)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = relative;
+            Err(PlatformError::UnsupportedRoot)
+        }
+    }
+
     /// A failed removal/barrier never authorizes releasing a storage charge.
     pub fn remove_durable(&self, relative: &RelativePath) -> Result<(), PlatformError> {
         #[cfg(unix)]

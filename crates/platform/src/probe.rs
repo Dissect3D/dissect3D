@@ -10,6 +10,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -133,11 +134,26 @@ impl std::error::Error for ProbeError {}
 /// for at most the timeout plus a bounded cleanup grace; call it off async
 /// executor threads.
 pub fn run_probe_process(command: &ProbeCommand) -> Result<ProbeOutput, ProbeError> {
+    run_with_cancel(command, None)
+}
+
+/// Request native containment and output drain when the caller abandons its sample.
+pub fn run_probe_process_cancellable(
+    command: &ProbeCommand,
+    canceled: &AtomicBool,
+) -> Result<ProbeOutput, ProbeError> {
+    run_with_cancel(command, Some(canceled))
+}
+
+fn run_with_cancel(
+    command: &ProbeCommand,
+    canceled: Option<&AtomicBool>,
+) -> Result<ProbeOutput, ProbeError> {
     command.validate()?;
     let deadline = Instant::now()
         .checked_add(command.timeout)
         .ok_or(ProbeError::InvalidCommand("probe timeout is out of range"))?;
-    os::run(command, deadline)
+    os::run(command, deadline, canceled)
 }
 
 /// One bounded capture: the kept bytes and whether more arrived.
@@ -228,6 +244,9 @@ fn read_bounded(source: &mut impl Read, max: usize) -> io::Result<(Vec<u8>, bool
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeDeviceSnapshot {
     pub device_id: String,
+    /// Raw driver identity text read from the same device handle as the
+    /// memory counters (the NVML UUID); unvalidated here and private.
+    pub physical_id: Option<String>,
     /// `"cuda"` or `"mps"`.
     pub accelerator_kind: &'static str,
     pub name: String,

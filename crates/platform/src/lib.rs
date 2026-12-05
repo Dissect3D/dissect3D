@@ -42,6 +42,7 @@ pub use lease::AuthorityLease;
 pub use probe::{
     DEFAULT_PROBE_MAX_OUTPUT_BYTES, NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand,
     ProbeError, ProbeExitStatus, ProbeOutput, detect_native_accelerators, run_probe_process,
+    run_probe_process_cancellable,
 };
 pub use process::{
     ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,
@@ -51,9 +52,10 @@ pub use root::{OwnedRoot, PlatformError, RootPurpose};
 #[cfg(unix)]
 pub use worker::child_exit_reaping_unclaimed;
 pub use worker::{
-    CleanupConfirmed, CleanupFault, GUARDIAN_VERDICT_ENV, MAX_WORKER_INPUTS, SurvivorsAbsent,
-    WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand, WorkerIdentity,
-    WorkerProcess, reconcile_survivors, worker_control_channels, worker_inherited_input,
+    CleanupConfirmed, CleanupFault, GUARDIAN_VERDICT_ENV, MAX_WORKER_INPUTS, START_GATE_OPEN,
+    StartGateOpened, SurvivorsAbsent, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV,
+    WorkerChannels, WorkerCommand, WorkerIdentity, WorkerProcess, reconcile_survivors,
+    worker_control_channels, worker_inherited_input, worker_wait_start_gate,
 };
 #[cfg(target_os = "macos")]
 pub use worker::{

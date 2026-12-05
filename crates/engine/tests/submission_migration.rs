@@ -19,6 +19,11 @@ const CORE_GRANTS: [&str; 5] = [
     "engine.shutdown",
     "operation.show_own",
 ];
+// The engine targets v11 only in `test-support` builds while the FEAT-07b C-01
+// retained-data gate is open; every other build stays on v10.
+#[cfg(feature = "test-support")]
+const UPGRADE_BACKUP: &str = "recovery/metadata-v11-upgrade.sqlite3";
+#[cfg(not(feature = "test-support"))]
 const UPGRADE_BACKUP: &str = "recovery/metadata-v10-upgrade.sqlite3";
 const LEGACY_BACKUP: &str = "recovery/metadata-upgrade.sqlite3";
 
@@ -102,7 +107,7 @@ fn downgrade_to(fixture: &Fixture, version: i64) {
         .execute_batch("ALTER TABLE credentials DROP COLUMN grant_policy;")
         .expect("remove v2-to-v3 schema difference");
     connection
-        .execute_batch("DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations; DROP TABLE publication_sequence; DROP TABLE job_events; DROP TABLE resource_reservations; DROP TABLE job_attempts; DROP TABLE retry_bindings; DROP TABLE job_execution; DROP TABLE client_authorizations; DROP TABLE job_inputs; DROP TABLE submission_bindings; DROP TABLE job_acceptance_events; DROP TABLE jobs; DROP TABLE job_sequence; DROP TABLE engine_clock; DROP TABLE captured_inputs; DROP TABLE input_upload_reservations;")
+        .execute_batch("DROP TABLE IF EXISTS unload_operation_allocations; DROP TABLE IF EXISTS accelerator_allocations; DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations; DROP TABLE publication_sequence; DROP TABLE job_events; DROP TABLE resource_reservations; DROP TABLE job_attempts; DROP TABLE retry_bindings; DROP TABLE job_execution; DROP TABLE client_authorizations; DROP TABLE job_inputs; DROP TABLE submission_bindings; DROP TABLE job_acceptance_events; DROP TABLE jobs; DROP TABLE job_sequence; DROP TABLE engine_clock; DROP TABLE captured_inputs; DROP TABLE input_upload_reservations;")
         .expect("remove v3-to-v4 schema difference");
     connection
         .pragma_update(None, "user_version", version)

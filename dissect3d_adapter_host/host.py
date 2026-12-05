@@ -15,6 +15,9 @@ from tempfile import TemporaryDirectory
 from threading import Semaphore, Thread
 from typing import Protocol
 
+from .gate import (
+    bind_granted_device, cuda_driver_visible_uuid, verify_granted_device, wait_start_gate,
+)
 from .context import (
     AdapterContext, AttemptInputs, NetworkDeniedError, UndeclaredFallbackError,
     deny_network, diagnostic_environment,
@@ -39,7 +42,7 @@ class Adapter(Protocol):
 def compute_host_build_sha256():
     digest = hashlib.sha256()
     root = Path(__file__).resolve().parent
-    for name in ("__init__.py", "__main__.py", "context.py", "host.py", "protocol.py"):
+    for name in ("__init__.py", "__main__.py", "context.py", "gate.py", "host.py", "protocol.py"):
         digest.update(name.encode("utf-8") + b"\n")
         digest.update((root / name).read_bytes())
         digest.update(b"\n")
@@ -203,7 +206,7 @@ def _execute(adapter, payload, context, events, network_denial):
         events.put(("execution_failed", {"code": "adapter_execution_failed"}))
 
 
-def _serve(adapter, commands, reporter, scratch, inputs, network_denial):
+def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_device=False):
     details = adapter.describe()
     if details.get("interface_version", "1.0") != "1.0":
         raise ValueError("incompatible adapter")
@@ -260,6 +263,12 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial):
                 resolution = decode(raw)
                 context = AdapterContext(scratch, resolution.get("declared_cpu_fallbacks", []), inputs)
                 context.device_grant = payload.get("device_grant")
+                if bound_device:
+                    # The bound GPU is the only visible device: logical 0.
+                    grant = context.device_grant
+                    if grant is None or grant["accelerator_kind"] != "cuda":
+                        raise ValueError("device grant does not match the bound device")
+                    context.logical_device = "cuda:0"
                 assignment, grant_id = _assignment(value), payload["grant_id"]
                 load_reply = reply
                 active = Thread(target=_load, args=(
@@ -390,13 +399,20 @@ def _load_adapter_module(name, source_path, expected_digest):
         sys.meta_path.remove(finder)
 
 
-def run(module, cls, source_path=None, expected_digest=None):
+def run(module, cls, source_path=None, expected_digest=None,
+        visible_uuid=cuda_driver_visible_uuid):
     try:
         commands, reports = open_control()
         session = os.environ["DISSECT3D_WORKER_SESSION"]
         if not is_id(session, "ses_"):
             raise ValueError("invalid worker session")
         print(json.dumps(diagnostic_environment(os.environ)), file=sys.stderr, flush=True)
+        # Wait at the start gate before any driver, adapter or child work;
+        # a granted GPU is bound and verified before the adapter is imported.
+        _, expected_device = wait_start_gate(os.environ)
+        if expected_device is not None:
+            bind_granted_device(os.environ, expected_device)
+            verify_granted_device(expected_device, visible_uuid)
         network_denial = (deny_network()
                           if os.environ.get("DISSECT3D_NETWORK_DENIED") == "1" else None)
         if os.environ.get("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK") == "1":
@@ -409,7 +425,7 @@ def run(module, cls, source_path=None, expected_digest=None):
                 adapter_module = _load_adapter_module(module, source_path, expected_digest)
             adapter = getattr(adapter_module, cls)()
             return _serve(adapter, commands, Reporter(reports, session), Path(scratch), inputs,
-                          network_denial)
+                          network_denial, bound_device=expected_device is not None)
     except Exception:
         print("adapter host failed", file=sys.stderr, flush=True)
         return 1

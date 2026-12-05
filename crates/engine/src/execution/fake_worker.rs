@@ -1,7 +1,9 @@
 //! Test-only scripted worker over in-memory streams. It exercises the codec,
 //! legality and supervisor; it is not a provider, a process or cleanup proof.
 use super::legality::SessionIdentity;
-use super::supervisor::{LaunchFailure, LaunchLedger, Launched, SupervisedProcess, WorkerLauncher};
+use super::supervisor::{
+    LaunchFailure, LaunchLedger, Launched, StartGateFailed, SupervisedProcess, WorkerLauncher,
+};
 use crate::store::CoreError;
 use crate::store::cleanup::{CleanupEvidence, test_identity};
 use crate::store::launch_identity::LaunchRecord;
@@ -79,6 +81,8 @@ pub(crate) struct Record {
     pub(crate) pings: AtomicU32,
     pub(crate) shutdowns: AtomicU32,
     pub(crate) terminations: AtomicU32,
+    pub(crate) gate_opens: AtomicU32,
+    pub(crate) gate_abandons: AtomicU32,
     pub(crate) cancels: Mutex<Vec<String>>,
 }
 impl Record {
@@ -95,6 +99,8 @@ pub(crate) struct FakeLauncher {
     pub(crate) record: Arc<Record>,
     pub(crate) mode: LaunchMode,
     pub(crate) cleanup: Result<(), CleanupFault>,
+    /// Injected start-gate write failure (not an OS observation).
+    pub(crate) gate: Result<(), StartGateFailed>,
 }
 impl FakeLauncher {
     pub(crate) fn new(behavior: Behavior) -> (Self, Arc<Record>) {
@@ -105,6 +111,7 @@ impl FakeLauncher {
                 record: Arc::clone(&record),
                 mode: LaunchMode::Ok,
                 cleanup: Ok(()),
+                gate: Ok(()),
             },
             record,
         )
@@ -116,8 +123,16 @@ pub(crate) struct FakeProcess {
     worker: tokio::task::AbortHandle,
     cleanup: Result<(), CleanupFault>,
     identity: WorkerIdentity,
+    gate: Result<(), StartGateFailed>,
 }
 impl SupervisedProcess for FakeProcess {
+    fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
+        self.record.gate_opens.fetch_add(1, Ordering::SeqCst);
+        self.gate
+    }
+    fn abandon_start_gate(&mut self) {
+        self.record.gate_abandons.fetch_add(1, Ordering::SeqCst);
+    }
     fn identity(&self) -> WorkerIdentity {
         self.identity.clone()
     }
@@ -214,6 +229,7 @@ impl WorkerLauncher for FakeLauncher {
                 worker: task.abort_handle(),
                 cleanup: self.cleanup,
                 identity: test_identity(&session.session_id, "fake"),
+                gate: self.gate,
             },
             control_from_worker: engine_read,
             control_to_worker: engine_write,

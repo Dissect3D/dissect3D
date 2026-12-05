@@ -46,6 +46,12 @@ impl From<&DispatchRecord> for AttemptRef {
 pub(crate) struct CleanupEvidence {
     identity: dissect3d_platform::WorkerIdentity,
     kind: EvidenceKind,
+    /// When this process established the termination. A reclamation sample
+    /// counts only if its probe started at or after this instant.
+    confirmed_at: std::time::Instant,
+    /// The same-device memory sample a discrete grant's release needs
+    /// (FEAT-07b CR-RM-01), evaluated in the confirming transaction.
+    reclamation: Option<Box<crate::domain::resources::DeviceSample>>,
 }
 
 /// Redacted private evidence key for the native launch, including its creation
@@ -84,6 +90,8 @@ impl CleanupEvidence {
         Self {
             identity: witness.identity().clone(),
             kind: EvidenceKind::Witness,
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
     /// Restart reconciliation of an earlier instance's worker (WE-P07/4).
@@ -96,6 +104,8 @@ impl CleanupEvidence {
             } else {
                 EvidenceKind::OwnerDeathContainment
             },
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
     /// macOS restart reconciliation: the guardian's verdict, read only after
@@ -107,6 +117,8 @@ impl CleanupEvidence {
         Self {
             identity: verdict.identity().clone(),
             kind: EvidenceKind::GuardianCleanVerdict,
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
     /// The reason recorded with confirmed cleanup; a live witness has none.
@@ -121,6 +133,27 @@ impl CleanupEvidence {
             EvidenceKind::GuardianCleanVerdict => Some("guardian_clean_verdict"),
         }
     }
+    /// Attach a memory sample taken after this termination was established.
+    pub(crate) fn with_reclamation(
+        mut self,
+        sample: crate::domain::resources::DeviceSample,
+    ) -> Self {
+        self.reclamation = Some(Box::new(sample));
+        self
+    }
+    pub(crate) fn confirmed_at(&self) -> std::time::Instant {
+        self.confirmed_at
+    }
+    /// The attached sample, only if its probe started after the termination
+    /// was established: a reading from while the worker could still hold
+    /// memory never qualifies.
+    pub(super) fn reclamation(&self) -> Option<&crate::domain::resources::DeviceSample> {
+        self.reclamation.as_deref().filter(|sample| {
+            sample.started >= self.confirmed_at
+                && sample.started <= sample.observed
+                && sample.observed <= std::time::Instant::now()
+        })
+    }
     /// The native worker identity whose whole tree the witness confirmed.
     pub(crate) fn identity(&self) -> &dissect3d_platform::WorkerIdentity {
         &self.identity
@@ -131,6 +164,8 @@ impl CleanupEvidence {
         Self {
             identity,
             kind: EvidenceKind::Witness,
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
 }
@@ -285,11 +320,22 @@ pub(super) fn write_cleanup_facts(
     basis: CleanupBasis<'_>,
 ) -> Result<(), CoreError> {
     verify_release(tx, attempt, basis)?;
+    // Allocation facts first: a discrete grant without a reclamation verdict
+    // rejects here, and unresolved legacy ordinals stay held.
+    let keep = super::allocations::settle_for_cleanup(tx, attempt, basis)?;
     let (next, reason) = (basis.status(), basis.reason());
-    if next == "confirmed" {
+    if next == "confirmed" && keep.is_empty() {
         sql(tx.execute(
             "UPDATE resource_reservations SET released=1 WHERE attempt_id=?1 AND released=0",
             [attempt.attempt_id.as_str()],
+        ))?;
+    } else if next == "confirmed" {
+        let keep = serde_json::to_string(&keep).map_err(|_| CoreError::InvalidStore)?;
+        sql(tx.execute(
+            "UPDATE resource_reservations SET released=1
+             WHERE attempt_id=?1 AND released=0
+               AND resource_id NOT IN (SELECT value FROM json_each(?2))",
+            rusqlite::params![attempt.attempt_id.as_str(), keep],
         ))?;
     }
     sql(tx.execute(
