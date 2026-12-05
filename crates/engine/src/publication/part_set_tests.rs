@@ -411,23 +411,26 @@ fn recognizes_binary_ply_and_bounds_json_validation_depth() {
 
 #[test]
 fn part_set_uses_the_bounded_glb_reader_on_a_retained_verified_handle() {
-    use crate::submission::media::tests::glb;
+    use crate::submission::media::tests::{glb, indexed_glb};
     let shape = TaskShape::MeshPartCompletion;
     let mut desc = description(shape, 1);
     desc["parts"][0]["filename"] = json!("part_0.glb");
     desc["parts"][0]["format"] = json!("glb");
     let mut ctx = context(shape, 1);
     ctx.output_policy.formats = vec!["glb".into()];
-    let valid = glb(false, 0, 0.0);
-    let output = manifest(
-        &validate(&ctx, &desc, &[("part_0.glb", &valid)]).unwrap(),
-        1,
-    );
-    assert_eq!(output.files[0].media_type, "model/gltf-binary");
+    for valid in [glb(false, 0, 0.0), indexed_glb([0, 0, 1, 0, 1, 2])] {
+        let output = manifest(
+            &validate(&ctx, &desc, &[("part_0.glb", &valid)]).unwrap(),
+            1,
+        );
+        assert_eq!(output.files[0].media_type, "model/gltf-binary");
+    }
     for hostile in [
         glb(true, 0, 0.0),
         glb(false, 4, 0.0),
         glb(false, 0, f32::NAN),
+        indexed_glb([0, 0, 1, 0, 1, 1]),
+        indexed_glb([0, 1, 2, 0, 0, 3]),
     ] {
         let error = validate(&ctx, &desc, &[("part_0.glb", &hostile)])
             .err()

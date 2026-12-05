@@ -438,7 +438,10 @@ fn controller(shared: &Arc<Shared>, source: &Arc<Source>, max_active: usize) -> 
         store: Arc::clone(shared),
         root: Arc::new(OwnedRoot::open(shared.f.root.path(), RootPurpose::EngineData).unwrap()),
         source: Arc::clone(source),
-        limits: ExecutionLimits { max_active },
+        limits: ExecutionLimits {
+            max_active,
+            ..ExecutionLimits::CONTROLLED
+        },
     })
 }
 

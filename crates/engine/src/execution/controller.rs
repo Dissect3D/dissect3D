@@ -34,7 +34,8 @@ use super::types::{
 };
 use crate::CoreError;
 use crate::domain::{
-    adapter_platform::PartSetPublishContext, publication_policy::PublicationLimitsMode,
+    adapter_platform::PartSetPublishContext,
+    publication_policy::{DEFAULT_PART_SET_VALIDATION_BUDGET_MS, PublicationLimitsMode},
 };
 use crate::execution::progress::{AttemptPhase, ObservationUpdate};
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
@@ -76,9 +77,14 @@ const UNRECONCILED_MAX: usize = 64;
 pub(crate) struct ExecutionLimits {
     /// Concurrent attempts. The CPU fixture profile runs one (WE-002).
     pub(crate) max_active: usize,
+    /// Wall-clock budget for candidate capture and part-set validation.
+    pub(crate) part_set_validation_budget_ms: u32,
 }
 impl ExecutionLimits {
-    pub(crate) const CONTROLLED: Self = Self { max_active: 1 };
+    pub(crate) const CONTROLLED: Self = Self {
+        max_active: 1,
+        part_set_validation_budget_ms: DEFAULT_PART_SET_VALIDATION_BUDGET_MS,
+    };
 }
 
 /// One prepared attempt: its private files, verified launch and the inputs
@@ -488,12 +494,21 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             let source = Arc::clone(&deps.source);
             let attempt_owned = Arc::clone(&owned);
             let loaded = Arc::clone(&owned.loaded);
+            let part_set_validation_budget_ms = deps.limits.part_set_validation_budget_ms;
             tokio::spawn(async move {
                 let job_id = record.job_id.clone();
                 // A panic inside the attempt is an outcome nobody
                 // established: report it, so the slot is never lost, and
                 // keep whatever it held as unconfirmed.
-                let attempt = run_attempt(store, root, source, record, stop, attempt_owned);
+                let attempt = run_attempt(
+                    store,
+                    root,
+                    source,
+                    record,
+                    stop,
+                    attempt_owned,
+                    part_set_validation_budget_ms,
+                );
                 let outcome = match tokio::spawn(attempt).await {
                     Ok(outcome) => outcome,
                     Err(_) => {
@@ -630,6 +645,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     record: DispatchRecord,
     stop: watch::Receiver<StopIntent>,
     owned: Arc<Owned>,
+    part_set_validation_budget_ms: u32,
 ) -> PublishOutcome {
     let loaded = Arc::clone(&owned.loaded);
     // The stop handle is registered, so any cancellation committed from here
@@ -752,6 +768,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 staging,
                 inputs,
                 part_set,
+                part_set_validation_budget_ms,
                 #[cfg(feature = "test-support")]
                 evidence,
             };

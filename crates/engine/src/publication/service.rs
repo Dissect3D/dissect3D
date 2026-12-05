@@ -28,12 +28,9 @@ use super::part_set::validate_part_set;
 use super::storage::{ResultLedger, prepare_validated_publication};
 use super::{PublicationError, ValidatedPublication, validate_candidate};
 use crate::CoreError;
+use crate::domain::adapter_platform::{PartSetPublishContext, ValidationFindings};
 #[cfg(feature = "test-support")]
 use crate::domain::conformance::{AttemptEvidence, AttemptFact, EvidenceObserver};
-use crate::domain::{
-    adapter_platform::{PartSetPublishContext, ValidationFindings},
-    publication_policy::PART_SET_VALIDATION_BUDGET_MS,
-};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 #[cfg(feature = "test-support")]
 use crate::store::cleanup::conformance_launch_id;
@@ -100,6 +97,7 @@ pub(crate) struct PublishRequest {
     pub(crate) staging: AttemptRoot,
     pub(crate) inputs: Vec<VerifiedAttemptInput>,
     pub(crate) part_set: Option<PartSetPublishContext>,
+    pub(crate) part_set_validation_budget_ms: u32,
     #[cfg(feature = "test-support")]
     pub(crate) evidence: Option<EvidenceObserver>,
 }
@@ -121,12 +119,17 @@ pub(crate) enum PublishOutcome {
 
 /// Which step refused, so a time-bound refusal is classified truthfully.
 #[derive(Clone, Copy)]
-enum Step {
+pub(super) enum Step {
     Candidate,
+    InputVerification,
     Storage,
 }
 
-fn end_for(error: PublicationError, step: Step, dispatch: &DispatchRecord) -> AttemptEnd {
+pub(super) fn end_for(
+    error: PublicationError,
+    step: Step,
+    dispatch: &DispatchRecord,
+) -> AttemptEnd {
     use PublicationError as E;
     match error {
         // Only the Store-owned attempt clock makes a deadline failure.
@@ -137,7 +140,7 @@ fn end_for(error: PublicationError, step: Step, dispatch: &DispatchRecord) -> At
         | E::InvalidManifest
         | E::Limit => AttemptEnd::ResultValidationFailed,
         E::Deadline => match step {
-            Step::Candidate => AttemptEnd::ResultValidationFailed,
+            Step::Candidate | Step::InputVerification => AttemptEnd::ResultValidationFailed,
             Step::Storage => AttemptEnd::ResultStorageFailed,
         },
         // The ledger refused the reservation. Its Conflict covers a committed
@@ -218,6 +221,7 @@ fn prepare_and_commit(
         staging,
         inputs,
         part_set,
+        part_set_validation_budget_ms,
         #[cfg(feature = "test-support")]
         evidence,
     } = request;
@@ -229,7 +233,8 @@ fn prepare_and_commit(
     #[cfg(feature = "test-support")]
     let mut omitted_face = None;
     let validated = if let Some(context) = part_set {
-        let limit = Instant::now() + Duration::from_millis(PART_SET_VALIDATION_BUDGET_MS);
+        let limit =
+            Instant::now() + Duration::from_millis(u64::from(part_set_validation_budget_ms));
         let deadline = dispatch
             .timing
             .deadline()
@@ -237,7 +242,13 @@ fn prepare_and_commit(
         capture_part_set_candidate(&dispatch, &report, &cleanup, &staging, deadline)
             .map_err(candidate_error)
             .and_then(|closed| {
-                let inputs = verified_part_set_inputs(inputs, deadline).map_err(storage_error)?;
+                let inputs = verified_part_set_inputs(inputs, deadline).map_err(|error| {
+                    (
+                        error,
+                        Step::InputVerification,
+                        ValidationFindings::default(),
+                    )
+                })?;
                 validate_part_set(&dispatch, closed, inputs, &context, deadline)
                     .map(|validated| ValidatedPublication::PartSet10(Box::new(validated)))
                     .map_err(|e| {

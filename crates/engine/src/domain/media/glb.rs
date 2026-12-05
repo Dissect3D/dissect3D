@@ -88,7 +88,7 @@ pub(crate) fn parse_reader_until(
     let mut stats = ParsedMeshStats {
         vertex_count: 0,
         face_count: 0,
-        has_non_degenerate_triangle: true,
+        has_non_degenerate_triangle: false,
     };
     for mesh in array(&root["meshes"])? {
         let primitives = array(&mesh["primitives"])?;
@@ -124,7 +124,7 @@ pub(crate) fn parse_reader_until(
             )?;
         }
     }
-    if stats.face_count == 0 {
+    if !stats.has_non_degenerate_triangle {
         return Err(MediaError::Invalid);
     }
     Ok(stats)
@@ -296,9 +296,7 @@ fn inspect_primitive(
             5 => [face, face + 1, face + 2],
             _ => [0, face + 1, face + 2],
         };
-        if !non_degenerate(indices.map(vertex)) {
-            return Err(MediaError::Invalid);
-        }
+        stats.has_non_degenerate_triangle |= non_degenerate(indices.map(vertex));
     }
     stats.vertex_count += coordinates.count;
     stats.face_count += faces;

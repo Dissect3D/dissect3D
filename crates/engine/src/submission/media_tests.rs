@@ -287,6 +287,49 @@ pub(crate) fn glb(uri: bool, offset: usize, first: f32) -> Vec<u8> {
     bytes
 }
 
+pub(crate) fn indexed_glb(indices: [u8; 6]) -> Vec<u8> {
+    let mut json = serde_json::to_vec(&serde_json::json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 42}],
+        "bufferViews": [{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],
+        "accessors": [
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5121,"count":6,"type":"SCALAR"}
+        ],
+        "meshes": [{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+        "nodes": [{"mesh":0}],
+        "scenes": [{"nodes":[0]}],
+        "scene": 0
+    })).unwrap();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let positions = glb(false, 0, 0.0);
+    let mut bytes = b"glTF".to_vec();
+    bytes.extend(2u32.to_le_bytes());
+    bytes.extend(((28 + json.len() + 44) as u32).to_le_bytes());
+    bytes.extend((json.len() as u32).to_le_bytes());
+    bytes.extend(b"JSON");
+    bytes.extend(json);
+    bytes.extend(44u32.to_le_bytes());
+    bytes.extend(b"BIN\0");
+    bytes.extend(&positions[positions.len() - 36..]);
+    bytes.extend(indices);
+    bytes.extend([0, 0]);
+    bytes
+}
+
+#[test]
+fn glb_keeps_degenerate_face_indices_and_checks_every_index() {
+    for indices in [[0, 0, 1, 0, 1, 2], [0, 1, 2, 0, 0, 1]] {
+        let stats = parse_glb_until(&indexed_glb(indices), deadline()).unwrap();
+        assert_eq!((stats.vertex_count, stats.face_count), (3, 2));
+    }
+    for indices in [[0, 0, 1, 0, 1, 1], [0, 1, 2, 0, 0, 3]] {
+        assert!(parse_glb_until(&indexed_glb(indices), deadline()).is_err());
+    }
+}
+
 #[test]
 fn glb_reads_embedded_triangles_and_rejects_hostile_geometry() {
     let stats = parse_glb_until(&glb(false, 0, 0.0), deadline()).unwrap();

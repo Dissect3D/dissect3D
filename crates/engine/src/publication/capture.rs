@@ -169,6 +169,7 @@ pub(super) fn capture_part_set_candidate(
     staging: &AttemptRoot,
     deadline: Instant,
 ) -> Result<ClosedPartSetCandidate, PublicationError> {
+    budget(deadline)?;
     let mode = PublicationLimitsMode::PartSet10;
     let (closed, names, description) = close_candidate(dispatch, report, cleanup, staging, mode)?;
     let description = closed

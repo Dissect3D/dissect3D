@@ -107,6 +107,15 @@ fn worker_child() {
                 let _ = child.wait();
             });
         }
+        #[cfg(windows)]
+        if depth == 0 && std::env::var_os("D3D_WORKER_EXIT_AFTER_FORK").is_some() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !root.join("exit-root").is_file() {
+                assert!(Instant::now() < deadline, "root exit barrier timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::process::exit(0);
+        }
     }
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -383,6 +392,35 @@ fn confirmation_means_every_tree_member_has_already_exited() {
                 "member still running"
             );
         }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn closed_root_leaves_live_descendants_owned_by_the_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = tree_command(temp.path());
+    command
+        .environment
+        .push(("D3D_WORKER_EXIT_AFTER_FORK".into(), "1".into()));
+    let mut worker = WorkerProcess::launch(command, [52; 16]).unwrap();
+    let identities = tree_ready(temp.path());
+    let watchers: Vec<_> = identities
+        .iter()
+        .map(|id| ProcessWatcher::new(id).unwrap())
+        .collect();
+    std::fs::write(temp.path().join("exit-root"), b"1").unwrap();
+    assert!(watchers[0].wait(Duration::from_secs(5)).unwrap());
+    for descendant in &watchers[1..] {
+        assert!(!descendant.wait(Duration::ZERO).unwrap());
+    }
+    let cleanup = worker
+        .terminate_tree(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(cleanup.identity().process, identities[0]);
+    assert_eq!(cleanup.identity().session_nonce, [52; 16]);
+    for descendant in &watchers[1..] {
+        assert!(descendant.wait(Duration::ZERO).unwrap());
     }
 }
 

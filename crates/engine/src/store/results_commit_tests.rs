@@ -565,6 +565,8 @@ fn a_refused_candidate_finalizes_through_the_real_store() {
             #[cfg(feature = "test-support")]
             evidence: None,
             part_set: None,
+            part_set_validation_budget_ms:
+                crate::domain::publication_policy::DEFAULT_PART_SET_VALIDATION_BUDGET_MS,
         },
     );
     assert!(matches!(outcome, PublishOutcome::Ended(_)), "{outcome:?}");
@@ -697,6 +699,8 @@ fn part_set_request(
             .collect(),
         #[cfg(feature = "test-support")]
         evidence: None,
+        part_set_validation_budget_ms:
+            crate::domain::publication_policy::DEFAULT_PART_SET_VALIDATION_BUDGET_MS,
         part_set: Some(PartSetPublishContext {
             task_shape: TaskShape::ImagePartCount,
             output_policy: PartSetOutputPolicy {

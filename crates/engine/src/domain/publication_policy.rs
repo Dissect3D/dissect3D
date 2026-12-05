@@ -46,7 +46,7 @@ pub(crate) const PART_SET_PRIVATE_BYTES_MAX: u64 = 17_180_131_328;
 /// Retained published bytes for part-set reservations (16 GiB + manifest headroom).
 pub(crate) const PART_SET_PUBLISHED_BYTES_MAX: u64 = 17_180_131_328;
 /// `dissect3d.part_set.validator@1` budget, outside the SQLite actor.
-pub(crate) const PART_SET_VALIDATION_BUDGET_MS: u64 = 15_000;
+pub(crate) const DEFAULT_PART_SET_VALIDATION_BUDGET_MS: u32 = 15_000;
 
 /// The caps one reservation is checked against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
