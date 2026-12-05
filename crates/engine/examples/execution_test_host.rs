@@ -114,6 +114,12 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
             resources.hold_idle_loaded = true;
             continue;
         }
+        if flag == "--fixture-live-idle" {
+            if std::mem::replace(&mut resources.live_idle, true) {
+                return Err(None);
+            }
+            continue;
+        }
         let Some(value) = iter.next() else {
             return Err(None);
         };
@@ -174,6 +180,13 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
                     .filter(|device| is_device_id(device))
                     .ok_or(Some("--fixture-require-device must be cuda:N or mps:N"))?;
                 set_once(&mut resources.require_device, device.to_owned())?;
+            }
+            "--fixture-idle-peer-device" => {
+                let device = value
+                    .to_str()
+                    .filter(|device| is_device_id(device))
+                    .ok_or(Some("--fixture-idle-peer-device must be cuda:N or mps:N"))?;
+                set_once(&mut resources.idle_peer_device, device.to_owned())?;
             }
             "--fixture-required-vram-bytes" => {
                 let bytes = parse_bounded(value, i64::MAX as u64).ok_or(Some(
@@ -256,7 +269,20 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
     }
     let resource_fixture = resources.required_vram_bytes.is_some()
         || resources.fail_worker_code_once.is_some()
-        || resources.hold_idle_loaded;
+        || resources.hold_idle_loaded
+        || resources.live_idle;
+    if resources.live_idle && (!resources.strict_probe_identity || resources.hold_idle_loaded) {
+        return Err(Some(
+            "--fixture-live-idle requires a strict synthetic probe and its own idle allocation",
+        ));
+    }
+    if resources.idle_peer_device.is_some()
+        && (!resources.live_idle || resources.idle_peer_device == resources.require_device)
+    {
+        return Err(Some(
+            "--fixture-idle-peer-device requires --fixture-live-idle and another device",
+        ));
+    }
     if resource_fixture && resources.require_device.is_none() {
         return Err(Some(
             "fixture resource flags require --fixture-require-device",
@@ -342,6 +368,6 @@ fn usage() {
          [--device-probe-cmd ABSOLUTE_PATH [--device-probe-arg ARG]... [--device-probe-strict-identity]] \
          [--device-probe-timeout-ms 1..=60000] [--reclamation-timeout-ms 1..=60000] \
          [--fixture-require-device cuda:N|mps:N [--fixture-required-vram-bytes BYTES] \
-         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded]]          [--python-bin ABSOLUTE_PATH [--catalog-package ABSOLUTE_DIR]...]          [--disallow-undeclared-cpu-fallback] [--network-denied]          [--inject-adapter-fault NAME] [--inject-manifest-required-feature FEATURE]          [--fixture-python-cuda-mismatch]"
+         [--fixture-fail-worker-code-once CODE] [--fixture-hold-idle-loaded | --fixture-live-idle [--fixture-idle-peer-device ID]]]          [--python-bin ABSOLUTE_PATH [--catalog-package ABSOLUTE_DIR]...]          [--disallow-undeclared-cpu-fallback] [--network-denied]          [--inject-adapter-fault NAME] [--inject-manifest-required-feature FEATURE]          [--fixture-python-cuda-mismatch]"
     );
 }

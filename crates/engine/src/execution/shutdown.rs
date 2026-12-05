@@ -41,6 +41,26 @@ impl ShutdownClock {
             deadline.min(shutdown.checked_sub(COMPLETION_RESERVE).unwrap_or(shutdown))
         })
     }
+    /// Bound a running phase even if shutdown begins while it is in flight.
+    pub(crate) async fn within<T>(
+        &self,
+        deadline: Instant,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let expired = async {
+            tokio::select! {
+                () = tokio::time::sleep_until(self.cap_deadline(deadline).into()) => {},
+                _ = self.started() => {
+                    tokio::time::sleep_until(self.cap_deadline(deadline).into()).await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = expired => None,
+            output = work => (Instant::now() < self.cap_deadline(deadline)).then_some(output),
+        }
+    }
     /// `bound`, capped by what remains before the deadline minus the
     /// completion reserve. Without a shutdown it is `bound` unchanged.
     pub(crate) fn cap(&self, bound: Duration) -> Duration {

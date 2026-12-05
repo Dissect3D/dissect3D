@@ -256,17 +256,9 @@ impl Worker {
         Ok((worker, identity, Some(guardian), channels))
     }
 
-    pub(super) fn terminate(&mut self, deadline: Instant) -> Result<(), CleanupFault> {
+    pub(super) fn terminate(&mut self, deadline: impl Fn() -> Instant) -> Result<(), CleanupFault> {
         self.lifeline.take();
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match self.reports.recv_timeout(remaining) {
-            Ok(line) if line == "CLEAN" => {
-                // CLEAN is sent only after the guardian has reaped every child.
-                Ok(())
-            }
-            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(CleanupFault::OwnershipLost),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(CleanupFault::Deadline),
-        }
+        super::wait_guardian_cleanup(&self.reports, deadline)
     }
 }
 

@@ -191,16 +191,9 @@ impl Worker {
         Ok((worker, process, Some(guardian), channels))
     }
 
-    pub(super) fn terminate(&mut self, deadline: Instant) -> Result<(), CleanupFault> {
+    pub(super) fn terminate(&mut self, deadline: impl Fn() -> Instant) -> Result<(), CleanupFault> {
         self.lifeline.take();
-        match self
-            .reports
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(line) if line == "CLEAN" => Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(CleanupFault::Deadline),
-            _ => Err(CleanupFault::OwnershipLost),
-        }
+        super::wait_guardian_cleanup(&self.reports, deadline)
     }
 }
 

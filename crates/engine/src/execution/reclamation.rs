@@ -16,6 +16,7 @@ use super::types::{AttemptCleanup, AttemptEnd, AttemptExit};
 use crate::domain::resources::{DeviceSample, SampledMemory, memory_has_reclaimed};
 use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::allocations::AllocationGrant;
+use crate::store::cleanup::CleanupEvidence;
 use dissect3d_api::MemoryModel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,6 +82,113 @@ pub(crate) fn freeze_occupied(
     }
 }
 
+/// The latest observation of a retained idle tree. The stop owner can take
+/// this evidence without joining the sampler or waiting for its probe slot.
+#[cfg(feature = "test-support")]
+pub(crate) struct IdleOccupancy {
+    latest: watch::Receiver<IdleObservation>,
+    task: tokio::task::JoinHandle<()>,
+    shutdown_snapshot: Option<IdleObservation>,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default, Clone)]
+struct IdleObservation {
+    eligible: Option<DeviceSample>,
+    exited: Option<Instant>,
+}
+
+#[cfg(feature = "test-support")]
+impl IdleOccupancy {
+    pub(crate) fn start(
+        resources: Arc<ResourceMonitor>,
+        grant: &AllocationGrant,
+        witnesses: [dissect3d_platform::ProcessWatcher; 2],
+    ) -> Option<Self> {
+        let (Some(1..), Some(physical), Some((total, _))) =
+            (grant.tracked_bytes, &grant.physical_id, grant.baseline)
+        else {
+            return None;
+        };
+        let selector = DeviceSelector::Physical(physical.clone());
+        let policy = resources.policy();
+        let window =
+            Duration::from_millis(policy.reclamation_timeout_ms.min(policy.probe_timeout_ms));
+        let cooldown = Duration::from_millis(policy.recovery_probe_cooldown_ms);
+        let (observed, latest) = watch::channel(IdleObservation::default());
+        let task = tokio::spawn(async move {
+            let live = || {
+                witnesses
+                    .iter()
+                    .all(|member| matches!(member.wait(Duration::ZERO), Ok(false)))
+            };
+            loop {
+                if !live() {
+                    break;
+                }
+                let sampled = resources
+                    .fresh_sample(&selector, Instant::now() + window)
+                    .await;
+                if !live() {
+                    break;
+                }
+                if let Ok(sample) = sampled
+                    && matches!(sample.memory, SampledMemory::Discrete { total_bytes, .. } if total_bytes == total)
+                {
+                    observed.send_modify(|latest| latest.eligible = Some(sample));
+                }
+                tokio::time::sleep(cooldown).await;
+            }
+            let exited = Instant::now();
+            observed.send_modify(|latest| latest.exited = Some(exited));
+        });
+        Some(Self {
+            latest,
+            task,
+            shutdown_snapshot: None,
+        })
+    }
+
+    pub(crate) fn stop_sampling(&mut self) {
+        if self.shutdown_snapshot.is_none() {
+            self.shutdown_snapshot = Some(self.latest.borrow().clone());
+            self.task.abort();
+        }
+    }
+
+    pub(crate) fn freeze(mut self, window: Duration) -> Option<DeviceSample> {
+        // Capture the boundary and the last eligible sample under the same
+        // read guard so a completing probe cannot replace the snapshot.
+        let (stopping, latest) = if let Some(snapshot) = self.shutdown_snapshot.take() {
+            // An accepted unload can reach the tree after shutdown begins.
+            // It can still use the last completed sample if it is fresh.
+            (Instant::now(), snapshot)
+        } else {
+            let latest = self.latest.borrow();
+            (Instant::now(), latest.clone())
+        };
+        self.task.abort();
+        let mut sample = latest.eligible;
+        freeze_occupied(
+            &mut sample,
+            latest.exited.map_or(stopping, |exit| exit.min(stopping)),
+            window,
+        );
+        sample
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for IdleOccupancy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Gate a confirmed exit of an evidence-backed grant on convergence of its
+/// own GPU. On a reclamation fault the exit keeps every hold, and the
+/// established native verdict is returned with it so engine-owned recovery
+/// (FEAT-07b T-05) can later attach a qualifying sample to it.
 pub(crate) async fn gate_evidenced_cleanup(
     resources: &Arc<ResourceMonitor>,
     grant: &AllocationGrant,
@@ -88,41 +196,35 @@ pub(crate) async fn gate_evidenced_cleanup(
     clock: &ShutdownClock,
     timing: &crate::store::execution::AttemptTiming,
     mut exit: AttemptExit,
-) -> AttemptExit {
+) -> (AttemptExit, Option<CleanupEvidence>) {
     let native = match &mut exit {
         AttemptExit::Candidate { cleanup, .. } => cleanup,
         AttemptExit::Ended {
             cleanup: AttemptCleanup::Confirmed(cleanup),
             ..
         } => cleanup,
-        _ => return exit,
+        _ => return (exit, None),
     };
     let deadline =
         native.confirmed_at() + Duration::from_millis(resources.policy().reclamation_timeout_ms);
-    let expired = async {
-        tokio::select! {
-            () = tokio::time::sleep_until(clock.cap_deadline(deadline).into()) => {}
-            _ = clock.started() => {
-                tokio::time::sleep_until(clock.cap_deadline(deadline).into()).await;
-            }
-        }
-    };
-    let verdict = tokio::select! {
-        biased;
-        () = expired => Err("reclamation_timeout"),
-        verdict = reclaim_grant(resources, grant, occupied, deadline) => verdict,
-    };
-    let verdict = if Instant::now() >= clock.cap_deadline(deadline) {
-        Err("reclamation_timeout")
-    } else {
-        verdict
-    };
+    let occupied_free = occupied.and_then(|sample| match sample.memory {
+        SampledMemory::Discrete { free_bytes, .. } => Some(free_bytes),
+        SampledMemory::Unified => None,
+    });
+    let verdict = clock
+        .within(
+            deadline,
+            reclaim_grant(resources, grant, occupied_free, deadline),
+        )
+        .await
+        .unwrap_or(Err("reclamation_timeout"));
     match verdict {
         Ok(sample) => {
             *native = native.clone().with_reclamation(sample);
-            exit
+            (exit, None)
         }
         Err(reason) => {
+            let established = native.clone();
             if let Some(physical_id) = &grant.physical_id {
                 resources.mark_physical_unhealthy(physical_id, reason);
             } else {
@@ -137,7 +239,7 @@ pub(crate) async fn gate_evidenced_cleanup(
             {
                 *end = AttemptEnd::DeadlineExceeded;
             }
-            held
+            (held, Some(established))
         }
     }
 }
@@ -145,17 +247,14 @@ pub(crate) async fn gate_evidenced_cleanup(
 async fn reclaim_grant(
     resources: &Arc<ResourceMonitor>,
     grant: &AllocationGrant,
-    occupied: Option<&DeviceSample>,
+    occupied_free: Option<u64>,
     deadline: Instant,
 ) -> Result<DeviceSample, &'static str> {
     let selector = grant.physical_id.clone().map_or_else(
         || DeviceSelector::Ordinal(grant.device_id.clone()),
         DeviceSelector::Physical,
     );
-    let occupied = occupied.and_then(|sample| match (&sample.memory, grant.tracked_bytes) {
-        (SampledMemory::Discrete { free_bytes, .. }, Some(tracked)) => Some((*free_bytes, tracked)),
-        _ => None,
-    });
+    let occupied = occupied_free.zip(grant.tracked_bytes);
     loop {
         let sample =
             resources
@@ -166,7 +265,9 @@ async fn reclaim_grant(
                     _ => "reclamation_probe_failed",
                 })?;
         match (&sample.memory, grant.baseline) {
-            (SampledMemory::Unified, None) => return Ok(sample),
+            (SampledMemory::Unified, None) if sample.device_id == grant.device_id => {
+                return Ok(sample);
+            }
             (
                 SampledMemory::Discrete {
                     total_bytes,
@@ -284,6 +385,40 @@ fn hold(exit: AttemptExit, reason: &'static str) -> AttemptExit {
             cleanup: AttemptCleanup::Fault(reason),
             diagnostics,
         },
+    }
+}
+
+/// Reclamation of a standalone idle grant after its native whole-tree
+/// evidence (FEAT-07b T-06): the same rule and bound as an attempt, from
+/// `native`'s confirmation, capped by shutdown. On success the qualifying
+/// sample is attached to the evidence; on a fault the device is marked
+/// unhealthy and the safe reason returned with the evidence unchanged.
+pub(crate) async fn reclaim_standalone(
+    resources: &Arc<ResourceMonitor>,
+    grant: &AllocationGrant,
+    occupied_free: Option<u64>,
+    native: CleanupEvidence,
+    clock: &ShutdownClock,
+) -> Result<CleanupEvidence, (Box<CleanupEvidence>, &'static str)> {
+    let deadline =
+        native.confirmed_at() + Duration::from_millis(resources.policy().reclamation_timeout_ms);
+    let verdict = clock
+        .within(
+            deadline,
+            reclaim_grant(resources, grant, occupied_free, deadline),
+        )
+        .await
+        .unwrap_or(Err("reclamation_timeout"));
+    match verdict {
+        Ok(sample) => Ok(native.with_reclamation(sample)),
+        Err(reason) => {
+            if let Some(physical_id) = &grant.physical_id {
+                resources.mark_physical_unhealthy(physical_id, reason);
+            } else {
+                resources.mark_unhealthy(&grant.device_id, reason);
+            }
+            Err((Box::new(native), reason))
+        }
     }
 }
 
@@ -481,7 +616,9 @@ mod tests {
             let stop = Arc::clone(&clock);
             let reclaim = tokio::spawn(async move {
                 let timing = AttemptTiming::for_supervision_test(None);
-                gate_evidenced_cleanup(&resources, &grant, None, &stop, &timing, canceled()).await
+                gate_evidenced_cleanup(&resources, &grant, None, &stop, &timing, canceled())
+                    .await
+                    .0
             });
             if !slot_held {
                 tokio::time::timeout(Duration::from_secs(2), signal)

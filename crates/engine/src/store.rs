@@ -22,10 +22,45 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const WAITING: u8 = 0;
+const STARTED: u8 = 1;
+const EXPIRED: u8 = 2;
+pub(crate) const CONTROL_WRITE_WINDOW: Duration = Duration::from_secs(2);
+
+/// A queued or preparing write expires until the actor enters COMMIT.
+pub(super) struct WriteDeadline {
+    at: Instant,
+    status: Arc<AtomicU8>,
+}
+
+impl WriteDeadline {
+    fn expired(&self) -> bool {
+        if Instant::now() >= self.at {
+            let _ =
+                self.status
+                    .compare_exchange(WAITING, EXPIRED, Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.status.load(Ordering::Acquire) == EXPIRED
+    }
+
+    fn enter_commit(&self) -> Result<(), CoreError> {
+        if self.expired()
+            || self
+                .status
+                .compare_exchange(WAITING, STARTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            || Instant::now() >= self.at
+        {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) mod inputs;
 use crate::domain::input_policy::{
@@ -47,9 +82,12 @@ pub(crate) mod jobs;
 pub(crate) mod retry;
 pub(crate) mod submission;
 
-#[expect(
-    dead_code,
-    reason = "WE-P04/07 report attempt cleanup through this seam; dispatch stays inactive"
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "WE-P04/07 report attempt cleanup through this seam; dispatch stays inactive"
+    )
 )]
 pub(crate) mod cleanup;
 #[cfg_attr(
@@ -84,6 +122,7 @@ pub(crate) mod finalize;
 pub(crate) mod launch_identity;
 pub(crate) mod operations;
 pub(crate) mod reauthorization;
+pub(crate) mod unload_release;
 // WE-P07/4 restart reconciliation reads; only the execution host uses them.
 #[cfg_attr(
     not(feature = "test-support"),
@@ -688,16 +727,58 @@ impl Store {
         // Capacity-one replies make each request self-contained while try_send
         // keeps queue saturation observable instead of blocking producers.
         let (response_tx, response_rx) = mpsc::sync_channel(1);
-        match self.sender.try_send(command(response_tx)) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => return Err(CoreError::Busy.into()),
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                return Err(CoreError::StoreUnavailable.into());
-            }
-        }
+        self.enqueue(command(response_tx))?;
         response_rx
             .recv()
             .map_err(|_| E::from(CoreError::StoreUnavailable))?
+    }
+
+    fn enqueue(&self, command: Command) -> Result<(), CoreError> {
+        match self.sender.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Err(CoreError::Busy),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(CoreError::StoreUnavailable),
+        }
+    }
+
+    /// Expire commands that have not entered COMMIT. Once the actor enters it,
+    /// use its definitive reply so the caller cannot mistake a commit for a timeout.
+    fn request_before<T>(
+        &self,
+        deadline: Instant,
+        command: impl FnOnce(mpsc::SyncSender<Result<T, CoreError>>) -> Command,
+    ) -> Result<T, CoreError> {
+        if Instant::now() >= deadline {
+            return Err(CoreError::Busy);
+        }
+        let status = Arc::new(AtomicU8::new(WAITING));
+        let (reply, result) = mpsc::sync_channel(1);
+        self.enqueue(Command::Before {
+            command: Box::new(command(reply)),
+            deadline: WriteDeadline {
+                at: deadline,
+                status: Arc::clone(&status),
+            },
+        })?;
+        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if status.load(Ordering::Acquire) == EXPIRED {
+                    Err(CoreError::Busy)
+                } else {
+                    Err(CoreError::StoreUnavailable)
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if status.compare_exchange(WAITING, EXPIRED, Ordering::AcqRel, Ordering::Acquire)
+                    == Err(STARTED)
+                {
+                    result.recv().map_err(|_| CoreError::StoreUnavailable)?
+                } else {
+                    Err(CoreError::Busy)
+                }
+            }
+        }
     }
 }
 
@@ -715,6 +796,20 @@ impl Drop for Store {
 /// SQLite failures map to the safe store category; `?` adapts it to callers' error types.
 fn sql<T>(value: rusqlite::Result<T>) -> Result<T, CoreError> {
     value.map_err(|_| CoreError::StoreUnavailable)
+}
+
+/// Map actual lock contention separately from an unavailable Store.
+fn control_sql<T>(value: rusqlite::Result<T>) -> Result<T, CoreError> {
+    value.map_err(|error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CoreError::Busy
+        }
+        _ => CoreError::StoreUnavailable,
+    })
+}
+
+fn control_commit(deadline: Option<&WriteDeadline>) -> Result<(), CoreError> {
+    deadline.map_or(Ok(()), WriteDeadline::enter_commit)
 }
 
 #[cfg(test)]

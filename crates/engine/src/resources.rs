@@ -12,7 +12,6 @@
 
 pub(crate) mod probe;
 mod slot;
-pub(crate) mod unload;
 
 #[cfg(feature = "test-support")]
 pub(crate) use probe::FixtureIdentity;
@@ -436,6 +435,52 @@ impl ResourceMonitor {
                 entry.unhealthy_after_probe = after;
             }
         }
+    }
+
+    /// The Store released the reclamation hold on `physical_id` (FEAT-07b
+    /// T-05): its fault no longer follows the GPU, and a device unhealthy
+    /// only for that reason is healthy again. Another mark stays.
+    pub(crate) fn clear_physical_fault(&self, physical_id: &PhysicalDeviceId) {
+        let mut state = self.state();
+        let Some(reason) = state.reclamation_faults.remove(physical_id) else {
+            return;
+        };
+        for entry in &mut state.devices {
+            if entry.health == DeviceHealth::Unhealthy
+                && entry.unhealthy_reason == Some(reason)
+                && entry
+                    .descriptor
+                    .physical_device_id
+                    .as_deref()
+                    .and_then(PhysicalDeviceId::parse)
+                    .as_ref()
+                    == Some(physical_id)
+            {
+                entry.health = DeviceHealth::Healthy;
+                entry.unhealthy_reason = None;
+            }
+        }
+    }
+
+    /// The current ordinal of a physical GPU in the latest observation.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "only the explicit execution host recovers holds")
+    )]
+    pub(crate) fn ordinal_of(&self, physical_id: &PhysicalDeviceId) -> Option<String> {
+        self.state()
+            .devices
+            .iter()
+            .find(|entry| {
+                entry
+                    .descriptor
+                    .physical_device_id
+                    .as_deref()
+                    .and_then(PhysicalDeviceId::parse)
+                    .as_ref()
+                    == Some(physical_id)
+            })
+            .map(|entry| entry.descriptor.device_id.clone())
     }
 
     #[cfg_attr(

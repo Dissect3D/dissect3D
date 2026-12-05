@@ -21,10 +21,12 @@ mod adapter;
 pub(crate) mod attempts;
 #[cfg(feature = "test-support")]
 pub(crate) mod conformance_stdout;
-// FEAT-07b T-02 contained idle-tree barrier (test-only until T-06).
+#[cfg(feature = "test-support")]
+pub(crate) mod idle_tree;
+// FEAT-07b T-02 contained idle-tree barrier; T-06 unload tests reuse it.
 #[cfg(all(test, feature = "test-support"))]
 #[path = "execution_fixture/idle_tree_tests.rs"]
-mod idle_tree_tests;
+pub(crate) mod idle_tree_tests;
 // Discovery facts of the execution host (WE-P06/6).
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/observations.rs"]
@@ -179,6 +181,10 @@ pub(crate) const FAULT_ENV: &str = "D3D_R2_WORKER_FAULT";
 
 /// Worker process entry. Never returns.
 pub fn run_execution_fixture_worker() -> ! {
+    #[cfg(feature = "test-support")]
+    if let Some(code) = idle_tree::run_member(&[]) {
+        std::process::exit(code);
+    }
     std::process::exit(match Worker::start().and_then(Worker::serve) {
         Ok(()) => 0,
         Err(Exit(code)) => code,

@@ -149,7 +149,10 @@ pub(super) enum ExecutionCommand {
         SyncSender<Result<Vec<QueuedCandidate>, CoreError>>,
     ),
     /// Earlier instances' attempts with unconfirmed cleanup (WE-P07/4).
-    Recovery(SyncSender<Result<Vec<super::recovery::RecoveryCandidate>, CoreError>>),
+    Recovery(
+        Option<super::recovery::RecoveryCursor>,
+        SyncSender<Result<Vec<super::recovery::RecoveryCandidate>, CoreError>>,
+    ),
     /// Hold the next success COMMIT after its final eligibility check.
     #[cfg(test)]
     HoldNextCommit(SyncSender<()>, std::sync::mpsc::Receiver<()>),
@@ -247,6 +250,7 @@ impl LiveAttempts {
         connection: &mut Connection,
         command: ExecutionCommand,
         stopping: bool,
+        deadline: Option<&WriteDeadline>,
     ) {
         match command {
             #[cfg(test)]
@@ -278,7 +282,11 @@ impl LiveAttempts {
             // Cleanup facts are recorded even while stopping: shutdown and
             // recovery must be able to establish them (WE-005).
             ExecutionCommand::Cleanup(report, reply) => {
-                let result = super::cleanup::record_cleanup(connection, self, report);
+                let result = if stopping && deadline.is_some() {
+                    Err(CoreError::Busy)
+                } else {
+                    super::cleanup::record_cleanup(connection, self, report, deadline)
+                };
                 let _ = reply.send(result);
             }
             // Shutdown records `interrupted` outcomes, so finalization also
@@ -311,8 +319,8 @@ impl LiveAttempts {
             ExecutionCommand::Candidates(after, limit, reply) => {
                 let _ = reply.send(queued_candidates(connection, after, limit));
             }
-            ExecutionCommand::Recovery(reply) => {
-                let _ = reply.send(super::recovery::candidates(connection));
+            ExecutionCommand::Recovery(after, reply) => {
+                let _ = reply.send(super::recovery::candidates(connection, after.as_ref()));
             }
             ExecutionCommand::StopIntent(attempt, reply) => {
                 let result = if !self.contains(&attempt.attempt_id) {

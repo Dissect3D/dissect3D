@@ -11,9 +11,12 @@
 //! its load acknowledgement.
 //!
 //! A `test-support` host may hold a successful attempt's allocation idle
-//! after it ends (`--fixture-hold-idle-loaded`); `models.unload` (FEAT-07a
-//! C-03) then releases it through [`LoadedWorkers::begin_unload`], keeping
-//! the memory tracked until reclamation converges.
+//! after it ends (`--fixture-hold-idle-loaded`). FEAT-07b T-06: a standalone
+//! idle allocation is keyed by its allocation ID, with the engine's own
+//! native tree handle ([`LoadedWorkers::attach_tree`]). `models.unload` is
+//! accepted durably by the Store; this projection only refuses early
+//! ([`LoadedWorkers::unload_conflicts`]) and keeps released memory tracked as
+//! unloading until the Store release commits.
 use dissect3d_api::{MemoryModel, ResolvedJob};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -68,29 +71,6 @@ enum LoadedKind {
     Unloading,
 }
 
-/// An idle allocation a `models.unload` is releasing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UnloadingAllocation {
-    pub(crate) attempt_id: String,
-    pub(crate) reservation: Reservation,
-}
-
-/// What a `models.unload` must wait for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct UnloadStart {
-    /// Idle allocations this unload now releases.
-    pub(crate) started: Vec<UnloadingAllocation>,
-    /// Matching allocations another unload is already releasing.
-    pub(crate) joined: Vec<String>,
-}
-
-impl UnloadStart {
-    /// Nothing matching is loaded.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.started.is_empty() && self.joined.is_empty()
-    }
-}
-
 /// Why a `models.unload` cannot start now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnloadConflict {
@@ -139,12 +119,54 @@ impl Entry {
     }
 }
 
-/// Loaded workers by attempt ID.
+/// Loaded workers by attempt ID, or by allocation ID for a standalone idle
+/// allocation.
 #[derive(Debug, Default)]
 pub(crate) struct LoadedWorkers {
     entries: Mutex<HashMap<String, Entry>>,
     /// `test-support`: hold a successful attempt's allocation idle.
     hold_idle: bool,
+    /// Live native trees of standalone idle allocations, by allocation ID:
+    /// the engine's own handles, taken once by the allocation's release.
+    trees: Mutex<HashMap<String, LiveTree>>,
+    /// Unload release sequences still running; shutdown drains them.
+    releases: tokio::sync::watch::Sender<usize>,
+}
+
+/// One running unload release sequence ([`LoadedWorkers::release_started`]).
+pub(crate) struct ReleaseGuard(std::sync::Arc<LoadedWorkers>);
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        self.0.releases.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// The engine-owned native handle of a live idle tree.
+pub(crate) struct LiveTree {
+    pub(crate) process: dissect3d_platform::WorkerProcess,
+    #[cfg(feature = "test-support")]
+    pub(crate) stop_gate: Option<std::path::PathBuf>,
+    #[cfg(feature = "test-support")]
+    pub(crate) occupancy: Option<super::reclamation::IdleOccupancy>,
+}
+#[cfg(feature = "test-support")]
+impl LiveTree {
+    pub(crate) fn fixture(
+        process: dissect3d_platform::WorkerProcess,
+        dir: std::path::PathBuf,
+        occupancy: Option<super::reclamation::IdleOccupancy>,
+    ) -> Self {
+        Self {
+            process,
+            stop_gate: Some(dir.join("allow-stop")),
+            occupancy,
+        }
+    }
+}
+impl std::fmt::Debug for LiveTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveTree")
+    }
 }
 impl LoadedWorkers {
     /// Workers of a host that holds successful allocations idle
@@ -154,7 +176,22 @@ impl LoadedWorkers {
         Self {
             entries: Mutex::default(),
             hold_idle: true,
+            trees: Mutex::default(),
+            releases: tokio::sync::watch::Sender::default(),
         }
+    }
+    /// A release sequence starts; the guard ends it, even on a panic.
+    pub(crate) fn release_started(self: &std::sync::Arc<Self>) -> ReleaseGuard {
+        self.releases.send_modify(|n| *n += 1);
+        ReleaseGuard(std::sync::Arc::clone(self))
+    }
+    /// Wait until no release sequence runs, or the deadline. Whether drained.
+    pub(crate) async fn releases_drained(&self, deadline: std::time::Instant) -> bool {
+        let mut running = self.releases.subscribe();
+        matches!(
+            tokio::time::timeout_at(deadline.into(), running.wait_for(|n| *n == 0)).await,
+            Ok(Ok(_))
+        )
     }
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
@@ -177,6 +214,26 @@ impl LoadedWorkers {
                 kind: LoadedKind::Active {
                     load_acknowledged: false,
                 },
+                reservation,
+            });
+    }
+    /// Restart reconstruction of an earlier attempt's unresolved hold
+    /// (FEAT-07b T-05): its memory stays tracked and it shows as loaded with
+    /// unconfirmed cleanup until the Store releases it.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn restore_unconfirmed(
+        &self,
+        attempt_id: &str,
+        profile: LoadedProfile,
+        reservation: Reservation,
+    ) {
+        self.map()
+            .entry(attempt_id.to_owned())
+            .or_insert_with(|| Entry {
+                profile,
+                since_ms: now_ms(),
+                resources: reservation.device_id.iter().cloned().collect(),
+                kind: LoadedKind::Unconfirmed,
                 reservation,
             });
     }
@@ -236,17 +293,12 @@ impl LoadedWorkers {
             _ => false,
         }
     }
-    /// Start releasing the idle allocations serving `support_ref` (`None`:
-    /// every one), atomically with the conflicts that forbid it. A matching
-    /// active attempt, or one with unconfirmed cleanup, refuses the whole
-    /// unload and changes nothing. Returned entries stay tracked as
-    /// `Unloading` until [`Self::finish_unload`] or
-    /// [`Self::fail_unload_unconfirmed`].
-    pub(crate) fn begin_unload(
-        &self,
-        support_ref: Option<&str>,
-    ) -> Result<UnloadStart, UnloadConflict> {
-        let mut map = self.map();
+    /// Whether matching work forbids a `models.unload` now (FEAT-07b T-06:
+    /// the Store re-checks durably in the acceptance transaction). A
+    /// matching active attempt, or one with unconfirmed cleanup, refuses the
+    /// whole unload. Nothing changes.
+    pub(crate) fn unload_conflicts(&self, support_ref: Option<&str>) -> Result<(), UnloadConflict> {
+        let map = self.map();
         let matches =
             |entry: &Entry| support_ref.is_none_or(|wanted| entry.profile.support_ref == wanted);
         let active_attempt_count = map
@@ -264,42 +316,93 @@ impl LoadedWorkers {
         {
             return Err(UnloadConflict::CleanupUnconfirmed);
         }
-        let mut joined: Vec<String> = map
+        Ok(())
+    }
+    /// Idle entries serving `support_ref` (`None`: every one) that are still
+    /// keyed by their attempt: the test-support accounting holds the Store
+    /// has no standalone row for yet, each with whether it tracks
+    /// accelerator memory. Sorted.
+    pub(crate) fn idle_attempts(&self, support_ref: Option<&str>) -> Vec<(String, bool)> {
+        let mut found: Vec<(String, bool)> = self
+            .map()
             .iter()
-            .filter(|(_, entry)| matches(entry) && entry.kind == LoadedKind::Unloading)
-            .map(|(attempt_id, _)| attempt_id.clone())
-            .collect();
-        joined.sort();
-        let mut started: Vec<_> = map
-            .iter_mut()
-            .filter(|(_, entry)| matches(entry) && entry.kind == LoadedKind::Idle)
-            .map(|(attempt_id, entry)| {
-                entry.kind = LoadedKind::Unloading;
-                UnloadingAllocation {
-                    attempt_id: attempt_id.clone(),
-                    reservation: entry.reservation.clone(),
-                }
+            .filter(|(key, entry)| {
+                entry.kind == LoadedKind::Idle
+                    && !key.starts_with("alc_")
+                    && support_ref.is_none_or(|wanted| entry.profile.support_ref == wanted)
+            })
+            .map(|(key, entry)| {
+                let reservation = &entry.reservation;
+                (
+                    key.clone(),
+                    reservation.device_id.is_some() && reservation.memory_bytes > 0,
+                )
             })
             .collect();
-        started.sort_by(|a, b| a.attempt_id.cmp(&b.attempt_id));
-        Ok(UnloadStart { started, joined })
+        found.sort();
+        found
     }
-    /// For allocations another unload is releasing: whether any is still
-    /// being released, and whether any ended unconfirmed.
-    pub(crate) fn joined_state(&self, attempt_ids: &[String]) -> (bool, bool) {
-        let map = self.map();
-        let kinds: Vec<_> = attempt_ids
-            .iter()
-            .filter_map(|id| map.get(id).map(|entry| entry.kind))
-            .collect();
-        (
-            kinds.contains(&LoadedKind::Unloading),
-            kinds.contains(&LoadedKind::Unconfirmed),
-        )
+    /// Keep the live native tree of a standalone idle allocation.
+    pub(crate) fn attach_tree(&self, key: &str, tree: LiveTree) {
+        self.trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_owned(), tree);
     }
-    /// Return allocations a refused unload had started releasing to idle.
-    pub(crate) fn abort_unload(&self, attempt_ids: &[String]) {
-        self.set_unloading(attempt_ids, Some(LoadedKind::Idle));
+    /// The live tree of `key`, once: its one cleanup sequence owns it.
+    pub(crate) fn take_tree(&self, key: &str) -> Option<LiveTree> {
+        self.trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+    }
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fixture_receipt_gate(&self, key: &str) -> Option<std::path::PathBuf> {
+        self.trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)?
+            .stop_gate
+            .as_ref()
+            .map(|gate| gate.with_file_name("hold-receipt"))
+    }
+    /// Hold a standalone idle allocation under its allocation ID.
+    pub(crate) fn insert_idle(&self, key: &str, profile: LoadedProfile, reservation: Reservation) {
+        self.map().entry(key.to_owned()).or_insert_with(|| Entry {
+            profile,
+            since_ms: now_ms(),
+            resources: reservation.device_id.iter().cloned().collect(),
+            kind: LoadedKind::Idle,
+            reservation,
+        });
+    }
+    /// Move an entry to a new key (an accounting hold the Store retained as
+    /// an allocation), keeping its kind and memory.
+    pub(crate) fn rekey(
+        &self,
+        from: &str,
+        to: &str,
+        allocation: Option<crate::store::allocations::AllocationGrant>,
+    ) {
+        let mut map = self.map();
+        if let Some(mut entry) = map.remove(from) {
+            if allocation.is_some() {
+                entry.reservation.allocation = allocation;
+            }
+            map.entry(to.to_owned()).or_insert(entry);
+        }
+    }
+    /// Idle entries an accepted unload now releases; their memory stays
+    /// tracked as `Unloading` until [`Self::finish_unload`] or
+    /// [`Self::fail_unload_unconfirmed`]. Returns each moved entry's
+    /// reservation.
+    pub(crate) fn mark_unloading(&self, key: &str) -> Option<Reservation> {
+        let mut map = self.map();
+        let entry = map.get_mut(key)?;
+        (entry.kind == LoadedKind::Idle).then(|| {
+            entry.kind = LoadedKind::Unloading;
+            entry.reservation.clone()
+        })
     }
     /// Reclamation of the released allocations converged: nothing is held.
     pub(crate) fn finish_unload(&self, attempt_ids: &[String]) {
@@ -334,6 +437,22 @@ impl LoadedWorkers {
     /// Engine shutdown: idle allocations end with their engine.
     pub(crate) fn clear_all_idle(&self) {
         self.map().retain(|_, entry| entry.kind != LoadedKind::Idle);
+    }
+    pub(crate) fn has_live_trees(&self) -> bool {
+        !self
+            .trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+    #[cfg(feature = "test-support")]
+    pub(crate) fn stop_idle_observations(&self) {
+        let mut trees = self.trees.lock().unwrap_or_else(|e| e.into_inner());
+        for tree in trees.values_mut() {
+            if let Some(occupancy) = tree.occupancy.as_mut() {
+                occupancy.stop_sampling();
+            }
+        }
     }
     /// Whether any ended worker's cleanup is still unconfirmed.
     pub(crate) fn any_unconfirmed(&self) -> bool {
@@ -496,6 +615,8 @@ mod tests {
         let workers = LoadedWorkers {
             entries: Mutex::default(),
             hold_idle: true,
+            trees: Mutex::default(),
+            releases: tokio::sync::watch::Sender::default(),
         };
         for (attempt_id, support_ref) in attempts {
             let mut profile = profile("v");
@@ -527,73 +648,93 @@ mod tests {
     }
 
     #[test]
-    fn begin_unload_refuses_active_and_unconfirmed_matches_and_changes_nothing() {
+    fn unload_conflicts_refuse_active_and_unconfirmed_matches_and_change_nothing() {
         let workers = idle_host(&[("a1", "s@r"), ("a2", "s@r"), ("b1", "other@r")]);
         assert!(workers.hold_idle("a1"));
         // a2 is still executing on the same model.
         assert_eq!(
-            workers.begin_unload(Some("s@r")),
+            workers.unload_conflicts(Some("s@r")),
             Err(UnloadConflict::ActiveExecutionProtected {
                 active_attempt_count: 1
             })
         );
         assert_eq!(
-            workers.begin_unload(None),
+            workers.unload_conflicts(None),
             Err(UnloadConflict::ActiveExecutionProtected {
                 active_attempt_count: 2
             })
+        );
+        workers.cleanup_unconfirmed("a2");
+        assert_eq!(
+            workers.unload_conflicts(Some("s@r")),
+            Err(UnloadConflict::CleanupUnconfirmed)
+        );
+        // Another model's executing attempt does not block this one.
+        workers.cleaned("a2");
+        assert_eq!(workers.unload_conflicts(Some("s@r")), Ok(()));
+        assert_eq!(
+            workers.idle_attempts(Some("s@r")),
+            vec![("a1".to_owned(), true)]
+        );
+        assert!(
+            workers.idle_attempts(Some("other@r")).is_empty(),
+            "b1 is active"
         );
         assert!(
             !workers.is_unloading_for_device("cuda:0"),
             "nothing started"
         );
-        workers.cleanup_unconfirmed("a2");
-        assert_eq!(
-            workers.begin_unload(Some("s@r")),
-            Err(UnloadConflict::CleanupUnconfirmed)
-        );
-        // Another model's executing attempt does not block this one.
-        workers.cleaned("a2");
-        let started = workers.begin_unload(Some("s@r")).unwrap().started;
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0].attempt_id, "a1");
-        assert_eq!(started[0].reservation, gpu(4_000_000_000));
-        assert!(workers.is_unloading_for_device("cuda:0"));
-        // Unloading memory stays tracked and is not re-released.
-        assert_eq!(workers.tracked_by_device()["cuda:0"], 8_000_000_000);
-        // A second unload joins the release in progress instead of claiming
-        // the model already unloaded.
-        let second = workers.begin_unload(Some("s@r")).unwrap();
-        assert!(second.started.is_empty());
-        assert_eq!(second.joined, vec!["a1".to_owned()]);
-        assert_eq!(workers.joined_state(&second.joined), (true, false));
-        workers.finish_unload(&["a1".to_owned()]);
-        assert_eq!(workers.joined_state(&second.joined), (false, false));
-        assert!(workers.begin_unload(Some("s@r")).unwrap().is_empty());
-        assert_eq!(workers.tracked_by_device()["cuda:0"], 4_000_000_000);
-        assert!(!workers.is_unloading_for_device("cuda:0"));
     }
 
     #[test]
-    fn a_faulted_unload_keeps_its_memory_unconfirmed_and_an_aborted_one_stays_idle() {
+    fn a_retained_hold_is_rekeyed_then_unloaded_or_kept_unconfirmed() {
         let workers = idle_host(&[("a1", "s@r")]);
         assert!(workers.hold_idle("a1"));
-        let ids = vec!["a1".to_owned()];
-        workers.begin_unload(None).unwrap();
-        workers.abort_unload(&ids);
-        assert!(!workers.is_unloading_for_device("cuda:0"));
-        assert_eq!(workers.begin_unload(None).unwrap().started.len(), 1);
-        workers.fail_unload_unconfirmed(&ids);
-        assert_eq!(workers.joined_state(&ids), (false, true));
-        assert!(workers.unconfirmed_on("cuda:0"));
-        assert_eq!(workers.tracked_by_device()["cuda:0"], 4_000_000_000);
+        workers.rekey("a1", "alc_one", None);
+        assert!(
+            workers.idle_attempts(None).is_empty(),
+            "retained under its allocation"
+        );
+        assert_eq!(workers.mark_unloading("alc_one"), Some(gpu(4_000_000_000)));
         assert_eq!(
-            workers.begin_unload(None),
+            workers.mark_unloading("alc_one"),
+            None,
+            "one release per allocation"
+        );
+        assert!(workers.is_unloading_for_device("cuda:0"));
+        // Unloading memory stays tracked.
+        assert_eq!(workers.tracked_by_device()["cuda:0"], 4_000_000_000);
+        workers.fail_unload_unconfirmed(&["alc_one".to_owned()]);
+        assert!(workers.unconfirmed_on("cuda:0"));
+        assert_eq!(
+            workers.unload_conflicts(None),
             Err(UnloadConflict::CleanupUnconfirmed)
         );
         // Shutdown never clears an unconfirmed hold.
         workers.clear_all_idle();
         assert!(workers.unconfirmed_on("cuda:0"));
+        workers.insert_idle("alc_two", profile("v"), gpu(1));
+        assert_eq!(workers.mark_unloading("alc_two"), Some(gpu(1)));
+        workers.finish_unload(&["alc_two".to_owned()]);
+        assert_eq!(workers.tracked_by_device()["cuda:0"], 4_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_release_sequences_within_its_deadline() {
+        let workers = std::sync::Arc::new(LoadedWorkers::default());
+        assert!(workers.releases_drained(std::time::Instant::now()).await);
+        let running = workers.release_started();
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        assert!(
+            !workers.releases_drained(soon).await,
+            "a running release is not drained"
+        );
+        drop(running);
+        assert!(
+            workers
+                .releases_drained(std::time::Instant::now() + std::time::Duration::from_secs(1))
+                .await
+        );
     }
 
     #[test]

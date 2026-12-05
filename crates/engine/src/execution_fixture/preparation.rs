@@ -247,7 +247,7 @@ fn material() -> Result<Material, FixtureError> {
             "sha256": sha256_hex(bytes),
             "byte_length": bytes.len(),
         })).collect::<Vec<_>>(),
-        "aliases": [],
+        "aliases": [{"kind": "model", "name": "test.mesh-copy-idle", "target": SUPPORT_REF}],
     }))
     .map_err(|_| FixtureError::Package)?;
     let catalog = Catalog::from_packages(

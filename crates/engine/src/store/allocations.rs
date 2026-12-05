@@ -374,6 +374,8 @@ pub(crate) struct NewIdleAllocation {
     /// The exact profile, so discovery can rebuild its loaded status.
     pub(crate) profile_ref: String,
     pub(crate) sample: DeviceSample,
+    /// Known reserved bytes for the controlled device, if supplied.
+    pub(crate) tracked_bytes: Option<u64>,
 }
 
 /// A prepared standalone grant and the nonce its launch must carry.
@@ -408,6 +410,52 @@ pub(crate) struct AllocationRecovery {
     /// A sealed occupied anchor exists (T-05 may reuse it after restart).
     pub(crate) anchored: bool,
     pub(crate) locator: RelativePath,
+    /// The grant as recovery re-probes it; `None` for a legacy ordinal hold,
+    /// which no memory evidence can map to a GPU.
+    pub(crate) grant: Option<AllocationGrant>,
+    /// Free bytes of the sealed occupied anchor.
+    pub(crate) occupied_free: Option<u64>,
+    /// The recorded fault reason, if any.
+    pub(crate) reason: Option<String>,
+    pub(crate) profile_ref: Option<String>,
+}
+
+/// Rebuild a stored grant; a malformed row is a corrupt store.
+fn stored_grant(
+    id: &str,
+    device_id: String,
+    key: &str,
+    model: &str,
+    baseline: (Option<i64>, Option<i64>),
+    tracked: Option<i64>,
+) -> Result<AllocationGrant, CoreError> {
+    let unsigned = |value: Option<i64>| -> Result<Option<u64>, CoreError> {
+        value
+            .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
+            .transpose()
+    };
+    let (memory_model, physical_id, baseline) = match model {
+        "discrete_vram" => {
+            let physical = key
+                .strip_prefix("physical:")
+                .and_then(PhysicalDeviceId::parse)
+                .ok_or(CoreError::InvalidStore)?;
+            let baseline = unsigned(baseline.0)?
+                .zip(unsigned(baseline.1)?)
+                .ok_or(CoreError::InvalidStore)?;
+            (MemoryModel::DiscreteVram, Some(physical), Some(baseline))
+        }
+        "unified_memory" => (MemoryModel::UnifiedMemory, None, None),
+        _ => return Err(CoreError::InvalidStore),
+    };
+    Ok(AllocationGrant {
+        allocation_id: AllocationId::parse(id).ok_or(CoreError::InvalidStore)?,
+        device_id,
+        memory_model,
+        baseline,
+        physical_id,
+        tracked_bytes: unsigned(tracked)?,
+    })
 }
 
 fn model_text(value: &str, maximum: usize) -> bool {
@@ -640,7 +688,7 @@ pub(super) fn grant_job(
 
 /// Allocation facts for one attempt's cleanup write, before its reservations
 /// change. Returns the reservation keys that must stay held: unresolved
-/// legacy ordinals, which an old ordinal cannot release. A discrete job
+/// legacy ordinals, which an old ordinal cannot release. An evidenced job
 /// grant is released only when the confirming evidence carries a qualifying
 /// same-allocation reclamation sample taken after the termination; otherwise
 /// confirmation rejects before any write.
@@ -706,7 +754,12 @@ pub(super) fn settle_for_cleanup(
                     .ok_or(CoreError::Conflict)?;
                 ("reclaimed", Some(reclaimed))
             }
-            (CleanupBasis::Confirmed(_), _, _) => ("native_confirmed", None),
+            (CleanupBasis::Confirmed(evidence), _, "unified_memory")
+                if unified_observed(evidence, &key) =>
+            {
+                ("native_confirmed", None)
+            }
+            (CleanupBasis::Confirmed(_), _, _) => return Err(CoreError::Conflict),
         };
         sql(tx.execute(
             "UPDATE accelerator_allocations SET state='released',disposition=?2,
@@ -716,6 +769,12 @@ pub(super) fn settle_for_cleanup(
         ))?;
     }
     Ok(keep)
+}
+
+fn unified_observed(evidence: &CleanupEvidence, slot: &str) -> bool {
+    evidence.reclamation().is_some_and(|sample| {
+        sample.device_id == slot && matches!(sample.memory, SampledMemory::Unified)
+    })
 }
 
 /// The reclaimed free bytes, if `sample` is a qualifying reading of the
@@ -772,10 +831,15 @@ pub(super) enum AllocationCommand {
         SyncSender<Result<(), CoreError>>,
     ),
     ReleaseIdle(AllocationId, IdleRelease, SyncSender<Result<(), CoreError>>),
+    ReleaseRecoveredIdle(AllocationId, IdleRelease, SyncSender<Result<(), CoreError>>),
     Recovery(
         Option<AllocationId>,
         usize,
         SyncSender<Result<Vec<AllocationRecovery>, CoreError>>,
+    ),
+    Read(
+        AllocationId,
+        SyncSender<Result<Option<AllocationRecovery>, CoreError>>,
     ),
 }
 
@@ -803,7 +867,9 @@ impl Store {
         allocation: AllocationId,
         sample: DeviceSample,
     ) -> Result<(), CoreError> {
-        self.allocation(|reply| AllocationCommand::Anchor(allocation, sample, reply))
+        self.allocation_before(Instant::now() + CONTROL_WRITE_WINDOW, |reply| {
+            AllocationCommand::Anchor(allocation, sample, reply)
+        })
     }
     /// End a standalone grant. Discrete confirmation needs a qualifying
     /// reclamation sample attached to the evidence after termination.
@@ -812,7 +878,31 @@ impl Store {
         allocation: AllocationId,
         release: IdleRelease,
     ) -> Result<(), CoreError> {
-        self.allocation(|reply| AllocationCommand::ReleaseIdle(allocation, release, reply))
+        self.release_idle_allocation_before(
+            allocation,
+            release,
+            Instant::now() + CONTROL_WRITE_WINDOW,
+        )
+    }
+    pub(crate) fn release_idle_allocation_before(
+        &self,
+        allocation: AllocationId,
+        release: IdleRelease,
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        self.allocation_before(deadline, |reply| {
+            AllocationCommand::ReleaseIdle(allocation, release, reply)
+        })
+    }
+    pub(crate) fn release_recovered_idle_allocation(
+        &self,
+        allocation: AllocationId,
+        release: IdleRelease,
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        self.allocation_before(deadline, |reply| {
+            AllocationCommand::ReleaseRecoveredIdle(allocation, release, reply)
+        })
     }
     /// Unresolved allocations after `after`, by allocation ID.
     pub(crate) fn allocation_recovery_page(
@@ -824,6 +914,30 @@ impl Store {
             return Err(CoreError::Conflict);
         }
         self.allocation(|reply| AllocationCommand::Recovery(after, limit, reply))
+    }
+    /// One unreleased allocation, as recovery reads it (T-06 releases).
+    pub(crate) fn unreleased_allocation(
+        &self,
+        allocation: AllocationId,
+    ) -> Result<Option<AllocationRecovery>, CoreError> {
+        self.unreleased_allocation_before(allocation, Instant::now() + CONTROL_WRITE_WINDOW)
+    }
+    pub(crate) fn unreleased_allocation_before(
+        &self,
+        allocation: AllocationId,
+        deadline: Instant,
+    ) -> Result<Option<AllocationRecovery>, CoreError> {
+        self.allocation_before(deadline, |reply| AllocationCommand::Read(allocation, reply))
+    }
+    fn allocation_before<T>(
+        &self,
+        deadline: Instant,
+        command: impl FnOnce(SyncSender<Result<T, CoreError>>) -> AllocationCommand,
+    ) -> Result<T, CoreError> {
+        if !v11() {
+            return Err(CoreError::Conflict);
+        }
+        self.request_before(deadline, |reply| Command::Allocation(command(reply)))
     }
     fn allocation<T>(
         &self,
@@ -838,7 +952,12 @@ impl Store {
 
 /// Allocation commands write no job revision, so they run while stopping:
 /// shutdown and recovery must be able to record launches and releases.
-pub(super) fn handle(db: &mut Connection, command: AllocationCommand, stopping: bool) {
+pub(super) fn handle(
+    db: &mut Connection,
+    command: AllocationCommand,
+    stopping: bool,
+    deadline: Option<&WriteDeadline>,
+) {
     match command {
         AllocationCommand::PrepareIdle(request, reply) => {
             let result = if stopping {
@@ -852,19 +971,34 @@ pub(super) fn handle(db: &mut Connection, command: AllocationCommand, stopping: 
             let _ = reply.send(idle_launch(db, &id, &identity));
         }
         AllocationCommand::Anchor(id, sample, reply) => {
-            let _ = reply.send(anchor(db, &id, &sample));
+            let _ = reply.send(anchor(db, &id, &sample, deadline));
         }
-        AllocationCommand::ReleaseIdle(id, release, reply) => {
-            let _ = reply.send(release_idle(db, &id, &release));
+        AllocationCommand::ReleaseRecoveredIdle(_, _, reply) if stopping => {
+            let _ = reply.send(Err(CoreError::Busy));
+        }
+        AllocationCommand::ReleaseIdle(id, release, reply)
+        | AllocationCommand::ReleaseRecoveredIdle(id, release, reply) => {
+            let _ = reply.send(release_idle(db, &id, &release, deadline));
         }
         AllocationCommand::Recovery(after, limit, reply) => {
-            let _ = reply.send(recovery_page(db, after.as_ref(), limit));
+            let _ = reply.send(recovery_page(db, after.as_ref(), limit, None));
+        }
+        AllocationCommand::Read(id, reply) => {
+            let _ = reply.send(recovery_page(db, None, 1, Some(&id)).map(|mut rows| rows.pop()));
         }
     }
 }
 
 fn prepare_idle(db: &mut Connection, request: &NewIdleAllocation) -> Result<IdleGrant, CoreError> {
-    let keyed = keyed(&request.sample)?;
+    let mut keyed = keyed(&request.sample)?;
+    if request.tracked_bytes.is_some_and(|required| {
+        keyed
+            .baseline
+            .is_none_or(|(_, free)| required == 0 || required > free)
+    }) {
+        return Err(CoreError::Conflict);
+    }
+    keyed.tracked_bytes = request.tracked_bytes;
     if !model_text(&request.model_id, 128) || !model_text(&request.profile_ref, 512) {
         return Err(CoreError::Conflict);
     }
@@ -899,6 +1033,7 @@ fn prepare_idle(db: &mut Connection, request: &NewIdleAllocation) -> Result<Idle
 
 struct Row {
     origin: String,
+    device_id: String,
     device_key: String,
     memory_model: String,
     baseline_total: Option<i64>,
@@ -906,6 +1041,7 @@ struct Row {
     nonce: Option<String>,
     launch: Option<String>,
     occupied: Option<(i64, i64)>,
+    tracked: Option<i64>,
     state: String,
 }
 fn read_row(tx: &Transaction<'_>, id: &AllocationId) -> Result<Row, CoreError> {
@@ -913,7 +1049,7 @@ fn read_row(tx: &Transaction<'_>, id: &AllocationId) -> Result<Row, CoreError> {
         .query_row(
             "SELECT origin,device_key,memory_model,baseline_total_bytes,baseline_free_bytes,
                     launch_nonce,launch_identity_json,occupied_total_bytes,occupied_free_bytes,
-                    state
+                    state,tracked_bytes,device_id
              FROM accelerator_allocations WHERE allocation_id=?1",
             [id.as_str()],
             |r| {
@@ -928,6 +1064,8 @@ fn read_row(tx: &Transaction<'_>, id: &AllocationId) -> Result<Row, CoreError> {
                     launch: r.get(6)?,
                     occupied: occupied.0.zip(occupied.1),
                     state: r.get(9)?,
+                    tracked: r.get(10)?,
+                    device_id: r.get(11)?,
                 })
             },
         )
@@ -988,8 +1126,13 @@ fn same_device(row: &Row, sample: &DeviceSample) -> Result<(i64, i64), CoreError
     }
 }
 
-fn anchor(db: &mut Connection, id: &AllocationId, sample: &DeviceSample) -> Result<(), CoreError> {
-    let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+fn anchor(
+    db: &mut Connection,
+    id: &AllocationId,
+    sample: &DeviceSample,
+    deadline: Option<&WriteDeadline>,
+) -> Result<(), CoreError> {
+    let tx = control_sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let row = read_row(&tx, id)?;
     if row.state != "held" {
         return Err(CoreError::Conflict);
@@ -1004,19 +1147,22 @@ fn anchor(db: &mut Connection, id: &AllocationId, sample: &DeviceSample) -> Resu
                  WHERE allocation_id=?1",
                 rusqlite::params![id.as_str(), observed.0, observed.1],
             ))?;
-            sql(tx.commit())
+            control_commit(deadline)?;
+            control_sql(tx.commit())
         }
     }
 }
 
 /// Allocation-only release of a standalone grant. A released grant that no
-/// receipt names is deleted in the same transaction; members are retained.
+/// receipt names is deleted in the same transaction; members are retained,
+/// and the unfinished receipts naming them are settled in it (T-06).
 fn release_idle(
     db: &mut Connection,
     id: &AllocationId,
     release: &IdleRelease,
+    deadline: Option<&WriteDeadline>,
 ) -> Result<(), CoreError> {
-    let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let tx = control_sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let row = read_row(&tx, id)?;
     if row.origin != "standalone" {
         return Err(CoreError::Conflict);
@@ -1033,7 +1179,10 @@ fn release_idle(
                         "UPDATE accelerator_allocations SET state='fault',reason=?2 WHERE allocation_id=?1",
                         rusqlite::params![id.as_str(), reason],
                     ))?;
-                    sql(tx.commit())
+                    // Affected unfinished receipts fail with this release.
+                    super::unload_release::settle_operations(&tx, id)?;
+                    control_commit(deadline)?;
+                    control_sql(tx.commit())
                 }
             };
         }
@@ -1049,13 +1198,20 @@ fn release_idle(
                             &row.device_key,
                             row.baseline_total,
                             row.baseline_free,
-                            None,
+                            row.occupied
+                                .zip(row.tracked)
+                                .and_then(|((_, free), tracked)| {
+                                    Some((u64::try_from(free).ok()?, u64::try_from(tracked).ok()?))
+                                }),
                             evidence.reclamation(),
                         )
                         .ok_or(CoreError::Conflict)?,
                     ),
                 ),
-                _ => ("native_confirmed", None),
+                "unified_memory" if unified_observed(evidence, &row.device_id) => {
+                    ("native_confirmed", None)
+                }
+                _ => return Err(CoreError::Conflict),
             }
         }
         _ => return Err(CoreError::Conflict),
@@ -1075,51 +1231,85 @@ fn release_idle(
              WHERE allocation_id=?1",
             rusqlite::params![id.as_str(), disposition, reclaimed],
         ))?;
+        super::unload_release::settle_operations(&tx, id)?;
     } else {
         sql(tx.execute(
             "DELETE FROM accelerator_allocations WHERE allocation_id=?1",
             [id.as_str()],
         ))?;
     }
-    sql(tx.commit())
+    control_commit(deadline)?;
+    let committed = control_sql(tx.commit());
+    if committed == Err(CoreError::StoreUnavailable) && db.is_autocommit() {
+        // Resolve an uncertain COMMIT on the owning connection. A release
+        // named by a receipt remains in the ledger; an unnamed one is removed.
+        let state: Option<String> = control_sql(
+            db.query_row(
+                "SELECT state FROM accelerator_allocations WHERE allocation_id=?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if (members && state.as_deref() == Some("released")) || (!members && state.is_none()) {
+            return Ok(());
+        }
+    }
+    committed
 }
 
 fn recovery_page(
     db: &mut Connection,
     after: Option<&AllocationId>,
     limit: usize,
+    exact: Option<&AllocationId>,
 ) -> Result<Vec<AllocationRecovery>, CoreError> {
     type Raw = (
-        String,
-        String,
-        Option<String>,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        bool,
+        (String, String, Option<String>, String, String, String),
+        (Option<String>, Option<String>, Option<i64>),
+        (
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ),
     );
     let raw: Vec<Raw> = {
         let mut statement = sql(db.prepare(
             "SELECT allocation_id,origin,attempt_id,device_id,memory_model,state,launch_nonce,
-                    launch_identity_json,occupied_total_bytes IS NOT NULL
+                    launch_identity_json,occupied_free_bytes,device_key,baseline_total_bytes,
+                    baseline_free_bytes,tracked_bytes,reason,profile_ref
              FROM accelerator_allocations
-             WHERE state<>'released' AND allocation_id>?1 ORDER BY allocation_id LIMIT ?2",
+             WHERE state<>'released' AND allocation_id>?1 AND (?3 IS NULL OR allocation_id=?3)
+             ORDER BY allocation_id LIMIT ?2",
         ))?;
         let rows = sql(statement.query_map(
-            rusqlite::params![after.map_or("", AllocationId::as_str), limit as i64],
+            rusqlite::params![
+                after.map_or("", AllocationId::as_str),
+                limit as i64,
+                exact.map(AllocationId::as_str)
+            ],
             |r| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
+                    (
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ),
+                    (r.get(6)?, r.get(7)?, r.get(8)?),
+                    (
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                    ),
                 ))
             },
         ))?;
@@ -1127,8 +1317,26 @@ fn recovery_page(
     };
     raw.into_iter()
         .map(
-            |(id, origin, attempt, device, model, state, nonce, launch, anchored)| {
+            |(
+                (id, origin, attempt, device, model, state),
+                (nonce, launch, occupied),
+                (key, total, free, tracked, reason, profile_ref),
+            )| {
                 let allocation_id = AllocationId::parse(&id).ok_or(CoreError::InvalidStore)?;
+                let grant = match origin.as_str() {
+                    "legacy" => None,
+                    _ => Some(stored_grant(
+                        &id,
+                        device.clone(),
+                        &key,
+                        &model,
+                        (total, free),
+                        tracked,
+                    )?),
+                };
+                let occupied_free = occupied
+                    .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
+                    .transpose()?;
                 let launch_identity = match launch {
                     Some(json) => {
                         Some(super::launch_identity::decode(&json).ok_or(CoreError::InvalidStore)?)
@@ -1162,15 +1370,81 @@ fn recovery_page(
                     },
                     launch_nonce,
                     launch_identity,
-                    anchored,
+                    anchored: occupied_free.is_some(),
+                    grant,
+                    occupied_free,
+                    reason,
+                    profile_ref,
                 })
             },
         )
         .collect()
 }
 
+/// The unreleased evidence-backed grant of one job attempt, as restart
+/// recovery needs it (FEAT-07b T-05). Legacy ordinal holds are excluded:
+/// no memory evidence can map them to a GPU, so they stay held.
+pub(super) fn held_job_grant(
+    db: &Connection,
+    attempt_id: &str,
+) -> Result<Option<super::recovery::HeldGrant>, CoreError> {
+    if !v11() {
+        return Ok(None);
+    }
+    type Raw = (
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        String,
+    );
+    let raw: Option<Raw> = sql(db
+        .query_row(
+            "SELECT l.allocation_id,l.device_id,l.device_key,l.memory_model,
+                    l.baseline_total_bytes,l.baseline_free_bytes,l.tracked_bytes,
+                    l.occupied_free_bytes,l.reason,j.resolved_json
+             FROM accelerator_allocations l
+             JOIN job_attempts a ON a.attempt_id=l.attempt_id
+             JOIN jobs j ON j.job_id=a.job_id
+             WHERE l.attempt_id=?1 AND l.origin='job' AND l.state<>'released'",
+            [attempt_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional())?;
+    let Some((id, device_id, key, model, total, free, tracked, occupied, reason, resolved)) = raw
+    else {
+        return Ok(None);
+    };
+    Ok(Some(super::recovery::HeldGrant {
+        grant: stored_grant(&id, device_id, &key, &model, (total, free), tracked)?,
+        occupied_free: occupied
+            .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
+            .transpose()?,
+        reason,
+        resolved_json: resolved,
+    }))
+}
+
 /// Bind an unload receipt's immutable original membership, in the caller's
-/// receipt transaction (CT-OPERATIONS §2). Members are held standalone
+/// receipt transaction (CT-OPERATIONS ยง2). Members are held standalone
 /// grants; they are retained with the receipt.
 pub(super) fn bind_unload_members(
     tx: &Transaction<'_>,
@@ -1204,4 +1478,102 @@ pub(super) fn bind_unload_members(
         ))?;
     }
     Ok(())
+}
+
+/// Test-support accounting idle (`--fixture-hold-idle-loaded`, FEAT-07b
+/// T-06): in the caller's unload acceptance transaction, retain the released
+/// grant of an attempt whose cleanup is already confirmed as a standalone
+/// row, so the receipt can name it. The row binds the attempt's recorded,
+/// already-exited launch identity (its nonce included) and is labelled
+/// `accounting:` in `profile_ref`; no live tree or new identity is minted.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn seed_accounting(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+) -> Result<Option<AllocationId>, CoreError> {
+    type Grant = (
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        String,
+    );
+    let grant: Option<Grant> = sql(tx
+        .query_row(
+            "SELECT al.model_id,al.device_id,al.device_key,al.memory_model,al.baseline_total_bytes,
+                    al.baseline_free_bytes,al.tracked_bytes,a.native_identity_json
+             FROM accelerator_allocations al JOIN job_attempts a ON a.attempt_id=al.attempt_id
+             WHERE al.attempt_id=?1 AND al.origin='job' AND al.state='released'
+               AND a.cleanup_status='confirmed' AND a.native_identity_json IS NOT NULL",
+            [attempt_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional())?;
+    let Some((model, device, key, memory, total, free, tracked, identity)) = grant else {
+        return Ok(None);
+    };
+    let standalone: i64 = sql(tx.query_row(
+        "SELECT count(*) FROM accelerator_allocations WHERE origin='standalone' AND state<>'released'",
+        [],
+        |r| r.get(0),
+    ))?;
+    if standalone >= MAX_STANDALONE_ALLOCATIONS {
+        return Err(CoreError::LimitReached);
+    }
+    let decoded = super::launch_identity::decode(&identity).ok_or(CoreError::InvalidStore)?;
+    let nonce = decoded
+        .session_nonce
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let id = AllocationId(random_id("alc_")?);
+    sql(tx.execute(
+        "INSERT INTO accelerator_allocations(allocation_id,origin,model_id,profile_ref,device_id,
+            device_key,memory_model,baseline_total_bytes,baseline_free_bytes,tracked_bytes,
+            launch_nonce,launch_identity_json,state,created_at_ms)
+         VALUES(?1,'standalone',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'held',?12)",
+        rusqlite::params![
+            id.as_str(),
+            model,
+            format!("accounting:{attempt_id}"),
+            device,
+            key,
+            memory,
+            total,
+            free,
+            tracked,
+            nonce,
+            identity,
+            now_ms()?,
+        ],
+    ))?;
+    Ok(Some(id))
+}
+
+/// Whether an attempt ended with natively confirmed cleanup (an accounting
+/// hold without a retained grant may then be released from the projection).
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn attempt_cleanup_confirmed(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+) -> Result<bool, CoreError> {
+    sql(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job_attempts WHERE attempt_id=?1 AND cleanup_status='confirmed')",
+        [attempt_id],
+        |r| r.get(0),
+    ))
 }

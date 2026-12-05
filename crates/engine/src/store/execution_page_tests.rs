@@ -82,7 +82,21 @@ pub(super) fn reopen(f: Fixture) -> Fixture {
     } = f;
     drop(store);
     let reopened = OwnedRoot::open(root.path(), RootPurpose::EngineData).unwrap();
-    let lease = AuthorityLease::acquire(&reopened).unwrap();
+    // The lease is an flock on a CLOEXEC file: a child that a parallel test
+    // forks holds a copy of it until its exec, so a re-acquire right after
+    // the drop may briefly see `Busy`. Retry within a short bound (tests
+    // only; the engine's own lease rules are unchanged).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let lease = loop {
+        match AuthorityLease::acquire(&reopened) {
+            Err(dissect3d_platform::PlatformError::Busy)
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => break other.unwrap(),
+        }
+    };
     Fixture {
         _parent,
         root,

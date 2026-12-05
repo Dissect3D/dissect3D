@@ -13,6 +13,7 @@
 pub(crate) mod attempt_files;
 pub(crate) mod control;
 pub(crate) mod controller;
+pub(crate) mod holds;
 pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
@@ -26,6 +27,7 @@ pub(crate) mod shutdown;
 mod stops;
 pub(crate) mod supervisor;
 pub(crate) mod types;
+pub(crate) mod unload;
 
 #[cfg(test)]
 #[path = "execution/fake_worker.rs"]

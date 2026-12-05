@@ -98,31 +98,42 @@ impl Fixture {
             .values()
             .flatten()
             .map(|i| i.input_id.clone())
-            .collect();
-        let pins = self
-            .store
-            .pin_verified_inputs(self.auth.clone(), ids)
-            .unwrap();
-        let mut readers = BTreeMap::new();
-        for input in &pins.identities {
-            let path = RelativePath::parse(format!("inputs/data/{}.bin", input.input_id.as_str()))
+            .collect::<Vec<_>>();
+        // Mesh validation has two process-wide slots shared with every test
+        // running in parallel; a busy slot is retried briefly, never ignored.
+        for _ in 0..200 {
+            let pins = self
+                .store
+                .pin_verified_inputs(self.auth.clone(), ids.clone())
                 .unwrap();
-            readers.insert(
-                input.input_id.as_str().to_owned(),
-                Box::new(self.root.open_immutable_input(&path).unwrap()) as Box<dyn Read + Send>,
-            );
+            let mut readers = BTreeMap::new();
+            for input in &pins.identities {
+                let path =
+                    RelativePath::parse(format!("inputs/data/{}.bin", input.input_id.as_str()))
+                        .unwrap();
+                readers.insert(
+                    input.input_id.as_str().to_owned(),
+                    Box::new(self.root.open_immutable_input(&path).unwrap())
+                        as Box<dyn Read + Send>,
+                );
+            }
+            match crate::submission::admission::build_execution_candidate(
+                &self.prepared.catalog,
+                &crate::submission::admission::PreparedAdmission::from_verified_fixture(
+                    &self.prepared.readiness,
+                ),
+                req,
+                encode_execution_request(req).unwrap().len(),
+                pins,
+                readers,
+            ) {
+                Err(crate::submission::admission::AdmissionError::CapacityExceeded) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                built => return built.unwrap(),
+            }
         }
-        crate::submission::admission::build_execution_candidate(
-            &self.prepared.catalog,
-            &crate::submission::admission::PreparedAdmission::from_verified_fixture(
-                &self.prepared.readiness,
-            ),
-            req,
-            encode_execution_request(req).unwrap().len(),
-            pins,
-            readers,
-        )
-        .unwrap()
+        panic!("mesh validation stayed busy");
     }
 }
 
@@ -1470,6 +1481,12 @@ mod execution_routes_tests;
 // 2026-11-24 WE-P07/4 restart reconciliation of earlier workers.
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+// 2026-12-05 FEAT-07b T-05 unresolved discrete holds across restart.
+#[path = "hold_recovery_tests.rs"]
+mod hold_recovery_tests;
+// 2026-12-06 FEAT-07b T-06 durable live-unload acceptance and settlement.
+#[path = "unload_release_tests.rs"]
+mod unload_release_tests;
 // 2026-12-02 WE-P02.2 macOS restart confirms only from the guardian verdict (CR-WK-01).
 #[cfg(target_os = "macos")]
 #[path = "recovery_verdict_tests.rs"]

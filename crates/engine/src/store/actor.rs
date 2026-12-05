@@ -4,6 +4,10 @@
 use super::*;
 
 pub(super) enum Command {
+    Before {
+        command: Box<Command>,
+        deadline: WriteDeadline,
+    },
     ExecutionRead(execution_reads::ReadCommand),
     ResultRead(results_reads::ResultReadCommand),
     #[cfg_attr(
@@ -257,6 +261,15 @@ pub(super) fn actor(
     let mut pause_next_shutdown: Option<(mpsc::SyncSender<()>, Receiver<()>)> = None;
     let mut preparation_epoch = admission::AdmissionEpoch::default();
     while let Ok(command) = receiver.recv() {
+        let (command, deadline) = match command {
+            Command::Before { command, deadline } => {
+                if deadline.expired() {
+                    continue;
+                }
+                (*command, Some(deadline))
+            }
+            command => (command, None),
+        };
         // Fresh admission compares this epoch with its read snapshot. The
         // generation moves after a handler whose command may have changed disk
         // usage that the caller-side free-space observation cannot recheck in SQL.
@@ -274,9 +287,13 @@ pub(super) fn actor(
                 let _ = entered.send(());
                 let _ = resume.recv_timeout(Duration::from_secs(5));
             }
-            Command::Execution(command) => live_attempts.handle(&mut connection, command, stopping),
+            Command::Execution(command) => {
+                live_attempts.handle(&mut connection, command, stopping, deadline.as_ref())
+            }
             Command::Results(command) => results::handle(&mut connection, command, stopping),
-            Command::Allocation(command) => allocations::handle(&mut connection, command, stopping),
+            Command::Allocation(command) => {
+                allocations::handle(&mut connection, command, stopping, deadline.as_ref())
+            }
             Command::AuthorizeResourceManagement(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)
@@ -285,7 +302,10 @@ pub(super) fn actor(
                 };
                 let _ = reply.send(result);
             }
-            Command::Operations(command) => operations::handle(&mut connection, command, stopping),
+            Command::Operations(command) => {
+                operations::handle(&mut connection, command, stopping, deadline.as_ref())
+            }
+            Command::Before { .. } => unreachable!("deadline wrapper is removed on dequeue"),
             Command::AuthorizeExecution(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)

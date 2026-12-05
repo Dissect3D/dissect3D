@@ -137,6 +137,10 @@ pub struct ExecutionResourceConfig {
     /// A worker failure code the fixture reports once (`out_of_memory`, ...).
     pub fail_worker_code_once: Option<String>,
     pub hold_idle_loaded: bool,
+    /// Launch a separate controlled CPU tree on the selected synthetic device.
+    pub live_idle: bool,
+    /// Optional second synthetic device for the overlapping-unload fixture.
+    pub idle_peer_device: Option<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -560,8 +564,8 @@ async fn run_engine_inner(
             // WE-P07/4: earlier workers are reconciled before any dispatch.
             let recovery_store = store.clone();
             let recovery_root = Arc::clone(&attempts_root);
-            tokio::task::spawn_blocking(move || {
-                crate::execution::recovery::reconcile(&recovery_store, &recovery_root)
+            let recovered = tokio::task::spawn_blocking(move || {
+                crate::execution::recovery::reconcile_all(&recovery_store, &recovery_root)
             })
             .await
             .map_err(|_| StartupError::Runtime)?
@@ -572,6 +576,61 @@ async fn run_engine_inner(
             } else {
                 crate::execution::loaded::LoadedWorkers::default()
             });
+            // FEAT-07b T-05: unresolved discrete holds stay tracked, at the
+            // current ordinal of their own GPU, and blocked until released.
+            restore_holds(&recovered.holds, &loaded, &resources);
+            let idle_profile = crate::execution_fixture::idle_tree::profile(&fixture);
+            for row in &recovered.standalone {
+                if let Some(grant) = &row.grant {
+                    restore_device_fault(grant, row.reason.as_deref(), &resources);
+                    let profile = row
+                        .profile_ref
+                        .as_deref()
+                        .filter(|name| {
+                            *name == idle_profile.support_ref || name.starts_with("accounting:")
+                        })
+                        .map(|_| idle_profile.clone());
+                    if let Some(profile) = profile {
+                        restore_hold(
+                            row.allocation_id.as_str(),
+                            profile,
+                            grant,
+                            &loaded,
+                            &resources,
+                        );
+                    }
+                }
+            }
+            if config.live_idle {
+                let idle_device = device.clone().ok_or(StartupError::Runtime)?;
+                if config.probe_cmd.is_none() || !config.strict_probe_identity {
+                    return Err(StartupError::Runtime);
+                }
+                crate::execution_fixture::idle_tree::install(
+                    &fixture,
+                    store.clone(),
+                    attempts_root.clone(),
+                    loaded.clone(),
+                    &resources,
+                    idle_device,
+                    false,
+                )
+                .await
+                .map_err(|_| StartupError::Store)?;
+                if let Some(peer) = config.idle_peer_device.clone() {
+                    crate::execution_fixture::idle_tree::install(
+                        &fixture,
+                        store.clone(),
+                        attempts_root.clone(),
+                        loaded.clone(),
+                        &resources,
+                        (peer, None),
+                        true,
+                    )
+                    .await
+                    .map_err(|_| StartupError::Store)?;
+                }
+            }
             let gate = device.clone().map(|(device_id, required_vram_bytes)| {
                 crate::execution_fixture::attempts::DeviceGate {
                     resources: Arc::clone(&resources),
@@ -599,6 +658,7 @@ async fn run_engine_inner(
                 loaded,
                 Some(Arc::clone(&resources)),
             );
+            handle.adopt_holds(recovered.holds);
             let handle = Arc::new(handle);
             execution = Some(Arc::clone(&handle));
             HttpServer::bind_with_execution_and_resources(
@@ -777,6 +837,77 @@ async fn run_engine_inner(
 enum LifetimeEnd {
     Shutdown(Result<Instant, StartupError>),
     HttpEnded,
+}
+
+/// Reconstruct the projection of holds restart reconciliation left
+/// unresolved (FEAT-07b T-05): tracked memory at the GPU's current ordinal,
+/// unconfirmed cleanup (unattributed if the GPU is absent), and a recorded reclamation fault on the GPU. The
+/// Store excludes their devices independently of this view.
+#[cfg(feature = "test-support")]
+fn restore_holds(
+    holds: &[crate::execution::recovery::UnresolvedHold],
+    loaded: &crate::execution::loaded::LoadedWorkers,
+    resources: &ResourceMonitor,
+) {
+    use crate::execution::recovery::HoldTarget;
+    for hold in holds {
+        let (HoldTarget::Job(attempt), Some(profile)) = (&hold.target, &hold.profile) else {
+            continue;
+        };
+        restore_hold(
+            &attempt.attempt_id,
+            profile.clone(),
+            &hold.grant,
+            loaded,
+            resources,
+        );
+        restore_device_fault(&hold.grant, hold.reason.as_deref(), resources);
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn restore_device_fault(
+    grant: &crate::store::allocations::AllocationGrant,
+    reason: Option<&str>,
+    resources: &ResourceMonitor,
+) {
+    let reason = match reason {
+        Some("reclamation_timeout") => "reclamation_timeout",
+        Some("reclamation_probe_failed") => "reclamation_probe_failed",
+        _ => return,
+    };
+    if let Some(physical) = &grant.physical_id {
+        resources.mark_physical_unhealthy(physical, reason);
+    } else {
+        resources.mark_unhealthy(&grant.device_id, reason);
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn restore_hold(
+    key: &str,
+    profile: crate::execution::loaded::LoadedProfile,
+    grant: &crate::store::allocations::AllocationGrant,
+    loaded: &crate::execution::loaded::LoadedWorkers,
+    resources: &ResourceMonitor,
+) {
+    // An absent physical GPU keeps its hold without charging the device
+    // currently occupying its old ordinal.
+    let device_id = match &grant.physical_id {
+        Some(physical) => resources.ordinal_of(physical),
+        None => Some(grant.device_id.clone()),
+    };
+    loaded.restore_unconfirmed(
+        key,
+        profile,
+        crate::execution::loaded::Reservation {
+            allocation: Some(grant.clone()),
+            device_id,
+            memory_bytes: grant.tracked_bytes.unwrap_or(0),
+            baseline_free_bytes: grant.baseline.map(|(_, free)| free),
+            memory_model: Some(grant.memory_model),
+        },
+    );
 }
 
 async fn supervise_http(

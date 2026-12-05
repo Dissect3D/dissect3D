@@ -261,6 +261,18 @@ impl Store {
         report.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::Cleanup(report, reply)))
     }
+
+    /// Settle one autonomous recovery observation while the Store is serving.
+    pub(crate) fn record_recovered_cleanup(
+        &self,
+        report: CleanupReport,
+        deadline: Instant,
+    ) -> Result<CleanupReceipt, CoreError> {
+        report.validate()?;
+        self.request_before(deadline, |reply| {
+            Command::Execution(ExecutionCommand::Cleanup(report, reply))
+        })
+    }
 }
 
 const TERMINAL: [&str; 5] = ["succeeded", "partial", "failed", "canceled", "interrupted"];
@@ -399,10 +411,11 @@ pub(super) fn record_cleanup(
     db: &mut Connection,
     live: &mut LiveAttempts,
     report: CleanupReport,
+    deadline: Option<&WriteDeadline>,
 ) -> Result<CleanupReceipt, CoreError> {
     report.validate()?;
     let attempt = &report.attempt;
-    let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let tx = control_sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let facts = read_attempt(&tx, attempt)?;
     let basis = match &report.outcome {
         CleanupOutcome::Confirmed(evidence) => CleanupBasis::Confirmed(evidence),
@@ -410,7 +423,8 @@ pub(super) fn record_cleanup(
     };
     let receipt = cleanup_transition(&tx, attempt, &facts, basis)?;
     if receipt.changed {
-        sql(tx.commit())?;
+        control_commit(deadline)?;
+        control_sql(tx.commit())?;
         if basis.status() == "confirmed" {
             // The attempt is over and no publication follows a terminal job.
             live.forget(&attempt.attempt_id);

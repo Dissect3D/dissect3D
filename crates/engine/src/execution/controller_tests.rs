@@ -34,7 +34,8 @@ async fn pre_receipt_hold_waits_and_aborts_on_shutdown() {
         blocked: Mutex::new(HashMap::new()),
         loaded: Arc::new(LoadedWorkers::default()),
         resources: None,
-        clock: ShutdownClock::default(),
+        clock: Arc::default(),
+        unresolved: Arc::default(),
         stopping: AtomicBool::new(false),
         active: watch::channel(0).0,
         holds: ExecutionTestHolds {
@@ -57,7 +58,8 @@ async fn pre_receipt_hold_waits_and_aborts_on_shutdown() {
         blocked: Mutex::new(HashMap::new()),
         loaded: Arc::new(LoadedWorkers::default()),
         resources: None,
-        clock: ShutdownClock::default(),
+        clock: Arc::default(),
+        unresolved: Arc::default(),
         stopping: AtomicBool::new(false),
         active: watch::channel(0).0,
         holds: ExecutionTestHolds {
@@ -98,7 +100,8 @@ async fn cancel_wait_hold_delays_user_cancel_only() {
         blocked: Mutex::new(HashMap::new()),
         loaded: Arc::new(LoadedWorkers::default()),
         resources: None,
-        clock: ShutdownClock::default(),
+        clock: Arc::default(),
+        unresolved: Arc::default(),
         stopping: AtomicBool::new(false),
         active: watch::channel(0).0,
         holds: ExecutionTestHolds {

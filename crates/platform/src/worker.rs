@@ -423,6 +423,14 @@ impl WorkerProcess {
     }
 
     pub fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupConfirmed, CleanupFault> {
+        self.terminate_tree_until(|| deadline)
+    }
+
+    /// The owner's shutdown deadline may shorten the stop already in progress.
+    pub fn terminate_tree_until(
+        &mut self,
+        deadline: impl Fn() -> Instant,
+    ) -> Result<CleanupConfirmed, CleanupFault> {
         if !self.confirmed {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
@@ -438,6 +446,27 @@ impl WorkerProcess {
         Ok(CleanupConfirmed {
             identity: self.identity.clone(),
         })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_guardian_cleanup(
+    reports: &std::sync::mpsc::Receiver<String>,
+    deadline: impl Fn() -> Instant,
+) -> Result<(), CleanupFault> {
+    loop {
+        let remaining = deadline().saturating_duration_since(Instant::now());
+        match reports.recv_timeout(remaining.min(std::time::Duration::from_millis(20))) {
+            Ok(line) if line == "CLEAN" && Instant::now() < deadline() => return Ok(()),
+            Ok(line) if line == "CLEAN" => return Err(CleanupFault::Deadline),
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(CleanupFault::OwnershipLost);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline() => {
+                return Err(CleanupFault::Deadline);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 

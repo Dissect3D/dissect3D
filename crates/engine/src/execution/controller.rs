@@ -23,6 +23,7 @@
 //! The controller also records which workers it holds loaded (`loaded`) for
 //! discovery: from the supervisor's first `executing` phase until the
 //! attempt's cleanup is confirmed.
+use super::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
 use super::loaded::{LoadedProfile, LoadedWorkers, Reservation};
 use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
 use super::shutdown::ShutdownClock;
@@ -140,6 +141,25 @@ pub(crate) trait ControllerStore:
     ) -> Result<(), CoreError> {
         Err(CoreError::Conflict)
     }
+    /// Settle an unresolved hold with a qualifying sample (FEAT-07b T-05).
+    fn settle_unresolved(
+        &self,
+        _hold: &UnresolvedHold,
+        _sample: DeviceSample,
+        _deadline: Instant,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Conflict)
+    }
+}
+impl<T: ControllerStore> HoldSettlement for T {
+    fn settle_hold(
+        &self,
+        hold: &UnresolvedHold,
+        sample: DeviceSample,
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        self.settle_unresolved(hold, sample, deadline)
+    }
 }
 impl ControllerStore for crate::Store {
     fn observe(&self, observation: AttemptObservation) -> Result<(), CoreError> {
@@ -154,6 +174,46 @@ impl ControllerStore for crate::Store {
         sample: DeviceSample,
     ) -> Result<(), CoreError> {
         self.record_occupied_anchor(allocation, sample)
+    }
+    /// A job hold settles through the single cleanup writer: one revision
+    /// and event, the release, and any pending cancellation, together. A
+    /// repeat of committed evidence changes nothing.
+    fn settle_unresolved(
+        &self,
+        hold: &UnresolvedHold,
+        sample: DeviceSample,
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        let deadline = deadline.min(Instant::now() + crate::store::CONTROL_WRITE_WINDOW);
+        let evidence = hold.evidence.clone().with_reclamation(sample);
+        match &hold.target {
+            HoldTarget::Job(attempt) => self
+                .record_recovered_cleanup(
+                    crate::store::cleanup::CleanupReport {
+                        attempt: attempt.clone(),
+                        outcome: crate::store::cleanup::CleanupOutcome::Confirmed(evidence),
+                    },
+                    deadline,
+                )
+                .map(|_| ()),
+            HoldTarget::Standalone(allocation) => {
+                let result = self.release_recovered_idle_allocation(
+                    allocation.clone(),
+                    crate::store::allocations::IdleRelease::Confirmed(evidence),
+                    deadline,
+                );
+                match result {
+                    Err(CoreError::Conflict | CoreError::StoreUnavailable)
+                        if self
+                            .unreleased_allocation_before(allocation.clone(), deadline)?
+                            .is_none() =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                }
+            }
+        }
     }
 }
 
@@ -209,7 +269,9 @@ struct Owned {
     /// host composes one (FEAT-07a).
     resources: Option<Arc<ResourceMonitor>>,
     /// The engine's shutdown deadline once shutdown began (WE-P07/3).
-    clock: ShutdownClock,
+    clock: Arc<ShutdownClock>,
+    /// Unresolved holds for engine-owned recovery (FEAT-07b T-05).
+    unresolved: Arc<HoldQueue>,
     /// Shutdown began: no further dispatch turns.
     stopping: AtomicBool,
     /// Attempts dispatched and not yet routed to an outcome.
@@ -279,6 +341,24 @@ impl ExecutionHandle {
     pub(crate) fn loaded(&self) -> Arc<LoadedWorkers> {
         Arc::clone(&self.owned.loaded)
     }
+    /// Hand holds whose native verdict restart reconciliation established to
+    /// engine-owned recovery (FEAT-07b T-05). The Store keeps excluding
+    /// their devices until each one releases.
+    pub(crate) fn adopt_holds(&self, holds: Vec<UnresolvedHold>) {
+        for hold in holds {
+            self.owned.unresolved.register(hold);
+        }
+    }
+    /// Engine-owned recovery of unresolved holds, for releases outside the
+    /// controller (FEAT-07b T-06 standalone idle allocations).
+    pub(crate) fn hold_queue(&self) -> Arc<HoldQueue> {
+        Arc::clone(&self.owned.unresolved)
+    }
+    /// The controller's shutdown clock: other engine-owned cleanup caps its
+    /// bounded waits by the same deadline.
+    pub(crate) fn shutdown_clock(&self) -> Arc<ShutdownClock> {
+        Arc::clone(&self.owned.clock)
+    }
     /// Attempts and dispatches left for restart reconciliation, and how many
     /// more were not kept.
     pub(crate) fn unreconciled(&self) -> (Vec<Unreconciled>, u64) {
@@ -297,6 +377,8 @@ impl ExecutionHandle {
     /// reported unconfirmed, never clean, and the deadline is not extended.
     pub(crate) async fn shutdown(&self, deadline: Instant) -> ShutdownOutcome {
         self.owned.clock.begin(deadline);
+        #[cfg(feature = "test-support")]
+        self.owned.loaded.stop_idle_observations();
         self.owned.stopping.store(true, Ordering::Release);
         #[cfg(feature = "test-support")]
         self.owned.shutdown_signal.send_replace(true);
@@ -316,9 +398,17 @@ impl ExecutionHandle {
                     )
                 })
         };
+        // Unload releases already running are joined within the same
+        // deadline (their bounded waits are capped by this clock).
+        let released = self.owned.loaded.releases_drained(deadline).await;
         // Idle workers end with the engine; unconfirmed holds stay.
         self.owned.loaded.clear_all_idle();
-        if drained && settled && !self.owned.loaded.any_unconfirmed() {
+        if drained
+            && released
+            && settled
+            && !self.owned.loaded.any_unconfirmed()
+            && !self.owned.loaded.has_live_trees()
+        {
             ShutdownOutcome::Clean
         } else {
             ShutdownOutcome::Unconfirmed
@@ -350,7 +440,8 @@ pub(crate) fn start<S: ControllerStore, A: AttemptSource>(
             blocked: Mutex::new(HashMap::new()),
             loaded: Arc::new(LoadedWorkers::default()),
             resources: None,
-            clock: ShutdownClock::default(),
+            clock: Arc::default(),
+            unresolved: Arc::default(),
             stopping: AtomicBool::new(false),
             active: watch::channel(0).0,
         });
@@ -387,7 +478,8 @@ pub(crate) fn start_with_resources<S: ControllerStore, A: AttemptSource>(
         blocked: Mutex::new(HashMap::new()),
         loaded,
         resources,
-        clock: ShutdownClock::default(),
+        clock: Arc::default(),
+        unresolved: Arc::default(),
         stopping: AtomicBool::new(false),
         active: watch::channel(0).0,
         holds,
@@ -414,10 +506,25 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     // engine stop the Store never committed).
     let mut closing = false;
     // A bounded re-probe while queued work waits on a device fact (AC-05..07).
-    // The deadline survives unrelated wakes, so it always fires.
+    // The deadline survives unrelated wakes, so it always fires. The refresh
+    // runs off this loop and reports back, so endings, wakes and releases
+    // stay responsive while it is parked (FEAT-07b T-05).
     let mut next_recovery_probe: Option<tokio::time::Instant> = None;
+    let (refreshed_tx, mut refreshed) = mpsc::channel::<()>(1);
+    let mut refreshing = false;
+    // Engine-owned recovery of unresolved holds; it ends with this loop.
+    let (released_tx, mut released) = mpsc::unbounded_channel::<UnresolvedHold>();
+    let _recovery = owned.resources.as_ref().map(|resources| {
+        AbortOnDrop(tokio::spawn(super::holds::run(
+            Arc::clone(&owned.unresolved),
+            Arc::clone(resources),
+            Arc::clone(&deps.store),
+            Arc::clone(&owned.clock),
+            released_tx,
+        )))
+    });
     loop {
-        if next_recovery_probe.is_none() && !closing {
+        if next_recovery_probe.is_none() && !closing && !refreshing {
             next_recovery_probe =
                 recovery_cooldown(&owned).map(|c| tokio::time::Instant::now() + c);
         }
@@ -435,11 +542,37 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             }, if recovery_at.is_some() && !closing => {
                 next_recovery_probe = None;
                 if let Some(resources) = &owned.resources {
-                    tokio::select! {
-                        biased;
-                        _ = owned.clock.started() => {}
-                        _ = resources.refresh() => {}
+                    refreshing = true;
+                    let (resources, refresh_owned) = (Arc::clone(resources), Arc::clone(&owned));
+                    let done = refreshed_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = refresh_owned.clock.started() => {}
+                            _ = resources.refresh() => {}
+                        }
+                        let _ = done.send(()).await;
+                    });
+                    continue;
+                }
+            }
+            Some(()) = refreshed.recv() => {
+                refreshing = false;
+            }
+            Some(hold) = released.recv() => {
+                // The Store committed the release: clear the projection and
+                // offer the device to queued work.
+                match &hold.target {
+                    HoldTarget::Job(attempt) => owned.loaded.cleaned(&attempt.attempt_id),
+                    HoldTarget::Standalone(allocation) => {
+                        owned.loaded.finish_unload(&[allocation.as_str().to_owned()]);
+                        owned.loaded.cleaned(allocation.as_str());
                     }
+                }
+                if let (Some(resources), Some(physical_id)) =
+                    (&owned.resources, &hold.grant.physical_id)
+                {
+                    resources.clear_physical_fault(physical_id);
                 }
             }
             Some((attempt_id, unsettled)) = endings.recv() => {
@@ -590,6 +723,14 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             });
         }
         owned.active.send_replace(active);
+    }
+}
+
+/// Stops a background task when its owner returns.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -802,6 +943,9 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     // Reservations release only after post-exit reclamation (AC-06), and a
     // declared accelerator failure marks its device before the outcome is
     // written (AC-07).
+    // A hold whose native cleanup is established but whose memory has not
+    // converged goes to engine-owned recovery once its outcome is recorded.
+    let mut unresolved = None;
     let exit = match (&owned.resources, loaded.reservation(&record.attempt_id)) {
         (Some(resources), Some(reservation)) => {
             let exit = if let Some(grant) = &reservation.allocation {
@@ -815,7 +959,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                         occupied = None;
                     }
                 }
-                super::reclamation::gate_evidenced_cleanup(
+                let (exit, established) = super::reclamation::gate_evidenced_cleanup(
                     resources,
                     grant,
                     occupied.as_ref(),
@@ -823,7 +967,31 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                     &record.timing,
                     exit,
                 )
-                .await
+                .await;
+                if let (
+                    Some(evidence),
+                    AttemptExit::Ended {
+                        cleanup: AttemptCleanup::Fault(reason),
+                        ..
+                    },
+                ) = (established, &exit)
+                {
+                    unresolved = Some(UnresolvedHold {
+                        target: HoldTarget::Job(AttemptRef::from(&record)),
+                        evidence,
+                        grant: grant.clone(),
+                        occupied_free: occupied.as_ref().and_then(|sample| match sample.memory {
+                            crate::domain::resources::SampledMemory::Discrete {
+                                free_bytes,
+                                ..
+                            } => Some(free_bytes),
+                            _ => None,
+                        }),
+                        reason: Some((*reason).to_owned()),
+                        profile: None,
+                    });
+                }
+                exit
             } else {
                 let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
                 super::reclamation::gate_cleanup(
@@ -877,7 +1045,15 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
             }
             outcome
         }
-        AttemptExit::Ended { end, cleanup, .. } => finalize(store, &record, end, cleanup).await,
+        AttemptExit::Ended { end, cleanup, .. } => {
+            let outcome = finalize(store, &record, end, cleanup).await;
+            // Only a recorded fault is recovered here; anything uncertain is
+            // left to restart reconciliation.
+            if let (PublishOutcome::Ended(_), Some(hold)) = (&outcome, unresolved) {
+                owned.unresolved.register(hold);
+            }
+            outcome
+        }
     }
 }
 

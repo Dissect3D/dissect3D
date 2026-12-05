@@ -1,9 +1,9 @@
 //! FEAT-07b T-02: a separately contained CPU root and child held at a launch
 //! barrier, for the future standalone idle allocation. The engine owns the
 //! native tree through `WorkerProcess`; the fixture only adds bounded,
-//! test-only handshakes. It never becomes idle or live in the engine until
-//! T-06 wires the T-03 Store transaction and launch-identity callback; until
-//! then the identity callback here is a test closure.
+//! test-only handshakes. Here the identity callback is a test closure; the
+//! FEAT-07b T-06 unload tests (`store::unload_service_tests`) record it in
+//! the Store and hand the tree to the engine's unload release.
 //!
 //! Members are watched through handles opened at fixture startup: on Windows
 //! independent process handles, on Unix a pid checked against its recorded
@@ -12,14 +12,11 @@
 use dissect3d_platform::{
     CleanupConfirmed, ProcessIdentity, ProcessWatcher, WorkerCommand, WorkerIdentity, WorkerProcess,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const ENTRY: &str = "execution_fixture::idle_tree_tests::idle_tree_member";
-const MODE_ENV: &str = "D3D_IDLE_TREE";
-const DIR_ENV: &str = "D3D_IDLE_TREE_DIR";
-/// Any member outlives no test by more than this, even if leaked.
-const MEMBER_LIFETIME: Duration = Duration::from_secs(30);
+use super::idle_tree::{DIR_ENV, MODE_ENV};
 /// Handshakes per fixture; more is an ordering error.
 const HANDSHAKES_MAX: usize = 8;
 
@@ -45,7 +42,7 @@ const ORDER: [Handshake; 7] = [
 ];
 
 #[derive(Debug, PartialEq, Eq)]
-enum FixtureError {
+pub(crate) enum FixtureError {
     /// A handshake out of order or past the bound.
     Order,
     /// A bounded wait expired.
@@ -56,18 +53,18 @@ enum FixtureError {
     Native,
 }
 
-struct IdleTree {
-    process: WorkerProcess,
-    dir: tempfile::TempDir,
-    root: Option<ProcessWatcher>,
-    child: Option<ProcessWatcher>,
+pub(crate) struct IdleTree {
+    pub(crate) process: WorkerProcess,
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) root: Option<ProcessWatcher>,
+    pub(crate) child: Option<ProcessWatcher>,
     log: Vec<Handshake>,
 }
 
 impl IdleTree {
     /// Launch the root held at its start gate. Nothing runs until
     /// [`IdleTree::identity_recorded`].
-    fn launch(nonce: [u8; 16]) -> Result<Self, FixtureError> {
+    pub(crate) fn launch(nonce: [u8; 16]) -> Result<Self, FixtureError> {
         let dir = tempfile::tempdir().map_err(|_| FixtureError::Native)?;
         let mut command = member_command(dir.path(), "root")?;
         command.start_gate(None).map_err(|_| FixtureError::Native)?;
@@ -95,7 +92,7 @@ impl IdleTree {
 
     /// Run the (T-06: Store) identity callback, then open the gate. A
     /// refused callback abandons the gate: the root exits without a child.
-    fn identity_recorded(
+    pub(crate) fn identity_recorded(
         &mut self,
         record: impl FnOnce(&WorkerIdentity) -> Result<(), ()>,
     ) -> Result<(), FixtureError> {
@@ -110,7 +107,7 @@ impl IdleTree {
     }
 
     /// Wait for both members, then hold a handle to each.
-    fn tree_live(&mut self, timeout: Duration) -> Result<(), FixtureError> {
+    pub(crate) fn tree_live(&mut self, timeout: Duration) -> Result<(), FixtureError> {
         let deadline = Instant::now() + timeout;
         let root = wait_identity(self.dir.path(), "root", deadline)?;
         let child = wait_identity(self.dir.path(), "child", deadline)?;
@@ -123,13 +120,16 @@ impl IdleTree {
     }
 
     /// The last point before stop; then the root alone is told to exit.
-    fn before_stop(&mut self) -> Result<(), FixtureError> {
+    pub(crate) fn before_stop(&mut self) -> Result<(), FixtureError> {
         self.step(Handshake::BeforeStop)?;
         touch(self.dir.path(), "stop-root")
     }
 
     /// The root has exited while its descendant is still running.
-    fn root_exited_descendant_live(&mut self, timeout: Duration) -> Result<(), FixtureError> {
+    pub(crate) fn root_exited_descendant_live(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), FixtureError> {
         let root = self.root.as_ref().ok_or(FixtureError::Order)?;
         let child = self.child.as_ref().ok_or(FixtureError::Order)?;
         if !root.wait(timeout).map_err(|_| FixtureError::Native)? {
@@ -207,66 +207,20 @@ fn wait_identity(
     name: &str,
     deadline: Instant,
 ) -> Result<ProcessIdentity, FixtureError> {
-    loop {
-        if let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.id"))) {
-            let (pid, marker) = text.split_once(' ').ok_or(FixtureError::Native)?;
-            return Ok(ProcessIdentity {
-                pid: pid.parse().map_err(|_| FixtureError::Native)?,
-                start_marker: marker.to_owned(),
-            });
-        }
-        if Instant::now() >= deadline {
-            return Err(FixtureError::Timeout);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    super::idle_tree::wait_identity(dir, name, deadline).ok_or(FixtureError::Timeout)
 }
 
 /// Member entry; a no-op in a normal test run.
 #[test]
 fn idle_tree_member() {
-    let Ok(mode) = std::env::var(MODE_ENV) else {
-        return;
-    };
-    let dir = PathBuf::from(std::env::var_os(DIR_ENV).unwrap());
-    let record = |name: &str| {
-        let id = dissect3d_platform::current_process_identity().unwrap();
-        let temporary = dir.join(format!("{name}.tmp"));
-        std::fs::write(&temporary, format!("{} {}", id.pid, id.start_marker)).unwrap();
-        std::fs::rename(temporary, dir.join(format!("{name}.id"))).unwrap();
-    };
-    let started = Instant::now();
-    if mode == "child" {
-        assert!(std::env::var_os(dissect3d_platform::WORKER_GATE_ENV).is_none());
-        record("child");
-        while started.elapsed() < MEMBER_LIFETIME {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::process::exit(0);
+    if let Some(code) =
+        super::idle_tree::run_member(&["--exact", ENTRY, "--nocapture", "--test-threads=1"])
+    {
+        std::process::exit(code);
     }
-    // Root: nothing (no child, no identity file) before the gate opens.
-    if !matches!(dissect3d_platform::worker_wait_start_gate(), Ok(Some(_))) {
-        std::fs::write(dir.join("refused"), b"").unwrap();
-        std::process::exit(0);
-    }
-    record("root");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .args(["--exact", ENTRY, "--nocapture", "--test-threads=1"])
-        .env(MODE_ENV, "child")
-        .env_remove(dissect3d_platform::WORKER_GATE_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // The descendant is never waited for: it must outlive the root.
-    drop(child.spawn().unwrap());
-    while !dir.join("stop-root").exists() && started.elapsed() < MEMBER_LIFETIME {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::process::exit(0);
 }
 
-const STEP: Duration = Duration::from_secs(10);
+pub(crate) const STEP: Duration = Duration::from_secs(10);
 
 #[test]
 fn the_held_tree_goes_through_every_handshake_in_order() {

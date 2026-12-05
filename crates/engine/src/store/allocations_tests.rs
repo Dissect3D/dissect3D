@@ -110,6 +110,7 @@ fn idle(f: &Fixture, sample: DeviceSample) -> Result<super::allocations::IdleGra
     f.store.prepare_idle_allocation(NewIdleAllocation {
         model_id: "partcrafter-object".into(),
         profile_ref: "fixture.idle/profile@1".into(),
+        tracked_bytes: None,
         sample,
     })
 }
@@ -117,6 +118,44 @@ fn idle_identity(nonce: [u8; 16], marker: &str) -> dissect3d_platform::WorkerIde
     let mut identity = test_identity("ses_00000000000000000000000000000000", marker);
     identity.session_nonce = nonce;
     identity
+}
+
+#[test]
+fn standalone_cleanup_accepts_only_same_device_gain_from_a_sealed_anchor() {
+    let f = Fixture::new();
+    let grant = f
+        .store
+        .prepare_idle_allocation(NewIdleAllocation {
+            model_id: "partcrafter-object".into(),
+            profile_ref: "fixture.idle/profile@1".into(),
+            sample: discrete("cuda:0", GPU_A, 20 * GIB, 16 * GIB),
+            tracked_bytes: Some(4 * GIB),
+        })
+        .unwrap();
+    let id = grant.grant.allocation_id;
+    let identity = idle_identity(grant.launch_nonce, "idle");
+    f.store
+        .record_idle_launch(id.clone(), identity.clone())
+        .unwrap();
+    f.store
+        .record_occupied_anchor(id.clone(), discrete("cuda:0", GPU_A, 20 * GIB, 5 * GIB))
+        .unwrap();
+    let cleanup = CleanupEvidence::for_test(identity);
+    let release = |gpu, free| {
+        f.store.release_idle_allocation(
+            id.clone(),
+            IdleRelease::Confirmed(cleanup.clone().with_reclamation(discrete(
+                "cuda:1",
+                gpu,
+                20 * GIB,
+                free,
+            ))),
+        )
+    };
+    assert_eq!(release(GPU_A, 8 * GIB), Err(CoreError::Conflict));
+    assert_eq!(release(GPU_B, 9 * GIB), Err(CoreError::Conflict));
+    assert_eq!(release(GPU_A, 9 * GIB), Ok(()));
+    assert!(allocation(&f, &id).is_none());
 }
 
 /// Return the fixture's store to the exact v10 format: v11 only added these
@@ -355,13 +394,20 @@ fn intermediates_left_by_an_interrupted_backup_are_replaced_not_retained() {
     let f = Fixture::new();
     let mut db = v10_database(&f);
     let recovery = f.root.path().join("recovery");
-    std::fs::create_dir_all(&recovery).unwrap();
-    std::fs::write(
-        recovery.join("metadata-v11-upgrade.staged.sqlite3"),
-        b"partial",
-    )
-    .unwrap();
-    std::fs::write(recovery.join("metadata-v11-upgrade.publishing"), b"partial").unwrap();
+    f.root
+        .ensure_private_directory(&dissect3d_platform::RelativePath::parse("recovery").unwrap())
+        .unwrap();
+    for name in [
+        "metadata-v11-upgrade.staged.sqlite3",
+        "metadata-v11-upgrade.publishing",
+    ] {
+        f.root
+            .write_atomic(
+                &dissect3d_platform::RelativePath::parse(format!("recovery/{name}")).unwrap(),
+                b"partial",
+            )
+            .unwrap();
+    }
     let source = logical_digest(&db).unwrap();
     upgrade(&mut db, &f.root, super::allocations::migrate_v10_to_v11).unwrap();
     let copy = Connection::open(f.root.path().join(V11_BACKUP)).unwrap();
@@ -662,7 +708,7 @@ fn a_cleanup_fault_keeps_the_grant_held_with_its_reason_across_restart() {
 }
 
 #[test]
-fn unified_grants_use_the_existing_slot_and_release_on_native_confirmation() {
+fn unified_grants_release_only_with_native_confirmation_and_a_fresh_slot_observation() {
     let f = Fixture::new();
     let record = with_evidence(&f, "a", &["mps:0"], unified("mps:0")).unwrap();
     assert_eq!(held_keys(&f), ["mps:0"]);
@@ -675,8 +721,28 @@ fn unified_grants_use_the_existing_slot_and_release_on_native_confirmation() {
     f.store
         .cancel_execution_job(super::retry_tests::authorize(&f), record.job_id.clone())
         .unwrap();
+    let attempt = AttemptRef::from(&record);
+    assert_eq!(
+        f.store.record_attempt_cleanup(confirmed(&attempt)).err(),
+        Some(CoreError::Conflict)
+    );
+    let evidence = evidence(&attempt);
+    assert_eq!(
+        f.store
+            .record_attempt_cleanup(CleanupReport {
+                attempt: attempt.clone(),
+                outcome: CleanupOutcome::Confirmed(
+                    evidence.clone().with_reclamation(unified("mps:1"))
+                ),
+            })
+            .err(),
+        Some(CoreError::Conflict)
+    );
     f.store
-        .record_attempt_cleanup(confirmed(&AttemptRef::from(&record)))
+        .record_attempt_cleanup(CleanupReport {
+            attempt,
+            outcome: CleanupOutcome::Confirmed(evidence.with_reclamation(unified("mps:0"))),
+        })
         .unwrap();
     let id = record.allocation.unwrap().allocation_id;
     assert_eq!(

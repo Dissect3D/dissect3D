@@ -397,7 +397,7 @@ impl Worker {
     /// confirmation also requires every member handle held here to be
     /// signaled. Members are captured before termination and re-enumerated
     /// while any remain associated.
-    pub(super) fn terminate(&mut self, deadline: Instant) -> Result<(), CleanupFault> {
+    pub(super) fn terminate(&mut self, deadline: impl Fn() -> Instant) -> Result<(), CleanupFault> {
         let job: HANDLE = self.job.as_raw_handle().cast();
         // Freeze membership first: with an active-process limit of 1 no new
         // process can join (existing members are unaffected), so the
@@ -426,6 +426,10 @@ impl Worker {
             return Err(CleanupFault::NativeFailure);
         }
         loop {
+            let current_deadline = deadline();
+            if Instant::now() >= current_deadline {
+                return Err(CleanupFault::Deadline);
+            }
             let active = self.active_processes()?;
             if active > 0 {
                 self.track_members(&mut members)?;
@@ -441,12 +445,9 @@ impl Worker {
             {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(CleanupFault::Deadline);
-            }
             std::thread::sleep(
                 std::time::Duration::from_millis(5)
-                    .min(deadline.saturating_duration_since(Instant::now())),
+                    .min(current_deadline.saturating_duration_since(Instant::now())),
             );
         }
     }

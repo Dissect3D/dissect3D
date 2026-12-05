@@ -81,7 +81,7 @@ struct ServiceState {
     /// Accelerator inventory served on `GET /v1/info` (FEAT-07a C-02).
     resources: Arc<ResourceMonitor>,
     /// `models.unload`, present only where resource management is active.
-    unload: Option<Arc<crate::resources::unload::UnloadService>>,
+    unload: Option<Arc<crate::execution::unload::UnloadService>>,
 }
 
 /// The host's first prepared profile and any further FEAT-15 profiles.
@@ -312,18 +312,25 @@ impl HttpServer {
         // Resource management is active only on the explicit execution host.
         #[cfg(feature = "test-support")]
         let unload = execution.as_ref().map(|handle| {
-            Arc::new(crate::resources::unload::UnloadService::new(
-                store.clone(),
-                catalog.clone(),
-                handle.loaded(),
-                resources.clone(),
-                {
-                    let wake = handle.wake.clone();
-                    Box::new(move || {
-                        let _ = wake.try_send(());
-                    })
-                },
-            ))
+            Arc::new(
+                crate::execution::unload::UnloadService::new(
+                    store.clone(),
+                    catalog.clone(),
+                    handle.loaded(),
+                    resources.clone(),
+                    {
+                        let wake = handle.wake.clone();
+                        Box::new(move || {
+                            let _ = wake.try_send(());
+                        })
+                    },
+                )
+                .with_recovery(
+                    handle.hold_queue(),
+                    handle.shutdown_clock(),
+                    diagnostic_root.clone(),
+                ),
+            )
         });
         #[cfg(not(feature = "test-support"))]
         let unload = None;
