@@ -13,6 +13,8 @@ mod ipc;
 mod lease;
 #[cfg(feature = "native-test-hooks")]
 pub mod native_test_hooks;
+#[cfg(feature = "native-test-hooks")]
+pub mod native_witness;
 mod probe;
 mod process;
 mod root;

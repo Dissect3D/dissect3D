@@ -129,8 +129,15 @@ impl Worker {
                 .iter()
                 .map(|input| input.as_raw_handle().cast::<std::ffi::c_void>()),
         );
-        // The start gate, when present, is the last inherited value.
+        // Preserve the protocol input count. The entrypoint and start gate
+        // have their own launch metadata and are omitted from WORKER_INPUTS.
         let inputs_end = inherited.len();
+        let adapter_source = command.adapter_source;
+        inherited.extend(
+            adapter_source
+                .iter()
+                .map(|source| source.as_raw_handle().cast()),
+        );
         let gate = command.gate_reader;
         inherited.extend(
             gate.iter()
@@ -232,8 +239,8 @@ impl Worker {
         // the real private job stays owned throughout the native CreateProcess.
         #[cfg(feature = "native-test-hooks")]
         drop(assignment_copy);
-        // Exactly the three pipe ends and the listed read-only inputs are
-        // inherited (WC-001, WE-004).
+        // Inherit only the listed pipes, inputs, optional verified adapter
+        // source and optional start gate (WC-001, WE-004).
         // SAFETY: `attributes.0` is initialized and `inherited` lives past `CreateProcessW`
         // and `DeleteProcThreadAttributeList`.
         if unsafe {
@@ -270,8 +277,11 @@ impl Worker {
             WORKER_CONTROL_ENV.into(),
             format!("{}:{}", inherited[0] as usize, inherited[1] as usize).into(),
         ));
-        if let Some(&gate) = inherited.get(inputs_end) {
-            entries.push((WORKER_GATE_ENV.into(), (gate as usize).to_string().into()));
+        if let Some(gate) = &gate {
+            entries.push((
+                WORKER_GATE_ENV.into(),
+                (gate.as_raw_handle() as usize).to_string().into(),
+            ));
         }
         let names = inherited[3..inputs_end]
             .iter()
@@ -340,8 +350,10 @@ impl Worker {
             worker_diagnostics,
             inputs,
             gate,
+            adapter_source,
         ));
         drop(window);
+        drop(attributes);
         if created == 0 {
             #[cfg(feature = "native-test-hooks")]
             // SAFETY: `GetLastError` reads this thread's last Win32 error code.
@@ -354,13 +366,13 @@ impl Worker {
         let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess.cast()) };
         // SAFETY: `CreateProcessW` succeeded and transferred a unique primary thread handle.
         let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.cast()) };
-        let worker = Self {
-            job,
-            process: process_handle,
-        };
         let identity = ProcessIdentity {
             pid: process.dwProcessId,
             start_marker: crate::windows::process_start_marker(process.dwProcessId)?,
+        };
+        let worker = Self {
+            job,
+            process: process_handle,
         };
         #[cfg(feature = "native-test-hooks")]
         hooks::hit(Stage::WindowsCreated, Some(identity.clone()), None)?;
@@ -430,7 +442,7 @@ impl Worker {
             if Instant::now() >= current_deadline {
                 return Err(CleanupFault::Deadline);
             }
-            let active = self.active_processes()?;
+            let active = self.accounting()?.ActiveProcesses;
             if active > 0 {
                 self.track_members(&mut members)?;
             }
@@ -452,7 +464,7 @@ impl Worker {
         }
     }
 
-    fn active_processes(&self) -> Result<u32, CleanupFault> {
+    fn accounting(&self) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, CleanupFault> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: `self.job` is a live owned job handle and `&mut info` is a
         // writable buffer of the exact struct size.
@@ -468,7 +480,7 @@ impl Worker {
         {
             return Err(CleanupFault::OwnershipLost);
         }
-        Ok(info.ActiveProcesses)
+        Ok(info)
     }
 
     /// Hold a SYNCHRONIZE handle for every process currently in the job.

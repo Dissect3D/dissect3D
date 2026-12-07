@@ -18,6 +18,10 @@ use crate::resources::ResourceMonitor;
 use crate::submission_fixture::PreparedReadiness;
 use crate::{AuthContext, CorePolicy, Store, StoreIdentity, support::Catalog, tls::TlsMaterial};
 use axum::Router;
+#[cfg(feature = "test-support")]
+pub(crate) mod polling_conflict_fixture;
+#[cfg(feature = "test-support")]
+pub(crate) mod polling_fixture;
 use dissect3d_api::{DiscoveryCapability, EngineInfo, EnginePhase, PlatformInfo};
 use dissect3d_platform::{OwnedRoot, PlatformError};
 use hyper::server::conn::http1;
@@ -374,6 +378,41 @@ impl HttpServer {
 
     pub fn endpoint(&self) -> SocketAddr {
         self.endpoint
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_polling_fixture(
+        mut self,
+        fixture: Option<Arc<polling_fixture::PollingFixture>>,
+    ) -> Self {
+        if let Some(fixture) = fixture {
+            self.router = self.router.layer(axum::Extension(fixture));
+        }
+        self
+    }
+
+    /// Attach the separate FEAT-06a S-16 comparison-control fixture.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_polling_conflict_fixture(
+        mut self,
+        fixture: Option<Arc<polling_conflict_fixture::PollingConflictFixture>>,
+    ) -> Self {
+        if let Some(fixture) = fixture {
+            self.router = self.router.layer(axum::Extension(fixture));
+        }
+        self
+    }
+
+    /// Attach the FEAT-06a S-17 receipt gate for successful submissions.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_receipt_gate(
+        mut self,
+        gate: Option<Arc<crate::execution::polling_receipt_fixture::ReceiptGate>>,
+    ) -> Self {
+        if let Some(gate) = gate {
+            self.router = self.router.layer(axum::Extension(gate));
+        }
+        self
     }
 
     pub fn base_url(&self) -> String {

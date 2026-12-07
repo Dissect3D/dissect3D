@@ -359,13 +359,20 @@ fn current_sid_string() -> Result<Vec<u16>, PlatformError> {
 }
 
 pub(crate) fn private_descriptor() -> Result<LocalDescriptor, PlatformError> {
-    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-
     let sid = current_sid_string()?;
     let mut sddl: Vec<u16> = "D:P(A;OICI;FA;;;".encode_utf16().collect();
     sddl.extend(sid);
     sddl.push(b')' as u16);
     sddl.push(0);
+    descriptor_from_sddl(&sddl)
+}
+
+fn descriptor_from_sddl(sddl: &[u16]) -> Result<LocalDescriptor, PlatformError> {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+
+    if sddl.last() != Some(&0) {
+        return Err(PlatformError::InvalidPath);
+    }
     let mut descriptor = std::ptr::null_mut();
     let mut size = 0_u32;
     // SAFETY: `sddl` is NUL-terminated and both output pointers are writable.

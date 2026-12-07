@@ -17,6 +17,12 @@ pub(crate) mod holds;
 pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
+// FEAT-06a S-16 inventory refresh request; only the polling-contract host.
+#[cfg(feature = "test-support")]
+pub(crate) mod polling_refresh;
+// FEAT-06a S-17 receipt and worker gates; only the native witness host.
+#[cfg(feature = "test-support")]
+pub(crate) mod polling_receipt_fixture;
 pub(crate) mod progress;
 pub(crate) mod reclamation;
 // Restart reconciliation; only the execution host composes it.

@@ -28,10 +28,15 @@ windows-sys = { version = "=0.61.2", default-features = false, features = [
     "Win32_System_IO",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
+
+[[example]]
+name = "polling_native_driver"
+required-features = ["native-test-hooks"]
 
 [lints]
 workspace = true

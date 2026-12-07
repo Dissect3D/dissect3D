@@ -23,12 +23,13 @@ from .context import (
     deny_network, diagnostic_environment,
 )
 from .protocol import (
-    BUFFERED_FRAMES, FRAME_BYTES, VERSION, Reporter, decode, is_id, open_control,
+    BUFFERED_FRAMES, FRAME_BYTES, VERSION, Reporter, adopt, decode, is_id, open_control,
     read_frame,
 )
 
 # CT-JOB-LIFECYCLE bounds every uploaded input received by the worker.
 MAX_INPUT_BYTES = 268_435_456
+MAX_ADAPTER_SOURCE_BYTES = 1_048_576
 
 
 class Adapter(Protocol):
@@ -340,7 +341,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
             adapter.release(context)
 
 
-def _load_adapter_module(name, source_path, expected_digest):
+def _load_adapter_module(name, source_path, expected_digest, *, source=None):
     source_path = Path(source_path)
     parents = {}
     package_root = source_path.parent
@@ -349,14 +350,16 @@ def _load_adapter_module(name, source_path, expected_digest):
         parents[parent_name] = package_root
         package_root = package_root.parent
         parent_name, _, _ = parent_name.rpartition(".")
-    resolved_source = source_path.resolve(strict=True)
-    if not resolved_source.is_relative_to(package_root.resolve(strict=True)):
-        raise ValueError("adapter source is outside its package")
-
-    limit = 1_048_576
-    with resolved_source.open("rb") as stream:
-        source = stream.read(limit + 1)
-    if len(source) > limit or hashlib.sha256(source).hexdigest() != expected_digest:
+    if source is None:
+        resolved_source = source_path.resolve(strict=True)
+        if not resolved_source.is_relative_to(package_root.resolve(strict=True)):
+            raise ValueError("adapter source is outside its package")
+        with resolved_source.open("rb") as stream:
+            source = stream.read(MAX_ADAPTER_SOURCE_BYTES + 1)
+    elif not source_path.is_absolute():
+        raise ValueError("adapter source path is not absolute")
+    if (len(source) > MAX_ADAPTER_SOURCE_BYTES
+            or hashlib.sha256(source).hexdigest() != expected_digest):
         raise ValueError("invalid adapter source digest")
 
     if name in sys.modules or any(parent in sys.modules for parent in parents):
@@ -400,7 +403,7 @@ def _load_adapter_module(name, source_path, expected_digest):
 
 
 def run(module, cls, source_path=None, expected_digest=None,
-        visible_uuid=cuda_driver_visible_uuid):
+        visible_uuid=cuda_driver_visible_uuid, *, source_handle=None):
     try:
         commands, reports = open_control()
         session = os.environ["DISSECT3D_WORKER_SESSION"]
@@ -419,7 +422,18 @@ def run(module, cls, source_path=None, expected_digest=None,
             os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
         with TemporaryDirectory(prefix="d3d-adapter-") as scratch, reports, \
                 closing(AttemptInputs()) as inputs:
-            if source_path is None:
+            if source_handle is not None:
+                if (source_path is None or expected_digest is None
+                        or os.name != "nt" or not inputs.inherited
+                        or not re.fullmatch(r"[1-9][0-9]{0,19}", source_handle)
+                        or source_handle in inputs.sources
+                        or source_handle in os.environ["DISSECT3D_WORKER_CONTROL"].split(":")):
+                    raise ValueError("invalid adapter source handle")
+                with adopt(source_handle, "rb") as stream:
+                    source = stream.read(MAX_ADAPTER_SOURCE_BYTES + 1)
+                adapter_module = _load_adapter_module(module, source_path, expected_digest,
+                                                      source=source)
+            elif source_path is None:
                 adapter_module = importlib.import_module(module)
             else:
                 adapter_module = _load_adapter_module(module, source_path, expected_digest)

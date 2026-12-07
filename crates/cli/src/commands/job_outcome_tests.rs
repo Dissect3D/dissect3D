@@ -73,92 +73,139 @@ fn exit_codes_match_every_promise_and_terminal_state() {
         (ExecutionJobState::Interrupted, 0, 13, 13),
     ];
     for (state, watch_code, wait_code, run_code) in states {
-        let end = ObserveEnd::Terminal(snapshot(state));
+        let end = ObserveEnd::Terminal {
+            snapshot: snapshot(state),
+            reconnect_attempts: 2,
+        };
         assert_eq!(exit_code(Promise::Watch, &end), watch_code, "{state:?}");
         assert_eq!(exit_code(Promise::Wait, &end), wait_code, "{state:?}");
         assert_eq!(exit_code(Promise::Run, &end), run_code, "{state:?}");
+        let envelope =
+            serde_json::to_value(render_outcome("jobs wait", Promise::Wait, &end)).unwrap();
+        assert_eq!(envelope["job_id"], job_id().as_str());
+        assert_eq!(envelope["warnings"], serde_json::json!([]));
+        assert_eq!(
+            envelope["observation"],
+            serde_json::json!({
+                "transport": "polling",
+                "stale": false,
+                "end_reason": "terminal",
+                "reconnect_attempts": 2,
+            })
+        );
     }
 }
 
 #[test]
-fn exit_codes_match_non_terminal_observation_endings() {
-    let cases = [
-        (
-            ObserveEnd::TimedOut {
-                job_id: job_id(),
-                last: None,
-            },
-            14,
-        ),
-        (
-            ObserveEnd::TimedOut {
-                job_id: job_id(),
-                last: Some(snapshot(ExecutionJobState::Running)),
-            },
-            14,
-        ),
-        (
-            ObserveEnd::Interrupted {
-                job_id: job_id(),
-                last: None,
-            },
-            18,
-        ),
-        (
-            ObserveEnd::ReadsExhausted {
-                job_id: job_id(),
-                last: None,
-            },
-            3,
-        ),
-        (ObserveEnd::NotFound(job_id()), 19),
-    ];
-    for (end, expected) in cases {
-        for promise in [Promise::Watch, Promise::Wait, Promise::Run] {
-            assert_eq!(exit_code(promise, &end), expected);
-        }
-    }
-}
-
-#[test]
-fn envelope_preserves_job_id_even_without_first_snapshot() {
+fn non_terminal_ends_preserve_identity_attempts_and_any_last_snapshot() {
     let id = job_id();
-    for end in [
-        ObserveEnd::TimedOut {
-            job_id: id.clone(),
-            last: None,
-        },
-        ObserveEnd::Interrupted {
-            job_id: id.clone(),
-            last: None,
-        },
-        ObserveEnd::ReadsExhausted {
-            job_id: id.clone(),
-            last: None,
-        },
-        ObserveEnd::NotFound(id.clone()),
-    ] {
-        let outcome = render_outcome("jobs watch", Promise::Watch, &end);
-        let value = serde_json::to_value(&outcome).unwrap();
-        assert_eq!(value["cli_output_version"], "1.0");
-        assert_eq!(value["command"], "jobs watch");
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["data"]["job_id"], id.as_str());
+    for retained in [false, true] {
+        macro_rules! end {
+            ($variant:ident $(, $field:ident: $value:expr)?) => {
+                ObserveEnd::$variant {
+                    job_id: id.clone(),
+                    last: retained.then(|| snapshot(ExecutionJobState::Running)),
+                    reconnect_attempts: 3,
+                    $($field: $value,)?
+                }
+            }
+        }
+        let cases = [
+            (end!(EscDetached), 17, "foreground_detached", "esc_detached"),
+            (
+                end!(CancelWaitDetached),
+                17,
+                "foreground_detached",
+                "cancel_wait_detached",
+            ),
+            (
+                end!(TimedOut),
+                14,
+                "observation_timeout",
+                "observation_timeout",
+            ),
+            (end!(Interrupted), 18, "interrupted", "interrupted"),
+            (
+                end!(ReconnectExhausted),
+                3,
+                "engine_unavailable",
+                "reconnect_exhausted",
+            ),
+            (end!(Unauthorized), 4, "unauthorized", "unauthorized"),
+            (
+                end!(Incompatible),
+                5,
+                "operation_unavailable",
+                "incompatible",
+            ),
+            (end!(NotFound), 19, "not_found", "not_found"),
+            (
+                end!(ObservationFailed, error: crate::commands::execution::execution_client_error(
+                    dissect3d_api::ClientError::InvalidResponse
+                )),
+                5,
+                "invalid_response",
+                "observation_failed",
+            ),
+        ];
+        for (end, expected, category, reason) in cases {
+            for promise in [Promise::Watch, Promise::Wait, Promise::Run] {
+                assert_eq!(exit_code(promise, &end), expected, "{reason}");
+            }
+            let outcome = render_outcome("jobs watch", Promise::Watch, &end);
+            let value = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(value["cli_output_version"], "1.0");
+            assert_eq!(value["command"], "jobs watch");
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["job_id"], id.as_str());
+            assert_eq!(value["data"]["job_id"], id.as_str());
+            assert_eq!(value["error"]["category"], category);
+            assert_eq!(
+                value["observation"],
+                serde_json::json!({
+                    "transport": "polling",
+                    "stale": true,
+                    "end_reason": reason,
+                    "reconnect_attempts": 3,
+                })
+            );
+            if retained {
+                assert_eq!(
+                    value["warnings"],
+                    serde_json::json!(["last_known_state_may_be_stale"])
+                );
+                assert_eq!(value["data"]["state"], "running");
+            } else {
+                assert_eq!(value["warnings"], serde_json::json!([]));
+                assert!(value["data"].get("state").is_none());
+            }
+        }
     }
 }
 
 #[test]
 fn envelope_carries_snapshot_fields_and_stale_warning_when_interrupted_after_poll() {
     let snap = snapshot(ExecutionJobState::Running);
-    let end = ObserveEnd::TimedOut {
+    let end = ObserveEnd::Interrupted {
         job_id: job_id(),
         last: Some(snap),
+        reconnect_attempts: 0,
     };
     let outcome = render_outcome("jobs wait", Promise::Wait, &end);
     let value = serde_json::to_value(&outcome).unwrap();
     assert_eq!(value["ok"], false);
-    assert_eq!(value["error"]["category"], "observation_timeout");
+    assert_eq!(value["error"]["category"], "interrupted");
     assert_eq!(value["data"]["job_id"], job_id().as_str());
     assert_eq!(value["data"]["state"], "running");
     assert_eq!(value["warnings"][0], "last_known_state_may_be_stale");
+    assert_eq!(value["job_id"], job_id().as_str());
+    assert_eq!(
+        value["observation"],
+        serde_json::json!({
+            "transport": "polling",
+            "stale": true,
+            "end_reason": "interrupted",
+            "reconnect_attempts": 0,
+        })
+    );
 }

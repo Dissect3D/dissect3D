@@ -16,6 +16,8 @@ use dissect3d_api::{ContentDigest, PreparedReadiness as ReadinessSnapshot};
 use dissect3d_platform::WorkerCommand;
 use serde_json::{Value, json};
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Core host files hashed into `hello.worker_build_sha256`, in sorted order,
@@ -194,7 +196,7 @@ pub(crate) struct PythonProfile {
 
 impl PythonProfile {
     /// The module path, after re-verifying its bytes against `adapter.sha256`.
-    fn verified_module(&self) -> Result<PathBuf, FixtureError> {
+    fn verified_module(&self) -> Result<(PathBuf, File), FixtureError> {
         let mut path = self.package_dir.clone();
         path.extend(self.module.split('.'));
         path.set_extension("py");
@@ -206,10 +208,22 @@ impl PythonProfile {
         if !resolved.starts_with(package_dir) {
             return Err(FixtureError::Integrity);
         }
-        let bytes = read_bounded(&resolved, ADAPTER_MODULE_BYTES_MAX)?;
-        (sha256_hex(&bytes) == self.module_sha256)
-            .then_some(path)
-            .ok_or(FixtureError::Integrity)
+        let file =
+            dissect3d_platform::open_regular_file(&resolved).map_err(|_| FixtureError::Package)?;
+        let metadata = file.metadata().map_err(|_| FixtureError::Package)?;
+        if metadata.len() > ADAPTER_MODULE_BYTES_MAX {
+            return Err(FixtureError::Package);
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(ADAPTER_MODULE_BYTES_MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| FixtureError::Package)?;
+        if bytes.len() as u64 > ADAPTER_MODULE_BYTES_MAX || sha256_hex(&bytes) != self.module_sha256
+        {
+            return Err(FixtureError::Integrity);
+        }
+        Ok((path, file))
     }
 
     /// A launch command for this profile, with only the allowlisted
@@ -221,7 +235,7 @@ impl PythonProfile {
         guardian: Option<PathBuf>,
         scratch: &Path,
     ) -> Result<WorkerCommand, FixtureError> {
-        let source_path = self.verified_module()?;
+        let (source_path, _source) = self.verified_module()?;
         let mut command = WorkerCommand::new(launch.python_bin.clone());
         command.guardian = guardian;
         let entry = if launch.fixture_cuda_mismatch {
@@ -242,13 +256,22 @@ impl PythonProfile {
         .into_iter()
         .map(OsString::from)
         .collect();
+        command.environment = launch_environment(launch, repo_root, &self.package_dir, scratch)?;
+        #[cfg(windows)]
+        if !launch.fixture_cuda_mismatch {
+            let handle = command
+                .inherit_windows_adapter_source(&_source)
+                .map_err(|_| FixtureError::Package)?;
+            command
+                .args
+                .extend(["--adapter-source-handle".into(), handle.to_string().into()]);
+        }
         command.args.extend([
             "--adapter-file".into(),
             source_path.into_os_string(),
             "--adapter-sha256".into(),
             self.module_sha256.clone().into(),
         ]);
-        command.environment = launch_environment(launch, repo_root, &self.package_dir, scratch)?;
         Ok(command)
     }
 }
@@ -423,4 +446,47 @@ fn resolution_document(
         "declared_cpu_fallbacks": declared_cpu_fallbacks,
     }))
     .map_err(|_| FixtureError::Package)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_adapter_launch_keeps_the_cuda_mismatch_entrypoint_separate() {
+    let root = repo_root();
+    let package = load_package(&root.join("adapters/reference/mesh-part-processing")).unwrap();
+    let catalog = Catalog::from_packages(
+        vec![package.package.clone()],
+        crate::support::DiscoveryLimits::default(),
+    )
+    .unwrap();
+    let mut launch = HostLaunch {
+        python_bin: PathBuf::from(r"C:\python\python.exe"),
+        ..HostLaunch::default()
+    };
+    let profiles = python_profiles(&catalog, &[package], &launch, &"a".repeat(64)).unwrap();
+    let profile = &profiles[0];
+    let scratch = tempfile::tempdir().unwrap();
+    let command = profile
+        .command(&launch, &root, None, scratch.path())
+        .unwrap();
+    assert_eq!(command.args[2], "-m");
+    assert_eq!(command.args[3], HOST_PACKAGE);
+    let handle = command
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "--adapter-source-handle")
+        .unwrap();
+    assert!(handle[1].to_str().unwrap().parse::<u64>().unwrap() > 0);
+
+    launch.fixture_cuda_mismatch = true;
+    let command = profile
+        .command(&launch, &root, None, scratch.path())
+        .unwrap();
+    assert_eq!(command.args[2], "-c");
+    assert_eq!(command.args[3], CUDA_MISMATCH_FIXTURE);
+    assert!(
+        !command
+            .args
+            .iter()
+            .any(|arg| arg == "--adapter-source-handle")
+    );
 }

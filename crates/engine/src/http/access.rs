@@ -212,12 +212,53 @@ async fn authorize(
     // connection deadline closes the transport; never fabricate a rejection
     // while the engine-owned blocking handoff can still commit.
     if commit_capable(request.method(), request.uri().path()) {
-        return next.run(request).await;
+        return serve_authorized(request, next).await;
     }
-    match tokio::time::timeout(request_timeout, next.run(request)).await {
+    match tokio::time::timeout(request_timeout, serve_authorized(request, next)).await {
         Ok(response) => response,
         Err(_) => error_response(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true),
     }
+}
+
+async fn serve_authorized(request: Request<Body>, next: Next) -> Response {
+    // FEAT-06a S-17: hold a committed submission's reply until released.
+    #[cfg(feature = "test-support")]
+    let receipt_gate = (request.method() == Method::POST && request.uri().path() == "/v1/jobs")
+        .then(|| {
+            request
+                .extensions()
+                .get::<Arc<crate::execution::polling_receipt_fixture::ReceiptGate>>()
+                .cloned()
+        })
+        .flatten();
+    let response = serve_fixture_or_route(request, next).await;
+    #[cfg(feature = "test-support")]
+    if let Some(gate) = receipt_gate
+        && response.status().is_success()
+    {
+        gate.wait().await;
+    }
+    response
+}
+
+async fn serve_fixture_or_route(request: Request<Body>, next: Next) -> Response {
+    #[cfg(feature = "test-support")]
+    if let Some(fixture) = request
+        .extensions()
+        .get::<Arc<super::polling_fixture::PollingFixture>>()
+        .cloned()
+    {
+        return fixture.serve(request, next).await;
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(fixture) = request
+        .extensions()
+        .get::<Arc<super::polling_conflict_fixture::PollingConflictFixture>>()
+        .cloned()
+    {
+        return fixture.serve(request, next).await;
+    }
+    next.run(request).await
 }
 
 fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
@@ -270,7 +311,7 @@ fn commit_capable(method: &Method, path: &str) -> bool {
 
 /// The bounded diagnostic label of a request path; the method is recorded
 /// separately, so `jobs` covers both submission and listing.
-fn route_label(path: &str) -> &'static str {
+pub(super) fn route_label(path: &str) -> &'static str {
     match path {
         "/v1/info" => "info",
         "/v1/auth/status" => "auth_status",

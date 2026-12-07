@@ -183,18 +183,27 @@ pub fn run() -> i32 {
                 }
             }
         }
-        Some(Command::Engine { command }) => run_connected_command(
-            "engine",
-            commands::engine(
+        Some(Command::Engine { command }) => {
+            let show_summary = !json_output
+                && matches!(
+                    command,
+                    args::EngineCommand::Info | args::EngineCommand::Status
+                );
+            let result = commands::engine(
                 command,
                 &config,
                 &config_path,
                 preferences.numeric("start_timeout_ms").unwrap_or(15_000),
                 preferences.numeric("stop_timeout_ms").unwrap_or(15_000),
                 client_limits,
-            ),
-            json_output,
-        ),
+            );
+            let summary = if show_summary {
+                result.as_ref().ok().and_then(output::engine_summary)
+            } else {
+                None
+            };
+            run_connected_command_with_summary("engine", result, json_output, summary)
+        }
         Some(Command::Auth { command }) => {
             let name = match &command {
                 args::AuthCommand::Setup { .. } => "auth setup",
@@ -463,7 +472,13 @@ pub fn run() -> i32 {
             }
         },
         Some(Command::Run(args)) => {
-            match commands::foreground::run_foreground(args, &config, &config_path, client_limits) {
+            match commands::foreground::run_foreground(
+                args,
+                cli.non_interactive,
+                &config,
+                &config_path,
+                client_limits,
+            ) {
                 Ok(result) => {
                     if output::render_checked(&result.outcome, json_output).is_err()
                         && result.exit_code == 0
@@ -668,6 +683,15 @@ fn run_connected_command<T: serde::Serialize>(
     result: Result<T, commands::CommandError>,
     json_output: bool,
 ) -> i32 {
+    run_connected_command_with_summary(command, result, json_output, None)
+}
+
+fn run_connected_command_with_summary<T: serde::Serialize>(
+    command: &str,
+    result: Result<T, commands::CommandError>,
+    json_output: bool,
+    summary: Option<String>,
+) -> i32 {
     match result {
         Ok(data) => {
             let raw = match serde_json::value::to_raw_value(&data) {
@@ -680,9 +704,8 @@ fn run_connected_command<T: serde::Serialize>(
                 sub_id: Option<String>,
             }
             let metadata: Metadata = serde_json::from_str(raw.get()).unwrap_or_default();
-            if output::render_checked(&CommandOutcome::success_raw(command, raw), json_output)
-                .is_err()
-            {
+            let outcome = CommandOutcome::success_raw(command, raw).with_human_summary(summary);
+            if output::render_checked(&outcome, json_output).is_err() {
                 if metadata.accepted == Some(true) {
                     output::write_stderr_line(&format!(
                         "The job was accepted; output could not be written. Recovery identity: {}",

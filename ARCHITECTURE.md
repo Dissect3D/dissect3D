@@ -55,10 +55,10 @@ dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
 | Crate | Path | Role |
 | --- | --- | --- |
 | `dissect3d-api` | `crates/api/` | Shared wire types, public error codes and strict JSON decoding. The optional `client` feature adds the HTTP client (`Client`) that the CLI and tests use. It has no project dependencies. |
-| `dissect3d-platform` | `crates/platform/` | Operating-system boundary: owned root and files, durable writes, authority lease, private bootstrap IPC, process lifetime, console Ctrl+C delivery and the interactive `Esc` terminal guard (`console.rs`, `console/{unix,windows}.rs`), worker containment, the worker's single-use inherited start gate (`WorkerCommand::start_gate`, `WorkerProcess::open_start_gate`, `worker_wait_start_gate`) and restart reconciliation of a previous engine's worker by verified identity (`reconcile_survivors`), and the Darwin guardian's durable, nonce-bound cleanup verdict with its strict restart read (`worker/verdict_macos.rs`, `confirm_guardian_verdict`), and the bounded, contained device-probe process runner and native accelerator detection (`probe.rs`, `probe/{native,unix,windows}.rs`). All `unsafe` and native flag handling lives here, in per-OS modules (`windows.rs`, `worker/linux.rs`, `worker/macos.rs`, ...). Also builds the `dissect3d-worker-guardian` helper binary. It has no project dependencies. |
+| `dissect3d-platform` | `crates/platform/` | Operating-system boundary: owned root and files, durable writes, authority lease, private bootstrap IPC, process lifetime, console Ctrl+C delivery and the interactive `Esc` terminal guard (`console.rs`, `console/{unix,windows}.rs`; its single reader discards input until `request_arm` retires input still queued in the operating system and returns the arm boundary), worker containment, the worker's single-use inherited start gate (`WorkerCommand::start_gate`, `WorkerProcess::open_start_gate`, `worker_wait_start_gate`) and restart reconciliation of a previous engine's worker by verified identity (`reconcile_survivors`), and the Darwin guardian's durable, nonce-bound cleanup verdict with its strict restart read (`worker/verdict_macos.rs`, `confirm_guardian_verdict`), and the bounded, contained device-probe process runner and native accelerator detection (`probe.rs`, `probe/{native,unix,windows}.rs`). All `unsafe` and native flag handling lives here, in per-OS modules (`windows.rs`, `worker/linux.rs`, `worker/macos.rs`, ...). Also builds the `dissect3d-worker-guardian` helper binary. It has no project dependencies. |
 | `dissect3d-connection` | `crates/connection/` | Engine discovery validation, process identity checks and native readiness probes shared by the CLI and engine test hosts. |
 | `dissect3d-engine` | `crates/engine/` | The engine library and the `dissect3d-engine` binary: access control, HTTP service, durable store, submission, execution supervision and result publication. |
-| `dissect3d-cli` | `crates/cli/` | The `dissect3d` command-line client: argument parsing, profiles and configuration, connection setup (including native execution authorization in `connection/execution.rs` and resource-management reauthorization in `connection/resources.rs`), pending recovery records (`submissions.rs`, `submissions/execution.rs`), command handlers (`commands/{auth,authorize,discovery,engine,execution,foreground,job_control,job_outcome,jobs,observe,resources,results,submission}.rs`, where `resources` is `models unload` and `auth authorize --resource-access`, with `commands/execution/{request,submit}.rs`, `commands/foreground/interrupt.rs`, and `commands/observe/{renderer,reconnect,signals}.rs` (transport-agnostic observation rendering; bounded reconnect and termination-signal listeners, not yet wired into the observation loop)), and output rendering. |
+| `dissect3d-cli` | `crates/cli/` | The `dissect3d` command-line client: argument parsing, profiles and configuration, connection setup (including native execution authorization in `connection/execution.rs` and resource-management reauthorization in `connection/resources.rs`), pending recovery records (`submissions.rs`, `submissions/execution.rs`), command handlers (`commands/{auth,authorize,discovery,engine,execution,foreground,job_control,job_outcome,jobs,observe,resources,results,submission}.rs`, where `resources` is `models unload` and `auth authorize --resource-access`, with `commands/execution/{request,submit}.rs`, `commands/foreground/interrupt.rs`, and `commands/observe/{renderer,reconnect,signals}.rs` (transport-agnostic observation rendering; bounded polling reconnect and termination-signal listeners shared by foreground run, jobs watch and jobs wait)), and output rendering. |
 
 Feature flags:
 
@@ -66,7 +66,8 @@ Feature flags:
 | --- | --- | --- |
 | `client` | `dissect3d-api` | Compiles the HTTP client and its transport dependencies. |
 | `test-support` | `dissect3d-engine` | Compiles the explicit test hosts and fixtures (`submission_fixture`, `execution_fixture`, the `examples/` binaries; `execution_fixture` also compiles in plain `cargo test`). Never part of a normal engine build. |
-| `native-test-hooks` | `dissect3d-platform` | Exposes the `native_test_hooks` fault-injection seam. Absent from normal builds. |
+| `native-test-hooks` | `dissect3d-platform` | Exposes the `native_test_hooks` fault-injection seam, the FEAT-06a S-17 `native_witness` markers, reader fences and driver terminal (`native_witness.rs`, `native_witness/{unix,windows}.rs`), and the `polling_native_driver` example. Absent from normal builds. |
+| `native-test-hooks` | `dissect3d-cli` | Forwards only the platform feature so a separately built witness CLI publishes S-17 receipt and observation markers. Absent from normal builds. |
 
 Both `main.rs` files only set up the process and call a library entry point.
 Behaviour lives in named library modules.
@@ -138,6 +139,8 @@ http ──▶ services (submission, inputs, jobs, execution, publication, suppo
 - Tests (`*_tests.rs`, `*_regressions.rs`, inline `mod tests`) may reach across
   modules to drive real paths, for example by starting an `HttpServer`.
 - Native and per-OS code belongs in `dissect3d-platform`, not in the engine.
+- Execution owns the handoff from native handles and cleanup verdicts to
+  portable engine types. `domain` has no dependency on `dissect3d-platform`.
 
 ### Known violations (TODO)
 
@@ -193,6 +196,12 @@ production support, and nothing here installs runtimes or downloads weights.
 | `adapters/reference/` | Three CPU reference adapter packages (`image-part-count`, `image-part-mask`, `mesh-part-processing`): an adapter module plus controlled support, runtime and schema documents listed by digest in `index.json`. They produce synthetic geometry and honor deterministic test faults. Line endings are pinned to LF in `.gitattributes`. |
 | `dissect3d_conformance/` | The versioned conformance kit 1.1 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
 
+On Windows the test-support engine hashes the declared entrypoint from a
+regular file. The platform launcher inherits a read-only source handle
+alongside distinct input, control and start-gate handles. The host bounds
+the read, closes the source handle and verifies the digest before executing
+the module bytes.
+
 Rules: the Python packages never open the engine database or engine-owned
 files. The adapter host talks only `d3d-worker/1` to its supervising engine,
 and the kit uses the test-support binaries, public HTTPS API, CLI, and the
@@ -206,6 +215,12 @@ Windows Job Object to close pipes inherited by subprocesses. The engine's
 native evidence comes from the separate connected attempt. Adding an adapter
 for an existing task shape needs a package and an adapter module.
 
+The native Windows foundation uses kit 1.1 and runs seven selected checks.
+The selected rows and process exit code govern each diagnostic. The full
+report's overall verdict covers all eight checks. Kit 1.2 and the controlled
+Windows pre-GPU denial proof depend on the shared-contract changes
+`CR-WK-04`, `CR-ART-03` and `CR-CAT-03`. Exact-profile support has its own gate.
+
 ## Tests and fixtures
 
 | Kind | Location | Convention |
@@ -215,11 +230,11 @@ for an existing task shape needs a package and an adapter module.
 | Integration tests | `crates/<crate>/tests/*.rs` | One Cargo test target per file. Verification catalogues refer to these target names, so do not rename them or move them between crates. |
 | Protected tests | `crates/*/tests/`, `crates/cli/src/commands/exit_rule_regressions.rs` | Some test files are byte-protected (hashes recorded in `scripts/protected-inputs.json`; the integration tests are also pinned to CRLF in [.gitattributes](.gitattributes)). Do not edit them. Add new tests in new files. |
 | Data fixtures | `crates/<crate>/tests/fixtures/` | Each folder has a `PROVENANCE.md`. Bytes are hashed or embedded, so line endings are fixed by `.gitattributes`. |
-| Test hosts | `crates/engine/examples/` | `discovery_test_host`, `selection_test_host`, `submission_test_host`, `submission_fixture_tool`, `execution_test_host`, `execution_fixture_worker` and `execution_fixture_tool`. They need `--features test-support`. |
+| Test hosts | `crates/engine/examples/` | `discovery_test_host`, `selection_test_host`, `submission_test_host`, `submission_fixture_tool`, `execution_test_host`, `execution_fixture_worker`, `execution_fixture_tool`, `polling_refresh` and `polling_conflict_host`. They need `--features test-support`. `execution_test_host --polling-contract` adds the accepted scripted-reply HTTP fixture (`http/polling_fixture.rs`); with a device probe it also serves one `polling_refresh` inventory-refresh request (`execution/polling_refresh.rs`), which refreshes the resource monitor and wakes the controller's ordinary scan. `polling_conflict_host` serves the separate equal-revision comparison replies of `http/polling_conflict_fixture.rs`. `execution_test_host --polling-contract --native-witness-gates` also holds committed submission replies and attempts until released by files in its root (`execution/polling_receipt_fixture.rs`); the platform `polling_native_driver` example drives it for S-17. These FEAT-06a fixtures run after normal authorization and never write job rows. |
 | Fixture modules | `crates/engine/src/submission_fixture.rs`, `crates/engine/src/execution_fixture.rs` | Prepared CPU test support and a fixture worker. `test-support` only (`execution_fixture` also in plain `cargo test`). |
 | Python tests | `dissect3d_adapter_host/tests/`, `dissect3d_conformance/tests/` | Standard-library `unittest`, run from the repository root, for example `python -m unittest -v dissect3d_conformance/tests/test_conformance.py`. They need no engine build. Engine-backed runs use the kit itself with `--engine-host target/debug/examples/execution_test_host`. |
 | Adapter test packages | `adapters/reference/` | Loaded only by `execution_test_host --python-bin PATH --catalog-package DIR`; the normal engine has neither flag. |
-| Native fault seams | `crates/platform/src/native_test_hooks.rs` | Behind `native-test-hooks`. |
+| Native fault seams | `crates/platform/src/native_test_hooks.rs`, `crates/platform/src/native_witness.rs` | Behind `native-test-hooks`. |
 | Child processes in engine tests | `crates/engine/src/submission/process_harness.rs` | Engine tests spawn children with `std::process`. The engine does not enable tokio's `process` feature: its process-wide SIGCHLD reaper makes the macOS worker launch refuse (`tests/child_exit_disposition.rs` guards production startup). |
 | Verification runners | `scripts/` | `verify-unix.sh` (Linux, WSL2, macOS) and `verify-windows.ps1` run every graph in one non-interactive command; `verify_protected_inputs.py` checks the protected-test hashes. |
 

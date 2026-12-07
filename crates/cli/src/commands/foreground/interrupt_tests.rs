@@ -12,6 +12,28 @@ fn before_send_interrupt_stops_without_sending() {
 }
 
 #[test]
+fn esc_can_detach_only_after_receipt_before_cancel_wait() {
+    let mut state = InterruptStateMachine::new();
+    assert!(!state.can_esc_detach());
+    state.enter_in_flight();
+    assert!(!state.can_esc_detach());
+    assert_eq!(state.on_interrupt(), InterruptAction::AckAndKeepWaiting);
+    assert!(!state.can_esc_detach());
+    assert_eq!(
+        state.on_accepted(job_id()),
+        Some(InterruptAction::SendCancel(job_id()))
+    );
+    assert!(!state.can_esc_detach());
+
+    let mut state = InterruptStateMachine::new();
+    state.enter_in_flight();
+    assert_eq!(state.on_accepted(job_id()), None);
+    assert!(state.can_esc_detach());
+    assert_eq!(state.on_interrupt(), InterruptAction::SendCancel(job_id()));
+    assert!(!state.can_esc_detach());
+}
+
+#[test]
 fn in_flight_first_interrupt_acks_and_second_exits_uncertain() {
     let mut sm = InterruptStateMachine::new();
     sm.enter_in_flight();

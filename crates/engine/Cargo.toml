@@ -64,6 +64,14 @@ required-features = ["test-support"]
 name = "execution_fixture_tool"
 required-features = ["test-support"]
 
+[[example]]
+name = "polling_refresh"
+required-features = ["test-support"]
+
+[[example]]
+name = "polling_conflict_host"
+required-features = ["test-support"]
+
 [[test]]
 name = "input_ingestion"
 path = "tests/input_ingestion.rs"

@@ -338,6 +338,89 @@ pub async fn run_execution_test_engine_with_adapters(
     resources: ExecutionResourceConfig,
     adapters: TestAdapterHostConfig,
 ) -> Result<(), StartupError> {
+    run_execution_test_engine_with_polling_fixture(data_root, holds, resources, adapters, false)
+        .await
+}
+
+/// Explicit example-only polling contract script loaded from the private test root.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_polling_fixture(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
+    adapters: TestAdapterHostConfig,
+    polling_contract: bool,
+) -> Result<(), StartupError> {
+    let kind = if polling_contract {
+        PollingFixtureKind::Contract
+    } else {
+        PollingFixtureKind::None
+    };
+    run_execution_test_engine_with_http_fixture(data_root, holds, resources, adapters, kind).await
+}
+
+/// The FEAT-06a S-17 native witness host: the accepted polling-contract
+/// trace plus a receipt gate on committed submissions and a worker gate
+/// before every attempt, both released by files in the private root.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_native_witness_gates(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+) -> Result<(), StartupError> {
+    run_execution_test_engine_with_http_fixture(
+        data_root,
+        holds,
+        ExecutionResourceConfig::default(),
+        TestAdapterHostConfig::default(),
+        PollingFixtureKind::Witness,
+    )
+    .await
+}
+
+/// The separate FEAT-06a S-16 comparison-control host: the default execution
+/// fixture with the `polling_conflict_fixture` script from the private root.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_polling_conflict_fixture(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+) -> Result<(), StartupError> {
+    run_execution_test_engine_with_http_fixture(
+        data_root,
+        holds,
+        ExecutionResourceConfig::default(),
+        TestAdapterHostConfig::default(),
+        PollingFixtureKind::Conflict,
+    )
+    .await
+}
+
+/// Which explicit HTTP polling fixture the execution test host composes.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy)]
+enum PollingFixtureKind {
+    None,
+    Contract,
+    Conflict,
+    Witness,
+}
+
+/// A loaded explicit HTTP polling fixture.
+#[cfg(feature = "test-support")]
+enum PollingHttpFixture {
+    None,
+    Contract(Arc<crate::http::polling_fixture::PollingFixture>),
+    Conflict(Arc<crate::http::polling_conflict_fixture::PollingConflictFixture>),
+    Witness(Arc<crate::http::polling_fixture::PollingFixture>),
+}
+
+#[cfg(feature = "test-support")]
+async fn run_execution_test_engine_with_http_fixture(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
+    adapters: TestAdapterHostConfig,
+    kind: PollingFixtureKind,
+) -> Result<(), StartupError> {
     if adapters.fixture_cuda_mismatch
         && (resources.probe_cmd.is_none()
             || !resources.strict_probe_identity
@@ -361,6 +444,20 @@ pub async fn run_execution_test_engine_with_adapters(
         let mut fixture =
             crate::execution_fixture::preparation::load(&root).map_err(StartupError::Fixture)?;
         let python = adapters.compose(&mut fixture)?;
+        let invalid = || StartupError::Fixture(crate::submission_fixture::FixtureError::Package);
+        let polling = match kind {
+            PollingFixtureKind::None => PollingHttpFixture::None,
+            PollingFixtureKind::Contract => PollingHttpFixture::Contract(
+                crate::http::polling_fixture::PollingFixture::load(&root).ok_or_else(invalid)?,
+            ),
+            PollingFixtureKind::Conflict => PollingHttpFixture::Conflict(
+                crate::http::polling_conflict_fixture::PollingConflictFixture::load(&root)
+                    .ok_or_else(invalid)?,
+            ),
+            PollingFixtureKind::Witness => PollingHttpFixture::Witness(
+                crate::http::polling_fixture::PollingFixture::load(&root).ok_or_else(invalid)?,
+            ),
+        };
         run_engine_inner(
             data_root,
             root,
@@ -370,6 +467,7 @@ pub async fn run_execution_test_engine_with_adapters(
                 holds,
                 Box::new(resources.clone()),
                 python.map(Box::new),
+                polling,
             ),
             resources.monitor(),
         )
@@ -440,6 +538,7 @@ enum Composition {
         crate::execution::controller::ExecutionTestHolds,
         Box<ExecutionResourceConfig>,
         Option<Box<crate::execution_fixture::attempts::PythonHost>>,
+        PollingHttpFixture,
     ),
 }
 
@@ -501,7 +600,7 @@ async fn run_engine_inner(
     // Only an explicit execution test host may withhold acknowledgements (WE-P11.1).
     #[cfg(feature = "test-support")]
     let ack = match &composition {
-        Composition::Execution(_, holds, _, _) if holds.drop_authorization_acks > 0 => {
+        Composition::Execution(_, holds, ..) if holds.drop_authorization_acks > 0 => {
             crate::bootstrap::AckPolicy::DropAuthorization(Arc::new(
                 std::sync::atomic::AtomicU32::new(holds.drop_authorization_acks),
             ))
@@ -542,7 +641,7 @@ async fn run_engine_inner(
             .await
         }
         #[cfg(feature = "test-support")]
-        Composition::Execution(mut fixture, holds, config, python) => {
+        Composition::Execution(mut fixture, holds, config, python, polling) => {
             let device = config.device();
             let catalog = Arc::new(std::mem::replace(
                 &mut fixture.catalog,
@@ -631,6 +730,10 @@ async fn run_engine_inner(
                     .map_err(|_| StartupError::Store)?;
                 }
             }
+            let refresh_root = Arc::clone(&attempts_root);
+            // FEAT-06a S-17: only the native witness host gates attempts.
+            let gates = matches!(polling, PollingHttpFixture::Witness(_))
+                .then(|| Arc::clone(&attempts_root));
             let gate = device.clone().map(|(device_id, required_vram_bytes)| {
                 crate::execution_fixture::attempts::DeviceGate {
                     resources: Arc::clone(&resources),
@@ -643,7 +746,7 @@ async fn run_engine_inner(
                 crate::execution::controller::ExecutionDependencies {
                     store: store.clone(),
                     root: Arc::clone(&attempts_root),
-                    source: Arc::new(
+                    source: Arc::new(crate::execution::polling_receipt_fixture::WorkerGated::new(
                         crate::execution_fixture::attempts::FixtureAttempts::new(
                             *fixture,
                             attempts_root,
@@ -651,7 +754,8 @@ async fn run_engine_inner(
                         .with_device(gate)
                         .with_fail_code_once(config.fail_worker_code_once.clone())
                         .with_python(python.map(|host| *host)),
-                    ),
+                        gates.clone(),
+                    )),
                     limits: crate::execution::controller::ExecutionLimits::CONTROLLED,
                 },
                 holds,
@@ -661,6 +765,15 @@ async fn run_engine_inner(
             handle.adopt_holds(recovered.holds);
             let handle = Arc::new(handle);
             execution = Some(Arc::clone(&handle));
+            // FEAT-06a S-16: only a polling-contract host with a probe serves
+            // the one-shot refresh request.
+            if matches!(polling, PollingHttpFixture::Contract(_)) && config.probe_cmd.is_some() {
+                let _ = crate::execution::polling_refresh::spawn(
+                    refresh_root,
+                    Arc::clone(&resources),
+                    Arc::downgrade(&handle),
+                );
+            }
             HttpServer::bind_with_execution_and_resources(
                 &service_root,
                 store.clone(),
@@ -673,6 +786,20 @@ async fn run_engine_inner(
                 device,
             )
             .await
+            .map(|server| match polling {
+                PollingHttpFixture::None => server,
+                PollingHttpFixture::Contract(fixture) => server.with_polling_fixture(Some(fixture)),
+                PollingHttpFixture::Conflict(fixture) => {
+                    server.with_polling_conflict_fixture(Some(fixture))
+                }
+                PollingHttpFixture::Witness(fixture) => server
+                    .with_polling_fixture(Some(fixture))
+                    .with_receipt_gate(gates.map(|root| {
+                        Arc::new(crate::execution::polling_receipt_fixture::ReceiptGate::new(
+                            root,
+                        ))
+                    })),
+            })
         }
     }
     .map_err(|_| StartupError::Https)?;

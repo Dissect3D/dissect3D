@@ -228,6 +228,19 @@ again:{again:?}
 inputs={listed}
 "
     );
+    #[cfg(windows)]
+    let report = if let Ok(handle) = std::env::var("D3D_ADAPTER_SOURCE") {
+        use std::io::Read;
+        use std::os::windows::io::FromRawHandle;
+        let handle = handle.parse::<usize>().unwrap() as std::os::windows::io::RawHandle;
+        // SAFETY: The launcher gave this child its own unadopted file handle.
+        let mut source = unsafe { std::fs::File::from_raw_handle(handle) };
+        let mut bytes = String::new();
+        source.read_to_string(&mut bytes).unwrap();
+        format!("{report}source={bytes}\n")
+    } else {
+        report
+    };
     std::fs::write(root.join("report.tmp"), report).unwrap();
     std::fs::rename(root.join("report.tmp"), root.join("report")).unwrap();
     if outcome.starts_with("refused") {
@@ -291,6 +304,36 @@ fn a_gated_worker_waits_until_the_gate_opens_once_with_its_device() {
     assert_eq!(
         worker.open_start_gate(),
         Err(dissect3d_platform::PlatformError::Busy)
+    );
+    worker
+        .terminate_tree(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_gated_worker_inherits_the_adapter_source_separately() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("adapter.py");
+    std::fs::write(&path, b"verified source").unwrap();
+    let source = std::fs::File::open(path).unwrap();
+    let mut command = gate_command(root.path(), Some("gpu-id"));
+    let handle = command.inherit_windows_adapter_source(&source).unwrap();
+    assert_eq!(
+        command.inherit_windows_adapter_source(&source),
+        Err(dissect3d_platform::PlatformError::InvalidPath)
+    );
+    command
+        .environment
+        .push(("D3D_ADAPTER_SOURCE".into(), handle.to_string().into()));
+    let mut worker = WorkerProcess::launch(command, [22; 16]).unwrap();
+    let report = root.path().join("report");
+    assert_eq!(wait_for(&report, Duration::from_millis(500)), None);
+    worker.open_start_gate().unwrap();
+    let observed = wait_for(&report, Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        observed,
+        "opened device=gpu-id\nagain:Some(Busy)\ninputs=\nsource=verified source\n"
     );
     worker
         .terminate_tree(Instant::now() + Duration::from_secs(5))

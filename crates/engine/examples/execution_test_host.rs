@@ -46,7 +46,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match parse(&args) {
-        Ok((path, holds, resources, adapters)) => serve(path, holds, resources, adapters),
+        Ok((path, holds, resources, adapters, polling_contract, witness_gates)) => serve(
+            path,
+            holds,
+            resources,
+            adapters,
+            polling_contract,
+            witness_gates,
+        ),
         Err(message) => {
             if let Some(message) = message {
                 eprintln!("{message}");
@@ -63,6 +70,8 @@ type Parsed = (
     dissect3d_engine::ExecutionTestHolds,
     dissect3d_engine::ExecutionResourceConfig,
     dissect3d_engine::TestAdapterHostConfig,
+    bool,
+    bool,
 );
 
 /// Parse the host flags; `Err(None)` asks for the usage text.
@@ -73,11 +82,25 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
     let mut drop_authorization_acks: Option<u64> = None;
     let mut resources = dissect3d_engine::ExecutionResourceConfig::default();
     let mut adapters = dissect3d_engine::TestAdapterHostConfig::default();
+    let mut polling_contract = false;
+    let mut witness_gates = false;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         let Some(flag) = flag.to_str() else {
             return Err(None);
         };
+        if flag == "--polling-contract" {
+            if std::mem::replace(&mut polling_contract, true) {
+                return Err(None);
+            }
+            continue;
+        }
+        if flag == "--native-witness-gates" {
+            if std::mem::replace(&mut witness_gates, true) {
+                return Err(None);
+            }
+            continue;
+        }
         if flag == "--conformance-evidence" {
             if std::mem::replace(&mut adapters.conformance_evidence, true) {
                 return Err(None);
@@ -297,7 +320,34 @@ fn parse(args: &[OsString]) -> Result<Parsed, Option<&'static str>> {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0),
     };
-    Ok((path, holds, resources, adapters))
+    // The witness host composes the default resources and adapters only.
+    let witness_flags = [
+        "--data-root",
+        "--polling-contract",
+        "--native-witness-gates",
+        "--pre-receipt-hold-ms",
+        "--cancel-wait-hold-ms",
+        "--drop-authorization-acks",
+    ];
+    if witness_gates
+        && (!polling_contract
+            || args
+                .iter()
+                .filter_map(|arg| arg.to_str())
+                .any(|arg| arg.starts_with("--") && !witness_flags.contains(&arg)))
+    {
+        return Err(Some(
+            "--native-witness-gates requires --polling-contract and no resource or adapter flags",
+        ));
+    }
+    Ok((
+        path,
+        holds,
+        resources,
+        adapters,
+        polling_contract,
+        witness_gates,
+    ))
 }
 
 /// Store a flag value given at most once.
@@ -344,12 +394,22 @@ async fn serve(
     holds: dissect3d_engine::ExecutionTestHolds,
     resources: dissect3d_engine::ExecutionResourceConfig,
     adapters: dissect3d_engine::TestAdapterHostConfig,
+    polling_contract: bool,
+    witness_gates: bool,
 ) -> ExitCode {
-    match dissect3d_engine::run_execution_test_engine_with_adapters(
-        &path, holds, resources, adapters,
-    )
-    .await
-    {
+    let served = if witness_gates {
+        dissect3d_engine::run_execution_test_engine_with_native_witness_gates(&path, holds).await
+    } else {
+        dissect3d_engine::run_execution_test_engine_with_polling_fixture(
+            &path,
+            holds,
+            resources,
+            adapters,
+            polling_contract,
+        )
+        .await
+    };
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
@@ -363,7 +423,7 @@ async fn serve(
 
 fn usage() {
     println!(
-        "Usage: execution_test_host --data-root ABSOLUTE_PATH [--pre-receipt-hold-ms 1..=4500] \
+        "Usage: execution_test_host --data-root ABSOLUTE_PATH [--polling-contract [--native-witness-gates]] [--pre-receipt-hold-ms 1..=4500] \
          [--cancel-wait-hold-ms 1..=10000] [--drop-authorization-acks 1..=4] \
          [--device-probe-cmd ABSOLUTE_PATH [--device-probe-arg ARG]... [--device-probe-strict-identity]] \
          [--device-probe-timeout-ms 1..=60000] [--reclamation-timeout-ms 1..=60000] \

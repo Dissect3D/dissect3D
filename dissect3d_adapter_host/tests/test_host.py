@@ -80,6 +80,92 @@ class HostTests(unittest.TestCase):
             self.assertEqual(Path(loaded.__file__), entrypoint)
             self.assertIs(sys.modules["declared_probe"].entrypoint, loaded)
 
+    def test_verified_source_bytes_do_not_reopen_the_entrypoint(self):
+        source = b"VALUE = 'verified handle'\n"
+        digest = hashlib.sha256(source).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules):
+            entrypoint = Path(tmp) / "verified_handle.py"
+            with patch.object(Path, "resolve", side_effect=PermissionError):
+                with self.assertRaisesRegex(ValueError, "adapter source digest"):
+                    _load_adapter_module("verified_handle", entrypoint, "0" * 64,
+                                         source=source)
+                loaded = _load_adapter_module("verified_handle", entrypoint, digest, source=source)
+            self.assertEqual(loaded.VALUE, "verified handle")
+            self.assertEqual(Path(loaded.__file__), entrypoint)
+
+    def test_source_handle_cli_requires_declared_file_and_digest(self):
+        command = [sys.executable, "-B", "-m", "dissect3d_adapter_host",
+                   "--adapter-module", "probe", "--adapter-class", "Probe",
+                   "--adapter-source-handle", "42"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--adapter-source-handle requires --adapter-file and --adapter-sha256",
+                      result.stderr)
+
+    def test_source_handle_rejects_invalid_launch_metadata(self):
+        from dissect3d_adapter_host import host
+
+        for platform, inherited, value in [
+            ("posix", True, "42"), ("nt", False, "42"), ("nt", True, "+42"),
+            ("nt", True, "0"), ("nt", True, "7"), ("nt", True, "5"),
+        ]:
+            with self.subTest(platform=platform, inherited=inherited, value=value):
+                env = {"DISSECT3D_WORKER_SESSION": "ses_" + "1" * 32,
+                       "DISSECT3D_WORKER_CONTROL": "5:6"}
+                # Keep the platform override local to the host and leave pathlib alone.
+                with patch.object(host, "os", SimpleNamespace(name=platform, environ=env)), \
+                        patch.object(host, "open_control", return_value=(io.BytesIO(), io.BytesIO())), \
+                        patch.object(host, "AttemptInputs", return_value=SimpleNamespace(
+                            inherited=inherited, sources={"7": object()}, close=lambda: None)), \
+                        patch.object(host, "adopt", create=True) as adopt, \
+                        patch.object(host, "_load_adapter_module") as load:
+                    self.assertEqual(host.run("probe", "Probe", "unused.py", "0" * 64,
+                                              source_handle=value), 1)
+                    adopt.assert_not_called()
+                    load.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "requires adoption of a Windows handle")
+    def test_source_handle_is_read_and_closed_before_verified_import(self):
+        import ctypes
+        from ctypes import wintypes
+        from dissect3d_adapter_host import host
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetHandleInformation.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        source = b"class Probe: pass\n"
+        for digest, expected in [(hashlib.sha256(source).hexdigest(), 0), ("0" * 64, 1)]:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                entrypoint = Path(tmp) / "inherited_probe.py"
+                handle = kernel.CreateFileW
+                handle.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.HANDLE)
+                handle.restype = wintypes.HANDLE
+                backing = Path(tmp) / "backing.py"
+                backing.write_bytes(source)
+                value = handle(str(backing), 0x80000000, 1, None, 3, 0x80, None)
+                self.assertNotEqual(value, ctypes.c_void_p(-1).value)
+
+                def serve(adapter, *_args, **_kwargs):
+                    self.assertEqual(type(adapter).__name__, "Probe")
+                    self.assertFalse(kernel.GetHandleInformation(value, ctypes.byref(wintypes.DWORD())))
+                    return 0
+
+                with patch.dict(sys.modules), patch.dict(os.environ, {
+                    "DISSECT3D_WORKER_SESSION": "ses_" + "1" * 32,
+                    "DISSECT3D_WORKER_CONTROL": "5:6",
+                    "DISSECT3D_WORKER_INPUTS": "",
+                }, clear=True), patch.object(host, "open_control", return_value=(
+                    io.BytesIO(), io.BytesIO())), patch.object(host, "_serve", side_effect=serve):
+                    try:
+                        self.assertEqual(host.run("inherited_probe", "Probe", entrypoint, digest,
+                                                  source_handle=str(value)), expected)
+                        self.assertFalse(kernel.GetHandleInformation(
+                            value, ctypes.byref(wintypes.DWORD())))
+                    finally:
+                        if kernel.GetHandleInformation(value, ctypes.byref(wintypes.DWORD())):
+                            kernel.CloseHandle(wintypes.HANDLE(value))
+
     def test_environment_and_fallback(self):
         self.assertEqual(diagnostic_environment({"PYTHONUTF8": "1", "SECRET": "hidden"}),
                          {"PYTHONUTF8": "1", "SECRET": "[REDACTED]"})

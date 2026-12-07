@@ -1,7 +1,9 @@
 //! Command-promise exit code and envelope mapping for job observation outcomes.
 
 use crate::commands::observe::ObserveEnd;
-use crate::output::{CommandOutcome, ErrorInfo};
+use crate::output::{
+    CommandOutcome, ErrorInfo, ObservationEndReason, ObservationMetadata, ObservationTransport,
+};
 use dissect3d_api::{ExecutionJobSnapshot, ExecutionJobState, JobId};
 
 /// The command promise determines how terminal job states map to exit codes.
@@ -14,7 +16,7 @@ pub(crate) enum Promise {
 
 pub(crate) fn exit_code(promise: Promise, end: &ObserveEnd) -> i32 {
     match end {
-        ObserveEnd::Terminal(snapshot) => match promise {
+        ObserveEnd::Terminal { snapshot, .. } => match promise {
             Promise::Watch => 0,
             Promise::Wait | Promise::Run => match snapshot.summary.state {
                 ExecutionJobState::Succeeded => 0,
@@ -25,25 +27,31 @@ pub(crate) fn exit_code(promise: Promise, end: &ObserveEnd) -> i32 {
                 _ => 19,
             },
         },
+        ObserveEnd::EscDetached { .. } | ObserveEnd::CancelWaitDetached { .. } => 17,
         ObserveEnd::TimedOut { .. } => 14,
         ObserveEnd::Interrupted { .. } => 18,
-        ObserveEnd::ReadsExhausted { .. } => 3,
-        ObserveEnd::NotFound(_) => 19,
+        ObserveEnd::ReconnectExhausted { .. } => 3,
+        ObserveEnd::Unauthorized { .. } => 4,
+        ObserveEnd::Incompatible { .. } => 5,
+        ObserveEnd::NotFound { .. } => 19,
+        ObserveEnd::ObservationFailed { error, .. } => error.exit_code,
     }
 }
 
 pub(crate) fn render_outcome(command: &str, promise: Promise, end: &ObserveEnd) -> CommandOutcome {
     let accepted = matches!(promise, Promise::Run).then_some(serde_json::Value::Bool(true));
-    match end {
-        ObserveEnd::Terminal(snapshot) => {
-            if exit_code(promise, end) == 0 {
-                let mut outcome = snapshot_success(command, snapshot);
-                if matches!(promise, Promise::Run) {
-                    // Foreground run preserves accepted: true on terminal outcomes.
-                    outcome = outcome.with_accepted(serde_json::Value::Bool(true));
-                }
-                return outcome;
+    if let ObserveEnd::Terminal {
+        snapshot,
+        reconnect_attempts,
+    } = end
+    {
+        let outcome = if exit_code(promise, end) == 0 {
+            let mut outcome = snapshot_success(command, snapshot);
+            if let Some(accepted) = accepted {
+                outcome = outcome.with_accepted(accepted);
             }
+            outcome
+        } else {
             let (category, message) = match snapshot.summary.state {
                 ExecutionJobState::Failed => ("job_failed", "Job ended in failed state"),
                 ExecutionJobState::Partial => {
@@ -61,57 +69,144 @@ pub(crate) fn render_outcome(command: &str, promise: Promise, end: &ObserveEnd) 
                 Some(snapshot),
                 Vec::new(),
             )
-        }
-        ObserveEnd::TimedOut { job_id, last } => {
-            let warnings = stale_warnings(last.is_some());
-            failure_with_snapshot(
-                command,
-                ErrorInfo::new(
-                    "observation_timeout",
-                    "Observation timed out; the job remains engine-owned and was not canceled",
-                ),
-                accepted,
-                job_id,
-                last.as_deref(),
-                warnings,
-            )
-        }
-        ObserveEnd::Interrupted { job_id, last } => {
-            let warnings = stale_warnings(last.is_some());
-            failure_with_snapshot(
-                command,
-                ErrorInfo::new(
-                    "interrupted",
-                    "Observation interrupted; the job remains engine-owned and was not canceled",
-                ),
-                accepted,
-                job_id,
-                last.as_deref(),
-                warnings,
-            )
-        }
-        ObserveEnd::ReadsExhausted { job_id, last } => {
-            let warnings = stale_warnings(last.is_some());
-            failure_with_snapshot(
-                command,
-                ErrorInfo::new(
-                    "engine_unavailable",
-                    "Engine became unavailable while observing job; last known state may be stale",
-                ),
-                accepted,
-                job_id,
-                last.as_deref(),
-                warnings,
-            )
-        }
-        ObserveEnd::NotFound(job_id) => CommandOutcome::failure_with_context(
-            command,
-            ErrorInfo::new("not_found", "The requested job was not found"),
-            accepted,
-            None,
-            Some(serde_json::json!({ "job_id": job_id })),
-        ),
+        };
+        return outcome
+            .with_job_id(snapshot.summary.job_id.as_str())
+            .with_observation(ObservationMetadata {
+                transport: ObservationTransport::Polling,
+                stale: false,
+                end_reason: ObservationEndReason::Terminal,
+                reconnect_attempts: *reconnect_attempts,
+            });
     }
+    use ObservationEndReason as Reason;
+    let (job_id, last, reconnect_attempts, end_reason, category, message) = match end {
+        ObserveEnd::Terminal { .. } => unreachable!("terminal observation already handled"),
+        ObserveEnd::EscDetached {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::EscDetached,
+            "foreground_detached",
+            "Foreground observation detached; reattach with jobs watch or jobs wait",
+        ),
+        ObserveEnd::CancelWaitDetached {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::CancelWaitDetached,
+            "foreground_detached",
+            "Stopped waiting for cancellation; inspect the job with jobs show",
+        ),
+        ObserveEnd::TimedOut {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::ObservationTimeout,
+            "observation_timeout",
+            "Observation timed out; job state remains engine-owned",
+        ),
+        ObserveEnd::Interrupted {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::Interrupted,
+            "interrupted",
+            "Observation interrupted; job state remains engine-owned",
+        ),
+        ObserveEnd::ReconnectExhausted {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::ReconnectExhausted,
+            "engine_unavailable",
+            "Engine became unavailable while observing job; last known state may be stale",
+        ),
+        ObserveEnd::Unauthorized {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::Unauthorized,
+            "unauthorized",
+            "The engine denied authorization to observe the job",
+        ),
+        ObserveEnd::Incompatible {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::Incompatible,
+            "operation_unavailable",
+            "The engine or credential is incompatible with this observation",
+        ),
+        ObserveEnd::NotFound {
+            job_id,
+            last,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::NotFound,
+            "not_found",
+            "The requested job was not found",
+        ),
+        ObserveEnd::ObservationFailed {
+            job_id,
+            last,
+            error,
+            reconnect_attempts,
+        } => (
+            job_id,
+            last,
+            reconnect_attempts,
+            Reason::ObservationFailed,
+            error.category,
+            error.message,
+        ),
+    };
+    failure_with_snapshot(
+        command,
+        ErrorInfo::new(category, message),
+        accepted,
+        job_id,
+        last.as_deref(),
+        stale_warnings(last.is_some()),
+    )
+    .with_job_id(job_id.as_str())
+    .with_observation(ObservationMetadata {
+        transport: ObservationTransport::Polling,
+        stale: true,
+        end_reason,
+        reconnect_attempts: *reconnect_attempts,
+    })
 }
 
 fn stale_warnings(has_snapshot: bool) -> Vec<String> {

@@ -32,13 +32,6 @@ pub(crate) struct CommandOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ObservationTransport {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
-        )
-    )]
     Polling,
     #[cfg_attr(
         not(test),
@@ -61,13 +54,6 @@ pub(crate) enum ObservationTransport {
 /// Why an observation session ended (closed `CR-CS-05` set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
-    )
-)]
 pub(crate) enum ObservationEndReason {
     Terminal,
     EscDetached,
@@ -190,25 +176,11 @@ impl CommandOutcome {
         self
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
-        )
-    )]
     pub(crate) fn with_observation(mut self, observation: ObservationMetadata) -> Self {
         self.observation = Some(observation);
         self
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by FEAT-06a T-05 job_outcome observation mapping"
-        )
-    )]
     pub(crate) fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
         self.job_id = Some(job_id.into());
         self
@@ -216,6 +188,11 @@ impl CommandOutcome {
 
     pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
         self.warnings = warnings;
+        self
+    }
+
+    pub(crate) fn with_human_summary(mut self, summary: Option<String>) -> Self {
+        self.human_summary = summary;
         self
     }
 
@@ -392,6 +369,148 @@ fn human_success(outcome: &CommandOutcome) -> String {
             .map(|warning| format!("warning: {}", escape_terminal_field(warning))),
     );
     lines.join("\n")
+}
+
+pub(crate) fn engine_summary(data: &serde_json::Value) -> Option<String> {
+    use std::fmt::Write;
+
+    let field = |key| data[key].as_str().map(escape_terminal_field);
+    let instance = field("instance_id")?;
+    let installation = field("installation_id")?;
+    if let Some(ready) = data["ready"].as_bool() {
+        let state = if ready { "ready" } else { "not ready" };
+        return Some(format!(
+            "Dissect3D engine status\n  State:        {state}\n  Instance:     {instance}\n  Installation: {installation}"
+        ));
+    }
+
+    let phase = field("phase")?;
+    let engine_version = field("engine_version")?;
+    let api_version = field("api_version")?;
+    let os = escape_terminal_field(data["platform"]["os"].as_str()?);
+    let architecture = escape_terminal_field(data["platform"]["architecture"].as_str()?);
+    let mut summary = format!(
+        "Dissect3D engine info\n  State:           {phase}\n  Engine version:  {engine_version}\n  API version:     {api_version}\n  Platform:        {os} / {architecture}"
+    );
+    if let Some(enabled) = data["job_execution"]["dispatch_enabled"]
+        .as_bool()
+        .or_else(|| data["submission"]["dispatch_enabled"].as_bool())
+    {
+        let dispatch = if enabled { "enabled" } else { "disabled" };
+        let _ = write!(summary, "\n  Worker dispatch: {dispatch}");
+    }
+    append_gpu_summary(&mut summary, &data["resources"]);
+    let _ = write!(
+        summary,
+        "\n  Instance:        {instance}\n  Installation:    {installation}"
+    );
+    append_engine_capabilities(&mut summary, data);
+    Some(summary)
+}
+
+fn append_engine_capabilities(summary: &mut String, data: &serde_json::Value) {
+    use std::fmt::Write;
+
+    summary.push_str("\n\nCapabilities (contract versions)");
+    for (label, member, version) in [
+        ("Catalog discovery", "discovery", "version"),
+        ("Queued submissions", "submission", "version"),
+        ("Job execution", "job_execution", "contract_version"),
+        (
+            "Result and storage access",
+            "result_publication",
+            "contract_version",
+        ),
+        (
+            "Resource management",
+            "resource_management",
+            "contract_version",
+        ),
+    ] {
+        let advertised = data[member][version]
+            .as_str()
+            .map(escape_terminal_field)
+            .unwrap_or_else(|| "not advertised".to_owned());
+        let _ = write!(summary, "\n  {label}: {advertised}");
+    }
+
+    let limits = &data["submission"]["limits"];
+    if let Some(bytes) = limits["input_bytes_max"].as_u64() {
+        let mib = bytes as f64 / 1_048_576.0;
+        let _ = write!(summary, "\n  Max input file: {mib:.2} MiB");
+    }
+    if let Some(count) = limits["queued_jobs_max"].as_u64() {
+        let _ = write!(summary, "\n  Max queued jobs: {count}");
+    }
+
+    for (heading, field) in [
+        ("Engine operations", "supported_operations"),
+        ("Operations granted to this profile", "granted_operations"),
+    ] {
+        let Some(operations) = data[field].as_array() else {
+            continue;
+        };
+        let operations: Vec<_> = operations
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(escape_terminal_field)
+            .collect();
+        let _ = write!(summary, "\n\n{heading}");
+        if operations.is_empty() {
+            summary.push_str("\n  None");
+        }
+        for row in operations.chunks(3) {
+            let _ = write!(summary, "\n  {}", row.join(", "));
+        }
+    }
+}
+
+fn append_gpu_summary(summary: &mut String, resources: &serde_json::Value) {
+    use std::fmt::Write;
+
+    let status = match resources["probe_status"].as_str() {
+        Some("ok") => "ok",
+        Some("no_supported_accelerator") => "no supported accelerator detected",
+        Some("probe_failed") => "failed",
+        _ => "unavailable",
+    };
+    let _ = write!(summary, "\n  GPU probe:       {status}");
+    if let Some(code) = resources["probe_error_code"].as_str() {
+        let _ = write!(summary, " ({})", escape_terminal_field(code));
+    }
+    if resources["provenance"].as_str() == Some("test_support_fixture") {
+        summary.push_str(" [test fixture]");
+    }
+    let Some(devices) = resources["devices"].as_array() else {
+        return;
+    };
+    for device in devices {
+        let (Some(name), Some(id)) = (device["name"].as_str(), device["device_id"].as_str()) else {
+            continue;
+        };
+        let name = escape_terminal_field(name);
+        let id = escape_terminal_field(id);
+        let _ = write!(summary, "\n  GPU {id}: {name}");
+        if let Some(version) = device["driver_or_os_version"].as_str() {
+            let version = escape_terminal_field(version);
+            let _ = write!(summary, "\n    Driver / OS: {version}");
+        }
+        if let Some(health) = device["health"].as_str() {
+            let health = escape_terminal_field(health);
+            let _ = write!(summary, "\n    Health: {health}");
+        }
+        let memory = &device["memory"];
+        for (field, label) in [
+            ("total_bytes", "VRAM total"),
+            ("driver_free_bytes", "VRAM free (driver)"),
+            ("total_unified_bytes", "Unified memory total"),
+        ] {
+            if let Some(bytes) = memory[field].as_u64() {
+                let gib = bytes as f64 / 1_073_741_824.0;
+                let _ = write!(summary, "\n    {label}: {gib:.2} GiB");
+            }
+        }
+    }
 }
 
 pub(crate) fn result_show(

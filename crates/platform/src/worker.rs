@@ -94,6 +94,8 @@ pub struct WorkerCommand {
     /// The gate's read end during launch; the native launcher passes it as
     /// the last inherited value and names it in [`WORKER_GATE_ENV`].
     gate_reader: Option<File>,
+    #[cfg(windows)]
+    adapter_source: Option<File>,
 }
 
 impl std::fmt::Debug for WorkerCommand {
@@ -119,7 +121,20 @@ impl WorkerCommand {
             verdict_directory: None,
             gate: None,
             gate_reader: None,
+            #[cfg(windows)]
+            adapter_source: None,
         }
+    }
+
+    /// Pass the verified entrypoint independently of the protocol input list.
+    #[cfg(windows)]
+    pub fn inherit_windows_adapter_source(&mut self, file: &File) -> Result<u64, PlatformError> {
+        if self.adapter_source.is_some() {
+            return Err(PlatformError::InvalidPath);
+        }
+        let (view, value) = native::read_only_view(file, 0)?;
+        self.adapter_source = Some(view);
+        Ok(value)
     }
 
     /// Hold the worker at a single-use start gate (FEAT-07b T-02): it waits

@@ -30,7 +30,7 @@ pub(super) fn routes() -> Router<Arc<ServiceState>> {
 /// WE-001 negotiation: `Ok(true)` for exactly one `Dissect3D-Job-Contract:
 /// we-0.1`, `Ok(false)` without the header, and 409 `incompatible_contract`
 /// for anything else.
-fn negotiated(headers: &axum::http::HeaderMap) -> Result<bool, SubmissionError> {
+pub(super) fn negotiated(headers: &axum::http::HeaderMap) -> Result<bool, SubmissionError> {
     let mut values = headers.get_all(JOB_CONTRACT_HEADER).iter();
     match (values.next(), values.next()) {
         (None, _) => Ok(false),

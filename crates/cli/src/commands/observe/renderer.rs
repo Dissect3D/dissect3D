@@ -15,13 +15,6 @@ use dissect3d_api::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlAnnouncement {
     /// Foreground `run` with interactive `Esc` listening active.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Selected by foreground run once FEAT-06a T-06 activates InteractiveEscGuard"
-        )
-    )]
     ForegroundEscActive,
     /// Foreground `run` where interactive `Esc` detach is unavailable.
     ForegroundEscUnavailable,
@@ -32,25 +25,11 @@ pub(crate) enum ControlAnnouncement {
 /// One observation update, independent of transport.
 pub(crate) enum ObservationEvent<'a> {
     Snapshot(&'a ExecutionJobSnapshot),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Emitted by the FEAT-06a T-05 bounded reconnect loop"
-        )
-    )]
     Reconnecting {
         job_id: &'a JobId,
         attempt: u32,
         max_attempts: u32,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Emitted by the FEAT-06a T-05 bounded reconnect loop"
-        )
-    )]
     Reconnected {
         job_id: &'a JobId,
     },
