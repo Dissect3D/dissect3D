@@ -20,7 +20,9 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, limits,
 };
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -68,6 +70,7 @@ use crate::domain::input_policy::{
     UPLOAD_METADATA_RESERVE_BYTES, UPLOAD_TTL_MS,
 };
 use inputs::{abandon_upload, complete_upload, reserve_upload};
+#[cfg(test)]
 mod adapter_platform;
 pub(crate) mod admission;
 #[cfg_attr(
@@ -153,6 +156,7 @@ use results_schema::add_result_tables;
 mod actor;
 mod credentials;
 mod ids;
+mod preflight;
 mod schema;
 mod shutdown;
 use actor::*;
@@ -162,24 +166,11 @@ use ids::*;
 use schema::*;
 use shutdown::*;
 
-const APPLICATION_ID: i64 = 0x4433_4431;
-/// v11 adds durable accelerator allocations (CR-SM-03). While the C-01
-/// retained-data gate is open only test and `test-support` builds create or
-/// migrate to it; the normal engine stays on v10 and refuses v11 stores.
-#[cfg(any(test, feature = "test-support"))]
-const SCHEMA_VERSION: i64 = 11;
-#[cfg(not(any(test, feature = "test-support")))]
-const SCHEMA_VERSION: i64 = 10;
+const APPLICATION_ID: i64 = 0x4433_4442;
+const SCHEMA_VERSION: i64 = 1;
 const DATABASE_NAME: &str = "metadata.sqlite3";
-// `recovery/metadata-upgrade.sqlite3` is a legacy artifact and is never opened
-// or replaced by this migration. Keep the v3 pre-upgrade image distinct.
-const RECOVERY_BACKUP: &str = "recovery/metadata-v3-upgrade.sqlite3";
-const RECOVERY_BACKUP_V4: &str = "recovery/metadata-v4-upgrade.sqlite3";
-const RECOVERY_BACKUP_V5: &str = "recovery/metadata-v5-upgrade.sqlite3";
-// Result publication (RP-P02/1). Earlier images are never replaced.
-const RECOVERY_BACKUP_V8: &str = "recovery/metadata-v8-upgrade.sqlite3";
+// Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;
-const RECOVERY_BACKUP_FREE_SPACE_FLOOR_BYTES: u64 = 1_073_741_824;
 pub(crate) const MAX_CORE_OPERATION_ROWS: i64 = 16_384;
 pub(crate) const MAX_CREDENTIAL_ROWS: i64 = 1_024;
 const MAX_CLEANUP_BATCH: usize = 64;

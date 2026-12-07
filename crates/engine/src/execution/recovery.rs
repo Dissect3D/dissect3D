@@ -153,9 +153,7 @@ fn reconcile_standalone(
     recovered: &mut Recovered,
 ) -> Result<(), CoreError> {
     use crate::store::allocations::IdleRelease;
-    let Some(grant) = row.grant.clone() else {
-        return Ok(());
-    };
+    let grant = row.grant.clone();
     let outcome = match &row.launch_identity {
         // Crash before the launch binding: no evidence can be established.
         None => CleanupOutcome::Fault {

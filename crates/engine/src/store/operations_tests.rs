@@ -77,7 +77,7 @@ fn manager(db: &mut Connection, client: &str, digit: u8) -> AuthContext {
 }
 
 #[test]
-fn a_fresh_v9_store_admits_unload_rows_and_resource_authorizations() {
+fn a_fresh_v1_store_admits_unload_rows_and_resource_authorizations() {
     let db = database();
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -97,35 +97,8 @@ fn a_fresh_v9_store_admits_unload_rows_and_resource_authorizations() {
 }
 
 #[test]
-fn a_v8_store_upgrades_to_v9_keeping_every_row_and_exact_execution_grants() {
+fn reopen_preserves_shutdown_and_exact_execution_grants() {
     let mut db = database();
-    // The exact v8 shape of the two tables v9 changes.
-    db.execute_batch(
-        "DROP TABLE core_operations; DROP TABLE client_authorizations;
-         CREATE TABLE core_operations (
-            operation_id TEXT PRIMARY KEY,
-            client_id TEXT NOT NULL REFERENCES credentials(client_id),
-            idempotency_key TEXT NOT NULL,
-            kind TEXT NOT NULL CHECK(kind='engine.shutdown'),
-            instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
-            fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-            state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-            phase TEXT NOT NULL,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL,
-            error_code TEXT,
-            UNIQUE(client_id,kind,idempotency_key)
-         );
-         CREATE TABLE client_authorizations (
-            authorization_id TEXT PRIMARY KEY,
-            client_id TEXT NOT NULL REFERENCES credentials(client_id),
-            grant_policy TEXT NOT NULL CHECK(grant_policy='execution-v1'),
-            created_at_ms INTEGER NOT NULL
-         );
-         CREATE INDEX client_authorizations_client ON client_authorizations(client_id);
-         PRAGMA user_version=8;",
-    )
-    .unwrap();
     let client = enrolled(&mut db, CLIENT, 1, GrantPolicy::ExecutionV1);
     let instance = read_identity(&db).unwrap().instance_id;
     db.execute(
@@ -160,10 +133,7 @@ fn a_v8_store_upgrades_to_v9_keeping_every_row_and_exact_execution_grants() {
         2,
         "one shutdown and one execution authorization"
     );
-    let tx = db.transaction().unwrap();
-    migrate_v8_to_v9(&tx).unwrap();
-    tx.pragma_update(None, "user_version", 9).unwrap();
-    tx.commit().unwrap();
+    initialize_schema(&mut db).unwrap();
     assert_eq!(dump(&db), before);
     let grants = context(&mut db, &client, 1).granted_operations;
     assert_eq!(

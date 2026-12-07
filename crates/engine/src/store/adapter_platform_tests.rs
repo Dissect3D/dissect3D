@@ -6,8 +6,7 @@
               upgraded image; production opens only via store/schema.rs"
 )]
 use super::super::results::{FileRole, PublicationReservation, ReservedFile, reserve};
-use super::super::results_schema::add_result_tables;
-use super::*;
+use super::super::*;
 use crate::domain::publication_policy::{
     PART_SET_ATTEMPT_BYTES_MAX, PART_SET_FILE_BYTES_MAX, PART_SET_FILES_PER_ATTEMPT_MAX,
     PART_SET_PUBLISHED_BYTES_MAX, PublicationLimitsMode,
@@ -29,22 +28,9 @@ fn version(db: &Connection) -> i64 {
 
 /// Return a fresh store to the exact v9 shape: v8 result DDL (unchanged by
 /// v9) and no `validation_findings_json` columns.
-fn downgrade_to_v9(db: &mut Connection) {
-    let tx = db.transaction().unwrap();
-    tx.execute_batch(
-        "DROP TABLE IF EXISTS unload_operation_allocations; DROP TABLE IF EXISTS accelerator_allocations; DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations;
-         DROP TABLE publication_sequence;",
-    )
-    .unwrap();
-    tx.execute_batch(DROP_V10_COLUMNS).unwrap();
-    add_result_tables(&tx).unwrap();
-    tx.pragma_update(None, "user_version", 9).unwrap();
-    tx.commit().unwrap();
-}
-
 /// A credential, a published result (allocation, manifest + artifact rows,
 /// `results`), a second private allocation, and a core operation.
-fn seed_v9(db: &Connection) {
+fn seed_publication_rows(db: &Connection) {
     db.execute_batch(&format!(
         "INSERT INTO credentials(client_id,enrollment_id,secret_digest,client_kind,created_at_ms)
             VALUES('{CLIENT}','enr_11111111111111111111111111111111',zeroblob(32),'cli',1);
@@ -169,15 +155,14 @@ fn fresh(path: &Path) -> Connection {
 }
 
 #[test]
-fn a_populated_v9_store_upgrades_to_v10_under_foreign_keys_and_keeps_every_row() {
+fn reopen_retains_publication_rows_and_foreign_keys() {
     let parent = tempfile::tempdir().unwrap();
     let path = parent.path().join("engine");
     let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).unwrap();
-    let mut db = open_database(&root, &CorePolicy::default()).unwrap();
-    downgrade_to_v9(&mut db);
-    seed_v9(&db);
+    let db = open_database(&root, &CorePolicy::default()).unwrap();
+    seed_publication_rows(&db);
     let before = dump(&db);
-    assert_eq!(version(&db), 9);
+    assert_eq!(version(&db), 1);
     drop(db);
 
     let db = open_database(&root, &CorePolicy::default()).unwrap();
@@ -187,7 +172,7 @@ fn a_populated_v9_store_upgrades_to_v10_under_foreign_keys_and_keeps_every_row()
             .unwrap(),
         1
     );
-    assert_eq!(dump(&db), before, "every row survives the rebuild");
+    assert_eq!(dump(&db), before, "publication rows survive reopen");
     let violations: i64 = db
         .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
@@ -212,31 +197,13 @@ fn a_populated_v9_store_upgrades_to_v10_under_foreign_keys_and_keeps_every_row()
             "{table}"
         );
     }
-
-    assert_eq!(
-        recovery_backup_for_version(10).unwrap().as_str(),
-        "recovery/metadata-v10-upgrade.sqlite3"
-    );
-    let backup = Connection::open_with_flags(
-        path.join("recovery/metadata-v11-upgrade.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    assert_eq!(version(&backup), 9);
-    assert_eq!(
-        backup
-            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    assert_eq!(dump(&backup), before);
 }
 
 #[test]
-fn v10_checks_widen_only_to_the_part_set_bounds() {
+fn schema_checks_enforce_the_part_set_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh(&dir.path().join("s.sqlite3"));
-    seed_v9(&db);
+    seed_publication_rows(&db);
     let h = hex(3);
     let insert_allocation = |bytes: i64| {
         db.execute(

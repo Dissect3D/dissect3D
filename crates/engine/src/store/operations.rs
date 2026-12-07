@@ -1,5 +1,4 @@
-//! Durable `models.unload` operations (FEAT-07a C-03, Behaviour rule 6) and
-//! the v8 -> v9 schema step that admits them.
+//! Durable `models.unload` operations (FEAT-07a C-03, Behaviour rule 6).
 //!
 //! An unload shares `core_operations` with `engine.shutdown`: the same
 //! creator-private idempotency `(client_id, kind, idempotency_key)`, the same
@@ -14,52 +13,6 @@ use std::sync::mpsc::SyncSender;
 
 const UNLOAD_KIND: &str = dissect3d_api::MODELS_UNLOAD_KIND;
 const TARGET_JSON_MAX: usize = 4_096;
-
-/// v8 -> v9 (and the fresh v9 schema): `core_operations` admits
-/// `models.unload` with its `target_json`; `client_authorizations` admits
-/// `resource-management-v1`. Rows are copied with explicit column lists.
-pub(super) fn migrate_v8_to_v9(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE core_operations_v9 (
-                operation_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload')),
-                instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
-                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                error_code TEXT,
-                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
-                CHECK((kind='models.unload')=(target_json IS NOT NULL)),
-                UNIQUE(client_id,kind,idempotency_key)
-             );
-             INSERT INTO core_operations_v9(operation_id,client_id,idempotency_key,kind,
-                instance_id,fingerprint,state,phase,created_at_ms,updated_at_ms,error_code)
-             SELECT operation_id,client_id,idempotency_key,kind,instance_id,fingerprint,state,
-                phase,created_at_ms,updated_at_ms,error_code FROM core_operations;
-             DROP TABLE core_operations;
-             ALTER TABLE core_operations_v9 RENAME TO core_operations;
-             CREATE TABLE client_authorizations_v9 (
-                authorization_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                grant_policy TEXT NOT NULL
-                    CHECK(grant_policy IN ('execution-v1','resource-management-v1')),
-                created_at_ms INTEGER NOT NULL
-             );
-             INSERT INTO client_authorizations_v9(authorization_id,client_id,grant_policy,
-                created_at_ms)
-             SELECT authorization_id,client_id,grant_policy,created_at_ms
-                FROM client_authorizations;
-             DROP TABLE client_authorizations;
-             ALTER TABLE client_authorizations_v9 RENAME TO client_authorizations;
-             CREATE INDEX client_authorizations_client ON client_authorizations(client_id);",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)
-}
 
 /// The result of creating an unload operation.
 #[cfg(test)]
@@ -138,11 +91,9 @@ pub(super) fn handle(
             matching,
             reply,
         } => {
-            let _ = reply.send(v11_only().and_then(|()| {
-                super::unload_release::accept(
-                    connection, &context, &key, &target, &matching, stopping, deadline,
-                )
-            }));
+            let _ = reply.send(super::unload_release::accept(
+                connection, &context, &key, &target, &matching, stopping, deadline,
+            ));
         }
         OperationCommand::Binding {
             context,
@@ -156,19 +107,13 @@ pub(super) fn handle(
             phase,
             reply,
         } => {
-            let _ = reply.send(v11_only().and_then(|()| {
-                super::unload_release::release_phase(connection, &allocation, phase, deadline)
-            }));
+            let _ = reply.send(super::unload_release::release_phase(
+                connection,
+                &allocation,
+                phase,
+                deadline,
+            ));
         }
-    }
-}
-
-/// Live unload membership exists only in a v11 store (C-01).
-fn v11_only() -> Result<(), CoreError> {
-    if SCHEMA_VERSION >= 11 {
-        Ok(())
-    } else {
-        Err(CoreError::Conflict)
     }
 }
 

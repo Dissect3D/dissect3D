@@ -401,10 +401,7 @@ impl UnloadService {
                 return;
             }
         };
-        let Some(grant) = row.grant.clone() else {
-            self.fail_closed(allocation, key).await;
-            return;
-        };
+        let grant = row.grant.clone();
         let native = match stopped {
             Some(native) => native,
             None => match row.launch_identity.clone() {

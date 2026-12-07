@@ -680,24 +680,23 @@ async fn run_engine_inner(
             restore_holds(&recovered.holds, &loaded, &resources);
             let idle_profile = crate::execution_fixture::idle_tree::profile(&fixture);
             for row in &recovered.standalone {
-                if let Some(grant) = &row.grant {
-                    restore_device_fault(grant, row.reason.as_deref(), &resources);
-                    let profile = row
-                        .profile_ref
-                        .as_deref()
-                        .filter(|name| {
-                            *name == idle_profile.support_ref || name.starts_with("accounting:")
-                        })
-                        .map(|_| idle_profile.clone());
-                    if let Some(profile) = profile {
-                        restore_hold(
-                            row.allocation_id.as_str(),
-                            profile,
-                            grant,
-                            &loaded,
-                            &resources,
-                        );
-                    }
+                let grant = &row.grant;
+                restore_device_fault(grant, row.reason.as_deref(), &resources);
+                let profile = row
+                    .profile_ref
+                    .as_deref()
+                    .filter(|name| {
+                        *name == idle_profile.support_ref || name.starts_with("accounting:")
+                    })
+                    .map(|_| idle_profile.clone());
+                if let Some(profile) = profile {
+                    restore_hold(
+                        row.allocation_id.as_str(),
+                        profile,
+                        grant,
+                        &loaded,
+                        &resources,
+                    );
                 }
             }
             if config.live_idle {

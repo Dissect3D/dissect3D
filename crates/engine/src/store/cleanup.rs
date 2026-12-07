@@ -332,22 +332,13 @@ pub(super) fn write_cleanup_facts(
     basis: CleanupBasis<'_>,
 ) -> Result<(), CoreError> {
     verify_release(tx, attempt, basis)?;
-    // Allocation facts first: a discrete grant without a reclamation verdict
-    // rejects here, and unresolved legacy ordinals stay held.
-    let keep = super::allocations::settle_for_cleanup(tx, attempt, basis)?;
+    // Allocation facts first: a discrete grant requires a reclamation verdict.
+    super::allocations::settle_for_cleanup(tx, attempt, basis)?;
     let (next, reason) = (basis.status(), basis.reason());
-    if next == "confirmed" && keep.is_empty() {
+    if next == "confirmed" {
         sql(tx.execute(
             "UPDATE resource_reservations SET released=1 WHERE attempt_id=?1 AND released=0",
             [attempt.attempt_id.as_str()],
-        ))?;
-    } else if next == "confirmed" {
-        let keep = serde_json::to_string(&keep).map_err(|_| CoreError::InvalidStore)?;
-        sql(tx.execute(
-            "UPDATE resource_reservations SET released=1
-             WHERE attempt_id=?1 AND released=0
-               AND resource_id NOT IN (SELECT value FROM json_each(?2))",
-            rusqlite::params![attempt.attempt_id.as_str(), keep],
         ))?;
     }
     sql(tx.execute(

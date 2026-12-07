@@ -805,6 +805,13 @@ pub(crate) fn available_space_bytes(root: &OwnedRoot) -> Result<u64, PlatformErr
     Ok(available)
 }
 
+/// A read-only handle to an existing private file: opened without following
+/// a reparse point, never created, written or truncated, and checked for a
+/// single link and the protected owner DACL on the handle itself.
+pub(crate) fn open_read_only(root: &OwnedRoot, path: &RelativePath) -> Result<File, PlatformError> {
+    open_relative_file(root, path, false, false, false)
+}
+
 pub(crate) fn file_metadata(
     root: &OwnedRoot,
     path: &RelativePath,

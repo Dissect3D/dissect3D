@@ -1,17 +1,8 @@
-//! Durable accelerator allocations and unload membership (FEAT-07b T-03,
-//! CR-SM-03, v11).
+//! Durable accelerator allocations and unload membership (CR-SM-03).
 //!
-//! An allocation is one grant of one device: job-bound (it shares its
-//! attempt's session, grant and launch identity) or a standalone idle grant
-//! with its own launch binding. A new discrete grant is keyed by the private
-//! physical identity, never by the obsolete enumeration ordinal; a unified
-//! grant keeps the existing `mps:N` slot. Holds that an upgraded v10 store
-//! carried are `legacy` rows: their ordinal cannot prove which GPU they hold,
-//! so while one is unresolved no new evidence-backed CUDA grant is made.
-//!
-//! Only test and `test-support` builds create or migrate to v11 while the
-//! C-01 retained-data gate is open (`SCHEMA_VERSION`). In a v10 build none of
-//! these tables exist and every entry point refuses before SQL.
+//! Job-bound allocations share the attempt's launch identity. Standalone idle
+//! grants carry their own. Discrete grants use a private physical key and
+//! unified grants use the existing slot.
 use super::cleanup::{AttemptRef, CleanupEvidence};
 use super::launch_identity::{CleanupBasis, encode};
 use super::*;
@@ -20,33 +11,22 @@ use crate::domain::resources::{
 };
 use dissect3d_api::MemoryModel;
 
-/// The retained pre-upgrade copy of a v11 migration (CR-SM-03).
-pub(super) const V11_BACKUP: &str = "recovery/metadata-v11-upgrade.sqlite3";
-/// SQLite writes the online backup here first.
-const V11_BACKUP_STAGED: &str = "recovery/metadata-v11-upgrade.staged.sqlite3";
-/// The verified bytes are copied here, then published without replacement.
-const V11_BACKUP_PUBLISHING: &str = "recovery/metadata-v11-upgrade.publishing";
 /// Concurrently held standalone idle grants per isolated host (S-07, S-09).
 pub(crate) const MAX_STANDALONE_ALLOCATIONS: i64 = 2;
 /// Allocations bound to one unload receipt.
 pub(crate) const MAX_UNLOAD_MEMBERS: usize = 2;
 /// Most rows one recovery read returns.
 pub(crate) const RECOVERY_PAGE: usize = 32;
-const fn v11() -> bool {
-    SCHEMA_VERSION >= 11
-}
 
-/// Additive v11 DDL, shared by fresh initialization and the v10 upgrade.
-/// Upgraded v10 holds on `cuda:N` become unresolved `legacy` rows; their
-/// reservation rows stay as they are.
-pub(super) fn migrate_v10_to_v11(tx: &Transaction<'_>) -> Result<(), CoreError> {
+/// Create the allocation and unload-membership tables in consolidated v1.
+pub(super) fn add_allocation_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     sql(tx.execute_batch(
         "CREATE TABLE accelerator_allocations (
             allocation_id TEXT PRIMARY KEY
                 CHECK(length(allocation_id)=36 AND substr(allocation_id,1,4)='alc_'),
-            origin TEXT NOT NULL CHECK(origin IN ('job','standalone','legacy')),
+            origin TEXT NOT NULL CHECK(origin IN ('job','standalone')),
             attempt_id TEXT REFERENCES job_attempts(attempt_id),
-            model_id TEXT CHECK(model_id IS NULL OR length(model_id) BETWEEN 1 AND 128),
+            model_id TEXT NOT NULL CHECK(length(model_id) BETWEEN 1 AND 128),
             profile_ref TEXT CHECK(profile_ref IS NULL OR length(profile_ref) BETWEEN 1 AND 512),
             device_id TEXT NOT NULL CHECK(length(device_id) BETWEEN 1 AND 16),
             device_key TEXT NOT NULL CHECK(length(device_key) BETWEEN 1 AND 64),
@@ -70,10 +50,9 @@ pub(super) fn migrate_v10_to_v11(tx: &Transaction<'_>) -> Result<(), CoreError> 
             CHECK((origin='standalone')=(launch_nonce IS NOT NULL)),
             CHECK(origin='standalone' OR launch_identity_json IS NULL),
             CHECK((origin='standalone')=(profile_ref IS NOT NULL)),
-            CHECK((origin='legacy')=(model_id IS NULL)),
             CHECK((state='released')=(disposition IS NOT NULL)),
             CHECK(state<>'fault' OR reason IS NOT NULL),
-            CHECK(memory_model='unified_memory' OR origin='legacy'
+            CHECK(memory_model='unified_memory'
                 OR (baseline_total_bytes IS NOT NULL AND baseline_free_bytes IS NOT NULL
                     AND substr(device_key,1,9)='physical:')),
             CHECK(memory_model='discrete_vram' OR (baseline_total_bytes IS NULL
@@ -95,227 +74,7 @@ pub(super) fn migrate_v10_to_v11(tx: &Transaction<'_>) -> Result<(), CoreError> 
          CREATE INDEX unload_operation_allocations_member
             ON unload_operation_allocations(allocation_id);",
     ))?;
-    // Every unreleased v10 hold on a CUDA ordinal: preserved, fail closed.
-    let holds: Vec<(String, String)> = {
-        let mut statement = sql(tx.prepare(
-            "SELECT attempt_id,resource_id FROM resource_reservations
-             WHERE released=0 AND resource_id LIKE 'cuda:%' ORDER BY attempt_id,resource_id",
-        ))?;
-        let rows = sql(statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))?;
-        sql(rows.collect::<rusqlite::Result<_>>())?
-    };
-    let now = now_ms()?;
-    for (attempt, resource) in holds {
-        // A v10 ordinal is at most `cuda:` plus three digits; anything longer
-        // is not a device this engine reserved, so the upgrade fails closed.
-        if resource.len() > 16 {
-            return Err(CoreError::InvalidStore);
-        }
-        sql(tx.execute(
-            "INSERT INTO accelerator_allocations(allocation_id,origin,attempt_id,device_id,
-                device_key,memory_model,state,created_at_ms)
-             VALUES(?1,'legacy',?2,?3,'legacy:'||?3,'discrete_vram','held',?4)",
-            rusqlite::params![random_id("alc_")?, attempt, resource, now],
-        ))?;
-    }
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Backup-first upgrade (CR-SM-03).
-
-/// Retain a verified, self-contained copy of the effective committed source
-/// at [`V11_BACKUP`] before the migration transaction. An existing backup is
-/// reused only if it is equivalent to this source; otherwise it is preserved
-/// and the upgrade refuses. The durability barriers are repeated either way.
-pub(super) fn retain_v11_backup(
-    connection: &Connection,
-    root: &OwnedRoot,
-) -> Result<(), CoreError> {
-    let final_path = relative(V11_BACKUP)?;
-    let source = logical_digest(connection)?;
-    match root.file_metadata(&final_path) {
-        Ok(_) => return reuse_backup(root, &final_path, &source),
-        Err(PlatformError::NotFound) => {}
-        Err(error) => return Err(CoreError::Platform(error)),
-    }
-    let bytes = staged_backup(connection, root, &source)?;
-    let publishing = relative(V11_BACKUP_PUBLISHING)?;
-    remove_leftover(root, &publishing)?;
-    let mut writer = root.begin_input(&publishing).map_err(CoreError::Platform)?;
-    // The writer accepts at most 64 KiB per chunk.
-    for chunk in bytes.chunks(1 << 16) {
-        writer.write_chunk(chunk).map_err(CoreError::Platform)?;
-    }
-    match writer.finish(&final_path) {
-        Ok(_) => Ok(()),
-        // A name that appeared meanwhile, or an ambiguous publication: verify
-        // it as an existing backup, never replace it.
-        Err(error) => match root.file_metadata(&final_path) {
-            Ok(_) => reuse_backup(root, &final_path, &source),
-            Err(_) => Err(CoreError::Platform(error)),
-        },
-    }
-}
-
-/// Stage an online backup, verify it, and return its bytes.
-fn staged_backup(
-    connection: &Connection,
-    root: &OwnedRoot,
-    source: &[u8; 32],
-) -> Result<Vec<u8>, CoreError> {
-    let page_count: i64 = sql(connection.query_row("PRAGMA page_count", [], |r| r.get(0)))?;
-    let page_size: i64 = sql(connection.query_row("PRAGMA page_size", [], |r| r.get(0)))?;
-    if page_count < 0
-        || page_size < 0
-        || page_count.saturating_mul(page_size) > RECOVERY_BACKUP_LIMIT_BYTES
-    {
-        return Err(CoreError::StoreIncompatible);
-    }
-    let size = page_count.saturating_mul(page_size) as u64;
-    // Room for the staged copy and its published copy.
-    let available = root.available_space_bytes().map_err(CoreError::Platform)?;
-    require_recovery_backup_space(available, size.saturating_mul(2))?;
-    let staged = relative(V11_BACKUP_STAGED)?;
-    // A stale journal beside the staged name would replay into the new copy.
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        remove_leftover(root, &relative(&format!("{V11_BACKUP_STAGED}{suffix}"))?)?;
-    }
-    root.write_atomic(&staged, &[])
-        .map_err(CoreError::Platform)?;
-    let result = (|| {
-        let mut copy = open_internal_database(&root.path_for_native_vfs(&staged))?;
-        configure_connection(&copy)?;
-        {
-            let backup = sql(rusqlite::backup::Backup::new(connection, &mut copy))?;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match sql(backup.step(64))? {
-                    rusqlite::backup::StepResult::Done => break,
-                    rusqlite::backup::StepResult::More => {}
-                    rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
-                        if Instant::now() >= deadline {
-                            return Err(CoreError::Busy);
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => return Err(CoreError::StoreUnavailable),
-                }
-            }
-        }
-        sql(copy.execute_batch("PRAGMA journal_mode=DELETE;"))?;
-        verify_copy(&copy, source)?;
-        copy.close().map_err(|_| CoreError::StoreUnavailable)?;
-        root.read_file(&staged, RECOVERY_BACKUP_LIMIT_BYTES as usize)
-            .map_err(CoreError::Platform)
-    })();
-    // The staged copy is never a retained backup.
-    let _ = root.remove_file(&staged);
-    result
-}
-
-/// Reuse an existing backup only if it is a safe, self-contained copy of
-/// the same effective committed source; then repeat its barriers.
-fn reuse_backup(root: &OwnedRoot, path: &RelativePath, source: &[u8; 32]) -> Result<(), CoreError> {
-    // A rollback journal or WAL beside it would make it not self-contained.
-    for suffix in ["-wal", "-journal", "-shm"] {
-        let side = relative(&format!("{}{suffix}", path.as_str()))?;
-        match root.file_metadata(&side) {
-            Err(PlatformError::NotFound) => {}
-            _ => return Err(CoreError::StoreIncompatible),
-        }
-    }
-    let length = root
-        .file_metadata(path)
-        .map_err(CoreError::Platform)?
-        .length;
-    if length == 0 || length > RECOVERY_BACKUP_LIMIT_BYTES as u64 {
-        return Err(CoreError::StoreIncompatible);
-    }
-    let copy = open_read_only_image(&root.path_for_native_vfs(path))?;
-    let mode: String = sql(copy.query_row("PRAGMA journal_mode", [], |r| r.get(0)))
-        .map_err(|_| CoreError::StoreIncompatible)?;
-    if !mode.eq_ignore_ascii_case("delete") {
-        return Err(CoreError::StoreIncompatible);
-    }
-    verify_copy(&copy, source).map_err(|_| CoreError::StoreIncompatible)?;
-    copy.close().map_err(|_| CoreError::StoreUnavailable)?;
-    root.sync_published(path).map_err(CoreError::Platform)?;
-    // An intermediate left by the ambiguous attempt is never a backup.
-    remove_leftover(root, &relative(V11_BACKUP_PUBLISHING)?)
-}
-
-/// The copy is intact and logically equal to the source: identity, format
-/// markers, schema and every row.
-fn verify_copy(copy: &Connection, source: &[u8; 32]) -> Result<(), CoreError> {
-    let integrity: String = sql(copy.query_row("PRAGMA integrity_check", [], |r| r.get(0)))?;
-    if integrity != "ok" || logical_digest(copy)? != *source {
-        return Err(CoreError::InvalidStore);
-    }
-    Ok(())
-}
-
-/// SHA-256 over the format markers, every schema entry and every row in
-/// rowid order. The upgrade source and its copy must agree exactly.
-pub(super) fn logical_digest(connection: &Connection) -> Result<[u8; 32], CoreError> {
-    let mut hasher = Sha256::new();
-    let mut absorb = |value: rusqlite::types::ValueRef<'_>| {
-        use rusqlite::types::ValueRef::*;
-        let (tag, bytes): (u8, Vec<u8>) = match value {
-            Null => (0, Vec::new()),
-            Integer(v) => (1, v.to_be_bytes().to_vec()),
-            Real(v) => (2, v.to_bits().to_be_bytes().to_vec()),
-            Text(v) => (3, v.to_vec()),
-            Blob(v) => (4, v.to_vec()),
-        };
-        hasher.update([tag]);
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(&bytes);
-    };
-    for pragma in ["application_id", "user_version"] {
-        let value: i64 = sql(connection.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0)))?;
-        absorb(rusqlite::types::ValueRef::Integer(value));
-    }
-    let mut schema = sql(connection.prepare(
-        "SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema ORDER BY type,name",
-    ))?;
-    let entries: Vec<(String, String, String, String)> = {
-        let rows = sql(schema.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
-        sql(rows.collect::<rusqlite::Result<_>>())?
-    };
-    for (kind, name, table, ddl) in &entries {
-        for text in [kind, name, table, ddl] {
-            absorb(rusqlite::types::ValueRef::Text(text.as_bytes()));
-        }
-    }
-    for (kind, name, _, _) in &entries {
-        if kind != "table" || name.starts_with("sqlite_") {
-            continue;
-        }
-        let quoted = name.replace('"', "\"\"");
-        let mut rows =
-            sql(connection.prepare(&format!("SELECT * FROM \"{quoted}\" ORDER BY rowid")))?;
-        let width = rows.column_count();
-        let mut cursor = sql(rows.query([]))?;
-        while let Some(row) = sql(cursor.next())? {
-            for index in 0..width {
-                absorb(sql(row.get_ref(index))?);
-            }
-        }
-    }
-    Ok(hasher.finalize().into())
-}
-
-fn relative(path: &str) -> Result<RelativePath, CoreError> {
-    RelativePath::parse(path).map_err(CoreError::Platform)
-}
-
-/// Remove an engine-owned intermediate left by an interrupted attempt.
-fn remove_leftover(root: &OwnedRoot, path: &RelativePath) -> Result<(), CoreError> {
-    match root.remove_durable(path) {
-        Ok(()) | Err(PlatformError::NotFound) => Ok(()),
-        Err(error) => Err(CoreError::Platform(error)),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +98,7 @@ impl AllocationId {
     /// The owned per-allocation directory, under the engine root, that a
     /// standalone macOS guardian verdict lives in.
     pub(crate) fn locator(&self) -> Result<RelativePath, CoreError> {
-        relative(&format!("allocations/{}", self.0))
+        RelativePath::parse(format!("allocations/{}", self.0)).map_err(CoreError::Platform)
     }
 }
 
@@ -410,9 +169,8 @@ pub(crate) struct AllocationRecovery {
     /// A sealed occupied anchor exists (T-05 may reuse it after restart).
     pub(crate) anchored: bool,
     pub(crate) locator: RelativePath,
-    /// The grant as recovery re-probes it; `None` for a legacy ordinal hold,
-    /// which no memory evidence can map to a GPU.
-    pub(crate) grant: Option<AllocationGrant>,
+    /// The original grant and evidence used for recovery.
+    pub(crate) grant: AllocationGrant,
     /// Free bytes of the sealed occupied anchor.
     pub(crate) occupied_free: Option<u64>,
     /// The recorded fault reason, if any.
@@ -521,7 +279,7 @@ fn check_free(tx: &Transaction<'_>, keyed: &Keyed) -> Result<(), CoreError> {
         |r| r.get(0),
     ))?;
     // A held ordinal cannot be mapped to a GPU: every CUDA device stays
-    // excluded while one is unresolved (legacy or accounting-only).
+    // excluded while an accounting-only reservation holds it.
     let ordinal_conflict: bool = match keyed.memory_model {
         MemoryModel::DiscreteVram => sql(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resource_reservations
@@ -605,15 +363,6 @@ pub(super) fn grant_job(
     resources: &[String],
     evidence: Option<&DispatchEvidence>,
 ) -> Result<DispatchGrant, CoreError> {
-    if !v11() {
-        return match evidence {
-            Some(_) => Err(CoreError::Conflict),
-            None => Ok(DispatchGrant {
-                keys: resources.iter().map(|r| (r.clone(), r.clone())).collect(),
-                grant: None,
-            }),
-        };
-    }
     let Some(evidence) = evidence else {
         for resource in resources {
             let held: bool = if resource.starts_with("cuda:") {
@@ -687,19 +436,13 @@ pub(super) fn grant_job(
 // Cleanup integration (the single writer stays `cleanup::write_cleanup_facts`).
 
 /// Allocation facts for one attempt's cleanup write, before its reservations
-/// change. Returns the reservation keys that must stay held: unresolved
-/// legacy ordinals, which an old ordinal cannot release. An evidenced job
-/// grant is released only when the confirming evidence carries a qualifying
-/// same-allocation reclamation sample taken after the termination; otherwise
-/// confirmation rejects before any write.
+/// change. Confirmation requires a qualifying sample for the same allocation
+/// after termination and otherwise rejects before any write.
 pub(super) fn settle_for_cleanup(
     tx: &Transaction<'_>,
     attempt: &AttemptRef,
     basis: CleanupBasis<'_>,
-) -> Result<Vec<String>, CoreError> {
-    if !v11() {
-        return Ok(Vec::new());
-    }
+) -> Result<(), CoreError> {
     type Held = (
         String,
         String,
@@ -731,7 +474,6 @@ pub(super) fn settle_for_cleanup(
         }))?;
         sql(rows.collect::<rusqlite::Result<_>>())?
     };
-    let mut keep = Vec::new();
     for (id, origin, key, model, total, free, occupied, tracked) in rows {
         let (disposition, reclaimed) = match (basis, origin.as_str(), model.as_str()) {
             (CleanupBasis::Fault(reason), _, _) => {
@@ -739,10 +481,6 @@ pub(super) fn settle_for_cleanup(
                     "UPDATE accelerator_allocations SET state='fault',reason=?2 WHERE allocation_id=?1",
                     rusqlite::params![id, reason],
                 ))?;
-                continue;
-            }
-            (_, "legacy", _) => {
-                keep.push(key.trim_start_matches("legacy:").to_owned());
                 continue;
             }
             (CleanupBasis::NeverLaunched, _, _) => ("never_launched", None),
@@ -768,7 +506,7 @@ pub(super) fn settle_for_cleanup(
             rusqlite::params![id, disposition, reclaimed],
         ))?;
     }
-    Ok(keep)
+    Ok(())
 }
 
 fn unified_observed(evidence: &CleanupEvidence, slot: &str) -> bool {
@@ -934,18 +672,12 @@ impl Store {
         deadline: Instant,
         command: impl FnOnce(SyncSender<Result<T, CoreError>>) -> AllocationCommand,
     ) -> Result<T, CoreError> {
-        if !v11() {
-            return Err(CoreError::Conflict);
-        }
         self.request_before(deadline, |reply| Command::Allocation(command(reply)))
     }
     fn allocation<T>(
         &self,
         command: impl FnOnce(SyncSender<Result<T, CoreError>>) -> AllocationCommand,
     ) -> Result<T, CoreError> {
-        if !v11() {
-            return Err(CoreError::Conflict);
-        }
         self.request(|reply| Command::Allocation(command(reply)))
     }
 }
@@ -1115,7 +847,6 @@ fn same_device(row: &Row, sample: &DeviceSample) -> Result<(i64, i64), CoreError
             total_bytes,
             free_bytes,
         } if row.memory_model == "discrete_vram"
-            && row.origin != "legacy"
             && row.device_key == format!("physical:{}", physical_id.as_str())
             && row.baseline_total == i64::try_from(*total_bytes).ok()
             && free_bytes <= total_bytes =>
@@ -1323,17 +1054,8 @@ fn recovery_page(
                 (key, total, free, tracked, reason, profile_ref),
             )| {
                 let allocation_id = AllocationId::parse(&id).ok_or(CoreError::InvalidStore)?;
-                let grant = match origin.as_str() {
-                    "legacy" => None,
-                    _ => Some(stored_grant(
-                        &id,
-                        device.clone(),
-                        &key,
-                        &model,
-                        (total, free),
-                        tracked,
-                    )?),
-                };
+                let grant =
+                    stored_grant(&id, device.clone(), &key, &model, (total, free), tracked)?;
                 let occupied_free = occupied
                     .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
                     .transpose()?;
@@ -1353,7 +1075,6 @@ fn recovery_page(
                     origin: match origin.as_str() {
                         "job" => "job",
                         "standalone" => "standalone",
-                        "legacy" => "legacy",
                         _ => return Err(CoreError::InvalidStore),
                     },
                     attempt_id: attempt,
@@ -1382,15 +1103,11 @@ fn recovery_page(
 }
 
 /// The unreleased evidence-backed grant of one job attempt, as restart
-/// recovery needs it (FEAT-07b T-05). Legacy ordinal holds are excluded:
-/// no memory evidence can map them to a GPU, so they stay held.
+/// recovery needs it (FEAT-07b T-05).
 pub(super) fn held_job_grant(
     db: &Connection,
     attempt_id: &str,
 ) -> Result<Option<super::recovery::HeldGrant>, CoreError> {
-    if !v11() {
-        return Ok(None);
-    }
     type Raw = (
         String,
         String,
@@ -1451,7 +1168,7 @@ pub(super) fn bind_unload_members(
     operation_id: &str,
     members: &[AllocationId],
 ) -> Result<(), CoreError> {
-    if !v11() || members.len() > MAX_UNLOAD_MEMBERS {
+    if members.len() > MAX_UNLOAD_MEMBERS {
         return Err(CoreError::Conflict);
     }
     let unload: bool = sql(tx.query_row(

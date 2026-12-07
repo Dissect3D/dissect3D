@@ -1,5 +1,4 @@
-//! Feature-specific v8 DDL (RP-P02/1), shared by fresh stores and the 7 -> 8
-//! upgrade. Additive only: no accepted table, row or reference changes.
+//! Result-publication tables in consolidated format v1 (RP-P02/1, CR-SM-02).
 //!
 //! One allocation per attempt carries the publication identities and the
 //! storage charge from before any file is written until either a committed
@@ -34,7 +33,7 @@ pub(super) fn add_result_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
             instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
             state TEXT NOT NULL
                 CHECK(state IN ('preparing','prepared','failed','published','reclaiming')),
-            reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes BETWEEN 1 AND 67108864),
+            reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes BETWEEN 1 AND 17180131328),
             created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0),
             updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=created_at_ms),
             UNIQUE(result_id,job_id,attempt_id)
@@ -48,7 +47,7 @@ pub(super) fn add_result_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
             role TEXT NOT NULL CHECK(role IN ('manifest','artifact')),
             filename TEXT NOT NULL CHECK(length(filename) BETWEEN 1 AND 255),
             media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-            byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 67108864),
+            byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 268435456),
             sha256 BLOB NOT NULL CHECK(length(sha256)=32),
             UNIQUE(result_id,filename COLLATE NOCASE)
          );
@@ -72,8 +71,3 @@ pub(super) fn add_result_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     )
     .map_err(|_| CoreError::StoreUnavailable)
 }
-
-/// Returns a v8 store to its v7 shape, for tests that seed older versions.
-#[cfg(test)]
-pub(super) const DROP_V8_TABLES: &str = "DROP TABLE IF EXISTS unload_operation_allocations; DROP TABLE IF EXISTS accelerator_allocations; DROP TABLE results; DROP TABLE result_files; \
-     DROP TABLE publication_allocations; DROP TABLE publication_sequence;";

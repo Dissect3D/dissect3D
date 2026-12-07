@@ -253,6 +253,40 @@ impl OwnedRoot {
         }
     }
 
+    /// Open a private regular file for reading only, without following links.
+    ///
+    /// The file is validated like [`OwnedRoot::read_file`] but is neither
+    /// buffered nor bounded here: the caller streams what it needs. Nothing is
+    /// created, written or truncated; a missing file is `NotFound`.
+    pub fn open_read_only(&self, path: &RelativePath) -> Result<std::fs::File, PlatformError> {
+        #[cfg(unix)]
+        {
+            let (parent, final_name) = self.open_parent(path, false)?;
+            let descriptor = openat(
+                &parent,
+                final_name.as_str(),
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(crate::root::map_errno)?;
+            let file = File::from(descriptor);
+            validate_private_file(&file)?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                crate::windows::open_read_only(self, path)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (self, path);
+                Err(PlatformError::UnsupportedRoot)
+            }
+        }
+    }
+
     /// Read a bounded owned file through the held root.
     pub fn read_file(
         &self,
@@ -488,3 +522,7 @@ pub(crate) fn write_atomic_at(
     }
     result
 }
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod tests;

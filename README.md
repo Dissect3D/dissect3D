@@ -36,7 +36,8 @@ accepted platform or model support.
   Object, macOS conservative supervision), supervise it through a bounded
   private protocol, confirm cleanup, then validate and publish its output.
   Cancellation, linked retry, shutdown and restart reconciliation are
-  implemented there. The store uses feature schema v8.
+  implemented there. The store is transitioning to consolidated format v1
+  (`0x44334442`, schema version 1, `CR-SM-04`).
 - **Windows.** Native Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64)
   controlled-spine parity is implemented and verified across the workspace test
   graphs and live `test.mesh-copy@fixture-r2` CLI/provider/matrix suites. Real

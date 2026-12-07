@@ -4,13 +4,10 @@
     reason = "Fault and migration tests open the SQLite file directly to plant or inspect states \
               the store API cannot express; production opens only via store/schema.rs"
 )]
-use super::super::adapter_platform::DROP_V10_COLUMNS;
-use super::super::results_schema::DROP_V8_TABLES;
 use super::*;
 use crate::domain::publication_policy::{
     PRIVATE_BYTES_MAX, RECLAIM_ENTRIES_PER_TURN, RESULT_RECORDS_MAX, STORAGE_FREE_RESERVE_BYTES,
 };
-use dissect3d_platform::RootPurpose;
 
 const PLENTY: u64 = u64::MAX / 4;
 
@@ -121,56 +118,7 @@ fn state(db: &Connection, result_id: &str) -> Option<String> {
 }
 
 /// Every row an accepted v7 store owns, for before/after comparison.
-fn legacy_dump(db: &Connection) -> Vec<String> {
-    let mut out = Vec::new();
-    for table in [
-        "engine_identity",
-        "credentials",
-        "credential_grants",
-        "captured_inputs",
-        "jobs",
-        "job_inputs",
-        "submission_bindings",
-        "job_execution",
-        "job_attempts",
-        "resource_reservations",
-        "job_events",
-        "job_sequence",
-    ] {
-        // v10 adds `validation_findings_json`; compare only the v7 columns.
-        let columns = match table {
-            "job_execution" => {
-                "job_id,snapshot_revision,state,phase,progress_json,timeout_ms,\
-                 cancel_requested_at_ms,cleanup_status,cleanup_reason,outcome_code,retry_of,\
-                 updated_at_ms"
-            }
-            "job_attempts" => {
-                "attempt_id,job_id,instance_id,session_id,grant_id,dispatched_at_ms,\
-                 native_identity_json,cleanup_status"
-            }
-            _ => "*",
-        };
-        let mut statement = db
-            .prepare(&format!("SELECT {columns} FROM {table} ORDER BY 1"))
-            .unwrap();
-        let columns = statement.column_count();
-        let rows = statement
-            .query_map([], |row| {
-                let mut values = Vec::new();
-                for i in 0..columns {
-                    values.push(format!("{:?}", row.get_ref(i)?));
-                }
-                Ok(values.join("|"))
-            })
-            .unwrap();
-        for row in rows {
-            out.push(format!("{table}:{}", row.unwrap()));
-        }
-    }
-    out
-}
-
-fn v8_schema(db: &Connection) -> Vec<(String, String)> {
+fn publication_schema(db: &Connection) -> Vec<(String, String)> {
     let mut statement = db
         .prepare(
             "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND tbl_name IN
@@ -185,172 +133,21 @@ fn v8_schema(db: &Connection) -> Vec<(String, String)> {
         .collect()
 }
 
-struct V7Store {
-    _parent: tempfile::TempDir,
-    path: PathBuf,
-    root: OwnedRoot,
-    db: Connection,
-}
-
-/// A real root holding a v7-shaped store with accepted rows and one external
-/// captured-input file.
-fn v7_store() -> V7Store {
-    let parent = tempfile::tempdir().unwrap();
-    let path = parent.path().join("engine");
-    let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).unwrap();
-    let db = open_database(&root, &CorePolicy::default()).unwrap();
-    db.execute_batch(DROP_V8_TABLES).unwrap();
-    db.execute_batch(DROP_V10_COLUMNS).unwrap();
-    db.pragma_update(None, "user_version", 7).unwrap();
-    running(&db, 1);
-    db.execute_batch(
-        "INSERT INTO captured_inputs VALUES('inp_11111111111111111111111111111111','cli_11111111111111111111111111111111','application/octet-stream',7,zeroblob(32),1,999999,'complete');
-         INSERT INTO job_inputs VALUES('job_00000000000000000000000000000001','inp_11111111111111111111111111111111');
-         INSERT INTO resource_reservations VALUES('att_00000000000000000000000000000001','cpu:controlled',0);
-         UPDATE job_sequence SET value=1;",
-    )
-    .unwrap();
-    root.write_atomic(
-        &RelativePath::parse("inputs/data/inp_11111111111111111111111111111111.bin").unwrap(),
-        b"v 0 0 0",
-    )
-    .unwrap();
-    V7Store {
-        _parent: parent,
-        path,
-        root,
-        db,
-    }
-}
-
 #[test]
-fn fresh_store_is_v8_with_the_same_feature_ddl_as_the_upgrade() {
+fn fresh_store_has_all_publication_tables_and_indexes() {
     let dir = tempfile::tempdir().unwrap();
     let fresh = store_at(&dir.path().join("fresh.sqlite3"));
     assert_eq!(
+        publication_schema(&fresh).len(),
+        6,
+        "4 tables + 2 explicit indexes"
+    );
+    assert_eq!(
         fresh
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        SCHEMA_VERSION
-    );
-    let mut old = v7_store();
-    let before = legacy_dump(&old.db);
-    let earlier = RelativePath::parse("recovery/metadata-v7-upgrade.sqlite3").unwrap();
-    old.root.write_atomic(&earlier, b"earlier image").unwrap();
-    run_migrations(&mut old.db, &old.root, &CORE_MIGRATIONS).unwrap();
-    assert_eq!(
-        old.db
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        SCHEMA_VERSION
-    );
-    assert_eq!(v8_schema(&old.db), v8_schema(&fresh));
-    assert_eq!(v8_schema(&fresh).len(), 6, "4 tables + 2 explicit indexes");
-    assert_eq!(legacy_dump(&old.db), before, "accepted rows unchanged");
-    assert_eq!(
-        old.db
-            .query_row("SELECT value FROM publication_sequence", [], |r| r
+            .query_row("SELECT value FROM publication_sequence", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
         0
-    );
-    // A dedicated v8 image; the earlier one is never replaced.
-    assert_eq!(
-        std::fs::read(old.path.join(earlier.as_str())).unwrap(),
-        b"earlier image"
-    );
-    assert_eq!(
-        recovery_backup_for_version(10).unwrap().as_str(),
-        "recovery/metadata-v10-upgrade.sqlite3"
-    );
-    let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v11-upgrade.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    assert_eq!(
-        backup
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        7
-    );
-    assert_eq!(
-        backup
-            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    assert_eq!(legacy_dump(&backup), before);
-}
-
-#[test]
-fn a_failed_v8_upgrade_rolls_back_and_keeps_rows_backup_and_external_files() {
-    let mut old = v7_store();
-    let before = legacy_dump(&old.db);
-    let failing = [
-        MigrationStep {
-            from: 7,
-            to: 8,
-            // Fails after every v8 statement ran inside the upgrade transaction.
-            apply: |tx| {
-                add_result_tables(tx)?;
-                Err(CoreError::StoreUnavailable)
-            },
-        },
-        // The chain targets the current version, so its v11 image is retained.
-        MigrationStep {
-            from: 8,
-            to: 9,
-            apply: super::super::operations::migrate_v8_to_v9,
-        },
-        MigrationStep {
-            from: 9,
-            to: 10,
-            apply: super::super::adapter_platform::migrate_v9_to_v10,
-        },
-        MigrationStep {
-            from: 10,
-            to: 11,
-            apply: super::super::allocations::migrate_v10_to_v11,
-        },
-    ];
-    assert_eq!(
-        run_migrations(&mut old.db, &old.root, &failing),
-        Err(CoreError::StoreUnavailable)
-    );
-    assert_eq!(
-        old.db
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        7
-    );
-    assert!(v8_schema(&old.db).is_empty());
-    assert_eq!(legacy_dump(&old.db), before);
-    assert_eq!(
-        std::fs::read(
-            old.path
-                .join("inputs/data/inp_11111111111111111111111111111111.bin")
-        )
-        .unwrap(),
-        b"v 0 0 0"
-    );
-    let backup = Connection::open_with_flags(
-        old.path.join("recovery/metadata-v11-upgrade.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    assert_eq!(legacy_dump(&backup), before);
-    drop(backup);
-    // CR-SM-03: a v11 retry reuses the retained image only because it is
-    // equivalent to the unchanged source; it is never rewritten.
-    let image = std::fs::read(old.path.join("recovery/metadata-v11-upgrade.sqlite3")).unwrap();
-    assert_eq!(
-        run_migrations(&mut old.db, &old.root, &CORE_MIGRATIONS),
-        Ok(())
-    );
-    assert_eq!(
-        std::fs::read(old.path.join("recovery/metadata-v11-upgrade.sqlite3")).unwrap(),
-        image
     );
 }
 
