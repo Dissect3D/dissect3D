@@ -198,7 +198,7 @@ pub(crate) fn render_outcome(command: &str, promise: Promise, end: &ObserveEnd) 
         accepted,
         job_id,
         last.as_deref(),
-        stale_warnings(last.is_some()),
+        stale_warnings(last.is_some() || end_reason == Reason::EscDetached),
     )
     .with_job_id(job_id.as_str())
     .with_observation(ObservationMetadata {
@@ -209,8 +209,8 @@ pub(crate) fn render_outcome(command: &str, promise: Promise, end: &ObserveEnd) 
     })
 }
 
-fn stale_warnings(has_snapshot: bool) -> Vec<String> {
-    if has_snapshot {
+fn stale_warnings(include_warning: bool) -> Vec<String> {
+    if include_warning {
         vec!["last_known_state_may_be_stale".to_owned()]
     } else {
         Vec::new()

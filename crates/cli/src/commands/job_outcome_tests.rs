@@ -169,14 +169,18 @@ fn non_terminal_ends_preserve_identity_attempts_and_any_last_snapshot() {
                     "reconnect_attempts": 3,
                 })
             );
-            if retained {
+            if retained || reason == "esc_detached" {
                 assert_eq!(
                     value["warnings"],
-                    serde_json::json!(["last_known_state_may_be_stale"])
+                    serde_json::json!(["last_known_state_may_be_stale"]),
+                    "{reason}, retained={retained}"
                 );
-                assert_eq!(value["data"]["state"], "running");
             } else {
                 assert_eq!(value["warnings"], serde_json::json!([]));
+            }
+            if retained {
+                assert_eq!(value["data"]["state"], "running");
+            } else {
                 assert!(value["data"].get("state").is_none());
             }
         }
