@@ -808,6 +808,10 @@ fn control_commit(deadline: Option<&WriteDeadline>) -> Result<(), CoreError> {
 mod tests;
 
 #[cfg(test)]
+#[path = "store/first_init_kill_tests.rs"]
+mod first_init_kill_tests;
+
+#[cfg(test)]
 #[path = "store/input_cleanup_tests.rs"]
 mod input_cleanup_tests;
 #[cfg(test)]
