@@ -453,6 +453,44 @@ class WireSchemaTests(unittest.TestCase):
             wire_schema.validate({}, {"$ref": "../../outside.json"},
                                  wire_schema.SCHEMA_DIR / wire_schema.MANIFEST)
 
+    def test_worker_schema_accepts_optional_device_grant_and_rejects_invalid(self):
+        load_base = {
+            "protocol_version": "d3d-worker/1", "kind": "load",
+            "session_id": "ses_" + "a" * 32, "message_id": "msg_" + "b" * 32,
+            "command_id": "cmd_" + "e" * 32, "job_id": "job_" + "c" * 32,
+            "attempt_id": "att_" + "d" * 32,
+            "payload": {"resolution_handle": "resolution.json", "grant_id": "grt_" + "f" * 32},
+        }
+        exec_base = {
+            "protocol_version": "d3d-worker/1", "kind": "execute",
+            "session_id": "ses_" + "a" * 32, "message_id": "msg_" + "b" * 32,
+            "command_id": "cmd_" + "e" * 32, "job_id": "job_" + "c" * 32,
+            "attempt_id": "att_" + "d" * 32,
+            "payload": {
+                "grant_id": "grt_" + "f" * 32,
+                "inputs": [{"role": "mesh", "handle": "in-0", "sha256": "a" * 64, "byte_length": 4}],
+                "output_staging_handle": "staging", "effective_parameters_handle": "params.json",
+            },
+        }
+        cuda_grant = {"device_id": "cuda:0", "accelerator_kind": "cuda", "memory_budget_bytes": 4096}
+        mps_grant = {"device_id": "mps:0", "accelerator_kind": "mps", "memory_budget_bytes": None}
+        self.assertEqual(wire_schema.validate_named(load_base, wire_schema.WORKER), [])
+        self.assertEqual(wire_schema.validate_named(exec_base, wire_schema.WORKER), [])
+        for base in (load_base, exec_base):
+            for grant in (cuda_grant, mps_grant):
+                frame = dict(base, payload=dict(base["payload"], device_grant=grant))
+                self.assertEqual(wire_schema.validate_named(frame, wire_schema.WORKER), [])
+            for bad in (
+                dict(cuda_grant, extra=1),
+                {"device_id": "cuda:0", "accelerator_kind": "cuda"},
+                dict(cuda_grant, accelerator_kind="cpu"),
+                dict(cuda_grant, memory_budget_bytes=-1),
+                dict(cuda_grant, memory_budget_bytes=1.5),
+                dict(cuda_grant, device_id=""),
+            ):
+                frame = dict(base, payload=dict(base["payload"], device_grant=bad))
+                self.assertNotEqual(wire_schema.validate_named(frame, wire_schema.WORKER), [])
+
 
 class InputTests(unittest.TestCase):
     def test_dotted_module_path_comes_from_the_selected_package(self):

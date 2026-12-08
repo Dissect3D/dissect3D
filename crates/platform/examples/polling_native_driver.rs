@@ -442,7 +442,6 @@ impl Driver {
             .terminal
             .pending()
             .map_err(|e| format!("witness: {e}"))?;
-        self.mode_before = self.terminal.mode().map_err(|e| format!("mode: {e}"))?;
         self.trace_start = self.trace_lines().len();
         let mut command = self.cli_command(&self.config_a.clone());
         command.env(native_witness::WITNESS_DIR_ENV, self.witness_dir());
@@ -467,6 +466,7 @@ impl Driver {
         self.terminal
             .attach_child(&mut command)
             .map_err(|e| format!("pty: {e}"))?;
+        self.mode_before = self.terminal.mode().map_err(|e| format!("mode: {e}"))?;
         let mut child = command.spawn().map_err(|e| format!("CLI: {e}"))?;
         let stdout = collect_output(child.stdout.take());
         let stderr = collect_output(child.stderr.take());
@@ -742,8 +742,9 @@ impl Driver {
         if let Some(mut host) = self.host.take() {
             let mut stop = self.cli_command(&self.config_b.clone());
             stop.args(["--json", "engine", "stop"]);
-            let stopped =
-                run_bounded(&mut stop, deadline - HOST_EXIT_WAIT, None, "engine stop").is_ok();
+            let stopped = run_bounded(&mut stop, deadline - HOST_EXIT_WAIT, None, "engine stop")
+                .inspect_err(|error| eprintln!("polling_native_driver cleanup: {error}"))
+                .is_ok();
             if !stopped || !wait_child(&mut host, deadline, None) {
                 clean = false;
                 let _ = host.kill();

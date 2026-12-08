@@ -1,12 +1,11 @@
-//! S-17 driver terminal on Unix: a dedicated PTY whose slave becomes the
-//! witness CLI's controlling terminal and foreground process group in a new
-//! session. `Esc` is one `0x1b` byte written to the master; the witness is a
-//! nondestructive `FIONREAD` on a slave descriptor kept by the driver.
+//! S-17 driver terminal on Unix: the driver owns a dedicated controlling
+//! PTY and the witness CLI inherits its foreground process group. The session
+//! survives the CLI so the driver can inspect the restored mode after exit.
+//! `Esc` is one `0x1b` byte written to the master and witnessed by `FIONREAD`.
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 /// Standard streams are already replaced in every child the driver starts.
@@ -16,6 +15,7 @@ pub fn isolate_control_streams() {}
 pub struct Terminal {
     master: File,
     slave: OwnedFd,
+    controlling: bool,
 }
 
 /// What the nondestructive witness saw in the slave's input queue.
@@ -58,26 +58,32 @@ impl Terminal {
         }
         // SAFETY: `slave` is a new descriptor owned only here.
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        Ok(Self { master, slave })
+        Ok(Self {
+            master,
+            slave,
+            controlling: false,
+        })
     }
 
-    /// Give `command` the slave as standard input and controlling terminal
-    /// in a new session, so it is the terminal's foreground process group.
-    pub fn attach_child(&self, command: &mut Command) -> io::Result<()> {
-        command.stdin(File::from(self.slave.try_clone()?));
-        // SAFETY: the hook runs between fork and exec and calls only
-        // async-signal-safe functions on the inherited descriptors.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    /// Start the driver's dedicated foreground session and give its child
+    /// the controlling terminal as standard input.
+    pub fn attach_child(&mut self, command: &mut Command) -> io::Result<()> {
+        // SAFETY: the driver only receives control commands on pipes. This
+        // isolates it from its parent terminal before adopting the open slave.
+        if unsafe { libc::setsid() } < 0 {
+            return Err(io::Error::last_os_error());
         }
+        let slave = self.slave.as_raw_fd();
+        // SAFETY: slave is an owned and open PTY descriptor.
+        if unsafe { libc::ioctl(slave, libc::TIOCSCTTY as _, 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.controlling = true;
+        // SAFETY: both calls query the foreground group of this session.
+        if unsafe { libc::tcgetpgrp(slave) != libc::getpgrp() } {
+            return Err(io::Error::other("witness PTY is not in the foreground"));
+        }
+        command.stdin(File::from(self.slave.try_clone()?));
         Ok(())
     }
 
@@ -89,13 +95,21 @@ impl Terminal {
         if unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut mode) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // Darwin sets this line-discipline state bit when restoring canonical
+        // input. It can change between reads without a terminal setting change.
+        #[cfg(target_os = "macos")]
+        {
+            mode.c_lflag &= !libc::PENDIN;
+        }
         let cc: Vec<String> = mode.c_cc.iter().map(|value| value.to_string()).collect();
         Ok(format!(
-            "iflag={:x} oflag={:x} cflag={:x} lflag={:x} cc={}",
+            "iflag={:x} oflag={:x} cflag={:x} lflag={:x} ispeed={} ospeed={} cc={}",
             mode.c_iflag,
             mode.c_oflag,
             mode.c_cflag,
             mode.c_lflag,
+            mode.c_ispeed,
+            mode.c_ospeed,
             cc.join(",")
         ))
     }
@@ -118,5 +132,16 @@ impl Terminal {
             count,
             bare_escape: count == 1,
         })
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if self.controlling {
+            // The driver drops its PTY after reaping its CLI and host.
+            // SAFETY: closing the master can send SIGHUP to this dedicated
+            // session leader. Ignore it during driver teardown only.
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        }
     }
 }

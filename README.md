@@ -36,13 +36,20 @@ accepted platform or model support.
   Object, macOS conservative supervision), supervise it through a bounded
   private protocol, confirm cleanup, then validate and publish its output.
   Cancellation, linked retry, shutdown and restart reconciliation are
-  implemented there. The store is transitioning to consolidated format v1
-  (`0x44334442`, schema version 1, `CR-SM-04`).
+  implemented there, alongside the three CPU reference adapter packages
+  (`--python-bin` / `--catalog-package`). Both normal and `test-support` builds
+  now use consolidated format v1 (`0x44334442`, schema version 1, `CR-SM-04`)
+  with read-only pre-RW zero-write refusal; full per-OS verification and `C-01`
+  closure (`T-11`) remain open.
 - **Windows.** Native Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64)
-  controlled-spine parity is implemented and verified across the workspace test
-  graphs and live `test.mesh-copy@fixture-r2` CLI/provider/matrix suites. Real
-  model preparation, NVIDIA CUDA inference, installers, and physical power-loss
-  durability remain open.
+  controlled-spine parity (`PH-2-PRE`) and the scoped native Windows adapter
+  foundation (`FEAT-15` Group A, conformance kit 1.1) are verified across the
+  workspace test graphs and live `test.mesh-copy@fixture-r2` / reference-adapter
+  suites. Controlled native Windows pre-GPU offline-denial proof (`FEAT-15`
+  Group B / Option 2b) and `C-01` (`T-11`) closure remain open, and exact-profile
+  production qualification (`FEAT-08a` / `FEAT-12`), ordinary model support,
+  NVIDIA CUDA inference, installers, and physical power-loss durability remain
+  separate open gates.
 - **macOS.** Worker trees that never fork reach confirmed cleanup in native
   tests; a tree that forks is reported as unconfirmed until forked-descendant
   closure is implemented.
@@ -50,7 +57,10 @@ accepted platform or model support.
 - **CLI execution and controlled-spine proof (`CJ-G1`).** The CLI implements
   `auth setup --execution-access`, `auth authorize --execution-access`,
   foreground `run` (with `--output DIR`, `--execution-timeout-ms`,
-  `--observe-timeout-ms`, two-stage Ctrl+C, and inert Esc),
+  `--observe-timeout-ms`, two-stage Ctrl+C, and conditional interactive `Esc`
+  detachment on supported interactive terminals — inert before acceptance,
+  during cancel-wait, and on unsupported/noninteractive terminals; native
+  Windows and WSL2 verified, native macOS and bare-metal Ubuntu gates open),
   `jobs watch|wait|cancel|retry`, and execution/retry `jobs recover`. Against
   the explicit `test-support` host (`execution_test_host` provisioned via
   `execution_fixture_tool enroll-and-export`), the complete controlled

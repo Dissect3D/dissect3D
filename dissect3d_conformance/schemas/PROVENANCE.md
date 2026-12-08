@@ -9,10 +9,14 @@ working. Line endings are pinned to LF in `.gitattributes`.
 
 | File | Origin | SHA-256 |
 | --- | --- | --- |
-| `worker-execution/worker.schema.json` | FEAT-04 `d3d-worker/1` schema, `patompong-docs` `features/worker-execution/` at `96f722b` plus the accepted 2026-12-05 amendment widening `candidate.payload.files.maxItems` from 16 to 64 | `2882c0b5d8dc13b548e9458b8bf67de7021da582540892a3bc1de0e0c422895d` |
+| `worker-execution/worker.schema.json` | FEAT-04 `d3d-worker/1` schema, `patompong-docs` `features/worker-execution/` (`96f722b` + 2026-12-05 `CR-WK-03` `candidate.payload.files.maxItems` 16→64 + 2026-12-08 `CR-WK-02` optional `load`/`execute` `device_grant`) | `65d29e31fa5b8e7f646189bdeb902c72ca2ef20491098c4b1d478a016e8d5616` |
 | `adapter-platform/part-set-description.schema.json` | FEAT-15 `part-set-description/1.0`, `features/adapter-platform/` at `96f722b` | `309844740550d5876cf90b3f7b2906ce1ddc3257d1f5dd4d760fb7f873284309` |
 | `adapter-platform/part-set-manifest.schema.json` | FEAT-15 `part-set-1.0` manifest, `features/adapter-platform/` at `96f722b` | `5cdcbef2bfd57b14408e0f386bdff220ee9da1e6df4ed73b653d7568b7cc15ed` |
 | `durable-submission/wire.schema.json` | Durable-submission wire definitions referenced by the manifest schema, `features/durable-submission/` at `96f722b` | `78c884acc765ef933c5769ab2a1ef22e899b89ec201f609b4cb1bcb8b5f2a63c` |
 
-Copied 2026-12-05 byte for byte. A change to an accepted schema needs a new
-copy, a new pin and, if it changes what the kit checks, a new kit version.
+Copied 2026-12-05 byte for byte; `worker.schema.json` updated 2026-12-08 for
+already-approved `CR-WK-02` optional `device_grant` on `load`/`execute` (strictly
+additive/compatible; does not alter kit 1.1 CPU checks or invalidate kit 1.1 CPU
+foundation evidence, so `KIT_VERSION` stays `1.1`). A change to an accepted
+schema needs a new copy, a new pin and, if it changes what the kit checks, a new
+kit version.

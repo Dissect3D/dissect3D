@@ -70,6 +70,99 @@ fn failed_initialization_rolls_back_file_backed_schema_and_markers() {
 }
 
 #[test]
+fn interrupted_first_init_after_wal_transition_recovers_cleanly_on_restart() {
+    for precreate_empty in [false, true] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root_path = directory.path().join("engine");
+        let root =
+            OwnedRoot::create_private(&root_path, RootPurpose::EngineData).expect("private root");
+        if precreate_empty {
+            root.write_atomic(&RelativePath::parse(DATABASE_NAME).unwrap(), &[])
+                .expect("zero-byte database");
+        }
+
+        assert!(matches!(
+            open_database_with_init_hook(&root, &CorePolicy::default(), || Err(
+                CoreError::StoreUnavailable
+            )),
+            Err(CoreError::StoreUnavailable)
+        ));
+
+        // Canonical metadata.sqlite3 must remain absent/empty and without sidecars
+        // after an interruption between PRAGMA journal_mode=WAL and schema commit.
+        if precreate_empty {
+            assert_eq!(
+                std::fs::metadata(root_path.join(DATABASE_NAME))
+                    .expect("zero-byte canonical db")
+                    .len(),
+                0
+            );
+        } else {
+            assert!(!root_path.join(DATABASE_NAME).exists());
+        }
+        assert!(!root_path.join(format!("{DATABASE_NAME}-wal")).exists());
+        assert!(!root_path.join(format!("{DATABASE_NAME}-shm")).exists());
+        assert!(root_path.join("metadata.sqlite3.init").exists());
+
+        // Normal restart recovers cleanly without stranding the root.
+        let connection = open_database(&root, &CorePolicy::default()).expect("restart recovery");
+        let app_id: i64 = connection
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .expect("application_id");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        let active_sessions: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM service_sessions WHERE termination='active'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("active sessions");
+        let total_sessions: i64 = connection
+            .query_row("SELECT count(*) FROM service_sessions", [], |row| {
+                row.get(0)
+            })
+            .expect("total sessions");
+        assert_eq!(app_id, APPLICATION_ID);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(active_sessions, 1);
+        assert_eq!(total_sessions, 1);
+        assert!(!root_path.join("metadata.sqlite3.init").exists());
+        assert!(!root_path.join("metadata.sqlite3.init-wal").exists());
+        assert!(!root_path.join("metadata.sqlite3.init-shm").exists());
+    }
+}
+
+#[test]
+fn compatible_reopen_cleans_up_leftover_init_staging_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root_path = directory.path().join("engine");
+    let root =
+        OwnedRoot::create_private(&root_path, RootPurpose::EngineData).expect("private root");
+    drop(open_database(&root, &CorePolicy::default()).expect("initial open"));
+
+    for name in [
+        "metadata.sqlite3.init",
+        "metadata.sqlite3.init-wal",
+        "metadata.sqlite3.init-shm",
+    ] {
+        root.write_atomic(&RelativePath::parse(name).unwrap(), b"stale staging bytes")
+            .expect("plant stale staging file");
+    }
+
+    let reopened = open_database(&root, &CorePolicy::default()).expect("reopen cleans staging");
+    drop(reopened);
+    assert!(!root_path.join("metadata.sqlite3.init").exists());
+    assert!(!root_path.join("metadata.sqlite3.init-wal").exists());
+    assert!(!root_path.join("metadata.sqlite3.init-shm").exists());
+}
+
+#[test]
 fn native_signal_shutdown_has_a_durable_identity_and_restart_marks_it_interrupted() {
     let mut connection = Connection::open_in_memory().expect("in-memory metadata");
     initialize_schema(&mut connection).expect("initial schema");

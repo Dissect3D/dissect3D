@@ -8,16 +8,23 @@
               allowances do not recognize; Rule 6 permits unwrap in tests"
 )]
 use super::allocations::DispatchEvidence;
+#[cfg(not(target_os = "macos"))]
 use super::cleanup::{AttemptRef, CleanupOutcome, CleanupReport};
 use super::execution_page_tests::reopen;
+#[cfg(not(target_os = "macos"))]
 use super::launch_identity_tests::record_launch;
-use super::retry_tests::{accept, authorize, db};
+#[cfg(not(target_os = "macos"))]
+use super::retry_tests::authorize;
+use super::retry_tests::{accept, db};
 use super::*;
 use crate::domain::resources::{DeviceSample, PhysicalDeviceId, SampledMemory};
-use crate::execution::recovery::{HoldTarget, Recovered, reconcile, reconcile_all};
+use crate::execution::recovery::reconcile_all;
+#[cfg(not(target_os = "macos"))]
+use crate::execution::recovery::{HoldTarget, Recovered, reconcile};
 
 const GIB: u64 = 1 << 30;
 const GPU_A: &str = "GPU-0123abcd-0000-4000-8000-00000000000a";
+#[cfg(not(target_os = "macos"))]
 const GPU_B: &str = "GPU-0123abcd-0000-4000-8000-00000000000b";
 
 /// A sample whose probe starts now, after any evidence established earlier.
@@ -38,6 +45,7 @@ fn discrete(device: &str, gpu: &str, total: u64, free: u64) -> DeviceSample {
 
 /// A discrete job grant on GPU_A (20 GiB total, 16 GiB free baseline) whose
 /// launch identity is recorded, as a crashed engine leaves it.
+#[cfg(not(target_os = "macos"))]
 fn launched_grant(f: &Fixture, key: &str) -> execution::DispatchRecord {
     let job = accept(f, key).job_id;
     let resolved: String = db(f)
@@ -99,11 +107,13 @@ fn facts(f: &Fixture, job: &dissect3d_api::JobId) -> Facts {
         .unwrap()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn only_hold(recovered: &Recovered) -> &crate::execution::recovery::UnresolvedHold {
     assert_eq!(recovered.holds.len(), 1, "{:?}", recovered.report);
     &recovered.holds[0]
 }
 
+#[cfg(not(target_os = "macos"))]
 fn settle(
     f: &Fixture,
     hold: &crate::execution::recovery::UnresolvedHold,
@@ -456,6 +466,7 @@ fn reconciliation_pages_past_more_than_a_batch_of_persistent_faults() {
 }
 
 /// A standalone idle grant on `sample`, its launch bound when `launched`.
+#[cfg(not(target_os = "macos"))]
 fn idle(f: &Fixture, sample: DeviceSample, launched: bool) -> super::allocations::IdleGrant {
     let grant = f
         .store
@@ -477,6 +488,7 @@ fn idle(f: &Fixture, sample: DeviceSample, launched: bool) -> super::allocations
     grant
 }
 
+#[cfg(not(target_os = "macos"))]
 fn allocation_state(f: &Fixture, id: &super::allocations::AllocationId) -> Option<String> {
     db(f)
         .query_row(

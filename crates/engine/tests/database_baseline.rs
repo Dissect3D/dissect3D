@@ -195,12 +195,13 @@ async fn assert_refusal(label: &str, fixture: &Fixture) {
     assert_eq!(records[0]["code"], "persistence_unavailable");
 }
 
-const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 6] = [
+const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 7] = [
     ("development v10", DEV_ID, 10),
     ("development v11", DEV_ID, 11),
     ("future v2", V1_ID, 2),
     ("future v99", V1_ID, 99),
     ("version zero", V1_ID, 0),
+    ("unidentified zero markers", 0, 0),
     ("foreign SQLite", 0x1234_5678, 1),
 ];
 
@@ -322,4 +323,29 @@ fn both_builds_initialize_and_reopen_the_consolidated_v1_schema() {
         assert_eq!(count, 1, "v1 table {table}");
     }
     assert!(!fixture.path.join("recovery").exists());
+}
+
+#[test]
+fn leftover_init_staging_files_do_not_strand_fresh_store_open() {
+    for empty_main in [false, true] {
+        let fixture = Fixture::new();
+        if empty_main {
+            fixture.write(DB, &[]);
+        }
+        fixture.write("metadata.sqlite3.init", b"interrupted init page");
+        fixture.write("metadata.sqlite3.init-wal", b"interrupted wal");
+        fixture.write("metadata.sqlite3.init-shm", b"interrupted shm");
+
+        let store = fixture
+            .open_actor()
+            .expect("fresh open recovers from interrupted staging");
+        let _identity = store.identity().expect("valid store identity");
+        drop(store);
+
+        assert!(fixture.path.join(DB).is_file());
+        assert!(!fixture.path.join("metadata.sqlite3.init").exists());
+        assert!(!fixture.path.join("metadata.sqlite3.init-wal").exists());
+        assert!(!fixture.path.join("metadata.sqlite3.init-shm").exists());
+        assert!(!fixture.path.join("recovery").exists());
+    }
 }

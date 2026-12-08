@@ -9,8 +9,10 @@
 //! independent process handles, on Unix a pid checked against its recorded
 //! start identity. Injected faults (a failing identity callback) are tested
 //! separately from actual OS observations.
+#[cfg(not(target_os = "macos"))]
+use dissect3d_platform::CleanupConfirmed;
 use dissect3d_platform::{
-    CleanupConfirmed, ProcessIdentity, ProcessWatcher, WorkerCommand, WorkerIdentity, WorkerProcess,
+    ProcessIdentity, ProcessWatcher, WorkerCommand, WorkerIdentity, WorkerProcess,
 };
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -58,6 +60,7 @@ pub(crate) struct IdleTree {
     pub(crate) dir: tempfile::TempDir,
     pub(crate) root: Option<ProcessWatcher>,
     pub(crate) child: Option<ProcessWatcher>,
+    forked: bool,
     log: Vec<Handshake>,
 }
 
@@ -65,8 +68,17 @@ impl IdleTree {
     /// Launch the root held at its start gate. Nothing runs until
     /// [`IdleTree::identity_recorded`].
     pub(crate) fn launch(nonce: [u8; 16]) -> Result<Self, FixtureError> {
+        Self::launch_worker(nonce, true, |_| Ok(()))
+    }
+
+    pub(crate) fn launch_worker(
+        nonce: [u8; 16],
+        forked: bool,
+        configure: impl FnOnce(&mut WorkerCommand) -> Result<(), dissect3d_platform::PlatformError>,
+    ) -> Result<Self, FixtureError> {
         let dir = tempfile::tempdir().map_err(|_| FixtureError::Native)?;
-        let mut command = member_command(dir.path(), "root")?;
+        let mut command = member_command(dir.path(), if forked { "root" } else { "single" })?;
+        configure(&mut command).map_err(|_| FixtureError::Native)?;
         command.start_gate(None).map_err(|_| FixtureError::Native)?;
         let process = WorkerProcess::launch(command, nonce).map_err(|_| FixtureError::Native)?;
         Ok(Self {
@@ -74,6 +86,7 @@ impl IdleTree {
             dir,
             root: None,
             child: None,
+            forked,
             log: Vec::new(),
         })
     }
@@ -106,16 +119,18 @@ impl IdleTree {
         self.step(Handshake::IdentityRecorded)
     }
 
-    /// Wait for both members, then hold a handle to each.
+    /// Wait for every member, then hold a handle to each.
     pub(crate) fn tree_live(&mut self, timeout: Duration) -> Result<(), FixtureError> {
         let deadline = Instant::now() + timeout;
         let root = wait_identity(self.dir.path(), "root", deadline)?;
-        let child = wait_identity(self.dir.path(), "child", deadline)?;
         if root != self.identity().process {
             return Err(FixtureError::Native);
         }
         self.root = Some(ProcessWatcher::new(&root).map_err(|_| FixtureError::Native)?);
-        self.child = Some(ProcessWatcher::new(&child).map_err(|_| FixtureError::Native)?);
+        if self.forked {
+            let child = wait_identity(self.dir.path(), "child", deadline)?;
+            self.child = Some(ProcessWatcher::new(&child).map_err(|_| FixtureError::Native)?);
+        }
         self.step(Handshake::TreeLive)
     }
 
@@ -145,6 +160,7 @@ impl IdleTree {
     }
 
     /// Native whole-tree confirmation, checked against the startup handles.
+    #[cfg(not(target_os = "macos"))]
     fn whole_tree_confirmed(
         &mut self,
         timeout: Duration,
@@ -169,6 +185,7 @@ impl IdleTree {
     fn probe_started(&mut self) -> Result<(), FixtureError> {
         self.step(Handshake::ProbeStarted)
     }
+    #[cfg(not(target_os = "macos"))]
     fn durable_commit(&mut self) -> Result<(), FixtureError> {
         self.step(Handshake::DurableCommit)
     }
@@ -247,12 +264,23 @@ fn the_held_tree_goes_through_every_handshake_in_order() {
     assert_eq!(tree.probe_started(), Err(FixtureError::Order));
     tree.before_stop().unwrap();
     tree.root_exited_descendant_live(STEP).unwrap();
-    let confirmed = tree.whole_tree_confirmed(STEP).unwrap();
-    assert_eq!(confirmed.identity(), &tree.identity());
-    tree.probe_started().unwrap();
-    tree.durable_commit().unwrap();
-    assert_eq!(tree.log, ORDER);
-    assert_eq!(tree.durable_commit(), Err(FixtureError::Order));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let confirmed = tree.whole_tree_confirmed(STEP).unwrap();
+        assert_eq!(confirmed.identity(), &tree.identity());
+        tree.probe_started().unwrap();
+        tree.durable_commit().unwrap();
+        assert_eq!(tree.log, ORDER);
+        assert_eq!(tree.durable_commit(), Err(FixtureError::Order));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(matches!(
+            tree.process.terminate_tree(Instant::now() + STEP),
+            Err(dissect3d_platform::CleanupFault::OwnershipLost),
+        ));
+        assert_eq!(tree.log, ORDER[..4]);
+    }
 }
 
 #[test]

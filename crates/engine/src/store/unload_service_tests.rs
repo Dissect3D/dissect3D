@@ -32,16 +32,23 @@ const HELD: u64 = 4_000_000_000;
 struct LiveIdle {
     allocation: crate::store::allocations::AllocationId,
     root: Arc<dissect3d_platform::ProcessWatcher>,
-    child: Arc<dissect3d_platform::ProcessWatcher>,
+    child: Option<Arc<dissect3d_platform::ProcessWatcher>>,
     dir: tempfile::TempDir,
 }
 
 impl LiveIdle {
-    fn alive(&self) -> (bool, bool) {
-        (
-            !self.root.wait(Duration::ZERO).unwrap(),
-            !self.child.wait(Duration::ZERO).unwrap(),
-        )
+    fn members(&self) -> impl Iterator<Item = &Arc<dissect3d_platform::ProcessWatcher>> {
+        std::iter::once(&self.root).chain(self.child.iter())
+    }
+
+    fn all_alive(&self) -> bool {
+        self.members()
+            .all(|member| !member.wait(Duration::ZERO).unwrap())
+    }
+
+    fn all_stopped(&self) -> bool {
+        self.members()
+            .all(|member| member.wait(Duration::ZERO).unwrap())
     }
 }
 
@@ -171,7 +178,12 @@ fn host_with(reclamation_timeout_ms: u64, gated: bool) -> Host {
                 woken.fetch_add(1, Ordering::SeqCst);
             }),
         )
-        .with_stop_gate(Arc::clone(&gate)),
+        .with_stop_gate(Arc::clone(&gate))
+        .with_recovery(
+            Arc::default(),
+            Arc::default(),
+            Arc::new(OwnedRoot::open(&path, RootPurpose::EngineData).unwrap()),
+        ),
     );
     Host {
         _dir: dir,
@@ -213,14 +225,17 @@ impl Host {
         .unwrap()
     }
 
-    /// A live contained root and descendant held by a standalone grant: the
-    /// launch identity is recorded in the Store before the gate opens, then
-    /// the engine's projection owns the native tree. Returns the allocation,
-    /// both member witnesses and the fixture folder.
+    /// A live contained idle allocation. Tests of successful unload use a
+    /// single worker on macOS, whose guardian cannot confirm forked closure.
     async fn live_tree(&self) -> LiveIdle {
         let grant = self.prepared().await;
-        self.live_tree_for(grant, "cuda:0", MemoryModel::DiscreteVram)
-            .await
+        self.live_tree_for(
+            grant,
+            "cuda:0",
+            MemoryModel::DiscreteVram,
+            !cfg!(target_os = "macos"),
+        )
+        .await
     }
 
     /// A live tree on a unified-memory device: fresh observation after
@@ -244,8 +259,13 @@ impl Host {
         .await
         .unwrap()
         .unwrap();
-        self.live_tree_for(grant, "mps:0", MemoryModel::UnifiedMemory)
-            .await
+        self.live_tree_for(
+            grant,
+            "mps:0",
+            MemoryModel::UnifiedMemory,
+            !cfg!(target_os = "macos"),
+        )
+        .await
     }
 
     async fn live_tree_for(
@@ -253,12 +273,13 @@ impl Host {
         grant: crate::store::allocations::IdleGrant,
         device: &str,
         memory_model: MemoryModel,
+        forked: bool,
     ) -> LiveIdle {
         let id = grant.grant.allocation_id.clone();
         let store = Arc::clone(&self.store);
         let recorded = id.clone();
         let tree = tokio::task::spawn_blocking(move || {
-            let mut tree = IdleTree::launch(grant.launch_nonce).unwrap();
+            let mut tree = IdleTree::launch_worker(grant.launch_nonce, forked, |_| Ok(())).unwrap();
             tree.identity_recorded(|identity| {
                 store
                     .record_idle_launch(recorded, identity.clone())
@@ -300,7 +321,7 @@ impl Host {
         LiveIdle {
             allocation: id,
             root: Arc::new(root.unwrap()),
-            child: Arc::new(child.unwrap()),
+            child: child.map(Arc::new),
             dir,
         }
     }
@@ -329,6 +350,8 @@ impl Host {
             .await
             .unwrap();
         let store = Arc::clone(&self.store);
+        #[cfg(target_os = "macos")]
+        let root_path = self._dir.path().join("engine");
         let grant = tokio::task::spawn_blocking(move || {
             let grant = store
                 .prepare_idle_allocation(crate::store::allocations::NewIdleAllocation {
@@ -338,14 +361,39 @@ impl Host {
                     sample,
                 })
                 .unwrap();
-            let mut identity = crate::store::cleanup::test_identity(
-                "ses_00000000000000000000000000000000",
-                "idle",
-            );
-            identity.session_nonce = grant.launch_nonce;
-            store
-                .record_idle_launch(grant.grant.allocation_id.clone(), identity)
+            #[cfg(target_os = "macos")]
+            {
+                let root = OwnedRoot::open(&root_path, RootPurpose::EngineData).unwrap();
+                let locator = grant.grant.allocation_id.locator().unwrap();
+                root.ensure_private_directory(&locator).unwrap();
+                let mut tree = IdleTree::launch_worker(grant.launch_nonce, false, |command| {
+                    command.guardian_verdict_directory(&root, &locator)
+                })
                 .unwrap();
+                tree.identity_recorded(|identity| {
+                    store
+                        .record_idle_launch(grant.grant.allocation_id.clone(), identity.clone())
+                        .map_err(|_| ())
+                })
+                .unwrap();
+                tree.tree_live(STEP).unwrap();
+                std::fs::write(tree.dir.path().join("stop-root"), b"").unwrap();
+                assert!(tree.root.as_ref().unwrap().wait(STEP).unwrap());
+                tree.process
+                    .terminate_tree(std::time::Instant::now() + STEP)
+                    .unwrap();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut identity = crate::store::cleanup::test_identity(
+                    "ses_00000000000000000000000000000000",
+                    "idle",
+                );
+                identity.session_nonce = grant.launch_nonce;
+                store
+                    .record_idle_launch(grant.grant.allocation_id.clone(), identity)
+                    .unwrap();
+            }
             grant.grant
         })
         .await
@@ -631,7 +679,7 @@ async fn permanent_store_loss_ends_unload_without_fabricating_release() {
             .await,
         "release retried a permanently disconnected Store actor"
     );
-    assert_eq!(tree.alive(), (false, false));
+    assert!(tree.all_stopped());
     assert_eq!(
         host.allocation_state(&tree.allocation).as_deref(),
         Some("held")
@@ -655,11 +703,8 @@ async fn permanent_store_loss_ends_unload_without_fabricating_release() {
 async fn a_live_tree_is_accepted_before_termination_and_stopped_before_reclamation() {
     let host = host_with(5_000, true);
     let tree = host.live_tree().await;
-    assert_eq!(tree.alive(), (true, true));
-    host.watched
-        .lock()
-        .unwrap()
-        .extend([Arc::clone(&tree.root), Arc::clone(&tree.child)]);
+    assert!(tree.all_alive());
+    host.watched.lock().unwrap().extend(tree.members().cloned());
     // The caller disconnects once acceptance has committed: the engine owns
     // the release from then on.
     let service = Arc::clone(&host.service);
@@ -681,11 +726,7 @@ async fn a_live_tree_is_accepted_before_termination_and_stopped_before_reclamati
         OperationState::Queued | OperationState::Running
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        tree.alive(),
-        (true, true),
-        "nothing stops before the barrier"
-    );
+    assert!(tree.all_alive(), "nothing stops before the barrier");
     assert_eq!(
         host.allocation_state(&tree.allocation).as_deref(),
         Some("held")
@@ -699,7 +740,7 @@ async fn a_live_tree_is_accepted_before_termination_and_stopped_before_reclamati
     );
     // Both members exited, each witnessed independently, and no probe ran
     // while either was alive.
-    assert_eq!(tree.alive(), (false, false));
+    assert!(tree.all_stopped());
     assert_eq!(host.probes_beside_live_tree.load(Ordering::SeqCst), 0);
     host.tracked_becomes(0).await;
     assert_eq!(
@@ -716,7 +757,7 @@ async fn a_live_tree_is_accepted_before_termination_and_stopped_before_reclamati
     assert_eq!(replay.operation_id, accepted.operation_id);
     host.gate.add_permits(1);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(replacement.alive(), (true, true), "a replay stops nothing");
+    assert!(replacement.all_alive(), "a replay stops nothing");
     assert_eq!(
         host.allocation_state(&replacement.allocation).as_deref(),
         Some("held")
@@ -726,20 +767,27 @@ async fn a_live_tree_is_accepted_before_termination_and_stopped_before_reclamati
     assert!(!cleanup.replayed);
     let done = host.settled(&cleanup.operation_id).await;
     assert_eq!(done.state, OperationState::Succeeded);
-    assert_eq!(replacement.alive(), (false, false));
+    assert!(replacement.all_stopped());
     drop((tree.dir, replacement.dir));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_root_that_exits_first_stays_held_until_the_whole_tree_is_cleaned_up() {
     let host = host_with(5_000, true);
-    let tree = host.live_tree().await;
+    let tree = host
+        .live_tree_for(
+            host.prepared().await,
+            "cuda:0",
+            MemoryModel::DiscreteVram,
+            true,
+        )
+        .await;
     let receipt = host.unload("u-orphan").await.unwrap();
     // The root exits by itself while its descendant keeps running: the
     // interim state is still held and never success.
     std::fs::write(tree.dir.path().join("stop-root"), b"").unwrap();
     assert!(tree.root.wait(STEP).unwrap(), "the root exits");
-    assert_eq!(tree.alive(), (false, true));
+    assert!(!tree.child.as_ref().unwrap().wait(Duration::ZERO).unwrap());
     let interim = bound(&host, "u-orphan").await.unwrap();
     assert!(matches!(
         interim.state,
@@ -752,12 +800,23 @@ async fn a_root_that_exits_first_stays_held_until_the_whole_tree_is_cleaned_up()
     assert_eq!(host.tracked(), HELD);
     host.gate.add_permits(1);
     let done = host.settled(&receipt.operation_id).await;
-    assert_eq!(done.state, OperationState::Succeeded);
-    assert_eq!(
-        tree.alive(),
-        (false, false),
-        "the descendant is cleaned up too"
-    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(done.state, OperationState::Succeeded);
+        assert!(tree.all_stopped(), "the descendant is cleaned up too");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            (done.state, done.error.as_deref()),
+            (OperationState::Failed, Some("cleanup_unconfirmed"))
+        );
+        assert_eq!(
+            host.allocation_state(&tree.allocation).as_deref(),
+            Some("fault")
+        );
+        assert_eq!(host.tracked(), HELD);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -802,7 +861,7 @@ async fn all_loaded_needs_every_member_and_unified_memory_still_needs_tree_clean
     // One member's sequence runs; the receipt waits for the other.
     host.gate.add_permits(1);
     let deadline = std::time::Instant::now() + STEP;
-    while discrete.alive() == (true, true) && unified.alive() == (true, true) {
+    while discrete.all_alive() && unified.all_alive() {
         assert!(std::time::Instant::now() < deadline, "no member stopped");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -818,10 +877,9 @@ async fn all_loaded_needs_every_member_and_unified_memory_still_needs_tree_clean
         (done.state, done.phase.as_str()),
         (OperationState::Succeeded, "unload_committed")
     );
-    assert_eq!(discrete.alive(), (false, false));
-    assert_eq!(
-        unified.alive(),
-        (false, false),
+    assert!(discrete.all_stopped());
+    assert!(
+        unified.all_stopped(),
         "unified memory still needs tree cleanup"
     );
     for member in [&discrete.allocation, &unified.allocation] {

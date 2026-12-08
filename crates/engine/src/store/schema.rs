@@ -15,22 +15,62 @@ pub(super) fn open_internal_database(path: &Path) -> Result<Connection, CoreErro
         .map_err(|_| CoreError::StoreUnavailable)
 }
 
+const INIT_STAGING_NAME: &str = "metadata.sqlite3.init";
+const INIT_STAGING_SIDECARS: [&str; 4] = [
+    INIT_STAGING_NAME,
+    "metadata.sqlite3.init-wal",
+    "metadata.sqlite3.init-shm",
+    "metadata.sqlite3.init-journal",
+];
+const MAX_FRESH_INIT_DB_BYTES: usize = 4 * 1024 * 1024;
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
 pub(super) fn open_database(
     root: &OwnedRoot,
     policy: &CorePolicy,
+) -> Result<Connection, CoreError> {
+    open_database_inner(root, policy, || Ok(()))
+}
+
+#[cfg(test)]
+pub(super) fn open_database_with_init_hook(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<Connection, CoreError> {
+    open_database_inner(root, policy, after_wal_before_commit)
+}
+
+fn open_database_inner(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<Connection, CoreError> {
     use super::preflight::{PreflightStatus, verify_store_format};
 
     let status = verify_store_format(root, APPLICATION_ID, SCHEMA_VERSION)?;
     let database = RelativePath::parse(DATABASE_NAME).map_err(CoreError::Platform)?;
-    if status == PreflightStatus::FreshMissing {
-        root.write_atomic(&database, &[])
-            .map_err(CoreError::Platform)?;
+    if status == PreflightStatus::Compatible {
+        remove_init_staging(root)?;
+        // The fixed path is inside the private root held under the authority lease.
+        // SQLite's standard VFS also rejects a final-component symlink.
+        let path = root.path_for_native_vfs(&database);
+        let mut connection = open_configured_connection(&path, policy)?;
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(CoreError::StoreIncompatible);
+        }
+        initialize_schema(&mut connection)?;
+        verify_pragmas(&connection)?;
+        return Ok(connection);
     }
-    // The fixed path is inside the private root held under the authority lease.
-    // SQLite's standard VFS also rejects a final-component symlink.
-    let path = root.path_for_native_vfs(&database);
-    let mut connection = open_internal_database(&path)?;
+    initialize_fresh_database(root, policy, &database, after_wal_before_commit)
+}
+
+fn open_configured_connection(path: &Path, policy: &CorePolicy) -> Result<Connection, CoreError> {
+    let connection = open_internal_database(path)?;
     connection
         .set_limit(
             limits::Limit::SQLITE_LIMIT_LENGTH,
@@ -43,18 +83,99 @@ pub(super) fn open_database(
         ))
         .map_err(|_| CoreError::StoreUnavailable)?;
     configure_connection(&connection)?;
-    let journal_pragma = if status == PreflightStatus::Compatible {
-        "PRAGMA journal_mode"
-    } else {
-        "PRAGMA journal_mode=WAL"
-    };
+    Ok(connection)
+}
+
+fn remove_init_staging(root: &OwnedRoot) -> Result<(), CoreError> {
+    for name in INIT_STAGING_SIDECARS {
+        let path = RelativePath::parse(name).map_err(CoreError::Platform)?;
+        match root.remove_file(&path) {
+            Ok(()) | Err(PlatformError::NotFound) => {}
+            Err(error) => return Err(CoreError::Platform(error)),
+        }
+    }
+    Ok(())
+}
+
+fn verify_staged_header(bytes: &[u8]) -> Result<(), CoreError> {
+    if bytes.len() < 100 || &bytes[..16] != SQLITE_MAGIC || bytes[18..20] != [2, 2] {
+        return Err(CoreError::StoreUnavailable);
+    }
+    let version = i64::from(i32::from_be_bytes([
+        bytes[60], bytes[61], bytes[62], bytes[63],
+    ]));
+    let app_id = i64::from(i32::from_be_bytes([
+        bytes[68], bytes[69], bytes[70], bytes[71],
+    ]));
+    if app_id != APPLICATION_ID || version != SCHEMA_VERSION {
+        return Err(CoreError::StoreUnavailable);
+    }
+    Ok(())
+}
+
+/// Stage, initialize, checkpoint, close, and verify a fresh database before
+/// publishing it atomically into `metadata.sqlite3`.
+///
+/// An interruption after `PRAGMA journal_mode=WAL` and before the schema
+/// markers commit leaves `metadata.sqlite3` absent or empty so restart
+/// recovers cleanly, while preflight continues to refuse unidentified
+/// non-empty `0/0` stores read-only.
+fn initialize_fresh_database(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    database: &RelativePath,
+    after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<Connection, CoreError> {
+    remove_init_staging(root)?;
+    let staged = RelativePath::parse(INIT_STAGING_NAME).map_err(CoreError::Platform)?;
+    root.write_atomic(&staged, &[])
+        .map_err(CoreError::Platform)?;
+    let staged_path = root.path_for_native_vfs(&staged);
+    {
+        let mut staged_conn = open_configured_connection(&staged_path, policy)?;
+        let journal_mode: String = staged_conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(CoreError::StoreIncompatible);
+        }
+        after_wal_before_commit()?;
+        initialize_schema(&mut staged_conn)?;
+        verify_pragmas(&staged_conn)?;
+        let (busy, _log, _checkpointed): (i64, i64, i64) = staged_conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        if busy != 0 {
+            return Err(CoreError::StoreUnavailable);
+        }
+    }
+    let bytes = root
+        .read_file(&staged, MAX_FRESH_INIT_DB_BYTES)
+        .map_err(CoreError::Platform)?;
+    verify_staged_header(&bytes)?;
+    root.write_atomic(database, &bytes)
+        .map_err(CoreError::Platform)?;
+    remove_init_staging(root)?;
+
+    let path = root.path_for_native_vfs(database);
+    let connection = open_configured_connection(&path, policy)?;
     let journal_mode: String = connection
-        .query_row(journal_pragma, [], |row| row.get(0))
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .map_err(|_| CoreError::StoreUnavailable)?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(CoreError::StoreIncompatible);
     }
-    initialize_schema(&mut connection)?;
+    let app_id: i64 = connection
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    if app_id != APPLICATION_ID || version != SCHEMA_VERSION {
+        return Err(CoreError::StoreIncompatible);
+    }
     verify_pragmas(&connection)?;
     Ok(connection)
 }

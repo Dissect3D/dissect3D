@@ -40,23 +40,25 @@ fn member(mode: &str, child_args: &[&str]) -> Result<(), ()> {
         std::thread::sleep(MEMBER_LIFETIME);
         return Ok(());
     }
-    if mode != "root" {
+    if mode != "root" && !(cfg!(test) && mode == "single") {
         return Err(());
     }
     if !matches!(dissect3d_platform::worker_wait_start_gate(), Ok(Some(_))) {
         return std::fs::write(dir.join("refused"), b"").map_err(|_| ());
     }
     record("root")?;
-    let mut child = std::process::Command::new(std::env::current_exe().map_err(|_| ())?);
-    child
-        .args(child_args)
-        .env(MODE_ENV, "child")
-        .env_remove(dissect3d_platform::WORKER_GATE_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // The descendant deliberately remains live after an early root exit.
-    drop(child.spawn().map_err(|_| ())?);
+    if mode == "root" {
+        let mut child = std::process::Command::new(std::env::current_exe().map_err(|_| ())?);
+        child
+            .args(child_args)
+            .env(MODE_ENV, "child")
+            .env_remove(dissect3d_platform::WORKER_GATE_ENV)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // The descendant deliberately remains live after an early root exit.
+        drop(child.spawn().map_err(|_| ())?);
+    }
     let deadline = Instant::now() + MEMBER_LIFETIME;
     while !dir.join("stop-root").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));

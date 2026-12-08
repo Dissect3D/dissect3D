@@ -108,11 +108,17 @@ them stable when you move code. Everything else is crate-private.
 
 ### Earlier development stores
 
-If an earlier development store prevents startup, stop the engine and preserve
-the entire data root together, including SQLite sidecars, recovery images,
-inputs, and results. To start fresh, point the engine and client configuration
-at a new private data root. Keep the old root for recovery and avoid mixing its
-database or files into the new root.
+If an earlier, foreign, malformed, or unsupported future store prevents startup
+(`StoreIncompatible`), stop any active engine (`dissect3d engine stop`) and
+preserve the entire data root together as one unit, including SQLite sidecars
+(`-wal`, `-shm`, `-journal`), recovery images, inputs, results, and any prepared
+blobs/installations. To start fresh, point the engine and CLI at a new private
+data root (`dissect3d-engine --data-root <NEW_ABSOLUTE_PATH>` or
+`dissect3d config set connection.data_root <NEW_ABSOLUTE_PATH>`) and run a fresh
+`dissect3d auth setup` (a new root creates a new installation identity and CA).
+Keep the old root for recovery and never mix its database or external files into
+the new root. (See `CT-STORAGE-META §2` in the maintainers' docs for the
+governing preservation-first recovery procedure.)
 
 ## Dependency rules
 
@@ -223,11 +229,13 @@ Windows Job Object to close pipes inherited by subprocesses. The engine's
 native evidence comes from the separate connected attempt. Adding an adapter
 for an existing task shape needs a package and an adapter module.
 
-The native Windows foundation uses kit 1.1 and runs seven selected checks.
-The selected rows and process exit code govern each diagnostic. The full
-report's overall verdict covers all eight checks. Kit 1.2 and the controlled
-Windows pre-GPU denial proof depend on the shared-contract changes
-`CR-WK-04`, `CR-ART-03` and `CR-CAT-03`. Exact-profile support has its own gate.
+The accepted native Windows foundation (Group A) uses kit 1.1 and runs seven
+selected checks. The selected rows and process exit code govern each diagnostic;
+the full report's overall verdict covers all eight checks. The still-open
+controlled Windows pre-GPU denial proof (Option 2b, Checkpoints 4/5a) builds on
+approved `CR-WK-04`/`CR-WK-05` and `CR-ART-03`/`CR-ART-04`; `CR-CAT-03`,
+Checkpoint 5b, and kit 1.2 qualification follow-on remain deferred. Exact-profile
+qualification and ordinary support have their own gates.
 
 ## Tests and fixtures
 

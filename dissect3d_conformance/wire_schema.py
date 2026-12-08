@@ -20,7 +20,7 @@ DESCRIPTION = "adapter-platform/part-set-description.schema.json"
 MANIFEST = "adapter-platform/part-set-manifest.schema.json"
 WIRE = "durable-submission/wire.schema.json"
 PINNED = {
-    WORKER: "2882c0b5d8dc13b548e9458b8bf67de7021da582540892a3bc1de0e0c422895d",
+    WORKER: "65d29e31fa5b8e7f646189bdeb902c72ca2ef20491098c4b1d478a016e8d5616",
     DESCRIPTION: "309844740550d5876cf90b3f7b2906ce1ddc3257d1f5dd4d760fb7f873284309",
     MANIFEST: "5cdcbef2bfd57b14408e0f386bdff220ee9da1e6df4ed73b653d7568b7cc15ed",
     WIRE: "78c884acc765ef933c5769ab2a1ef22e899b89ec201f609b4cb1bcb8b5f2a63c",
