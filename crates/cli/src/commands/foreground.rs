@@ -25,10 +25,11 @@ use crate::commands::foreground::interrupt::{InterruptAction, InterruptStateMach
 use crate::commands::job_outcome::{Promise, exit_code, render_outcome};
 use crate::commands::observe::reconnect::{ReconnectContext, TrustPin};
 use crate::commands::observe::renderer::ControlAnnouncement;
-use crate::commands::observe::signals::TerminationSignals;
+use crate::commands::observe::signals::{CtrlCListener, ObservationSignals, TerminationSignals};
 use crate::commands::observe::{
     ObserveEnd, ObserveTimeout, PollStop, poll_foreground_observation, sleep_until_optional,
 };
+use crate::commands::preparation::handoff::{preparation_failure, prepare_for_run};
 use crate::commands::results::{DownloadError, DownloadReport, download_result};
 use crate::commands::{CommandError, CommandErrorContext, data_root, tokio_runtime};
 use crate::config::ConfigFile;
@@ -40,8 +41,9 @@ use crate::output::{
 use crate::submissions::execution::PendingExecutionRecord;
 use dissect3d_api::{
     Client, ClientError, ClientLimits, ExecutionCapability, ExecutionJobSnapshot,
-    ExecutionJobState, InputRef, JOB_CONTRACT, JobId, ModelLookup, ObservationScope, PageQuery,
-    SubmissionClientError, SubmissionId, SubmittedTask, TaskKey, TaskListQuery,
+    ExecutionJobState, InputRef, InventoryDetail, JOB_CONTRACT, JobId, ModelDetail, ModelLookup,
+    ObservationScope, PageQuery, SubmissionClientError, SubmissionId, SubmittedTask, TaskKey,
+    TaskListQuery,
 };
 use dissect3d_platform::{EscAvailability, InteractiveEscGuard, TerminalKey};
 use std::collections::BTreeMap;
@@ -74,7 +76,8 @@ pub(crate) fn run_foreground(
     }
     let cwd = std::env::current_dir()
         .map_err(|_| usage_error("Current working directory is unavailable"))?;
-    let (definition, policy) = ExecutionRequest::from_args(&args.definition, &cwd)?;
+    let (mut definition, policy) = ExecutionRequest::from_args(&args.definition, &cwd)?;
+    definition.validate_execution_features()?;
     let key = parse_or_generate_key(args.definition.idempotency_key.as_deref())?;
 
     let root = data_root(config, config_path).ok_or_else(|| CommandError {
@@ -96,7 +99,7 @@ pub(crate) fn run_foreground(
     let installation_id = credential.installation_id.clone();
     let client_id = credential.client_id.clone();
     let pin = TrustPin::from_initial(&engine, &credential).map_err(CommandError::connection)?;
-    let client = engine
+    let mut client = engine
         .client(credential)
         .map_err(CommandError::connection)?;
     let reconnect = ReconnectContext {
@@ -108,25 +111,77 @@ pub(crate) fn run_foreground(
     };
 
     let runtime = tokio_runtime();
-    let mode = runtime.block_on(detect_mode(&client))?;
+    let (operation, mut preparation_signals) = if args.prepare {
+        let (operation, signals) = match runtime.block_on(prepare_for_run(
+            &mut client,
+            &reconnect,
+            &mut definition,
+            args.allow_network_prepare,
+            observe_timeout,
+        )) {
+            Ok(operation) => operation,
+            Err(error) => {
+                runtime.shutdown_timeout(Duration::from_millis(250));
+                return Err(preparation_failure(error));
+            }
+        };
+        write_stderr_line(&format!(
+            "Phase 2: preparation operation {} succeeded. Checking job acceptance.",
+            operation.as_str()
+        ));
+        (Some(operation), Some(signals))
+    } else {
+        (None, None)
+    };
+    let job_error = |mut error: CommandError| {
+        if let Some(operation) = &operation {
+            error
+                .context
+                .get_or_insert_with(Default::default)
+                .operation_id = Some(operation.as_str().to_owned());
+        }
+        error
+    };
+    let mode = if let Some(signals) = preparation_signals.as_mut() {
+        let mode = runtime
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    () = signals.interrupted() => Ok(None),
+                    mode = detect_mode(&client) => mode.map(Some),
+                }
+            })
+            .map_err(job_error)?;
+        let Some(mode) = mode else {
+            runtime.shutdown_timeout(Duration::from_millis(250));
+            let mut result = before_send_interrupted();
+            if let Some(operation) = &operation {
+                result.outcome = result.outcome.with_operation_id(operation.as_str());
+            }
+            return Ok(result);
+        };
+        mode
+    } else {
+        runtime.block_on(detect_mode(&client)).map_err(job_error)?
+    };
     let ExecutionMode::Negotiated {
         capability,
         granted_operations,
     } = mode
     else {
-        return Err(operation_unavailable(
+        return Err(job_error(operation_unavailable(
             "Foreground run requires an engine advertising job_execution",
-        ));
+        )));
     };
     require_execution_ops(
         &capability,
         &granted_operations,
         &["inputs.create", "jobs.submit", "jobs.show"],
-    )?;
-    definition.validate_execution_features()?;
+    )
+    .map_err(job_error)?;
     let mut controls = {
         let _entered = runtime.enter();
-        ForegroundControls::install(non_interactive)?
+        ForegroundControls::install(non_interactive, preparation_signals).map_err(job_error)?
     };
 
     let result = runtime.block_on(async {
@@ -248,7 +303,12 @@ pub(crate) fn run_foreground(
     });
     drop(controls);
     runtime.shutdown_timeout(Duration::from_millis(250));
-    result
+    result.map_err(job_error).map(|mut result| {
+        if let Some(operation) = &operation {
+            result.outcome = result.outcome.with_operation_id(operation.as_str());
+        }
+        result
+    })
 }
 
 #[cfg(feature = "native-test-hooks")]
@@ -282,6 +342,31 @@ async fn resolve_and_capture(
     ),
     CommandError,
 > {
+    let (task, _) = resolve_job_selection(client, definition).await?;
+    let inputs = definition.open_inputs()?;
+    let mut references: BTreeMap<String, Vec<InputRef>> = BTreeMap::new();
+    let mut identities = Vec::new();
+    for input in inputs {
+        let receipt = client
+            .create_execution_input_with(
+                capability,
+                tokio::fs::File::from_std(input.file),
+                input.length,
+                input.media_type,
+            )
+            .await
+            .map_err(execution_client_error)?;
+        references.entry(input.role).or_default().push(InputRef {
+            input_id: receipt.identity.input_id.clone(),
+        });
+        identities.push(receipt.identity);
+    }
+    Ok((task, references, identities))
+}
+pub(super) async fn resolve_job_selection(
+    client: &Client,
+    definition: &ExecutionRequest,
+) -> Result<(SubmittedTask, InventoryDetail<ModelDetail>), CommandError> {
     let mut model_selector = definition.model.clone();
     let declared = if definition.task.is_none() {
         let model = client
@@ -330,7 +415,7 @@ async fn resolve_and_capture(
         })
         .await
         .map_err(execution_client_error)?;
-    let summary = selected.item.summary;
+    let summary = &selected.item.summary;
     let [observation] = summary.observations.as_slice() else {
         return Err(execution_client_error(ClientError::InvalidResponse));
     };
@@ -349,25 +434,7 @@ async fn resolve_and_capture(
         return Err(execution_client_error(ClientError::InvalidResponse));
     }
 
-    let inputs = definition.open_inputs()?;
-    let mut references: BTreeMap<String, Vec<InputRef>> = BTreeMap::new();
-    let mut identities = Vec::new();
-    for input in inputs {
-        let receipt = client
-            .create_execution_input_with(
-                capability,
-                tokio::fs::File::from_std(input.file),
-                input.length,
-                input.media_type,
-            )
-            .await
-            .map_err(execution_client_error)?;
-        references.entry(input.role).or_default().push(InputRef {
-            input_id: receipt.identity.input_id.clone(),
-        });
-        identities.push(receipt.identity);
-    }
-    Ok((task, references, identities))
+    Ok((task, selected))
 }
 
 /// Bound on the reader's arming acknowledgment after acceptance; it is also
@@ -392,10 +459,14 @@ pub(crate) enum ForegroundEvent {
 }
 
 impl ForegroundControls {
-    fn install(non_interactive: bool) -> Result<Self, CommandError> {
-        let _ = dissect3d_platform::enable_console_ctrl_c();
-        let ctrl_c = CtrlCListener::install()?;
-        let terminate = TerminationSignals::install()?;
+    fn install(
+        non_interactive: bool,
+        signals: Option<ObservationSignals>,
+    ) -> Result<Self, CommandError> {
+        let ObservationSignals { ctrl_c, terminate } = match signals {
+            Some(signals) => signals,
+            None => ObservationSignals::install()?,
+        };
         let (sender, esc) = mpsc::channel(8);
         let esc_guard = if non_interactive {
             None
@@ -749,44 +820,5 @@ fn pre_receipt_uncertain(record: &PendingExecutionRecord) -> ForegroundOutcome {
                 "idempotency_key": record.key,
             })),
         ),
-    }
-}
-
-/// Persistent Ctrl+C signal stream so first and second interrupts are never lost
-/// between awaits.
-pub(crate) struct CtrlCListener {
-    #[cfg(unix)]
-    signal: tokio::signal::unix::Signal,
-    #[cfg(windows)]
-    signal: tokio::signal::windows::CtrlC,
-}
-
-impl CtrlCListener {
-    pub(crate) fn install() -> Result<Self, CommandError> {
-        #[cfg(unix)]
-        {
-            let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|_| CommandError {
-                    category: "internal_error",
-                    message: "Failed to install interrupt signal handler",
-                    exit_code: 19,
-                    context: None,
-                })?;
-            Ok(Self { signal })
-        }
-        #[cfg(windows)]
-        {
-            let signal = tokio::signal::windows::ctrl_c().map_err(|_| CommandError {
-                category: "internal_error",
-                message: "Failed to install console interrupt handler",
-                exit_code: 19,
-                context: None,
-            })?;
-            Ok(Self { signal })
-        }
-    }
-
-    pub(crate) async fn recv(&mut self) {
-        let _ = self.signal.recv().await;
     }
 }

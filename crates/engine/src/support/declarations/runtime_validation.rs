@@ -25,13 +25,42 @@ pub(super) fn validate_runtime(
             "limitations",
             "evidence",
         ],
-        &["declared_cpu_fallbacks"],
+        &["declared_cpu_fallbacks", "realization", "release_stage"],
     )?;
+    let release_stage = release_stage(value)?;
+    let realization = value
+        .get("realization")
+        .map(|realization| validate_realization(realization, release_stage))
+        .transpose()?;
+    if let Some(realization) = &realization
+        && !realization.declared_cpu_fallbacks.is_empty()
+        && value
+            .get("declared_cpu_fallbacks")
+            .and_then(Value::as_array)
+            .is_some_and(|top| {
+                !top.is_empty()
+                    && top.iter().map(Value::as_str).collect::<Vec<_>>()
+                        != realization
+                            .declared_cpu_fallbacks
+                            .iter()
+                            .map(|f| Some(f.as_str()))
+                            .collect::<Vec<_>>()
+            })
+    {
+        return Err(CatalogError::InvalidPackage);
+    }
     let declared_cpu_fallbacks = match value.get("declared_cpu_fallbacks") {
         Some(fallbacks) => string_array(fallbacks, 64)
             .filter(|entries| entries.iter().all(|entry| !entry.is_empty()))
             .ok_or(CatalogError::InvalidPackage)?,
         None => Vec::new(),
+    };
+    // C-03 may carry the list inside the realization instead.
+    let declared_cpu_fallbacks = match &realization {
+        Some(realization) if declared_cpu_fallbacks.is_empty() => {
+            realization.declared_cpu_fallbacks.clone()
+        }
+        _ => declared_cpu_fallbacks,
     };
     if value["schema_version"] != "1.0" || value["runtime_ref"] != reference {
         return Err(CatalogError::InvalidPackage);
@@ -125,6 +154,8 @@ pub(super) fn validate_runtime(
         test_only,
         declaration: value.clone(),
         declared_cpu_fallbacks,
+        release_stage,
+        realization,
         unresolved_paths,
     })
 }

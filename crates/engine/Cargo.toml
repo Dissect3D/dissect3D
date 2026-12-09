@@ -24,6 +24,8 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs
 tokio = { version = "=1.54.1", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 futures-util = "=0.3.34"
+# FEAT-08a acquisition; redirects are followed by the engine, never reqwest.
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 
 [build-dependencies]
 # build.rs: the r2 fixture worker's build-closure digest (WE-P05/3).
@@ -31,8 +33,9 @@ sha2 = "=0.11.1"
 
 [dev-dependencies]
 dissect3d-api = { path = "../api", features = ["client"] }
-reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 tempfile = "=3.27.0"
+# Paused-clock acquisition stall and retry tests.
+tokio = { version = "=1.54.1", default-features = false, features = ["test-util"] }
 
 [lints]
 workspace = true

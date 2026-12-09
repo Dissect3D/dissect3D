@@ -175,21 +175,7 @@ pub(crate) async fn reconnect_once(
     ctx: &ReconnectContext,
     remaining: Option<Duration>,
 ) -> Result<(Client, ExecutionCapability), ReconnectFailure> {
-    let probe_timeout = remaining.map_or(ctx.limits.connect_timeout, |left| {
-        left.min(ctx.limits.connect_timeout)
-    });
-    if probe_timeout.is_zero() {
-        return Err(ReconnectFailure::Retryable);
-    }
-    let blocking_ctx = ctx.clone();
-    // If the caller drops this future (Ctrl+C, Esc, deadline), the blocking
-    // task still finishes; runtime shutdown waits for it, bounded by
-    // `probe_timeout` (<= `connect_timeout`) because `lock_control` fails
-    // fast with `ProfileBusy` instead of waiting. A late credential rebind
-    // can only target the pinned installation.
-    let client = tokio::task::spawn_blocking(move || discover(&blocking_ctx, probe_timeout))
-        .await
-        .map_err(|_| ReconnectFailure::ObservationFailed(discovery_task_failed()))??;
+    let client = reconnect_client(ctx, remaining).await?;
 
     let info = client
         .execution_info()
@@ -215,6 +201,28 @@ pub(crate) async fn reconnect_once(
         },
     )?;
     Ok((client, capability))
+}
+
+/// Re-establish the pinned transport before negotiating a command capability.
+pub(crate) async fn reconnect_client(
+    ctx: &ReconnectContext,
+    remaining: Option<Duration>,
+) -> Result<Client, ReconnectFailure> {
+    let probe_timeout = remaining.map_or(ctx.limits.connect_timeout, |left| {
+        left.min(ctx.limits.connect_timeout)
+    });
+    if probe_timeout.is_zero() {
+        return Err(ReconnectFailure::Retryable);
+    }
+    let blocking_ctx = ctx.clone();
+    // If the caller drops this future (Ctrl+C, Esc, deadline), the blocking
+    // task still finishes; runtime shutdown waits for it, bounded by
+    // `probe_timeout` (<= `connect_timeout`) because `lock_control` fails
+    // fast with `ProfileBusy` instead of waiting. A late credential rebind
+    // can only target the pinned installation.
+    tokio::task::spawn_blocking(move || discover(&blocking_ctx, probe_timeout))
+        .await
+        .map_err(|_| ReconnectFailure::ObservationFailed(discovery_task_failed()))?
 }
 
 fn discovery_task_failed() -> CommandError {

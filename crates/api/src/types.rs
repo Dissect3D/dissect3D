@@ -124,6 +124,9 @@ pub struct EngineInfo {
     /// older clients; `result_publication` stays unchanged beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_platform: Option<AdapterPlatformCapability>,
+    /// Optional preparation contract advertised by an active preparation provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<crate::PreparationCapability>,
 }
 
 pub const ADAPTER_PLATFORM_CONTRACT_VERSION: &str = "ap-1.0";

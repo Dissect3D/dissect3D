@@ -652,6 +652,7 @@ fn failure(
             data,
             operation_id: None,
             raw_data: None,
+            ..Default::default()
         })),
     }
 }
@@ -702,6 +703,12 @@ fn rejected_error(
         ErrorCode::JobNotTerminal => "job_not_terminal",
         ErrorCode::RetryPrerequisiteUnavailable => "retry_prerequisite_unavailable",
         ErrorCode::ArtifactUnavailable => "artifact_unavailable",
+        ErrorCode::OperationCursorExpired => "operation_cursor_expired",
+        ErrorCode::EvaluationConsentRequired => "evaluation_consent_required",
+        ErrorCode::AcquisitionPrerequisiteMissing => "acquisition_prerequisite_missing",
+        ErrorCode::OfflineIsolationUnavailable => "offline_isolation_unavailable",
+        ErrorCode::AlreadyPrepared => "already_prepared",
+        ErrorCode::IntegrityCheckFailed => "integrity_check_failed",
         ErrorCode::ActiveExecutionProtected => "active_execution_protected",
     };
     let exit = match code {

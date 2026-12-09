@@ -29,6 +29,9 @@ use tokio_rustls::{
 #[path = "execution_protocol_client/cli_results.rs"]
 mod cli_results;
 
+#[path = "execution_protocol_client/cli_handoff.rs"]
+mod cli_handoff;
+
 fn test_tls_acceptor() -> (Vec<u8>, TlsAcceptor) {
     let ca_key = KeyPair::generate().expect("test CA key");
     let mut ca_parameters = CertificateParams::default();

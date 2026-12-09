@@ -52,10 +52,11 @@ pub(super) fn add_execution_tables(tx: &Transaction<'_>) -> Result<(), CoreError
             PRIMARY KEY(client_id,idempotency_key)
          );
          CREATE TABLE client_authorizations (
-            authorization_id TEXT PRIMARY KEY,
+            authorization_id TEXT NOT NULL,
             client_id TEXT NOT NULL REFERENCES credentials(client_id),
-            grant_policy TEXT NOT NULL CHECK(grant_policy IN ('execution-v1','resource-management-v1')),
-            created_at_ms INTEGER NOT NULL
+            grant_policy TEXT NOT NULL CHECK(grant_policy IN ('execution-v1','resource-management-v1','preparation.v1','evaluation.qualify')),
+            created_at_ms INTEGER NOT NULL,
+            PRIMARY KEY(authorization_id,grant_policy)
          );
          CREATE INDEX client_authorizations_client ON client_authorizations(client_id);"
     ).map_err(|_| CoreError::StoreUnavailable)

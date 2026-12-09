@@ -5,7 +5,7 @@ use crate::commands::execution::{
     ExecutionMode, detect_mode, execution_client_error, operation_unavailable,
     require_execution_ops, usage_error,
 };
-use crate::commands::foreground::{CtrlCListener, ForegroundControls, ForegroundEvent};
+use crate::commands::foreground::{ForegroundControls, ForegroundEvent};
 use crate::commands::{CommandError, data_root, read_unconfigured};
 use crate::config::ConfigFile;
 use crate::connection::Profile;
@@ -18,7 +18,7 @@ use reconnect::{
     backoff_delay, classify_poll_error, reconnect_once,
 };
 use renderer::{ControlAnnouncement, ObservationEvent, ObservationRenderer};
-use signals::TerminationSignals;
+use signals::{CtrlCListener, TerminationSignals};
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;

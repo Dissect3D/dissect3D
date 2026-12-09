@@ -38,15 +38,15 @@ accepted platform or model support.
   Cancellation, linked retry, shutdown and restart reconciliation are
   implemented there, alongside the three CPU reference adapter packages
   (`--python-bin` / `--catalog-package`). Both normal and `test-support` builds
-  now use consolidated format v1 (`0x44334442`, schema version 1, `CR-SM-04`)
-  with read-only pre-RW zero-write refusal; full per-OS verification and `C-01`
-  closure (`T-11`) remain open.
+  use preparation format v2 (`0x44334442`, schema version 2, `CR-SM-05`).
+  They refuse consolidated v1 and other incompatible stores before opening
+  them for writing. The FEAT-07b `C-01` closure applies to the earlier v1 baseline.
 - **Windows.** Native Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64)
   controlled-spine parity (`PH-2-PRE`) and the scoped native Windows adapter
   foundation (`FEAT-15` Group A, conformance kit 1.1) are verified across the
   workspace test graphs and live `test.mesh-copy@fixture-r2` / reference-adapter
   suites. Controlled native Windows pre-GPU offline-denial proof (`FEAT-15`
-  Group B / Option 2b) and `C-01` (`T-11`) closure remain open, and exact-profile
+  Group B / Option 2b) remains open, and exact-profile
   production qualification (`FEAT-08a` / `FEAT-12`), ordinary model support,
   NVIDIA CUDA inference, installers, and physical power-loss durability remain
   separate open gates.

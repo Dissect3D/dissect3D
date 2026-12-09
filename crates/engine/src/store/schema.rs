@@ -1,4 +1,4 @@
-//! Open the database after preflight and initialize or reopen consolidated format v1.
+//! Open the database after preflight and initialize or reopen preparation format v2.
 
 use super::*;
 
@@ -229,10 +229,12 @@ pub(super) fn initialize_schema_with_hook(
         transaction
             .execute(
                 "UPDATE core_operations SET state='interrupted', updated_at_ms=?1,
-                 phase='interrupted' WHERE state IN ('queued','running')",
+                 phase='interrupted' WHERE state IN ('queued','running')
+                 AND kind IN ('engine.shutdown','models.unload')",
                 [now_ms()?],
             )
             .map_err(|_| CoreError::StoreUnavailable)?;
+        super::preparation::interrupt_unfinished(&transaction)?;
         transaction
             .execute(
                 "UPDATE internal_shutdowns SET state='interrupted', phase='interrupted', updated_at_ms=?1
@@ -296,7 +298,7 @@ pub(super) fn initialize_schema_with_hook(
                 operation_id TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL REFERENCES credentials(client_id),
                 idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload')),
+                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload','models.prepare','models.verify','runtimes.prepare','runtimes.verify')),
                 instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
                 fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
                 state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
@@ -305,7 +307,7 @@ pub(super) fn initialize_schema_with_hook(
                 updated_at_ms INTEGER NOT NULL,
                 error_code TEXT,
                 target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
-                CHECK((kind='models.unload')=(target_json IS NOT NULL)),
+                CHECK((kind='engine.shutdown')=(target_json IS NULL)),
                 UNIQUE(client_id,kind,idempotency_key)
              );
              CREATE TABLE internal_shutdowns (
@@ -349,6 +351,7 @@ pub(super) fn initialize_schema_with_hook(
     add_job_tables(&transaction)?;
     add_execution_tables(&transaction)?;
     add_result_tables(&transaction)?;
+    super::preparation::add_tables(&transaction)?;
     super::allocations::add_allocation_tables(&transaction)?;
     transaction
         .execute(

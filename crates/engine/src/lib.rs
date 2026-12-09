@@ -23,6 +23,7 @@ mod http;
 mod inputs;
 mod jobs;
 mod policy;
+mod preparation;
 #[expect(
     dead_code,
     reason = "RP-P02/03 integrate private candidate capture and publication"
@@ -79,4 +80,8 @@ pub use store::{CoreError, Store, StoreIdentity};
 pub use submission_fixture::{
     FixtureError, prepare_submission_fixture, probe_submission_fixture,
     write_submission_provider_manifest,
+};
+pub use support::{
+    CatalogCheck, CatalogCheckError, ClosureCheck, ModelCheck, RuntimeCheck,
+    check_controlled_packages,
 };

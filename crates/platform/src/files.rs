@@ -259,6 +259,9 @@ impl OwnedRoot {
     /// buffered nor bounded here: the caller streams what it needs. Nothing is
     /// created, written or truncated; a missing file is `NotFound`.
     pub fn open_read_only(&self, path: &RelativePath) -> Result<std::fs::File, PlatformError> {
+        if crate::preparation_files::is_installation_file(path) {
+            return crate::preparation_files::open_installation_file(self, path);
+        }
         #[cfg(unix)]
         {
             let (parent, final_name) = self.open_parent(path, false)?;

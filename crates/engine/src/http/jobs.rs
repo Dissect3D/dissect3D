@@ -412,6 +412,10 @@ pub(super) fn error(problem: SubmissionError) -> Response {
         | ErrorCode::CleanupUnconfirmed
         | ErrorCode::NotPrepared
         | ErrorCode::IncompatibleProfile
+        // C-07 gate tiers on an unprepared production selection.
+        | ErrorCode::AcquisitionPrerequisiteMissing
+        | ErrorCode::EvaluationConsentRequired
+        | ErrorCode::OfflineIsolationUnavailable
         | ErrorCode::IncompatibleContract
         | ErrorCode::JobCursorExpired => (StatusCode::CONFLICT, false),
         ErrorCode::InvalidInput
@@ -442,6 +446,36 @@ mod tests {
                 super::super::discovery::page_query(&params).is_err(),
                 "{value}"
             );
+        }
+    }
+
+    /// FEAT-08a C-07: a gate refusal on `POST /v1/jobs` (an unprepared
+    /// production selection) carries the same status as on `POST /v1/operations`.
+    #[test]
+    fn gate_refusals_share_the_operations_status_mapping() {
+        use crate::preparation::gate::GateError;
+        use axum::http::StatusCode;
+        for (gate, status) in [
+            (GateError::IncompatibleProfile, StatusCode::CONFLICT),
+            (
+                GateError::AcquisitionPrerequisiteMissing,
+                StatusCode::CONFLICT,
+            ),
+            (
+                GateError::InvalidDeclaration,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (GateError::Forbidden, StatusCode::FORBIDDEN),
+            (GateError::EvaluationConsentRequired, StatusCode::CONFLICT),
+            (GateError::OfflineIsolationUnavailable, StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                super::super::operations::gate_status(gate),
+                status,
+                "{gate:?}"
+            );
+            let response = super::error(gate.code().into());
+            assert_eq!(response.status(), status, "{gate:?}");
         }
     }
 

@@ -1,8 +1,7 @@
 //! Engine-owned immutable support catalog construction.
 
 mod compatibility;
-#[cfg(any(test, feature = "test-support"))]
-mod declarations;
+pub(crate) mod declarations;
 // The explicit execution host's engine-owned discovery facts (WE-P06/6).
 #[cfg(feature = "test-support")]
 pub(crate) mod live_facts;
@@ -18,18 +17,15 @@ use dissect3d_api::{SchemaAttachment, TaskKey};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) use observations::ObservationFacts;
 pub(crate) use observations::{
-    ObservationSource, PhaseTwoFacts, for_model_binding, for_runtime, observe,
+    InspectionScope, ObservationSource, PhaseTwoFacts, for_model_binding, for_runtime, observe,
 };
 pub(crate) use pagination::{InventoryQuery, InventoryResult};
 
 use sha2::{Digest, Sha256};
 
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) const PART_SET_OUTPUT_VALIDATOR_ID: &str = "dissect3d.part_set.validator";
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) const PART_SET_OUTPUT_VALIDATOR_REVISION: &str = "1";
 
 fn digest(bytes: &[u8]) -> String {
@@ -42,7 +38,6 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// Exact package bytes accepted only through engine-owned composition.
-#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug)]
 pub(crate) struct ControlledPackage {
     pub(crate) index_bytes: Vec<u8>,
@@ -52,9 +47,7 @@ pub(crate) struct ControlledPackage {
 /// Limits enforced while decoding and publishing one immutable inventory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DiscoveryLimits {
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) records_max: usize,
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) catalog_bytes_max: usize,
     pub(crate) detail_bytes_max: usize,
     pub(crate) response_bytes_max: usize,
@@ -67,9 +60,7 @@ pub(crate) struct DiscoveryLimits {
 impl Default for DiscoveryLimits {
     fn default() -> Self {
         Self {
-            #[cfg(any(test, feature = "test-support"))]
             records_max: 1024,
-            #[cfg(any(test, feature = "test-support"))]
             catalog_bytes_max: 8_388_608,
             detail_bytes_max: 196_608,
             response_bytes_max: 262_144,
@@ -101,6 +92,10 @@ pub(crate) struct ModelRecord {
     pub(crate) test_only: bool,
     pub(crate) declaration: dissect3d_api::DeclarationValue,
     pub(crate) adapter_entrypoint: Option<crate::domain::adapter_platform::AdapterEntrypoint>,
+    /// FEAT-08a: released (immutable pins) or development declaration.
+    pub(crate) release_stage: declarations::ReleaseStage,
+    /// FEAT-08a acquisition closures of this support's assets (CR-CAT-04).
+    pub(crate) asset_closures: Vec<declarations::AssetClosure>,
     pub(crate) schemas: Vec<SchemaAttachment>,
     pub(crate) tasks: Vec<TaskBindingRecord>,
     #[cfg(test)]
@@ -121,10 +116,13 @@ pub(crate) struct RuntimeRecord {
         expect(dead_code, reason = "read only by the test-support adapter host")
     )]
     pub(crate) declared_cpu_fallbacks: Vec<String>,
+    /// FEAT-08a: released (immutable pins) or development declaration.
+    pub(crate) release_stage: declarations::ReleaseStage,
+    /// FEAT-08a managed realization descriptor (CR-CAT-04), when declared.
+    pub(crate) realization: Option<declarations::RealizationDescriptor>,
     pub(crate) unresolved_paths: Vec<String>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug)]
 struct SchemaRecord {
     pub(crate) sha256: String,
@@ -232,7 +230,6 @@ pub(crate) struct ResolvedSelection {
     pub(crate) variant: String,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CatalogError {
     InvalidPackage,
@@ -266,12 +263,22 @@ impl Catalog {
         }
     }
 
+    /// Load controlled catalog packages with the full declaration checks.
+    /// Available in production builds; normal startup still passes
+    /// [`Catalog::empty`] until curated production packages ship.
+    pub(crate) fn load_controlled_packages(
+        packages: Vec<ControlledPackage>,
+        limits: DiscoveryLimits,
+    ) -> Result<Self, CatalogError> {
+        declarations::build_catalog(packages, limits)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn from_packages(
         packages: Vec<ControlledPackage>,
         limits: DiscoveryLimits,
     ) -> Result<Self, CatalogError> {
-        declarations::build_catalog(packages, limits)
+        Self::load_controlled_packages(packages, limits)
     }
 
     #[cfg(test)]
@@ -340,3 +347,117 @@ pub(crate) fn fixture_catalog() -> Catalog {
 #[cfg(test)]
 #[path = "support_tests.rs"]
 mod tests;
+
+/// The outcome of [`check_controlled_packages`]: what a validated catalog
+/// declares for managed preparation (FEAT-08a `CR-CAT-04`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogCheck {
+    pub revision: String,
+    pub runtimes: Vec<RuntimeCheck>,
+    pub models: Vec<ModelCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeCheck {
+    pub runtime_ref: String,
+    pub release_stage: &'static str,
+    /// `wheel_closure` or `curated_bundle` when a realization is declared.
+    pub realization_kind: Option<&'static str>,
+    pub verify_probes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelCheck {
+    pub support_ref: String,
+    pub release_stage: &'static str,
+    pub closures: Vec<ClosureCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureCheck {
+    pub asset_id: String,
+    pub provider_id: String,
+    pub token_required: bool,
+    pub immutable_revision: Option<String>,
+    pub mutable_ref: Option<String>,
+    pub files: Vec<String>,
+}
+
+/// Why controlled packages were refused; no variant names a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogCheckError {
+    InvalidPackage,
+    ConflictingIdentity,
+    LimitExceeded,
+}
+
+/// Validate controlled packages (`(index, documents)` pairs) exactly as the
+/// engine loads them, without starting an engine.
+pub fn check_controlled_packages(
+    packages: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+) -> Result<CatalogCheck, CatalogCheckError> {
+    use declarations::{RealizationKind, ReleaseStage};
+    let stage = |stage: ReleaseStage| match stage {
+        ReleaseStage::Released => "released",
+        ReleaseStage::Development => "development",
+    };
+    let catalog = Catalog::load_controlled_packages(
+        packages
+            .into_iter()
+            .map(|(index_bytes, document_bytes)| ControlledPackage {
+                index_bytes,
+                document_bytes,
+            })
+            .collect(),
+        DiscoveryLimits::default(),
+    )
+    .map_err(|error| match error {
+        CatalogError::InvalidPackage => CatalogCheckError::InvalidPackage,
+        CatalogError::ConflictingIdentity => CatalogCheckError::ConflictingIdentity,
+        CatalogError::LimitExceeded => CatalogCheckError::LimitExceeded,
+    })?;
+    Ok(CatalogCheck {
+        revision: catalog.revision.clone(),
+        runtimes: catalog
+            .runtimes
+            .values()
+            .map(|runtime| RuntimeCheck {
+                runtime_ref: runtime.runtime_ref.clone(),
+                release_stage: stage(runtime.release_stage),
+                realization_kind: runtime.realization.as_ref().map(|r| match r.kind {
+                    RealizationKind::WheelClosure => "wheel_closure",
+                    RealizationKind::CuratedBundle => "curated_bundle",
+                }),
+                verify_probes: runtime
+                    .realization
+                    .as_ref()
+                    .map_or(0, |r| r.verify_probes.len()),
+            })
+            .collect(),
+        models: catalog
+            .models
+            .values()
+            .map(|model| ModelCheck {
+                support_ref: model.support_ref.clone(),
+                release_stage: stage(model.release_stage),
+                closures: model
+                    .asset_closures
+                    .iter()
+                    .map(|closure| ClosureCheck {
+                        asset_id: closure.asset_id.clone(),
+                        provider_id: closure.provider_id.clone(),
+                        token_required: closure.access_prerequisite
+                            == declarations::AccessPrerequisite::TokenRequired,
+                        immutable_revision: closure.immutable_revision.clone(),
+                        mutable_ref: closure.mutable_ref.clone(),
+                        files: closure
+                            .files
+                            .iter()
+                            .map(|file| file.relative_path.as_str().to_owned())
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}

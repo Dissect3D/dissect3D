@@ -26,6 +26,8 @@ pub(crate) struct SubmissionService {
     jobs: Arc<crate::jobs::JobsService>,
     validation: Arc<Semaphore>,
     keys: Mutex<KeyGates>,
+    /// C-07 admission for production (non-test-only) selections.
+    preparation: Option<Arc<crate::preparation::PreparationService>>,
 }
 
 impl SubmissionService {
@@ -67,7 +69,17 @@ impl SubmissionService {
             jobs,
             validation: Arc::new(Semaphore::new(2)),
             keys: Mutex::new(BTreeMap::new()),
+            preparation: None,
         }
+    }
+
+    /// Run the C-07 gate before durable acceptance of production selections.
+    pub(crate) fn with_preparation_gate(
+        mut self,
+        preparation: Arc<crate::preparation::PreparationService>,
+    ) -> Self {
+        self.preparation = Some(preparation);
+        self
     }
 
     async fn probe(
@@ -231,13 +243,29 @@ impl SubmissionService {
         let store = self.store.clone();
         let root = self.root.clone();
         let catalog = self.catalog.clone();
+        let preparation = self.preparation.clone();
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let prepared = prepared
-                .for_request(&catalog, request.base())
-                .map_err(admission_error)?;
+            let prepared = match prepared.for_request(&catalog, request.base()) {
+                Ok(prepared) => prepared,
+                // C-07: an unprepared production selection reports its gate
+                // tier (for example `incompatible_profile`) before
+                // `not_prepared`. Prepared admissions were admitted by their
+                // preparation owner.
+                Err(
+                    error @ (AdmissionError::NotPrepared | AdmissionError::UnsupportedSelection),
+                ) => {
+                    if let Some(preparation) = &preparation {
+                        preparation
+                            .admit_job(&auth, request.base())
+                            .map_err(SubmissionError::from)?;
+                    }
+                    return Err(admission_error(error));
+                }
+                Err(error) => return Err(admission_error(error)),
+            };
             let ids = request
                 .base()
                 .inputs

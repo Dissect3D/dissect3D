@@ -148,3 +148,44 @@ pub(crate) const SUBMISSION_GRANTS: [&str; 9] = [
 
 /// The native contract fixes these names; only the Store grants them.
 pub(crate) use dissect3d_api::EXECUTION_GRANTS;
+
+/// Closed native scope bundle IDs. Qualification is always a separate grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum ScopeBundle {
+    #[serde(rename = "preparation.v1")]
+    Preparation,
+    #[serde(rename = "evaluation.qualify")]
+    Qualification,
+}
+
+impl ScopeBundle {
+    pub(crate) const fn policy(self) -> &'static str {
+        match self {
+            Self::Preparation => "preparation.v1",
+            Self::Qualification => "evaluation.qualify",
+        }
+    }
+
+    pub(crate) const fn grants(self) -> &'static [&'static str] {
+        match self {
+            Self::Preparation => &[
+                "models.prepare",
+                "models.verify",
+                "runtimes.prepare",
+                "runtimes.verify",
+            ],
+            Self::Qualification => &["evaluation.qualify"],
+        }
+    }
+
+    pub(crate) fn canonical(scopes: &[Self]) -> Option<&'static [Self]> {
+        use ScopeBundle::{Preparation, Qualification};
+        match scopes {
+            [Preparation] => Some(&[Preparation]),
+            [Preparation, Qualification] | [Qualification, Preparation] => {
+                Some(&[Preparation, Qualification])
+            }
+            _ => None,
+        }
+    }
+}

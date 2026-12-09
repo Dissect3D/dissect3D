@@ -162,7 +162,7 @@ fn reopen_retains_publication_rows_and_foreign_keys() {
     let db = open_database(&root, &CorePolicy::default()).unwrap();
     seed_publication_rows(&db);
     let before = dump(&db);
-    assert_eq!(version(&db), 1);
+    assert_eq!(version(&db), SCHEMA_VERSION);
     drop(db);
 
     let db = open_database(&root, &CorePolicy::default()).unwrap();
@@ -179,7 +179,7 @@ fn reopen_retains_publication_rows_and_foreign_keys() {
         })
         .unwrap();
     assert_eq!(violations, 0);
-    // No leftover rebuild tables, and the upgraded DDL equals a fresh store's.
+    // No leftover rebuild tables, and reopened DDL equals a fresh store's.
     let leftovers: i64 = db
         .query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%\\_v9' ESCAPE '\\'",

@@ -79,6 +79,7 @@ impl DownloadError {
                 operation_id: None,
                 data: Some(serde_json::Value::Object(data)),
                 raw_data: None,
+                ..Default::default()
             })),
         }
     }

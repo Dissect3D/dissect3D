@@ -1,4 +1,4 @@
-//! CR-SM-04 outside-in tests through the Store actor and normal engine startup.
+//! CR-SM-05 outside-in tests through the Store actor and normal engine startup.
 #![expect(
     clippy::disallowed_methods,
     clippy::expect_used,
@@ -19,7 +19,8 @@ const DB: &str = "metadata.sqlite3";
 const WAL: &str = "metadata.sqlite3-wal";
 const SHM: &str = "metadata.sqlite3-shm";
 const JOURNAL: &str = "metadata.sqlite3-journal";
-const V1_ID: i64 = 0x4433_4442;
+const APPLICATION_ID: i64 = 0x4433_4442;
+const CURRENT_VERSION: i64 = 2;
 const DEV_ID: i64 = 0x4433_4431;
 
 struct Fixture {
@@ -78,9 +79,9 @@ impl Fixture {
 
     // Copy after a real transaction commits and before its connection can
     // checkpoint or close. The destination never has a live SQLite connection.
-    fn crash_image(&self, app: i64, version: i64, with_shm: bool) {
+    fn crash_image(&self, main_version: i64, app: i64, version: i64, with_shm: bool) {
         let source = Self::new();
-        let mut db = source.sqlite("wal", V1_ID, 1);
+        let mut db = source.sqlite("wal", APPLICATION_ID, main_version);
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
             .expect("leave the matching baseline checkpointed");
         let tx = db
@@ -98,8 +99,8 @@ impl Fixture {
         tx.commit().expect("commit without checkpoint");
 
         let main = fs::read(source.path.join(DB)).expect("checkpointed database");
-        assert_eq!(&main[60..64], &1_u32.to_be_bytes());
-        assert_eq!(&main[68..72], &(V1_ID as u32).to_be_bytes());
+        assert_eq!(&main[60..64], &(main_version as u32).to_be_bytes());
+        assert_eq!(&main[68..72], &(APPLICATION_ID as u32).to_be_bytes());
         self.write(DB, &main);
         let wal = fs::read(source.path.join(WAL)).expect("committed WAL");
         assert!(wal.len() > 32);
@@ -153,7 +154,14 @@ fn snapshot(path: &Path) -> BTreeMap<PathBuf, Entry> {
 }
 
 async fn assert_refusal(label: &str, fixture: &Fixture) {
-    for name in ["inputs/captured", "results/published", "recovery/existing"] {
+    for name in [
+        "inputs/captured",
+        "results/published",
+        "recovery/existing",
+        "blobs/sha256/retained",
+        "installations/runtimes/retained",
+        "staging/prep/retained",
+    ] {
         fixture.write(name, name.as_bytes());
     }
     // Precreate the operational entries so even the store root's modification
@@ -195,12 +203,13 @@ async fn assert_refusal(label: &str, fixture: &Fixture) {
     assert_eq!(records[0]["code"], "persistence_unavailable");
 }
 
-const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 7] = [
+const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 8] = [
     ("development v10", DEV_ID, 10),
     ("development v11", DEV_ID, 11),
-    ("future v2", V1_ID, 2),
-    ("future v99", V1_ID, 99),
-    ("version zero", V1_ID, 0),
+    ("consolidated v1", APPLICATION_ID, 1),
+    ("future v3", APPLICATION_ID, 3),
+    ("future v99", APPLICATION_ID, 99),
+    ("version zero", APPLICATION_ID, 0),
     ("unidentified zero markers", 0, 0),
     ("foreign SQLite", 0x1234_5678, 1),
 ];
@@ -214,7 +223,7 @@ async fn incompatible_clean_databases_are_refused_before_readiness_or_storage_wr
         assert_refusal(label, &fixture).await;
     }
     let fixture = Fixture::new();
-    drop(fixture.sqlite("delete", V1_ID, 1));
+    drop(fixture.sqlite("delete", APPLICATION_ID, CURRENT_VERSION));
     assert_refusal("DELETE mode", &fixture).await;
 }
 
@@ -223,7 +232,7 @@ async fn committed_crash_left_wal_can_make_a_compatible_main_incompatible_withou
     for (label, app, version) in INCOMPATIBLE_MARKERS {
         for with_shm in [false, true] {
             let fixture = Fixture::new();
-            fixture.crash_image(app, version, with_shm);
+            fixture.crash_image(CURRENT_VERSION, app, version, with_shm);
             assert_refusal(&format!("{label}, SHM present={with_shm}"), &fixture).await;
         }
     }
@@ -238,13 +247,13 @@ async fn malformed_main_or_wal_and_orphan_sidecars_are_refused_in_place() {
     for with_wal in [false, true] {
         let fixture = Fixture::new();
         if with_wal {
-            fixture.crash_image(V1_ID, 1, false);
+            fixture.crash_image(CURRENT_VERSION, APPLICATION_ID, CURRENT_VERSION, false);
         } else {
-            drop(fixture.sqlite("wal", V1_ID, 1));
+            drop(fixture.sqlite("wal", APPLICATION_ID, CURRENT_VERSION));
         }
         let bytes = fs::read(fixture.path.join(DB)).expect("read matching database");
-        assert_eq!(&bytes[60..64], &1_u32.to_be_bytes());
-        assert_eq!(&bytes[68..72], &(V1_ID as u32).to_be_bytes());
+        assert_eq!(&bytes[60..64], &(CURRENT_VERSION as u32).to_be_bytes());
+        assert_eq!(&bytes[68..72], &(APPLICATION_ID as u32).to_be_bytes());
         fixture.write(DB, &bytes[..100]);
         assert_refusal(
             &format!("truncated first page, WAL present={with_wal}"),
@@ -254,7 +263,7 @@ async fn malformed_main_or_wal_and_orphan_sidecars_are_refused_in_place() {
     }
 
     let fixture = Fixture::new();
-    fixture.crash_image(V1_ID, 1, false);
+    fixture.crash_image(CURRENT_VERSION, APPLICATION_ID, CURRENT_VERSION, false);
     let mut bytes = fs::read(fixture.path.join(WAL)).expect("read WAL header");
     bytes[0] ^= 1;
     fixture.write(WAL, &bytes);
@@ -277,27 +286,27 @@ async fn malformed_main_or_wal_and_orphan_sidecars_are_refused_in_place() {
 }
 
 #[test]
-fn both_builds_initialize_and_reopen_the_consolidated_v1_schema() {
+fn both_builds_initialize_and_reopen_the_preparation_v2_schema() {
     let fixture = Fixture::new();
-    let first = fixture.open_actor().expect("initialize v1");
+    let first = fixture.open_actor().expect("initialize v2");
     let first_id = first.identity().expect("initial identity");
     drop(first);
-    let next = fixture.open_actor().expect("reopen v1");
+    let next = fixture.open_actor().expect("reopen v2");
     let next_id = next.identity().expect("next identity");
     assert_eq!(first_id.installation_id, next_id.installation_id);
     assert_ne!(first_id.instance_id, next_id.instance_id);
     drop(next);
 
-    let db = Connection::open(fixture.path.join(DB)).expect("inspect consolidated v1");
+    let db = Connection::open(fixture.path.join(DB)).expect("inspect preparation v2");
     assert_eq!(
         db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        V1_ID
+        APPLICATION_ID
     );
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        1
+        CURRENT_VERSION
     );
     assert_eq!(
         db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
@@ -312,6 +321,13 @@ fn both_builds_initialize_and_reopen_the_consolidated_v1_schema() {
         "client_authorizations",
         "accelerator_allocations",
         "unload_operation_allocations",
+        "prepared_blobs",
+        "prepared_realizations",
+        "prepared_blob_refs",
+        "active_installations",
+        "readiness_records",
+        "preparation_operations",
+        "job_preparation_refs",
     ] {
         let count: i64 = db
             .query_row(
@@ -320,7 +336,7 @@ fn both_builds_initialize_and_reopen_the_consolidated_v1_schema() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "v1 table {table}");
+        assert_eq!(count, 1, "v2 table {table}");
     }
     assert!(!fixture.path.join("recovery").exists());
 }
@@ -347,5 +363,14 @@ fn leftover_init_staging_files_do_not_strand_fresh_store_open() {
         assert!(!fixture.path.join("metadata.sqlite3.init-wal").exists());
         assert!(!fixture.path.join("metadata.sqlite3.init-shm").exists());
         assert!(!fixture.path.join("recovery").exists());
+    }
+}
+
+#[tokio::test]
+async fn v2_refuses_crash_left_v1_wal_zero_writes() {
+    for with_shm in [false, true] {
+        let fixture = Fixture::new();
+        fixture.crash_image(1, APPLICATION_ID, 1, with_shm);
+        assert_refusal("consolidated v1 with committed WAL", &fixture).await;
     }
 }

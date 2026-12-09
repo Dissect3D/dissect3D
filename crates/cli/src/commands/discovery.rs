@@ -70,7 +70,13 @@ pub(crate) fn models(
                 .map_err(discovery_error)?;
             success("models show", detail)
         }),
-        ModelsCommand::Unload { .. } => Err(usage_error()),
+        // Routed to their own handlers before discovery.
+        ModelsCommand::Unload { .. }
+        | ModelsCommand::Prepare(_)
+        | ModelsCommand::Verify(_)
+        | ModelsCommand::Update(_)
+        | ModelsCommand::Repair(_)
+        | ModelsCommand::Remove(_) => Err(usage_error()),
         ModelsCommand::Loaded { limit, cursor } => {
             connected(config, config_path, client_limits, |client| {
                 let page = tokio_runtime()
@@ -105,6 +111,12 @@ pub(crate) fn runtimes(
                 success("runtimes show", detail)
             })
         }
+        // Routed to their own handlers before discovery.
+        RuntimesCommand::Prepare(_)
+        | RuntimesCommand::Verify(_)
+        | RuntimesCommand::Update(_)
+        | RuntimesCommand::Repair(_)
+        | RuntimesCommand::Remove(_) => Err(usage_error()),
     }
 }
 

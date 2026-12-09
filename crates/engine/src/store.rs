@@ -157,6 +157,7 @@ mod actor;
 mod credentials;
 mod ids;
 mod preflight;
+pub(crate) mod preparation;
 mod schema;
 mod shutdown;
 use actor::*;
@@ -167,7 +168,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4442;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;
@@ -355,6 +356,16 @@ impl Store {
         operation_id: OperationId,
     ) -> Result<OperationSnapshot, CoreError> {
         self.request(|response| Command::ShowOperation(context, operation_id, response))
+    }
+
+    pub(crate) fn preparation_root(&self) -> Arc<OwnedRoot> {
+        self.preparation_root.clone()
+    }
+
+    /// Hold through the writer's final disk mutation. The actor charges live
+    /// preparation leases alongside durable upload reservations.
+    pub(crate) fn reserve_preparation_bytes(&self, length: u64) -> Result<Arc<()>, CoreError> {
+        self.request(|response| Command::ReservePreparationBytes(length, None, response))
     }
 
     pub(crate) fn reserve_upload(
@@ -834,3 +845,7 @@ mod native_authorization_tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod preparation_tests;
+
+#[cfg(test)]
+#[path = "store/managed_preparation_tests.rs"]
+mod managed_preparation_tests;

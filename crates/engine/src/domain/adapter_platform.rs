@@ -7,13 +7,6 @@ use dissect3d_api::ValidationFinding;
 
 /// Closed `support.tasks[].task_shape` enum (`C-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "controlled catalog declarations are composed in test support"
-    )
-)]
 pub(crate) enum TaskShape {
     ImagePartCount,
     ImagePartMask,
@@ -31,7 +24,6 @@ impl TaskShape {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "image_part_count" => Self::ImagePartCount,
@@ -52,13 +44,6 @@ pub(crate) struct AdapterEntrypoint {
 
 /// Closed tagged `x-output-policy.part_count` rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "controlled catalog declarations are composed in test support"
-    )
-)]
 pub(crate) enum PartCountRule {
     Exact(u32),
     Range { min: u32, max: u32 },
@@ -66,13 +51,6 @@ pub(crate) enum PartCountRule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "controlled catalog declarations are composed in test support"
-    )
-)]
 pub(crate) enum SegmentationFaceRefs {
     Forbidden,
     Optional,

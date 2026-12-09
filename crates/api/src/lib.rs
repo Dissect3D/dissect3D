@@ -16,6 +16,10 @@ pub use operations::{
     MODELS_UNLOAD_KIND, MaintenanceOperationReceipt, MaintenanceOperationSnapshot,
     MaintenanceOperationTarget, ModelsUnloadOptions, ModelsUnloadRequest,
 };
+mod preparation;
+pub use preparation::*;
+mod redacted;
+pub use redacted::{RedactedString, SerdeRedactedString};
 mod resources;
 pub use resources::{
     AcceleratorKind, DeviceHealth, DeviceInventoryEntry, DeviceMemoryInventory, MemoryModel,

@@ -110,6 +110,9 @@ pub(crate) fn merge_timeout(
 
 /// Pre-config validation run in `stage3_preflight`. Never opens input files.
 pub(crate) fn preflight_args(args: &JobDefinitionArgs) -> Result<(), CommandError> {
+    if args.model.is_some() && args.input.is_empty() {
+        return Err(usage_error("Pass --input with --model"));
+    }
     let cli_timeout = parse_execution_timeout(args.execution_timeout_ms.as_deref())?;
     if let (Some(request_path), Some(timeout_ms)) = (&args.request, cli_timeout) {
         let cwd = std::env::current_dir()

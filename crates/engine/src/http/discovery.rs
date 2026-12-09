@@ -32,9 +32,42 @@ pub(super) fn routes() -> Router<Arc<ServiceState>> {
         .route("/v1/tasks/{selector}", get(task_detail))
 }
 
+async fn catalog_read(
+    state: Arc<ServiceState>,
+    read: impl FnOnce(Arc<ServiceState>) -> Response + Send + 'static,
+) -> Response {
+    let Ok(permit) = state.discovery_reads.clone().try_acquire_owned() else {
+        return access::error_response(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true);
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read(state)
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => access::error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::StoreUnavailable,
+            true,
+        ),
+    }
+}
+
 async fn models_list(
     State(state): State<Arc<ServiceState>>,
     Extension(authorized): Extension<AuthorizedRequest>,
+    request: Request<Body>,
+) -> Response {
+    catalog_read(state, move |state| {
+        read_models_list(state, authorized, request)
+    })
+    .await
+}
+
+fn read_models_list(
+    state: Arc<ServiceState>,
+    authorized: AuthorizedRequest,
     request: Request<Body>,
 ) -> Response {
     let params = match query_params(
@@ -74,6 +107,17 @@ async fn runtimes_list(
     Extension(authorized): Extension<AuthorizedRequest>,
     request: Request<Body>,
 ) -> Response {
+    catalog_read(state, move |state| {
+        read_runtimes_list(state, authorized, request)
+    })
+    .await
+}
+
+fn read_runtimes_list(
+    state: Arc<ServiceState>,
+    authorized: AuthorizedRequest,
+    request: Request<Body>,
+) -> Response {
     let params = match query_params(
         request.uri().query(),
         &["limit", "cursor"],
@@ -107,6 +151,17 @@ async fn tasks_list(
     Extension(authorized): Extension<AuthorizedRequest>,
     request: Request<Body>,
 ) -> Response {
+    catalog_read(state, move |state| {
+        read_tasks_list(state, authorized, request)
+    })
+    .await
+}
+
+fn read_tasks_list(
+    state: Arc<ServiceState>,
+    authorized: AuthorizedRequest,
+    request: Request<Body>,
+) -> Response {
     let params = match query_params(
         request.uri().query(),
         &["limit", "cursor", "support_ref"],
@@ -137,6 +192,10 @@ async fn tasks_list(
 }
 
 async fn model_detail(State(state): State<Arc<ServiceState>>, request: Request<Body>) -> Response {
+    catalog_read(state, move |state| read_model_detail(state, request)).await
+}
+
+fn read_model_detail(state: Arc<ServiceState>, request: Request<Body>) -> Response {
     let selector = match path_selector(request.uri().path(), "/v1/models/") {
         Ok(selector) if valid_model_selector(&selector) => selector,
         _ => return discovery_error(DiscoveryError::InvalidRequest),
@@ -183,6 +242,10 @@ async fn runtime_detail(
     State(state): State<Arc<ServiceState>>,
     request: Request<Body>,
 ) -> Response {
+    catalog_read(state, move |state| read_runtime_detail(state, request)).await
+}
+
+fn read_runtime_detail(state: Arc<ServiceState>, request: Request<Body>) -> Response {
     let selector = match path_selector(request.uri().path(), "/v1/runtimes/") {
         Ok(selector) if valid_runtime_selector(&selector) => selector,
         _ => return discovery_error(DiscoveryError::InvalidRequest),
@@ -218,6 +281,10 @@ async fn runtime_detail(
 }
 
 async fn task_detail(State(state): State<Arc<ServiceState>>, request: Request<Body>) -> Response {
+    catalog_read(state, move |state| read_task_detail(state, request)).await
+}
+
+fn read_task_detail(state: Arc<ServiceState>, request: Request<Body>) -> Response {
     let selector = match path_selector(request.uri().path(), "/v1/tasks/") {
         Ok(selector) if valid_task_selector(&selector) => selector,
         _ => return discovery_error(DiscoveryError::InvalidRequest),

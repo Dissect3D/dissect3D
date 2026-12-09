@@ -82,12 +82,136 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: StorageCommand,
     },
+    /// List, inspect and observe this profile's durable engine operations.
+    Operations {
+        #[command(subcommand)]
+        command: OperationsCommand,
+    },
     /// Submit a durable job without waiting for execution.
     Run(RunArgs),
 }
 
+/// Engine-owned operations. Stopping observation never stops the operation.
+#[derive(Debug, Subcommand)]
+pub(crate) enum OperationsCommand {
+    /// List this profile's operations, newest first.
+    List {
+        /// Only operations of this kind, for example `models.prepare`.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only operations in this state.
+        #[arg(long, value_parser = ["queued", "running", "succeeded", "failed", "interrupted"])]
+        state: Option<String>,
+        #[arg(long)]
+        limit: Option<u16>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one operation this profile created.
+    Show { operation_id: String },
+    /// Follow one operation until it ends; leaving early keeps it running in the engine.
+    Watch {
+        operation_id: String,
+        /// Stop observing after MS milliseconds; the operation keeps running (1,000..=86,400,000).
+        #[arg(long = "observe-timeout-ms", value_name = "MS")]
+        observe_timeout_ms: Option<String>,
+    },
+}
+
+/// How a preparation command reads an upstream acquisition credential. The
+/// secret is never accepted as a command-line value.
+#[derive(Debug, Args)]
+pub(crate) struct AcquisitionCredentialArgs {
+    /// Read the upstream acquisition credential from an owner-private file (at most 4,096 bytes).
+    #[arg(
+        long = "acquisition-credentials-file",
+        value_name = "PATH",
+        conflicts_with = "acquisition_credentials_stdin"
+    )]
+    pub(crate) acquisition_credentials_file: Option<std::path::PathBuf>,
+    /// Read the upstream acquisition credential as one line from standard input.
+    #[arg(long = "acquisition-credentials-stdin")]
+    pub(crate) acquisition_credentials_stdin: bool,
+}
+
+/// Options shared by every preparation and verification command.
+#[derive(Debug, Args)]
+pub(crate) struct PreparationRunArgs {
+    /// Consent to qualification of a profile without tested support evidence.
+    #[arg(long = "allow-evaluation")]
+    pub(crate) allow_evaluation: bool,
+    /// Return the accepted operation ID without observing it.
+    #[arg(long, conflicts_with = "observe_timeout_ms")]
+    pub(crate) detach: bool,
+    /// Stop observing after MS milliseconds; the operation keeps running (1,000..=86,400,000).
+    #[arg(long = "observe-timeout-ms", value_name = "MS")]
+    pub(crate) observe_timeout_ms: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ModelPreparationArgs {
+    /// The model to prepare.
+    pub(crate) selector: String,
+    /// Select the runtime profile.
+    #[arg(long)]
+    pub(crate) runtime: Option<String>,
+    /// Select the declared variant.
+    #[arg(long)]
+    pub(crate) variant: Option<String>,
+    #[command(flatten)]
+    pub(crate) run: PreparationRunArgs,
+    #[command(flatten)]
+    pub(crate) credentials: AcquisitionCredentialArgs,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ModelVerificationArgs {
+    /// The model to verify.
+    pub(crate) selector: String,
+    /// Select the runtime profile.
+    #[arg(long)]
+    pub(crate) runtime: Option<String>,
+    /// Select the declared variant.
+    #[arg(long)]
+    pub(crate) variant: Option<String>,
+    #[command(flatten)]
+    pub(crate) run: PreparationRunArgs,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RuntimePreparationArgs {
+    /// The runtime profile to prepare.
+    pub(crate) selector: String,
+    #[command(flatten)]
+    pub(crate) run: PreparationRunArgs,
+    #[command(flatten)]
+    pub(crate) credentials: AcquisitionCredentialArgs,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RuntimeVerificationArgs {
+    /// The runtime profile to verify.
+    pub(crate) selector: String,
+    #[command(flatten)]
+    pub(crate) run: PreparationRunArgs,
+}
+
+/// A `FEAT-08b` lifecycle command this engine and CLI do not offer yet.
+#[derive(Debug, Args)]
+pub(crate) struct DeferredLifecycleArgs {
+    /// Any arguments are accepted and ignored; the command is unavailable.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    pub(crate) rest: Vec<String>,
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
+    /// Explicitly prepare the selected model before submitting the foreground job.
+    #[arg(long, conflicts_with = "detach")]
+    pub(crate) prepare: bool,
+    /// Authorize declared network acquisition during preparation.
+    #[arg(long, requires = "prepare")]
+    pub(crate) allow_network_prepare: bool,
     /// Submit the job and return its durable job ID.
     #[arg(long)]
     pub(crate) detach: bool,
@@ -107,7 +231,7 @@ pub(crate) struct JobDefinitionArgs {
     #[arg(long, conflicts_with_all = ["model", "task", "task_version", "runtime", "variant", "input", "parameters_json"])]
     pub(crate) request: Option<std::path::PathBuf>,
     /// Select a support reference for the job.
-    #[arg(long, requires = "input")]
+    #[arg(long)]
     pub(crate) model: Option<String>,
     /// Select a task ID; pair with --task-version.
     #[arg(long, requires = "task_version", requires = "model")]
@@ -232,6 +356,16 @@ pub(crate) enum ModelsCommand {
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Acquire, verify and activate a model installation in the engine.
+    Prepare(Box<ModelPreparationArgs>),
+    /// Check a model installation and record its readiness.
+    Verify(Box<ModelVerificationArgs>),
+    /// Not available yet (`FEAT-08b`).
+    Update(DeferredLifecycleArgs),
+    /// Not available yet (`FEAT-08b`).
+    Repair(DeferredLifecycleArgs),
+    /// Not available yet (`FEAT-08b`).
+    Remove(DeferredLifecycleArgs),
     /// Release loaded model memory, keeping installed files.
     #[command(group(
         clap::ArgGroup::new("target")
@@ -258,6 +392,16 @@ pub(crate) enum RuntimesCommand {
     },
     /// Inspect one runtime profile.
     Show { selector: String },
+    /// Acquire, verify and activate a runtime realization in the engine.
+    Prepare(Box<RuntimePreparationArgs>),
+    /// Check a runtime realization and record its readiness.
+    Verify(Box<RuntimeVerificationArgs>),
+    /// Not available yet (`FEAT-08b`).
+    Update(DeferredLifecycleArgs),
+    /// Not available yet (`FEAT-08b`).
+    Repair(DeferredLifecycleArgs),
+    /// Not available yet (`FEAT-08b`).
+    Remove(DeferredLifecycleArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -308,7 +452,7 @@ pub(crate) enum AuthCommand {
     #[command(group(
         clap::ArgGroup::new("access")
             .required(true)
-            .args(["execution_access", "resource_access"])
+            .args(["execution_access", "resource_access", "preparation_access"])
     ))]
     Authorize {
         /// Upgrade this profile's existing credential to execution-v1 grants.
@@ -318,6 +462,12 @@ pub(crate) enum AuthCommand {
         /// client identity and its existing grants.
         #[arg(long)]
         resource_access: bool,
+        /// Add the preparation-v1 grants (prepare and verify models and runtimes).
+        #[arg(long)]
+        preparation_access: bool,
+        /// Also add the separate `evaluation.qualify` grant; requires --preparation-access.
+        #[arg(long, requires = "preparation_access")]
+        qualification_access: bool,
     },
     /// Read this profile's authentication status.
     Status,

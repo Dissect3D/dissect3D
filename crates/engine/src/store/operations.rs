@@ -174,7 +174,7 @@ fn parse_target(json: &str) -> Result<UnloadTargetRecord, CoreError> {
     }
 }
 
-fn state_text(state: OperationState) -> &'static str {
+pub(super) fn state_text(state: OperationState) -> &'static str {
     match state {
         OperationState::Queued => "queued",
         OperationState::Running => "running",
@@ -184,7 +184,7 @@ fn state_text(state: OperationState) -> &'static str {
     }
 }
 
-fn parse_state(value: &str) -> Result<OperationState, CoreError> {
+pub(super) fn parse_state(value: &str) -> Result<OperationState, CoreError> {
     [
         OperationState::Queued,
         OperationState::Running,
@@ -457,7 +457,7 @@ fn snapshot(record: MaintenanceOperationRecord) -> dissect3d_api::MaintenanceOpe
 }
 
 /// Dispatch by the stored kind; another client's operation is `NotFound`.
-fn show_maintenance(
+pub(super) fn show_maintenance(
     connection: &Connection,
     context: AuthContext,
     operation_id: OperationId,
@@ -476,9 +476,11 @@ fn show_maintenance(
         Some(UNLOAD_KIND) => {
             show(connection, &context, &operation_id).map(|r| StoredOperation::Unload(snapshot(r)))
         }
-        Some(_) => super::shutdown::show_operation(connection, context, operation_id)
-            .map(StoredOperation::Shutdown),
-        None => Err(CoreError::NotFound),
+        Some("engine.shutdown") => {
+            super::shutdown::show_operation(connection, context, operation_id)
+                .map(StoredOperation::Shutdown)
+        }
+        _ => Err(CoreError::NotFound),
     }
 }
 

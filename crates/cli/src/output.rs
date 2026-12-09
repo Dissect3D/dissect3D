@@ -181,6 +181,11 @@ impl CommandOutcome {
         self
     }
 
+    pub(crate) fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
+    }
+
     pub(crate) fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
         self.job_id = Some(job_id.into());
         self

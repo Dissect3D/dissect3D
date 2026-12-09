@@ -4,7 +4,10 @@
 //! This module then validates a closed JSON record, removes the raw secret from
 //! the request, and gives only its digest to the serialized metadata store.
 
-use crate::{CoreError, Store, VerifiedEnrollment, credentials::GrantPolicy};
+use crate::{
+    CoreError, Store, VerifiedEnrollment,
+    credentials::{GrantPolicy, ScopeBundle},
+};
 use dissect3d_api::{
     ClientId, EnrollmentId, EnrollmentReceipt, InstallationId, InstanceId, decode_json,
 };
@@ -51,6 +54,15 @@ enum Request {
         client_id: ClientId,
         client_kind: String,
         secret_hex: SecretHex,
+    },
+    AuthorizeScopes {
+        bootstrap_version: String,
+        installation_id: InstallationId,
+        instance_id: InstanceId,
+        client_id: ClientId,
+        authorization_id: String,
+        secret_hex: SecretHex,
+        scopes: Vec<ScopeBundle>,
     },
     AuthorizeExecution {
         bootstrap_version: String,
@@ -280,11 +292,11 @@ pub(crate) fn serve_bootstrap_once_with_options(
         .read_frame()
         .map_err(|_| BootstrapServeError::Read)?;
     let peer = channel.peer_identity().clone();
-    let decoded = decode_json::<Request>(&frame);
+    let decoded = decode_request(&frame);
     frame.fill(0);
     let response = match decoded {
         Ok(request) => handle_request(request, store, peer, resource_management_enabled),
-        Err(_) => error_response(RequestError::Invalid),
+        Err(error) => error_response(error),
     };
     if ack.withholds(&response) {
         // The store already committed; dropping the channel loses only the reply.
@@ -297,12 +309,27 @@ pub(crate) fn serve_bootstrap_once_with_options(
     Ok(())
 }
 
+fn decode_request(frame: &[u8]) -> Result<Request, RequestError> {
+    let request = decode_json::<Request>(frame).map_err(|_| RequestError::Invalid)?;
+    if matches!(request, Request::AuthorizeScopes { .. })
+        && frame
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+    {
+        return Err(RequestError::Invalid);
+    }
+    Ok(request)
+}
+
 enum Response {
     Probe(ProbeReceipt),
     Capabilities(CapabilitiesReceipt),
     Enrollment(EnrollmentReceipt),
     ExecutionCapabilities(dissect3d_api::ExecutionEnrollmentCapability),
     Authorization(dissect3d_api::ExecutionAuthorizationReceipt),
+    ScopeAuthorization(dissect3d_api::AuthorizeScopesReceipt),
     ResourceCapabilities(ResourceCapabilitiesReceipt),
     ResourceAuthorization(dissect3d_api::ResourceManagementAuthorizationReceipt),
     Error(ErrorResponse),
@@ -330,6 +357,7 @@ impl Serialize for Response {
             Self::Enrollment(receipt) => receipt.serialize(serializer),
             Self::ExecutionCapabilities(receipt) => receipt.serialize(serializer),
             Self::Authorization(receipt) => receipt.serialize(serializer),
+            Self::ScopeAuthorization(receipt) => receipt.serialize(serializer),
             Self::ResourceCapabilities(receipt) => receipt.serialize(serializer),
             Self::ResourceAuthorization(receipt) => receipt.serialize(serializer),
             Self::Error(error) => error.serialize(serializer),
@@ -471,6 +499,37 @@ fn process_request_with(
                 secret_hex,
                 GrantPolicy::ExecutionV1,
             )
+        }
+        Request::AuthorizeScopes {
+            bootstrap_version,
+            installation_id,
+            instance_id,
+            client_id,
+            authorization_id,
+            secret_hex,
+            scopes,
+        } => {
+            if bootstrap_version != BOOTSTRAP_VERSION
+                || installation_id != identity.installation_id
+                || instance_id != identity.instance_id
+                || ScopeBundle::canonical(&scopes).is_none()
+            {
+                return Err(RequestError::Invalid);
+            }
+            store
+                .authorize_scopes(
+                    crate::store::reauthorization::VerifiedAuthorization {
+                        owner: peer,
+                        installation_id,
+                        instance_id,
+                        client_id,
+                        token_digest: secret_hex.digest()?,
+                        authorization_id,
+                    },
+                    &scopes,
+                )
+                .map(Response::ScopeAuthorization)
+                .map_err(Into::into)
         }
         Request::AuthorizeExecution {
             bootstrap_version,
@@ -647,3 +706,7 @@ mod resource_tests;
 #[cfg(test)]
 #[path = "bootstrap/submission_tests.rs"]
 mod submission_tests;
+
+#[cfg(test)]
+#[path = "bootstrap/scope_tests.rs"]
+mod scope_tests;

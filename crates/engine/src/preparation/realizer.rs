@@ -1,0 +1,218 @@
+//! Provider-independent handoff from verified content to a staged runtime.
+
+use crate::support::declarations::{RealizationDescriptor, RealizationKind, VerifyProbe};
+use dissect3d_api::ErrorCode;
+use dissect3d_platform::preparation_files::{StagedPreparationFile, VerifiedBlobFile};
+use dissect3d_platform::{
+    OwnedRoot, ProbeCommand, ProbeError, ProbeExitStatus, RelativePath,
+    run_probe_process_cancellable,
+};
+use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub(super) type VerifiedBlobSet = Vec<VerifiedBlobFile>;
+pub(super) type PreparationError = ErrorCode;
+
+pub(super) struct StagingDir<'a> {
+    pub(super) root: &'a OwnedRoot,
+    pub(super) path: &'a RelativePath,
+    pub(super) cancelled: &'a AtomicBool,
+}
+impl StagingDir<'_> {
+    pub(super) fn child(&self, path: &str) -> Result<RelativePath, PreparationError> {
+        RelativePath::parse(format!("{}/{path}", self.path.as_str()))
+            .map_err(|_| ErrorCode::IntegrityCheckFailed)
+    }
+}
+
+pub(super) struct StagedRuntime {
+    pub(super) interpreter: RelativePath,
+    pub(super) libraries: RelativePath,
+    pub(super) files: Vec<StagedPreparationFile>,
+}
+
+pub(super) trait RuntimeRealizer: Send + Sync {
+    fn kind(&self) -> RealizationKind;
+    fn realize(
+        &self,
+        manifest: &RealizationDescriptor,
+        blobs: &VerifiedBlobSet,
+        staging: &StagingDir<'_>,
+    ) -> Result<StagedRuntime, PreparationError>;
+
+    fn inspect(
+        &self,
+        manifest: &RealizationDescriptor,
+        installation: &StagingDir<'_>,
+    ) -> Result<StagedRuntime, PreparationError>;
+}
+
+pub(super) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), ErrorCode> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ErrorCode::EngineStopping);
+    }
+    Ok(())
+}
+
+pub(super) fn run_verify_probes(
+    staging: &StagingDir<'_>,
+    runtime: &StagedRuntime,
+    probes: &[VerifyProbe],
+    declared_cpu_fallbacks: &[String],
+    timeout: Duration,
+) -> Result<(), PreparationError> {
+    for probe in probes {
+        check_cancelled(staging.cancelled)?;
+        let mut args: Vec<OsString> = ["-I", "-B", "-c"].into_iter().map(Into::into).collect();
+        let (script, argument) = match probe {
+            VerifyProbe::PythonVersion { exact } => (
+                "import platform,sys; sys.exit(platform.python_version()!=sys.argv[1])",
+                Some(OsString::from(exact)),
+            ),
+            VerifyProbe::ImportModule { module } => (
+                "import importlib,sys; importlib.import_module(sys.argv[1])",
+                Some(OsString::from(module)),
+            ),
+            VerifyProbe::LoadNativeLib { library } => {
+                let file = crate::support::declarations::validate_manifest_relative_path(library)
+                    .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+                let file = RelativePath::parse(format!(
+                    "{}/{}",
+                    runtime.libraries.as_str(),
+                    file.as_str()
+                ))
+                .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+                staging
+                    .root
+                    .open_read_only(&file)
+                    .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+                (
+                    "import ctypes,sys; ctypes.CDLL(sys.argv[1])",
+                    Some(staging.root.path_for_native_vfs(&file).into_os_string()),
+                )
+            }
+            VerifyProbe::AdapterHostHandshake {} => (
+                "import io,sys; from dissect3d_adapter_host import protocol; frame=b'{\"protocol\":\"d3d-worker/1\"}\\n'; sys.exit(protocol.read_frame(io.BytesIO(frame)).get('protocol')!=protocol.VERSION)",
+                None,
+            ),
+            VerifyProbe::FallbackGuardCheck {} => (
+                "import json,os,sys\nfrom dissect3d_adapter_host.context import AdapterContext,UndeclaredFallbackError\nif os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK')!='0': sys.exit(1)\ndeclared=json.loads(sys.argv[1])\ncontext=AdapterContext(None,declared,None)\nfor op in declared: context.record_fallback(op,'verification')\nunknown='verification_undeclared'\nwhile unknown in declared: unknown += '_'\ntry: context.record_fallback(unknown,'verification')\nexcept UndeclaredFallbackError: sys.exit(0)\nsys.exit(1)",
+                Some(OsString::from(
+                    serde_json::to_string(declared_cpu_fallbacks)
+                        .map_err(|_| ErrorCode::IntegrityCheckFailed)?,
+                )),
+            ),
+        };
+        args.push(script.into());
+        args.extend(argument);
+        let command = ProbeCommand {
+            executable: staging.root.path_for_native_vfs(&runtime.interpreter),
+            args,
+            env: [
+                ("PYTORCH_ENABLE_MPS_FALLBACK", "0"),
+                ("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK", "1"),
+                ("HF_HUB_OFFLINE", "1"),
+                ("TRANSFORMERS_OFFLINE", "1"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect(),
+            timeout: timeout.min(Duration::from_secs(60)),
+            max_stdout_bytes: 4096,
+            max_stderr_bytes: 0,
+        };
+        let output =
+            run_probe_process_cancellable(&command, staging.cancelled).map_err(|error| {
+                if staging.cancelled.load(Ordering::Acquire) {
+                    ErrorCode::EngineStopping
+                } else {
+                    match error {
+                        ProbeError::ContainmentFailed(_) => ErrorCode::CleanupUnconfirmed,
+                        _ => ErrorCode::IntegrityCheckFailed,
+                    }
+                }
+            })?;
+        if !output.cleanup_confirmed {
+            return Err(ErrorCode::CleanupUnconfirmed);
+        }
+        if output.status != ProbeExitStatus::Exited(0) || output.stdout_truncated {
+            return Err(ErrorCode::IntegrityCheckFailed);
+        }
+    }
+    check_cancelled(staging.cancelled)
+}
+
+/// The fixture has a flat component layout and a declared prebuilt launcher.
+/// Production archive formats, Python ABI and DLL layout are selected by the
+/// native packaging checkpoint.
+#[cfg(test)]
+pub(super) struct FixtureRealizer;
+
+#[cfg(test)]
+impl RuntimeRealizer for FixtureRealizer {
+    fn kind(&self) -> RealizationKind {
+        RealizationKind::CuratedBundle
+    }
+
+    fn realize(
+        &self,
+        manifest: &RealizationDescriptor,
+        blobs: &VerifiedBlobSet,
+        staging: &StagingDir<'_>,
+    ) -> Result<StagedRuntime, PreparationError> {
+        let mut interpreter = None;
+        let mut files = Vec::with_capacity(manifest.components.len());
+        for component in &manifest.components {
+            let Some(blob) = blobs.iter().find(|blob| blob.sha256() == component.sha256) else {
+                return Err(ErrorCode::IntegrityCheckFailed);
+            };
+            let executable = component.sha256 == manifest.python_spec.sha256;
+            let path = staging.child(&format!("runtime/{}", component.filename))?;
+            let file = dissect3d_platform::preparation_files::stage_preparation_blob(
+                staging.root,
+                blob,
+                &path,
+                executable,
+                staging.cancelled,
+            )
+            .map_err(super::coordinator::platform_error)?;
+            files.push(file);
+            if executable && interpreter.replace(path).is_some() {
+                return Err(ErrorCode::IntegrityCheckFailed);
+            }
+        }
+        Ok(StagedRuntime {
+            interpreter: interpreter.ok_or(ErrorCode::IncompatibleProfile)?,
+            libraries: staging.child("runtime")?,
+            files,
+        })
+    }
+
+    fn inspect(
+        &self,
+        manifest: &RealizationDescriptor,
+        installation: &StagingDir<'_>,
+    ) -> Result<StagedRuntime, PreparationError> {
+        let mut interpreter = None;
+        let mut files = Vec::with_capacity(manifest.components.len());
+        for component in &manifest.components {
+            let executable = component.sha256 == manifest.python_spec.sha256;
+            let path = installation.child(&format!("runtime/{}", component.filename))?;
+            files.push(StagedPreparationFile::new(
+                path.clone(),
+                component.sha256.clone(),
+                component.byte_length,
+                executable,
+            ));
+            if executable && interpreter.replace(path).is_some() {
+                return Err(ErrorCode::IntegrityCheckFailed);
+            }
+        }
+        Ok(StagedRuntime {
+            interpreter: interpreter.ok_or(ErrorCode::IncompatibleProfile)?,
+            libraries: installation.child("runtime")?,
+            files,
+        })
+    }
+}

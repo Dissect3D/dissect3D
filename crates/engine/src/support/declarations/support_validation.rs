@@ -38,7 +38,7 @@ fn validate_support_inner(
     runtimes: &BTreeMap<String, RuntimeRecord>,
 ) -> Result<ModelRecord, CatalogError> {
     let value = &raw.value;
-    if !exact_keys(
+    if require_keys_with_optional(
         value,
         &[
             "schema_version",
@@ -63,7 +63,10 @@ fn validate_support_inner(
             "tested_profiles",
             "evidence",
         ],
-    ) || value["schema_version"] != "1.0"
+        &["release_stage"],
+    )
+    .is_err()
+        || value["schema_version"] != "1.0"
         || value["support_ref"] != reference
     {
         return Err(CatalogError::InvalidPackage);
@@ -71,6 +74,7 @@ fn validate_support_inner(
     let test_only = value["test_only"]
         .as_bool()
         .ok_or(CatalogError::InvalidPackage)?;
+    let release_stage = release_stage(value)?;
     let mut unresolved_paths = Vec::new();
     if !feature_array(&value["required_features"])
         .ok_or(CatalogError::InvalidPackage)?
@@ -130,7 +134,7 @@ fn validate_support_inner(
     let assets = array(&value["assets"], 1024).ok_or(CatalogError::InvalidPackage)?;
     let mut asset_ids = BTreeSet::new();
     for asset in assets {
-        require_keys(
+        require_keys_with_optional(
             asset,
             &[
                 "id",
@@ -142,6 +146,7 @@ fn validate_support_inner(
                 "prerequisites",
                 "rights_id",
             ],
+            &CLOSURE_KEYS,
         )?;
         let id = ident(&asset["id"])?;
         if !asset_ids.insert(id.to_owned()) {
@@ -205,11 +210,22 @@ fn validate_support_inner(
             return Err(CatalogError::InvalidPackage);
         }
     }
+    let mut asset_closures = Vec::new();
     for asset in assets {
-        if !right_ids.contains(asset["rights_id"].as_str().unwrap_or_default()) {
+        let rights_id = asset["rights_id"].as_str().unwrap_or_default();
+        if !right_ids.contains(rights_id) {
             return Err(CatalogError::InvalidPackage);
         }
+        let license = rights
+            .iter()
+            .find(|right| right["id"] == rights_id)
+            .and_then(|right| right["license"].as_str())
+            .unwrap_or_default();
+        if let Some(closure) = validate_asset_closure(asset, license, release_stage)? {
+            asset_closures.push(closure);
+        }
     }
+    validate_support_closures(assets.len(), &asset_closures)?;
     validate_asset_graph(assets)?;
 
     let mut declared_tasks = Vec::new();
@@ -517,6 +533,8 @@ fn validate_support_inner(
         test_only,
         declaration: value.clone(),
         adapter_entrypoint,
+        release_stage,
+        asset_closures,
         schemas: attached_schemas,
         #[cfg(test)]
         unresolved: declared_tasks

@@ -70,6 +70,11 @@ pub(super) enum Command {
         u64,
         mpsc::SyncSender<Result<UploadReservation, CoreError>>,
     ),
+    ReservePreparationBytes(
+        u64,
+        Option<u64>,
+        mpsc::SyncSender<Result<Arc<()>, CoreError>>,
+    ),
     CompleteUpload(
         AuthContext,
         UploadReservation,
@@ -151,6 +156,11 @@ pub(super) enum Command {
     ),
     #[cfg(all(test, feature = "test-support"))]
     FailNextJobCommit(mpsc::SyncSender<Result<(), CoreError>>),
+    AuthorizeScopes(
+        reauthorization::VerifiedAuthorization,
+        &'static [crate::credentials::ScopeBundle],
+        SyncSender<Result<dissect3d_api::AuthorizeScopesReceipt, CoreError>>,
+    ),
     AuthorizeExecution(
         reauthorization::VerifiedAuthorization,
         SyncSender<Result<reauthorization::AuthorizationReceipt, CoreError>>,
@@ -160,6 +170,7 @@ pub(super) enum Command {
         SyncSender<Result<reauthorization::ResourceManagementAuthorizationReceipt, CoreError>>,
     ),
     Operations(operations::OperationCommand),
+    Preparation(preparation::PreparationCommand),
     Close,
     #[cfg(all(test, feature = "test-support"))]
     PauseExecutionQueue(SyncSender<()>, Receiver<()>),
@@ -251,6 +262,7 @@ pub(super) fn actor(
     let mut live_attempts = execution::LiveAttempts::default();
     let mut shutdown_deadline: Option<Instant> = None;
     let mut active_uploads = inputs::ActiveUploads::new();
+    let mut preparation_space = Vec::<(u64, std::sync::Weak<()>)>::new();
     let mut input_pin_counts = inputs::InputPinCounts::new();
     let mut input_cleanup_cursor = inputs::CleanupCursor::default();
     #[cfg(test)]
@@ -302,10 +314,21 @@ pub(super) fn actor(
                 };
                 let _ = reply.send(result);
             }
+            Command::Preparation(command) => {
+                preparation::handle(&mut connection, command, stopping)
+            }
             Command::Operations(command) => {
                 operations::handle(&mut connection, command, stopping, deadline.as_ref())
             }
             Command::Before { .. } => unreachable!("deadline wrapper is removed on dequeue"),
+            Command::AuthorizeScopes(request, scopes, reply) => {
+                let result = if stopping {
+                    Err(CoreError::Busy)
+                } else {
+                    reauthorization::authorize_scopes(&mut connection, request, scopes)
+                };
+                let _ = reply.send(result);
+            }
             Command::AuthorizeExecution(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)
@@ -397,6 +420,26 @@ pub(super) fn actor(
             Command::ShowOperation(context, operation_id, response) => {
                 let _ = response.send(show_operation(&connection, context, operation_id));
             }
+            Command::ReservePreparationBytes(length, sample, response) => {
+                let result = (|| {
+                    if stopping {
+                        return Err(CoreError::Busy);
+                    }
+                    preparation_space.retain(|(_, lease)| lease.strong_count() != 0);
+                    let reserved = preparation_space.iter().map(|(bytes, _)| *bytes).sum();
+                    let available = match sample {
+                        Some(available) => available,
+                        None => root
+                            .available_space_bytes()
+                            .map_err(|_| CoreError::StoreUnavailable)?,
+                    };
+                    inputs::check_preparation_space(&connection, available, reserved, length)?;
+                    let lease = Arc::new(());
+                    preparation_space.push((length, Arc::downgrade(&lease)));
+                    Ok(lease)
+                })();
+                let _ = response.send(result);
+            }
             Command::ReserveUpload(
                 context,
                 declared_length,
@@ -407,13 +450,19 @@ pub(super) fn actor(
                 let result = if stopping {
                     Err(CoreError::Busy)
                 } else {
-                    reserve_upload(
-                        &mut connection,
-                        context,
-                        declared_length,
-                        &media_type,
-                        available_space_bytes,
-                    )
+                    preparation_space.retain(|(_, lease)| lease.strong_count() != 0);
+                    let reserved: u64 = preparation_space.iter().map(|(bytes, _)| *bytes).sum();
+                    root.available_space_bytes()
+                        .map_err(|_| CoreError::StoreUnavailable)
+                        .and_then(|current| {
+                            reserve_upload(
+                                &mut connection,
+                                context,
+                                declared_length,
+                                &media_type,
+                                available_space_bytes.min(current).saturating_sub(reserved),
+                            )
+                        })
                 };
                 let result = result.inspect(|reservation| {
                     active_uploads.insert(

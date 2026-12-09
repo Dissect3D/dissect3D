@@ -16,8 +16,8 @@ use std::{
 const RESULT: &str = "res_11111111111111111111111111111111";
 const FIRST: &str = "art_55555555555555555555555555555555";
 const SECOND: &str = "art_66666666666666666666666666666666";
-const INSTALLATION: &str = "ins_0123456789abcdef0123456789abcdef";
-const CLIENT: &str = "cli_0123456789abcdef0123456789abcdef";
+pub(super) const INSTALLATION: &str = "ins_0123456789abcdef0123456789abcdef";
+pub(super) const CLIENT: &str = "cli_0123456789abcdef0123456789abcdef";
 
 fn legacy() -> Value {
     serde_json::from_str::<Value>(include_str!(
@@ -180,6 +180,26 @@ async fn serve_cli(
 }
 
 async fn command(args: &[&str], replies: Vec<Reply>) -> Output {
+    command_with_peer(args, false, |listener, tls, instance, _, _| {
+        serve_cli(listener, tls, instance, replies)
+    })
+    .await
+}
+
+pub(super) async fn command_with_peer<F>(
+    args: &[&str],
+    stall_reconnect: bool,
+    serve: impl FnOnce(
+        TcpListener,
+        TlsAcceptor,
+        InstanceId,
+        tokio::sync::oneshot::Receiver<u32>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) -> F,
+) -> Output
+where
+    F: std::future::Future<Output = usize> + Send + 'static,
+{
     let cli = std::env::var_os("DISSECT3D_TEST_CLI")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -252,6 +272,8 @@ async fn command(args: &[&str], replies: Vec<Reply>) -> Output {
     })).unwrap()).unwrap();
 
     let probe_instance = instance.clone();
+    let (reconnecting, reconnect_started) = tokio::sync::oneshot::channel();
+    let (stop_probe, stopped) = std::sync::mpsc::channel();
     let probe = std::thread::spawn(move || {
         let mut channel = bootstrap.accept(Duration::from_secs(10)).unwrap();
         let request: Value = serde_json::from_slice(&channel.read_frame().unwrap()).unwrap();
@@ -260,8 +282,21 @@ async fn command(args: &[&str], replies: Vec<Reply>) -> Output {
         channel.write_frame(&serde_json::to_vec(&json!({
             "bootstrap_version":"1.0","installation_id":INSTALLATION,"instance_id":probe_instance,"ready":true
         })).unwrap()).unwrap();
+        if stall_reconnect {
+            let mut second = bootstrap.accept(Duration::from_secs(10)).unwrap();
+            second.read_frame().unwrap();
+            reconnecting.send(()).unwrap();
+            stopped.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
     });
-    let mut server = tokio::spawn(serve_cli(listener, acceptor, instance, replies));
+    let (child_ready, child_id) = tokio::sync::oneshot::channel();
+    let mut server = tokio::spawn(serve(
+        listener,
+        acceptor,
+        instance,
+        child_id,
+        reconnect_started,
+    ));
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let output = tokio::task::spawn_blocking(move || {
         let mut command = Command::new(cli);
@@ -270,15 +305,22 @@ async fn command(args: &[&str], replies: Vec<Reply>) -> Output {
                 command.env_remove(key);
             }
         }
-        command
+        use std::process::Stdio;
+        let child = command
             .args(args)
             .arg("--non-interactive")
             .env("DISSECT3D_CONFIG_FILE", config)
-            .output()
-            .unwrap()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child_ready.send(child.id());
+        child.wait_with_output().unwrap()
     })
     .await
     .unwrap();
+    let _ = stop_probe.send(());
     probe.join().unwrap();
     if let Ok(result) = tokio::time::timeout(Duration::from_millis(200), &mut server).await {
         assert!(result.unwrap() > 0);

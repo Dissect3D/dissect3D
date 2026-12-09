@@ -33,6 +33,9 @@ mod execution_tests;
 
 mod core_service;
 mod discovery;
+mod preparation;
+#[cfg(test)]
+mod preparation_tests;
 mod resources;
 mod results;
 mod submission;

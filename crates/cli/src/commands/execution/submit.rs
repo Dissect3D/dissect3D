@@ -460,6 +460,7 @@ fn preserve_stage3_recovery_status(
             operation_id: None,
             data: None,
             raw_data,
+            ..Default::default()
         }));
     } else if error.exit_code != 5 {
         error.context.get_or_insert_with(Default::default).accepted = Some(serde_json::Value::Null);
@@ -487,6 +488,7 @@ pub(crate) fn preserve_execution_recovery_status(
             operation_id: None,
             data: None,
             raw_data,
+            ..Default::default()
         }));
     } else if error.exit_code != 5 {
         error.context.get_or_insert_with(Default::default).accepted = Some(serde_json::Value::Null);

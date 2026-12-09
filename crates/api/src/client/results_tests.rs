@@ -27,6 +27,7 @@ fn base_info(
         resources: None,
         resource_management: None,
         adapter_platform: None,
+        preparation: None,
     }
 }
 

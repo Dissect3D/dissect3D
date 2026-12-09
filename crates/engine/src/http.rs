@@ -58,6 +58,7 @@ pub struct HttpServer {
     request_timeout: Duration,
     recovery_state: Arc<crate::inputs::InputService>,
     job_recovery_state: Arc<crate::jobs::JobsService>,
+    preparation: Arc<crate::preparation::PreparationService>,
     #[cfg(test)]
     result_read_slots: Arc<Semaphore>,
 }
@@ -86,7 +87,21 @@ struct ServiceState {
     resources: Arc<ResourceMonitor>,
     /// `models.unload`, present only where resource management is active.
     unload: Option<Arc<crate::execution::unload::UnloadService>>,
+    /// FEAT-08a preparation admission and durable operation records.
+    preparation: Arc<crate::preparation::PreparationService>,
+    discovery_reads: Arc<Semaphore>,
 }
+
+/// Builds the preparation service from the composed store, catalog and
+/// accelerator inventory.
+pub(crate) type PreparationFactory = Box<
+    dyn FnOnce(
+            Arc<Store>,
+            Arc<Catalog>,
+            Arc<ResourceMonitor>,
+        ) -> crate::preparation::PreparationService
+        + Send,
+>;
 
 /// The host's first prepared profile and any further FEAT-15 profiles.
 #[cfg(feature = "test-support")]
@@ -153,10 +168,51 @@ impl HttpServer {
         catalog: Arc<Catalog>,
         resources: Arc<ResourceMonitor>,
     ) -> Result<Self, HttpError> {
+        Self::bind_composed(
+            root,
+            store,
+            policy,
+            catalog,
+            resources,
+            Box::new(crate::preparation::PreparationService::live),
+        )
+        .await
+    }
+
+    /// The core host with an explicit preparation composition.
+    pub(crate) async fn bind_composed(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        resources: Arc<ResourceMonitor>,
+        preparation: PreparationFactory,
+    ) -> Result<Self, HttpError> {
         #[cfg(feature = "test-support")]
-        return Self::bind_inner(root, store, policy, catalog, None, None, resources, None).await;
+        return Self::bind_inner(
+            root,
+            store,
+            policy,
+            catalog,
+            None,
+            None,
+            resources,
+            None,
+            preparation,
+        )
+        .await;
         #[cfg(not(feature = "test-support"))]
-        Self::bind_inner(root, store, policy, catalog, (), None, resources).await
+        Self::bind_inner(
+            root,
+            store,
+            policy,
+            catalog,
+            (),
+            None,
+            resources,
+            preparation,
+        )
+        .await
     }
 
     #[cfg(feature = "test-support")]
@@ -176,6 +232,7 @@ impl HttpServer {
             None,
             ResourceMonitor::disabled(),
             None,
+            Box::new(crate::preparation::PreparationService::live),
         )
         .await
     }
@@ -233,16 +290,14 @@ impl HttpServer {
             Some(execution),
             resources,
             device,
+            Box::new(crate::preparation::PreparationService::live),
         )
         .await
     }
 
-    #[cfg_attr(
-        feature = "test-support",
-        expect(
-            clippy::too_many_arguments,
-            reason = "the single composition point of every host variant"
-        )
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the single composition point of every host variant"
     )]
     async fn bind_inner(
         root: &OwnedRoot,
@@ -254,6 +309,7 @@ impl HttpServer {
         execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
         resources: Arc<ResourceMonitor>,
         #[cfg(feature = "test-support")] device: Option<FixtureDevice>,
+        preparation: PreparationFactory,
     ) -> Result<Self, HttpError> {
         let tls = TlsMaterial::load_or_create(root).map_err(|_| HttpError::Tls)?;
         let request_timeout = Duration::from_millis(u64::from(policy.request_timeout_ms));
@@ -303,6 +359,12 @@ impl HttpServer {
             store.clone(),
             diagnostic_root.clone(),
         ));
+        let preparation = Arc::new(preparation(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
+        let observations = preparation.observations(observations);
         let submissions = Arc::new(
             crate::submission::service::SubmissionService::with_prepared_set(
                 store.clone(),
@@ -311,7 +373,8 @@ impl HttpServer {
                 prepared,
                 inputs.clone(),
                 jobs.clone(),
-            ),
+            )
+            .with_preparation_gate(preparation.clone()),
         );
         // Resource management is active only on the explicit execution host.
         #[cfg(feature = "test-support")]
@@ -355,11 +418,14 @@ impl HttpServer {
             execution,
             resources,
             unload,
+            preparation,
+            discovery_reads: Arc::new(Semaphore::new(8)),
         });
         let recovery_state = state.inputs.clone();
         let job_recovery_state = state.jobs.clone();
         #[cfg(test)]
         let result_read_slots = state.result_read_slots.clone();
+        let preparation = state.preparation.clone();
         let router = access::router(state);
         Ok(Self {
             listener,
@@ -371,6 +437,7 @@ impl HttpServer {
             request_timeout,
             recovery_state,
             job_recovery_state,
+            preparation,
             #[cfg(test)]
             result_read_slots,
         })
@@ -510,6 +577,7 @@ impl HttpServer {
                 }
             });
         };
+        self.preparation.begin_shutdown(drain_deadline);
         // Accepted requests share the intent deadline; no new stage receives
         // a fresh grace period after slow headers or bodies consume the budget.
         // Idle
@@ -529,6 +597,9 @@ impl HttpServer {
         let _ = job_recovery_stop.send(());
         job_recovery_task.await.map_err(|_| HttpError::Store)?;
         recovery_task.await.map_err(|_| HttpError::Store)?;
+        if !self.preparation.drain(drain_deadline).await {
+            return Err(HttpError::Store);
+        }
         Ok(())
     }
 }
@@ -705,6 +776,7 @@ async fn engine_info(
         resources: None,
         resource_management: None,
         adapter_platform: None,
+        preparation: None,
     }
 }
 

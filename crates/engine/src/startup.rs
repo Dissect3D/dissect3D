@@ -588,6 +588,11 @@ async fn run_engine_inner(
         Store::open_with_shutdown(root, lease, &CorePolicy::default(), Some(shutdown_intent))
             .map_err(|_| StartupError::Store)?,
     );
+    // Store start interrupted old preparation rows in its session transaction.
+    // Sweep their private trees while this instance has no preparation writers.
+    crate::preparation::recovery::sweep_before_readiness(store.preparation_root())
+        .await
+        .map_err(|_| StartupError::Root)?;
     let identity = store.identity().map_err(|_| StartupError::Store)?;
     // The first observation exists before readiness; a failed or hung probe
     // is recorded as `probe_failed` and never stops startup (C-01).
@@ -1075,6 +1080,30 @@ fn discovery_bootstrap(endpoint: &BootstrapEndpoint) -> Result<BootstrapAddress,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn sweeps_preparation_staging_before_serving_readiness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root =
+            OwnedRoot::create_private(&tmp.path().join("engine"), RootPurpose::EngineData).unwrap();
+        let stage = RelativePath::parse("staging/prep/op_crash/fragment").unwrap();
+        root.write_atomic(&stage, b"unfinished").unwrap();
+        let untouched = RelativePath::parse("installations/models/fixture/active/asset").unwrap();
+        root.write_atomic(&untouched, b"active").unwrap();
+
+        crate::preparation::recovery::sweep_before_readiness(Arc::new(root))
+            .await
+            .unwrap();
+
+        let root = OwnedRoot::open(&tmp.path().join("engine"), RootPurpose::EngineData).unwrap();
+        assert!(matches!(
+            root.open_read_only(&stage),
+            Err(PlatformError::NotFound)
+        ));
+        assert_eq!(
+            std::fs::read(root.path_for_native_vfs(&untouched)).unwrap(),
+            b"active"
+        );
+    }
     #[tokio::test]
     async fn http_failure_is_observed_without_a_shutdown_request() {
         let mut http = tokio::spawn(async { Err(HttpError::Accept) });

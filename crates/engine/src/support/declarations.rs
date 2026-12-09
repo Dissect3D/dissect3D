@@ -20,11 +20,23 @@ type Map<K, V> = BTreeMap<K, V>;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod preparation_validation;
 mod runtime_validation;
 mod schema_validation;
 mod section_validation;
 mod support_validation;
 mod values;
+pub(crate) use preparation_validation::{
+    AccessPrerequisite, AssetClosure, DeclaredAccelerator, DeclaredArch, DeclaredOs,
+    RealizationDescriptor, RealizationKind, ReleaseStage, VerifyProbe,
+    validate_manifest_relative_path,
+};
+#[cfg(all(test, unix))]
+pub(crate) use preparation_validation::{AssetFileSpec, RealizationComponent};
+use preparation_validation::{
+    CLOSURE_KEYS, release_stage, validate_asset_closure, validate_realization,
+    validate_support_closures,
+};
 use runtime_validation::*;
 use schema_validation::*;
 use section_validation::*;

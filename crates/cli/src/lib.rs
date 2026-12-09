@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use args::{
-    Cli, Command, ConfigCommand, JobsCommand, ModelsCommand, ResultsCommand, RuntimesCommand,
-    StorageCommand, TasksCommand,
+    Cli, Command, ConfigCommand, JobsCommand, ModelsCommand, OperationsCommand, ResultsCommand,
+    RuntimesCommand, StorageCommand, TasksCommand,
 };
 use clap::{Parser, error::ErrorKind};
 use config::{ConfigEnvironment, ConfigFile, ConfigProblem, default_config_path, resolve_config};
@@ -104,6 +104,7 @@ pub fn run() -> i32 {
         cli.command.as_ref(),
         &config_path,
         cli.json || requested_json,
+        cli.non_interactive,
     ) {
         return exit_code;
     }
@@ -218,6 +219,142 @@ pub fn run() -> i32 {
             )
         }
         Some(Command::Models {
+            command: ModelsCommand::Prepare(args),
+        }) => {
+            let args = *args;
+            run_connected_command(
+                "models prepare",
+                commands::preparation::run_preparation(
+                    commands::preparation::PreparationRequest {
+                        kind: dissect3d_api::PreparationOperationKind::ModelsPrepare,
+                        target: dissect3d_api::PreparationTarget::Model {
+                            selector: args.selector,
+                            runtime_selector: args.runtime,
+                            variant: args.variant,
+                        },
+                        run: args.run,
+                        credentials: Some(args.credentials),
+                    },
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            )
+        }
+        Some(Command::Models {
+            command: ModelsCommand::Verify(args),
+        }) => {
+            let args = *args;
+            run_connected_command(
+                "models verify",
+                commands::preparation::run_preparation(
+                    commands::preparation::PreparationRequest {
+                        kind: dissect3d_api::PreparationOperationKind::ModelsVerify,
+                        target: dissect3d_api::PreparationTarget::Model {
+                            selector: args.selector,
+                            runtime_selector: args.runtime,
+                            variant: args.variant,
+                        },
+                        run: args.run,
+                        credentials: None,
+                    },
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            )
+        }
+        Some(Command::Runtimes {
+            command: RuntimesCommand::Prepare(args),
+        }) => {
+            let args = *args;
+            run_connected_command(
+                "runtimes prepare",
+                commands::preparation::run_preparation(
+                    commands::preparation::PreparationRequest {
+                        kind: dissect3d_api::PreparationOperationKind::RuntimesPrepare,
+                        target: dissect3d_api::PreparationTarget::Runtime {
+                            selector: args.selector,
+                        },
+                        run: args.run,
+                        credentials: Some(args.credentials),
+                    },
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            )
+        }
+        Some(Command::Runtimes {
+            command: RuntimesCommand::Verify(args),
+        }) => {
+            let args = *args;
+            run_connected_command(
+                "runtimes verify",
+                commands::preparation::run_preparation(
+                    commands::preparation::PreparationRequest {
+                        kind: dissect3d_api::PreparationOperationKind::RuntimesVerify,
+                        target: dissect3d_api::PreparationTarget::Runtime {
+                            selector: args.selector,
+                        },
+                        run: args.run,
+                        credentials: None,
+                    },
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            )
+        }
+        Some(Command::Operations { command }) => match command {
+            OperationsCommand::List {
+                kind,
+                state,
+                limit,
+                cursor,
+            } => run_connected_command(
+                "operations list",
+                commands::preparation::operations_list(
+                    kind,
+                    state,
+                    limit,
+                    cursor,
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            ),
+            OperationsCommand::Show { operation_id } => run_connected_command(
+                "operations show",
+                commands::preparation::operations_show(
+                    &operation_id,
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            ),
+            OperationsCommand::Watch {
+                operation_id,
+                observe_timeout_ms,
+            } => run_connected_command(
+                "operations watch",
+                commands::preparation::operations_watch(
+                    &operation_id,
+                    observe_timeout_ms.as_deref(),
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            ),
+        },
+        Some(Command::Models {
             command: ModelsCommand::Unload { selector, all },
         }) => run_connected_command(
             "models unload",
@@ -230,6 +367,11 @@ pub fn run() -> i32 {
                 ModelsCommand::Show { .. } => "models show",
                 ModelsCommand::Loaded { .. } => "models loaded",
                 ModelsCommand::Unload { .. } => "models unload",
+                ModelsCommand::Prepare(_) => "models prepare",
+                ModelsCommand::Verify(_) => "models verify",
+                ModelsCommand::Update(_) => "models update",
+                ModelsCommand::Repair(_) => "models repair",
+                ModelsCommand::Remove(_) => "models remove",
             };
             run_discovery_command(
                 name,
@@ -241,6 +383,11 @@ pub fn run() -> i32 {
             let name = match &command {
                 RuntimesCommand::List { .. } => "runtimes list",
                 RuntimesCommand::Show { .. } => "runtimes show",
+                RuntimesCommand::Prepare(_) => "runtimes prepare",
+                RuntimesCommand::Verify(_) => "runtimes verify",
+                RuntimesCommand::Update(_) => "runtimes update",
+                RuntimesCommand::Repair(_) => "runtimes repair",
+                RuntimesCommand::Remove(_) => "runtimes remove",
             };
             run_discovery_command(
                 name,
@@ -507,6 +654,7 @@ fn stage3_preflight(
     command: Option<&Command>,
     config_path: &std::path::Path,
     json: bool,
+    non_interactive: bool,
 ) -> Option<i32> {
     let failure = |name: &str, category: &'static str, message: &'static str, exit_code: i32| {
         let outcome = CommandOutcome::failure_with_context(
@@ -520,7 +668,60 @@ fn stage3_preflight(
         exit_code
     };
     match command {
+        // FEAT-08b lifecycle commands are unavailable whatever the local
+        // configuration holds, so they are refused before it is read.
+        Some(Command::Models {
+            command:
+                command @ (ModelsCommand::Update(_)
+                | ModelsCommand::Repair(_)
+                | ModelsCommand::Remove(_)),
+        }) => {
+            let name = match command {
+                ModelsCommand::Update(_) => "models update",
+                ModelsCommand::Repair(_) => "models repair",
+                _ => "models remove",
+            };
+            let error = commands::preparation::deferred_lifecycle();
+            Some(failure(
+                name,
+                error.category,
+                error.message,
+                error.exit_code,
+            ))
+        }
+        Some(Command::Runtimes {
+            command:
+                command @ (RuntimesCommand::Update(_)
+                | RuntimesCommand::Repair(_)
+                | RuntimesCommand::Remove(_)),
+        }) => {
+            let name = match command {
+                RuntimesCommand::Update(_) => "runtimes update",
+                RuntimesCommand::Repair(_) => "runtimes repair",
+                _ => "runtimes remove",
+            };
+            let error = commands::preparation::deferred_lifecycle();
+            Some(failure(
+                name,
+                error.category,
+                error.message,
+                error.exit_code,
+            ))
+        }
         Some(Command::Run(args)) => {
+            if args.prepare
+                && let Err(error) = commands::preparation::require_network_consent(
+                    args.allow_network_prepare,
+                    non_interactive,
+                )
+            {
+                return Some(failure(
+                    "run",
+                    error.category,
+                    error.message,
+                    error.exit_code,
+                ));
+            }
             if let Some(raw) = args.observe_timeout_ms.as_deref()
                 && let Err(error) = commands::observe::ObserveTimeout::parse(raw)
             {
@@ -725,7 +926,12 @@ fn run_connected_command_with_summary<T: serde::Serialize>(
                 context.operation_id,
                 context.data,
             )
-            .with_raw_data(context.raw_data);
+            .with_raw_data(context.raw_data)
+            .with_warnings(context.warnings);
+            let outcome = match context.observation {
+                Some(observation) => outcome.with_observation(observation),
+                None => outcome,
+            };
             render(&outcome, json_output);
             error.exit_code
         }

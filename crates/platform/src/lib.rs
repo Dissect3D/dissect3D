@@ -15,9 +15,11 @@ mod lease;
 pub mod native_test_hooks;
 #[cfg(feature = "native-test-hooks")]
 pub mod native_witness;
+pub mod preparation_files;
 mod probe;
 mod process;
 mod root;
+pub mod secret_file;
 #[cfg(test)]
 mod survivor_tests;
 #[cfg(windows)]

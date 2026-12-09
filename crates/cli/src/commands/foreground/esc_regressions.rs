@@ -7,7 +7,7 @@ const RESULT_ID: &str = "res_11111111111111111111111111111111";
 fn a_pre_receipt_escape_classified_during_observation_cannot_detach() {
     let runtime = tokio_runtime();
     runtime.block_on(async {
-        let mut controls = ForegroundControls::install(true)
+        let mut controls = ForegroundControls::install(true, None)
             .map_err(|err| err.message)
             .unwrap();
         let job_id = successful_snapshot().summary.job_id;
@@ -23,7 +23,7 @@ fn a_pre_receipt_escape_classified_during_observation_cannot_detach() {
 
 /// An accepted foreground run whose reader must be armed before `Esc` counts.
 fn accepted_controls() -> ForegroundControls {
-    let mut controls = ForegroundControls::install(true)
+    let mut controls = ForegroundControls::install(true, None)
         .map_err(|err| err.message)
         .unwrap();
     controls.state.enter_in_flight();

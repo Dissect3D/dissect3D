@@ -548,6 +548,11 @@ fn validate_directory_type(file: &File) -> Result<(), PlatformError> {
 }
 
 fn validate_file(file: &File) -> Result<(), PlatformError> {
+    validate_regular_file(file)?;
+    validate_acl(file, false).map_err(|_| PlatformError::InvalidFile)
+}
+
+fn validate_regular_file(file: &File) -> Result<(), PlatformError> {
     let mut information = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: the handle is live and the output buffer matches the requested info class.
     if unsafe {
@@ -572,10 +577,62 @@ fn validate_file(file: &File) -> Result<(), PlatformError> {
     if file_info.nNumberOfLinks != 1 {
         return Err(PlatformError::InvalidFile);
     }
-    validate_acl(file, false).map_err(|_| PlatformError::InvalidFile)
+    Ok(())
+}
+
+/// Open a user-selected secret file (FEAT-08a C-06) without following a
+/// final reparse point. A reparse point or directory is `InvalidPath`; extra
+/// links or anything but the owner-only DACL is `InvalidFile`.
+pub(crate) fn open_private_secret(path: &Path) -> Result<File, PlatformError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => PlatformError::NotFound,
+            _ => PlatformError::Io,
+        })?;
+    let mut information = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle is live and the output buffer matches the requested info class.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut information as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(PlatformError::Io);
+    }
+    if information.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(PlatformError::InvalidPath);
+    }
+    validate_file(&file)?;
+    Ok(file)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerAclAccess {
+    Full,
+    OwnerOnly,
+    Sealed,
 }
 
 fn validate_acl(file: &File, require_protected_dacl: bool) -> Result<(), PlatformError> {
+    validate_owner_acl(file, require_protected_dacl, OwnerAclAccess::Full)
+}
+
+fn validate_owner_acl(
+    file: &File,
+    require_protected_dacl: bool,
+    access: OwnerAclAccess,
+) -> Result<(), PlatformError> {
+    use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    };
+
     let mut owner = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -653,9 +710,14 @@ fn validate_acl(file: &File, require_protected_dacl: bool) -> Result<(), Platfor
         if unsafe { EqualSid(ace_sid, current.as_ptr().cast_mut().cast()) } == 0 {
             return Err(PlatformError::UnsafeRoot);
         }
+        let sealed_rights =
+            GENERIC_READ | GENERIC_EXECUTE | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | DELETE;
+        if access == OwnerAclAccess::Sealed && ace.Mask & !sealed_rights != 0 {
+            return Err(PlatformError::UnsafeRoot);
+        }
         owner_has_full_access |= ace.Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS;
     }
-    if !owner_has_full_access {
+    if access == OwnerAclAccess::Full && !owner_has_full_access {
         return Err(PlatformError::UnsafeRoot);
     }
     Ok(())
@@ -1056,7 +1118,7 @@ fn flush_owned_directory(path: &Path) -> Result<File, PlatformError> {
         .open(path)
         .map_err(map_io)?;
     validate_directory(&directory, false)?;
-    directory.sync_all().map_err(|_| PlatformError::Io)?;
+    directory.sync_all().map_err(map_io)?;
     note(|| Barrier::Directory(path.to_path_buf()));
     Ok(directory)
 }
@@ -1092,7 +1154,7 @@ fn flush_external_parent_if_writable(path: &Path) -> Result<(), PlatformError> {
     {
         Ok(directory) => {
             validate_directory_type(&directory)?;
-            directory.sync_all().map_err(|_| PlatformError::Io)?;
+            directory.sync_all().map_err(map_io)?;
             note(|| Barrier::ExternalParent {
                 path: path.to_path_buf(),
                 flushed: true,
@@ -1111,7 +1173,7 @@ fn flush_external_parent_if_writable(path: &Path) -> Result<(), PlatformError> {
 }
 
 fn flush_file(file: &File, path: &Path) -> Result<(), PlatformError> {
-    file.sync_all().map_err(|_| PlatformError::Io)?;
+    file.sync_all().map_err(map_io)?;
     note(|| Barrier::File(path.to_path_buf()));
     Ok(())
 }
@@ -1153,6 +1215,22 @@ pub(crate) fn finish_input(
     final_name: &RelativePath,
     checkpoint: &mut impl FnMut(crate::input_files::PublicationStep) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
+    finish_input_with_collision(root, file, staged, final_name, checkpoint).map_err(|error| {
+        if error == PlatformError::Busy {
+            PlatformError::UnsafeRoot
+        } else {
+            error
+        }
+    })
+}
+
+pub(crate) fn finish_input_with_collision(
+    root: &OwnedRoot,
+    file: File,
+    staged: &RelativePath,
+    final_name: &RelativePath,
+    checkpoint: &mut impl FnMut(crate::input_files::PublicationStep) -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
     use crate::input_files::PublicationStep;
     validate_file(&file)?;
     let identity = file_identity(&file)?;
@@ -1174,7 +1252,13 @@ pub(crate) fn finish_input(
     let from = from.join(staged_name);
     let to = to.join(name);
     checkpoint(PublicationStep::Publish)?;
-    publish_without_replacing(&from, &to)?;
+    publish_without_replacing(&from, &to).map_err(|error| {
+        if error == PlatformError::UnsafeRoot {
+            PlatformError::Busy
+        } else {
+            error
+        }
+    })?;
     checkpoint(PublicationStep::NamespaceSync)?;
     let published = open_relative_file(root, final_name, false, true, false)?;
     if file_identity(&published)? != identity {
@@ -1207,6 +1291,196 @@ fn publish_without_replacing(from: &Path, to: &Path) -> Result<(), PlatformError
         return Err(map_io(std::io::Error::last_os_error()));
     }
     note(|| Barrier::Publish(to.to_path_buf()));
+    Ok(())
+}
+
+/// Restrict a staged file or directory to the owner's read/execute and
+/// delete rights, or restore its private writable ACL for orphan cleanup.
+pub(crate) fn set_preparation_read_only(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+    directory: bool,
+    read_only: bool,
+) -> Result<(), PlatformError> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, READ_CONTROL, WRITE_DAC};
+
+    let (parent, name) = open_relative_parent(root, relative, false)?;
+    let access =
+        READ_CONTROL | WRITE_DAC | GENERIC_READ | if read_only { GENERIC_WRITE } else { 0 };
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent.join(name))
+        .map_err(map_io)?;
+    if directory {
+        validate_directory_type(&file)?;
+    } else {
+        validate_regular_file(&file)?;
+    }
+    let required = if read_only {
+        OwnerAclAccess::Full
+    } else {
+        OwnerAclAccess::OwnerOnly
+    };
+    validate_owner_acl(&file, false, required)?;
+
+    let descriptor = if read_only {
+        let mut sddl: Vec<u16> = "D:P(A;;GRGXSD;;;".encode_utf16().collect();
+        sddl.extend(current_sid_string()?);
+        sddl.extend([u16::from(b')'), 0]);
+        descriptor_from_sddl(&sddl)?
+    } else {
+        private_descriptor()?
+    };
+
+    let mut acl = std::ptr::null_mut();
+    let mut present = 0;
+    let mut defaulted = 0;
+    // SAFETY: the descriptor owns the ACL until SetSecurityInfo returns.
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted) }
+        == 0
+        || present == 0
+        || acl.is_null()
+    {
+        return Err(PlatformError::Io);
+    }
+    // SAFETY: the handle and ACL live through the call, with only DACL
+    // information selected and no inherited entries permitted.
+    if unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        return Err(PlatformError::Io);
+    }
+    if read_only {
+        file.sync_all().map_err(map_io)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_preparation_directory(
+    root: &OwnedRoot,
+    staged: &RelativePath,
+    destination: &RelativePath,
+) -> Result<(), PlatformError> {
+    let _root = verify_root_identity(root)?;
+    let (from, source) = open_relative_parent(root, staged, false)?;
+    let (to, name) = open_relative_parent(root, destination, true)?;
+    let source = from.join(source);
+    let destination_path = to.join(name);
+    let (staged_dir, _) = open_directory(&source, false, true)?;
+    validate_owner_acl(&staged_dir, true, OwnerAclAccess::Sealed)?;
+    let identity = file_identity(&staged_dir)?;
+    publish_without_replacing(&source, &destination_path)?;
+    let (published, _) = open_directory(&destination_path, false, true)?;
+    validate_owner_acl(&published, true, OwnerAclAccess::Sealed)?;
+    if file_identity(&published)? != identity {
+        return Err(PlatformError::InvalidFile);
+    }
+    flush_owned_chain(root, staged)?;
+    flush_owned_chain(root, destination)?;
+    drop(verify_root_identity(root)?);
+    Ok(())
+}
+
+pub(crate) fn open_installation_file(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+) -> Result<File, PlatformError> {
+    let (parent, filename) = relative
+        .as_str()
+        .rsplit_once('/')
+        .ok_or(PlatformError::InvalidPath)?;
+    let (path, held) = open_installation_directory(root, &RelativePath::parse(parent)?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path.join(filename))
+        .map_err(map_io)?;
+    validate_regular_file(&file)?;
+    validate_owner_acl(&file, true, OwnerAclAccess::Sealed)?;
+    drop(held);
+    drop(verify_root_identity(root)?);
+    Ok(file)
+}
+
+pub(crate) fn open_installation_directory(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+) -> Result<(PathBuf, Vec<File>), PlatformError> {
+    let parts: Vec<_> = relative.components().collect();
+    if parts.len() < 4 || parts[0] != "installations" || !matches!(parts[1], "models" | "runtimes")
+    {
+        return Err(PlatformError::InvalidPath);
+    }
+    let realization = RelativePath::parse(parts[..4].join("/"))?;
+    let (mut path, name) = open_relative_parent(root, &realization, false)?;
+    path.push(name);
+    let (realization, _) = open_directory(&path, false, true)?;
+    validate_owner_acl(&realization, true, OwnerAclAccess::Sealed)?;
+    let mut held = vec![realization];
+    for name in &parts[4..] {
+        path.push(name);
+        let (directory, _) = open_directory(&path, false, true)?;
+        validate_owner_acl(&directory, true, OwnerAclAccess::Sealed)?;
+        held.push(directory);
+    }
+    drop(verify_root_identity(root)?);
+    Ok((path, held))
+}
+
+pub(crate) fn list_installation_directory(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+    maximum: usize,
+) -> Result<Vec<ListedEntry>, PlatformError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, READ_CONTROL, ReOpenFile, SYNCHRONIZE,
+    };
+    let (_, directories) = open_installation_directory(root, relative)?;
+    let validated = directories.last().ok_or(PlatformError::InvalidPath)?;
+    // SAFETY: validated holds a live sealed directory object. ReOpenFile
+    // obtains listing access to that same object without resolving its name.
+    let handle = unsafe {
+        ReOpenFile(
+            validated.as_raw_handle(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    let directory = file_from_handle(handle)?;
+    let entries = list_attempt_directory(&directory, maximum)?;
+    drop(verify_root_identity(root)?);
+    Ok(entries)
+}
+
+pub(crate) fn remove_preparation_directory(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+) -> Result<(), PlatformError> {
+    let (parent, name) = open_relative_parent(root, relative, false)?;
+    let path = parent.join(name);
+    let (directory, _) = open_directory(&path, false, true)?;
+    validate_directory(&directory, false)?;
+    drop(directory);
+    fs::remove_dir(path).map_err(map_io)?;
+    flush_owned_chain(root, relative)?;
+    drop(verify_root_identity(root)?);
     Ok(())
 }
 
@@ -1426,6 +1700,9 @@ fn map_io(error: std::io::Error) -> PlatformError {
     match error.kind() {
         std::io::ErrorKind::NotFound => PlatformError::NotFound,
         std::io::ErrorKind::AlreadyExists => PlatformError::UnsafeRoot,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            PlatformError::StorageFull
+        }
         _ => PlatformError::Io,
     }
 }
