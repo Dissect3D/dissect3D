@@ -415,7 +415,6 @@ pub(super) fn error(problem: SubmissionError) -> Response {
         // C-07 gate tiers on an unprepared production selection.
         | ErrorCode::AcquisitionPrerequisiteMissing
         | ErrorCode::EvaluationConsentRequired
-        | ErrorCode::OfflineIsolationUnavailable
         | ErrorCode::IncompatibleContract
         | ErrorCode::JobCursorExpired => (StatusCode::CONFLICT, false),
         ErrorCode::InvalidInput
@@ -467,7 +466,6 @@ mod tests {
             ),
             (GateError::Forbidden, StatusCode::FORBIDDEN),
             (GateError::EvaluationConsentRequired, StatusCode::CONFLICT),
-            (GateError::OfflineIsolationUnavailable, StatusCode::CONFLICT),
         ] {
             assert_eq!(
                 super::super::operations::gate_status(gate),

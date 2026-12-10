@@ -17,7 +17,7 @@ use super::types::{
     AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
 };
 #[cfg(feature = "test-support")]
-use crate::domain::conformance::{AttemptEvidence, AttemptFact};
+use crate::domain::conformance::{AttemptEvidence, AttemptFact, OfflineGuard};
 use crate::domain::resources::DeviceSample;
 use crate::resources::ResourceMonitor;
 #[cfg(feature = "test-support")]
@@ -105,6 +105,10 @@ impl LaunchLedger for Store {
 /// Safe cleanup code when the launch identity could not be durably recorded:
 /// the Store would refuse a release, so holds stay until recovery (WE-P07).
 pub(super) const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
+
+/// How long the evidence host waits for an ended worker's diagnostics to close.
+#[cfg(feature = "test-support")]
+const EVIDENCE_DRAIN: Duration = Duration::from_millis(500);
 
 /// Control-channel reader/writer around the pure frame codec.
 struct Control<R, W> {
@@ -627,7 +631,8 @@ impl WorkerSupervisor {
         // bytes past the cap are counted and discarded. Aborted after cleanup:
         // a surviving descendant may keep the pipe open.
         let drain_capture = Arc::clone(&capture);
-        let drain = tokio::spawn(async move {
+        #[cfg_attr(not(feature = "test-support"), expect(unused_mut))]
+        let mut drain = tokio::spawn(async move {
             let mut buffer = [0u8; 8192];
             while let Ok(read @ 1..) = diagnostics.read(&mut buffer).await {
                 if let Ok(mut capture) = drain_capture.lock() {
@@ -707,6 +712,19 @@ impl WorkerSupervisor {
             confirmed: matches!(&cleanup, AttemptCleanup::Confirmed(evidence)
                 if Some(evidence.identity()) == observed_identity.as_ref()),
         });
+        // The worker's last diagnostics may still be in the pipe. A surviving
+        // descendant can hold it open, so the wait is bounded.
+        #[cfg(feature = "test-support")]
+        if plan.evidence.is_some() {
+            let _ = tokio::time::timeout(EVIDENCE_DRAIN, &mut drain).await;
+            if let Some(guard) = capture
+                .lock()
+                .ok()
+                .and_then(|capture| OfflineGuard::from_diagnostics(capture.retained()))
+            {
+                emit(AttemptFact::OfflineGuard(guard));
+            }
+        }
         #[cfg(feature = "test-support")]
         if !matches!(
             (&verdict, &cleanup),

@@ -54,6 +54,8 @@ pub(crate) struct Behavior {
     pub(crate) candidate_after_cancel: bool,
     /// Bytes written to diagnostics before the execution report.
     pub(crate) diagnostics: usize,
+    /// Exact diagnostic text written before the execution report.
+    pub(crate) diagnostic_text: &'static str,
     /// Candidate payload to report instead of the built-in one.
     pub(crate) candidate: Option<Value>,
 }
@@ -68,6 +70,7 @@ impl Default for Behavior {
             cancel_ack: true,
             candidate_after_cancel: false,
             diagnostics: 0,
+            diagnostic_text: "",
             candidate: None,
         }
     }
@@ -348,6 +351,9 @@ async fn run(
                         .write_all(&vec![b'x'; behavior.diagnostics])
                         .await;
                 }
+                let _ = diagnostics
+                    .write_all(behavior.diagnostic_text.as_bytes())
+                    .await;
                 match behavior.on_execute {
                     OnExecute::Candidate => out.push(candidate.clone()),
                     OnExecute::Fail => out.push(line(

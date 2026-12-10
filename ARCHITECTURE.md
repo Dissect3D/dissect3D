@@ -92,7 +92,7 @@ its children live in `foo/`. All core engine modules (`inputs`, `jobs`,
 | `jobs` | Private job inspection. Polling reads retained snapshots only. |
 | `execution` | Worker supervision: attempt files, launcher, session legality, progress, the supervisor and the central dispatch turn (`scheduler`: FIFO among eligible queued jobs over the Store's reservation transaction) and the `controller`, the single owner of turns that launches each committed attempt once and routes a candidate to `publication::service` and an ended attempt to finalization. `loaded` records the workers the controller holds loaded (load acknowledged until confirmed cleanup; in the explicit host also idle-held and unloading allocations, whose memory stays tracked until reclaimed, and the engine-owned native handles of live standalone idle trees), `reclamation` the bounded post-exit memory reclamation wait shared by attempt finalization and unload, `holds` the engine-owned recovery of unresolved discrete holds (FEAT-07b T-05), `control` is job cancellation, `stops` the stop handles registered before a worker launches, `shutdown` the shared core shutdown deadline that caps every stop phase, and `recovery` the restart reconciliation of earlier instances' workers before dispatch (on macOS it confirms cleanup only from the guardian's durable `CLEAN` verdict for the attempt, `guardian_clean_verdict`; otherwise it records a cleanup fault). Only the explicit `test-support` execution host composes the controller and its negotiated routes; the normal engine keeps dispatch inactive. |
 | `resources` | Device inventory, health and bounded crash-isolated probe children. |
-| `preparation` | FEAT-08a engine-owned preparation. `preparation/gate.rs` is the C-07 qualification and compatibility gate (host scope, known incompatibility, declaration and acquisition prerequisites, then tested support or authorized, consented qualification with ready offline isolation); `preparation/profile.rs` resolves selectors against the catalog and derives gate facts from the declared realization and asset closures; `preparation/host.rs` reads live host facts. `PreparationService` admits and durably accepts operations through the Store and also gates unprepared production job selections. Acquisition credentials parsed at the HTTP edge stay in memory and never reach the Store. `preparation/acquisition.rs` owns digest-keyed fetches and origin-bound transport, using the Store actor to share free-space reservations with input uploads. `dissect3d-platform::preparation_files` owns close-before-publication, recovery, and immutable directory publication and cleanup. The coordinator owns bounded prepare operations after durable acceptance and drains them against the core shutdown deadline. The realizer interface consumes verified blobs, and the platform seals the staged tree before the Store commits activation. The controlled realizer is composed only by tests. Explicit verification rechecks sealed installations and stores configuration-scoped findings. Catalog observations project that evidence through bounded blocking reads, and startup sweeps orphaned preparation staging in batches of at most 64 entries. Native Windows PartCrafter packaging and production provisioning remain open. |
+| `preparation` | FEAT-08a engine-owned preparation. `preparation/gate.rs` is the C-07 qualification and compatibility gate (host scope, known incompatibility, declaration and acquisition prerequisites, then tested support or authorized, consented qualification); `preparation/profile.rs` resolves selectors against the catalog and derives gate facts from the declared realization and asset closures; `preparation/host.rs` reads live host facts. `PreparationService` admits and durably accepts operations through the Store and also gates unprepared production job selections. Acquisition credentials parsed at the HTTP edge stay in memory and never reach the Store. `preparation/acquisition.rs` owns digest-keyed fetches and origin-bound transport, using the Store actor to share free-space reservations with input uploads. `dissect3d-platform::preparation_files` owns close-before-publication, recovery, and immutable directory publication and cleanup. The coordinator owns bounded prepare operations after durable acceptance and drains them against the core shutdown deadline. The realizer interface consumes verified blobs, and the platform seals the staged tree before the Store commits activation. The controlled realizer is composed only by tests. Explicit verification rechecks sealed installations and stores configuration-scoped findings. Catalog observations project that evidence through bounded blocking reads, and startup sweeps orphaned preparation staging in batches of at most 64 entries. Native Windows PartCrafter packaging and production provisioning remain open. |
 | `execution/unload.rs` | `UnloadService` resolves retained bindings before acceptance and owns per-allocation native stop, reclamation, and settlement. The Store owns the acceptance and release transactions. Only the explicit test-support host composes the service. |
 | `worker_protocol` | The private engine–worker frame and message codec. |
 | `publication` | Validation of captured result candidates, private durable storage, publication policy limits, the publish service and committed-result reads. `publication/part_set.rs` (with `part_set/{description,media}.rs`) is the declaration-parameterized part-set validator `dissect3d.part_set.validator@1`: it checks an untrusted `part-set-description/1.0` and its OBJ/GLB files (part counts, non-degenerate geometry, segmentation face coverage) and builds the `part-set-1.0` manifest independently of the worker; `rp-0.1` publication is unchanged. The normal engine mounts the read-only result and storage routes over it (`http/results.rs`, `http/storage.rs`). Committed reads share finite permits and the request deadline, including streamed chunk verification. Only the explicit `test-support` execution host runs the `controller` that calls `publication::service::publish`, so normal builds publish nothing. |
@@ -212,7 +212,7 @@ production support, and nothing here installs runtimes or downloads weights.
 | --- | --- |
 | `dissect3d_adapter_host/` | The shared Python adapter host, run as `python -m dissect3d_adapter_host --adapter-module M --adapter-class C`. It speaks `d3d-worker/1` over inherited handles (or its own stdin/stdout when launched directly), keeps adapter output off the protocol pipe, and drives the adapter lifecycle (`describe`, `validate`, `load`, `execute`, `release`) with cooperative cancel, ordered role members and Python network and CPU fallback guards. A gated launch waits at its start gate (`gate.py`) before any driver or adapter work; a granted CUDA device is bound as the only visible device and verified before the adapter is imported. The engine checks its build digest (SHA-256 over `__init__.py`, `__main__.py`, `context.py`, `gate.py`, `host.py`, `protocol.py`) at the worker handshake. |
 | `adapters/reference/` | Three CPU reference adapter packages (`image-part-count`, `image-part-mask`, `mesh-part-processing`): an adapter module plus controlled support, runtime and schema documents listed by digest in `index.json`. They produce synthetic geometry and honor deterministic test faults. Line endings are pinned to LF in `.gitattributes`. |
-| `dissect3d_conformance/` | The versioned conformance kit 1.1 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
+| `dissect3d_conformance/` | The versioned conformance kit 1.2 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
 
 On Windows the test-support engine hashes the declared entrypoint from a
 regular file. The platform launcher inherits a read-only source handle
@@ -224,22 +224,46 @@ Rules: the Python packages never open the engine database or engine-owned
 files. The adapter host talks only `d3d-worker/1` to its supervising engine,
 and the kit uses the test-support binaries, public HTTPS API, CLI, and the
 explicit test host's optional private evidence pipe. The pipe records native
-cleanup and legal cancellation acknowledgements for the same launch, and the
-lowest omitted face when partition validation fails. The workspace still needs
-complete native outbound denial and observation evidence and macOS
-forked-descendant closure. The kit keeps the offline check open in their
-absence. Direct protocol diagnostics use a dedicated Unix process group or
-Windows Job Object to close pipes inherited by subprocesses. The engine's
-native evidence comes from the separate connected attempt. Adding an adapter
-for an existing task shape needs a package and an adapter module.
+cleanup and legal cancellation acknowledgements for the same launch, the
+lowest omitted face when partition validation fails, and the adapter host's
+offline guard observation. The workspace still needs
+macOS forked-descendant closure. Direct protocol diagnostics use a dedicated
+Unix process group or Windows Job Object to close pipes inherited by
+subprocesses. The engine's native evidence comes from the separate connected
+attempt. Adding an adapter for an existing task shape needs a package and an
+adapter module.
 
 The accepted native Windows foundation (Group A) uses kit 1.1 and runs seven
 selected checks. The selected rows and process exit code govern each diagnostic;
-the full report's overall verdict covers all eight checks. The still-open
-controlled Windows pre-GPU denial proof (Option 2b, Checkpoints 4/5a) builds on
-approved `CR-WK-04`/`CR-WK-05` and `CR-ART-03`/`CR-ART-04`; `CR-CAT-03`,
-Checkpoint 5b, and kit 1.2 qualification follow-on remain deferred. Exact-profile
-qualification and ordinary support have their own gates.
+the full report's overall verdict covers all eight checks. Offline execution uses Dissect3D's application-level offline execution boundary
+(`MI-007`, `CT-WORKER §3`: explicit preparation-only acquisition, engine-set
+offline env vars `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` /
+`DISSECT3D_OFFLINE_MODE=1` / `DISSECT3D_NETWORK_DENIED=1`, adapter
+`local_files_only=True`, Python adapter-host network guard, and atomic Job
+containment); OS-enforced WFP network blocking (`Option 2b`, `CR-WK-04`/`05`,
+`CR-ART-03`/`04`, `CR-CAT-03`) was deleted by user decision on 2026-12-10.
+Exact-profile qualification and ordinary support have their own gates.
+
+Kit 1.2 decides `offline_network_denied` from one attempt. While its network
+guard is active, the adapter host writes one guard line to its diagnostics:
+which of the four offline variables stayed set, and how many Python socket
+connects it intercepted. `domain/conformance.rs` parses the line, and only the
+explicit test host exposes it. The kit also downloads the manifest and every
+artifact, checks their length and SHA-256, and counts the live results. The
+guard covers Python `socket` connects in the adapter host process. It is not an
+OS firewall and says nothing about process cleanup, which
+`cancellation_and_cleanup` reports separately. The line comes from the process
+that runs adapter code, so it trusts the adapter and is not a security control.
+A connection intercepted during load or execution ends the job as
+`network_denied`; one intercepted later fails only the kit check. A missing
+local asset, weight or import (`OfflineDependencyMissingError`, or a missing
+Python module during load or execution) ends it as
+`offline_dependency_missing`. Neither is retryable or publishes a result. Evidence recorded under kit 1.0 or 1.1 reads as
+`revalidation_required`.
+
+Readiness records from engines that stored the two retired offline revisions
+stay readable. `ReadinessScope` keeps both fields and their fingerprint
+positions, but nothing writes or compares them.
 
 ## Tests and fixtures
 
@@ -250,8 +274,9 @@ qualification and ordinary support have their own gates.
 | Integration tests | `crates/<crate>/tests/*.rs` | One Cargo test target per file. Verification catalogues refer to these target names, so do not rename them or move them between crates. |
 | Protected tests | `crates/*/tests/`, `crates/cli/src/commands/exit_rule_regressions.rs` | Some test files are byte-protected (hashes recorded in `scripts/protected-inputs.json`; the integration tests are also pinned to CRLF in [.gitattributes](.gitattributes)). Do not edit them. Add new tests in new files. |
 | Data fixtures | `crates/<crate>/tests/fixtures/` | Each folder has a `PROVENANCE.md`. Bytes are hashed or embedded, so line endings are fixed by `.gitattributes`. |
-| Test hosts | `crates/engine/examples/` | `discovery_test_host`, `selection_test_host`, `submission_test_host`, `submission_fixture_tool`, `execution_test_host`, `execution_fixture_worker`, `execution_fixture_tool`, `polling_refresh` and `polling_conflict_host`. They need `--features test-support`. `execution_test_host --polling-contract` adds the accepted scripted-reply HTTP fixture (`http/polling_fixture.rs`); with a device probe it also serves one `polling_refresh` inventory-refresh request (`execution/polling_refresh.rs`), which refreshes the resource monitor and wakes the controller's ordinary scan. `polling_conflict_host` serves the separate equal-revision comparison replies of `http/polling_conflict_fixture.rs`. `execution_test_host --polling-contract --native-witness-gates` also holds committed submission replies and attempts until released by files in its root (`execution/polling_receipt_fixture.rs`); the platform `polling_native_driver` example drives it for S-17. These FEAT-06a fixtures run after normal authorization and never write job rows. |
+| Test hosts | `crates/engine/examples/` | `discovery_test_host`, `selection_test_host`, `submission_test_host`, `submission_fixture_tool`, `execution_test_host`, `execution_fixture_worker`, `execution_fixture_tool`, `polling_refresh` and `polling_conflict_host`. They need `--features test-support`. `execution_test_host --polling-contract` adds the accepted scripted-reply HTTP fixture (`http/polling_fixture.rs`); with a device probe it also serves one `polling_refresh` inventory-refresh request (`execution/polling_refresh.rs`), which refreshes the resource monitor and wakes the controller's ordinary scan. `polling_conflict_host` serves the separate equal-revision comparison replies of `http/polling_conflict_fixture.rs`. `execution_test_host --polling-contract --native-witness-gates` also holds committed submission replies and attempts until released by files in its root (`execution/polling_receipt_fixture.rs`); the platform `polling_native_driver` example drives it for S-17. These FEAT-06a fixtures run after normal authorization and never write job rows. `preparation_fixture_launcher` needs no feature: it is the native stand-in interpreter that the Windows `preparation` unit tests install. |
 | Fixture modules | `crates/engine/src/submission_fixture.rs`, `crates/engine/src/execution_fixture.rs` | Prepared CPU test support and a fixture worker. `test-support` only (`execution_fixture` also in plain `cargo test`). |
+| Native package witness | `crates/engine/src/preparation/package_tests.rs` | Windows only and ignored by default. It runs a real interpreter archive and wheel closure, named by `DISSECT3D_TEST_PACKAGE_CLOSURE`, through the verification probes before and after publication. It selects no package format and runs no model. |
 | Python tests | `dissect3d_adapter_host/tests/`, `dissect3d_conformance/tests/` | Standard-library `unittest`, run from the repository root, for example `python -m unittest -v dissect3d_conformance/tests/test_conformance.py`. They need no engine build. Engine-backed runs use the kit itself with `--engine-host target/debug/examples/execution_test_host`. |
 | Adapter test packages | `adapters/reference/` | Loaded only by `execution_test_host --python-bin PATH --catalog-package DIR`; the normal engine has neither flag. |
 | Native fault seams | `crates/platform/src/native_test_hooks.rs`, `crates/platform/src/native_witness.rs` | Behind `native-test-hooks`. |

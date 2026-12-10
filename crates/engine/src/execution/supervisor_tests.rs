@@ -218,6 +218,67 @@ async fn cancellation_ack_and_native_cleanup_are_distinct_launcher_bound_facts()
         assert!(!lost.load(std::sync::atomic::Ordering::Acquire));
     }
 }
+/// The guard observation comes only from this attempt's own diagnostics, stays
+/// separate from the cleanup verdict and never replaces the typed outcome.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn offline_guard_observation_is_attempt_bound_and_separate_from_cleanup() {
+    use crate::domain::conformance::{AttemptFact, EvidenceObserver, OfflineGuard};
+    const ONE: &str = concat!(
+        "adapter noise\n",
+        "dissect3d-offline-guard {\"hf_hub_offline\":true,\"transformers_offline\":true,",
+        "\"offline_mode\":true,\"network_denied\":true,\"intercepted\":1}\n"
+    );
+    let observed = OfflineGuard {
+        hf_hub_offline: true,
+        transformers_offline: true,
+        offline_mode: true,
+        network_denied: true,
+        intercepted: 1,
+    };
+    for (text, cleanup, expected) in [
+        (ONE, Ok(()), Some(observed)),
+        (ONE, Err(CleanupFault::OwnershipLost), Some(observed)),
+        ("adapter noise\n", Ok(()), None),
+    ] {
+        let mut attempt = plan(limits());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        attempt.evidence = Some(EvidenceObserver {
+            sender,
+            lost: Arc::default(),
+        });
+        let (mut launcher, _) = FakeLauncher::new(Behavior {
+            on_execute: OnExecute::FailWith("network_denied"),
+            diagnostic_text: text,
+            ..Behavior::default()
+        });
+        launcher.cleanup = cleanup;
+        let dispatch = dispatch(None);
+        let (_stop_tx, stop) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch,
+            attempt,
+            launcher,
+            TestLedger::new(LedgerMode::Accept),
+            stop,
+            &observations,
+        ))
+        .await;
+        assert_eq!(ended(&exit).0, AttemptEnd::NetworkDenied);
+        let evidence = receiver.try_iter().collect::<Vec<_>>();
+        let mut facts = vec![AttemptFact::NativeCleanup {
+            confirmed: cleanup.is_ok(),
+        }];
+        facts.extend(expected.map(AttemptFact::OfflineGuard));
+        facts.push(AttemptFact::End);
+        assert_eq!(evidence.iter().map(|e| e.fact).collect::<Vec<_>>(), facts);
+        for entry in &evidence {
+            assert_eq!(entry.attempt_id, dispatch.attempt_id);
+            assert_eq!(entry.launch_id, evidence[0].launch_id);
+        }
+    }
+}
 fn categories(exit: &AttemptExit) -> Vec<&'static str> {
     let diagnostics = match exit {
         AttemptExit::Candidate { diagnostics, .. } | AttemptExit::Ended { diagnostics, .. } => {

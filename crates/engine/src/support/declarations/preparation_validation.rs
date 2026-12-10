@@ -272,6 +272,45 @@ fn file_name(value: &str) -> bool {
         && validate_manifest_relative_path(value).is_ok()
 }
 
+/// Whether a wheel's compatibility tags admit the declared interpreter. A
+/// Linux-only, other-architecture or newer-interpreter wheel is refused here
+/// rather than after a multi-gigabyte download (ENG-S05). Tags say nothing
+/// about whether the native libraries inside load; the probes check that.
+fn wheel_matches(filename: &str, python: &PythonSpec) -> bool {
+    let Some(stem) = filename.strip_suffix(".whl") else {
+        return false;
+    };
+    let fields: Vec<&str> = stem.split('-').collect();
+    // name-version[-build]-python-abi-platform
+    let [_, _, .., pythons, abis, platforms] = fields.as_slice() else {
+        return false;
+    };
+    if fields.len() > 6 {
+        return false;
+    }
+    let platform = platforms.split('.').any(|tag| {
+        tag == "any"
+            || match python.architecture {
+                PythonArchitecture::X86_64PcWindowsMsvc => tag == "win_amd64",
+                PythonArchitecture::Aarch64AppleDarwin => {
+                    tag.starts_with("macosx_")
+                        && (tag.ends_with("_arm64") || tag.ends_with("_universal2"))
+                }
+            }
+    });
+    let minor = |tag: &str, prefix: &str| -> Option<u32> { tag.strip_prefix(prefix)?.parse().ok() };
+    let current = minor(&python.abi, "cp3");
+    let no_newer = |tag: &str, prefix: &str| minor(tag, prefix).is_some_and(|n| Some(n) <= current);
+    let interpreter = pythons.split('.').any(|tag| {
+        abis.split('.').any(|abi| match abi {
+            "none" => tag == "py3" || tag == python.abi || no_newer(tag, "py3"),
+            "abi3" => no_newer(tag, "cp3"),
+            exact => exact == python.abi && tag == python.abi,
+        })
+    });
+    platform && interpreter
+}
+
 /// Only an exact HTTPS source: no VCS, local file, editable or plain HTTP.
 fn https_source(value: &str) -> Result<(), CatalogError> {
     let parsed = url::Url::parse(value).map_err(|_| CatalogError::InvalidPackage)?;
@@ -326,7 +365,7 @@ pub(super) fn validate_realization(
         let packaged = match realization.kind {
             // Binary wheels only: an sdist, VCS checkout or editable install
             // would compile or execute upstream code at preparation time.
-            RealizationKind::WheelClosure => lower.ends_with(".whl"),
+            RealizationKind::WheelClosure => wheel_matches(&lower, python),
             RealizationKind::CuratedBundle => {
                 lower.ends_with(".zip") || lower.ends_with(".tar") || lower.ends_with(".tar.zst")
             }

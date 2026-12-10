@@ -158,6 +158,12 @@ pub(crate) enum AttemptEnd {
     /// The worker used an accelerator CPU fallback its runtime did not declare
     /// (`MI-012`, `CR-JL-02`): `undeclared_cpu_fallback`, never retryable.
     UndeclaredCpuFallback,
+    /// The offline guard intercepted a Python outbound connection (`MI-007`,
+    /// `CR-JL-04`): `network_denied`, never retryable.
+    NetworkDenied,
+    /// A local asset, weight or import was missing offline (`MI-007`,
+    /// `CR-JL-04`): `offline_dependency_missing`, never retryable.
+    OfflineDependencyMissing,
 }
 
 impl AttemptEnd {
@@ -168,6 +174,8 @@ impl AttemptEnd {
             WorkerFailureCode::OutOfMemory => Self::OutOfMemory,
             WorkerFailureCode::DeviceLost => Self::DeviceLost,
             WorkerFailureCode::UndeclaredCpuFallback => Self::UndeclaredCpuFallback,
+            WorkerFailureCode::NetworkDenied => Self::NetworkDenied,
+            WorkerFailureCode::OfflineDependencyMissing => Self::OfflineDependencyMissing,
             WorkerFailureCode::Other => Self::WorkerFailed,
         }
     }

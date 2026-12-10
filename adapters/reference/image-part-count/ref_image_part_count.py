@@ -12,6 +12,8 @@ import os
 import socket
 import time
 
+from dissect3d_adapter_host.context import OfflineDependencyMissingError
+
 IDENTITY = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 UNKNOWN = {"axes": "unknown", "handedness": "unknown", "units": "unknown",
            "scale_assumption": "unknown"}
@@ -33,6 +35,8 @@ def write_part(staging, name, data):
 def common_fault(fault, context):
     if fault == "outbound_network_connect":
         socket.create_connection(("127.0.0.1", 9), timeout=1).close()
+    elif fault == "offline_dependency_missing":
+        raise OfflineDependencyMissingError("reference fault: local weights are not prepared")
     elif fault == "undeclared_cpu_fallback":
         context.record_fallback("reference.undeclared_op", "reference fault")
     elif fault == "cancel_wait":

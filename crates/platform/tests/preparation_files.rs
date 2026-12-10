@@ -5,7 +5,9 @@
 )]
 
 use dissect3d_platform::preparation_files::{
-    BLOB_DIRECTORY, BlobError, StagingSweep, publish_immutable_dir, sweep_staging_dir_bounded,
+    BLOB_DIRECTORY, BlobError, StagedPreparationFile, StagingSweep, publish_immutable_dir,
+    sweep_staging_dir_bounded, verify_installed_preparation_file,
+    verify_installed_preparation_membership,
 };
 use dissect3d_platform::{OwnedRoot, PlatformError, RelativePath, RootPurpose};
 use sha2::{Digest, Sha256};
@@ -114,6 +116,54 @@ fn activation_is_read_only_and_sweep_is_bounded_and_confined() {
         use std::os::unix::fs::PermissionsExt;
         for directory in [installed_path.clone(), installed_path.join("nested")] {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_sealed_installation_is_listed_and_verified_in_place() {
+    let parent = tempfile::tempdir().unwrap();
+    let root =
+        OwnedRoot::create_private(&parent.path().join("root"), RootPurpose::EngineData).unwrap();
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let staged = RelativePath::parse("staging/prep/op_sealed").unwrap();
+    let installed = RelativePath::parse("installations/runtimes/runtime/rel_sealed").unwrap();
+    let names = ["runtime/python", "runtime/lib/native"];
+    for name in names {
+        let path = RelativePath::parse(format!("{}/{name}", staged.as_str())).unwrap();
+        root.write_recovery_record(&path, name.as_bytes()).unwrap();
+    }
+    publish_immutable_dir(&root, &staged, &installed).unwrap();
+
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| {
+            StagedPreparationFile::new(
+                RelativePath::parse(format!("{}/{name}", installed.as_str())).unwrap(),
+                sha256_hex(name.as_bytes()),
+                name.len() as u64,
+                false,
+            )
+        })
+        .collect();
+    for file in &files {
+        verify_installed_preparation_file(&root, file, &cancelled).unwrap();
+    }
+    verify_installed_preparation_membership(&root, &installed, &files, &cancelled).unwrap();
+    // An installed file the declaration does not name is a finding.
+    assert_eq!(
+        verify_installed_preparation_membership(&root, &installed, &files[..1], &cancelled),
+        Err(PlatformError::InvalidFile)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in ["", "/runtime", "/runtime/lib"] {
+            let path = root
+                .path()
+                .join(format!("{}{directory}", installed.as_str()));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
 }

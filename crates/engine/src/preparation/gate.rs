@@ -3,7 +3,7 @@
 //! Every tier is evaluated in contract order; an earlier tier's rejection is
 //! never overridden by evaluation consent or a qualification grant.
 
-use dissect3d_api::{ErrorCode, OfflineIsolationStatus};
+use dissect3d_api::ErrorCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostOs {
@@ -37,7 +37,6 @@ pub(crate) struct HostFacts {
     pub(crate) os: HostOs,
     pub(crate) arch: HostArch,
     pub(crate) accelerator: HostAccelerator,
-    pub(crate) offline_isolation: OfflineIsolationStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +102,6 @@ pub(crate) enum GateError {
     InvalidDeclaration,
     Forbidden,
     EvaluationConsentRequired,
-    OfflineIsolationUnavailable,
 }
 
 impl GateError {
@@ -114,7 +112,6 @@ impl GateError {
             Self::InvalidDeclaration => ErrorCode::InvalidInput,
             Self::Forbidden => ErrorCode::Forbidden,
             Self::EvaluationConsentRequired => ErrorCode::EvaluationConsentRequired,
-            Self::OfflineIsolationUnavailable => ErrorCode::OfflineIsolationUnavailable,
         }
     }
 }
@@ -166,7 +163,7 @@ pub(crate) fn evaluate_admission(
         return Err(GateError::AcquisitionPrerequisiteMissing);
     }
     // Tier 4: tested support, or a request-specific qualification that needs
-    // the grant, consent and native offline isolation, in that order.
+    // the grant and evaluation consent, in that order.
     if profile.tested_support {
         return Ok(GateDecision::TestedSupport);
     }
@@ -175,9 +172,6 @@ pub(crate) fn evaluate_admission(
     }
     if !req.evaluation_consent {
         return Err(GateError::EvaluationConsentRequired);
-    }
-    if host.offline_isolation != OfflineIsolationStatus::Ready {
-        return Err(GateError::OfflineIsolationUnavailable);
     }
     Ok(GateDecision::Qualification)
 }

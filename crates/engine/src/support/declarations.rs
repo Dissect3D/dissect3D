@@ -31,7 +31,7 @@ pub(crate) use preparation_validation::{
     RealizationDescriptor, RealizationKind, ReleaseStage, VerifyProbe,
     validate_manifest_relative_path,
 };
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use preparation_validation::{AssetFileSpec, RealizationComponent};
 use preparation_validation::{
     CLOSURE_KEYS, release_stage, validate_asset_closure, validate_realization,

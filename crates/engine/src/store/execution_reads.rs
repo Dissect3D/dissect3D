@@ -256,14 +256,19 @@ fn decode_summary(
             .transpose()?,
         outcome: row.outcome.as_ref().map(|code| ExecutionOutcome {
             code: code.clone(),
-            // An undeclared accelerator CPU fallback repeats on any retry of
-            // the same support profile (`MI-012`, `CR-JL-02`).
+            // These failures repeat on any retry of the same prepared
+            // selection (`MI-012`, `MI-007`, `CR-JL-02`, `CR-JL-04`).
             retryable: matches!(
                 state,
                 ExecutionJobState::Failed
                     | ExecutionJobState::Canceled
                     | ExecutionJobState::Interrupted
-            ) && code != dissect3d_api::UNDECLARED_CPU_FALLBACK_CODE,
+            ) && ![
+                dissect3d_api::UNDECLARED_CPU_FALLBACK_CODE,
+                dissect3d_api::NETWORK_DENIED_CODE,
+                dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE,
+            ]
+            .contains(&code.as_str()),
         }),
         storage_status: storage,
     };

@@ -9,6 +9,7 @@ import io
 import queue
 import json
 from contextlib import nullcontext
+import os
 import shutil
 import struct
 import subprocess
@@ -36,6 +37,10 @@ class EvidenceTests(unittest.TestCase):
         cases = {
             ("1.0", "1.0"): "valid",
             ("1.0", "1.1"): "revalidation_required",
+            ("1.0", KIT_VERSION): "revalidation_required",
+            ("1.1", KIT_VERSION): "revalidation_required",
+            (KIT_VERSION, KIT_VERSION): "valid",
+            (KIT_VERSION, "2.0"): "invalidated",
             ("1.3", "1.0"): "revalidation_required",
             ("1.0", "2.0"): "invalidated",
             ("2.1", "1.9"): "invalidated",
@@ -88,7 +93,7 @@ class ReportTests(unittest.TestCase):
         report = checks.build_report(self.TARGET, results)
         self.assertEqual(report["conformance_report_version"], REPORT_VERSION)
         self.assertEqual(report["conformance_kit_version"], KIT_VERSION)
-        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.1", "1.0"))
+        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.2", "1.0"))
         for key, value in self.TARGET.items():
             self.assertEqual(report[key], value)
         self.assertEqual([c["id"] for c in report["checks"]], list(CHECK_IDS))
@@ -226,7 +231,41 @@ class NativeEvidenceTests(unittest.TestCase):
                     harness.PrivateEvidenceReader(io.BytesIO(body)).collect(job, attempt, timeout=0.2)
 
 
+    def test_guard_observation_is_closed_and_bound_to_the_launch(self):
+        job, attempt = "job_" + "1" * 32, "att_" + "2" * 32
+        guard = {"kind": "offline_guard", "intercepted": 2,
+                 "environment": {"HF_HUB_OFFLINE": True, "TRANSFORMERS_OFFLINE": True,
+                                 "DISSECT3D_OFFLINE_MODE": False, "DISSECT3D_NETWORK_DENIED": True}}
+
+        def stream(*facts):
+            return io.BytesIO(b"".join(json.dumps({
+                "version": "1.0", "job_id": job, "attempt_id": attempt, "launch_id": "a" * 64,
+                "ordinal": ordinal, "fact": fact}).encode() + b"\n"
+                for ordinal, fact in enumerate((*facts, {"kind": "end", "complete": True}), 1)))
+
+        clean = {"kind": "native_cleanup", "confirmed": True}
+        reader = harness.PrivateEvidenceReader(stream(clean, guard))
+        self.assertIsNone(reader.launch_id)
+        self.assertEqual(reader.collect(job, attempt), [clean, guard])
+        self.assertEqual(reader.launch_id, "a" * 64)
+        environment = guard["environment"]
+        for bad in (dict(guard, intercepted=-1), dict(guard, intercepted=True),
+                    dict(guard, extra=1), {"kind": "offline_guard", "intercepted": 0},
+                    dict(guard, environment=dict(environment, HF_HUB_OFFLINE=1)),
+                    dict(guard, environment={"HF_HUB_OFFLINE": True}),
+                    dict(guard, environment=dict(environment, OTHER=True))):
+            with self.subTest(bad=bad), self.assertRaises(harness.HarnessError):
+                harness.PrivateEvidenceReader(stream(clean, bad)).collect(job, attempt, timeout=0.2)
+
+
 class HarnessBoundsTests(unittest.TestCase):
+    def test_cli_waits_for_a_durable_enrollment_within_the_request_budget(self):
+        # The CLI default of 1 s can expire while the engine commits under load.
+        with patch.dict(os.environ, {"DISSECT3D_CONNECT_TIMEOUT_MS": "100"}):
+            environment = harness._cli_environment(Path("cli.json"))
+        self.assertEqual(environment["DISSECT3D_CONNECT_TIMEOUT_MS"],
+                         str(int(harness.REQUEST_SECONDS * 1000)))
+
     def test_direct_host_teardown_closes_a_descendants_inherited_pipes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -368,6 +407,27 @@ class HarnessBoundsTests(unittest.TestCase):
                     constructor.return_value.getresponse.return_value = response
                     with self.assertRaisesRegex(harness.HarnessError, error) if error else nullcontext():
                         host.verify_artifact(descriptor)
+
+
+    def test_manifest_bytes_must_match_their_declared_digest_and_length(self):
+        body = b'{"files": []}'
+        good = hashlib.sha256(body).hexdigest()
+        host = harness.EngineHost(None, sys.executable, [])
+        host.host, host.port, host.context, host.token = "127.0.0.1", 9, None, "test"
+        for digest, length, ok in [(good, len(body), True), ("0" * 64, len(body), False),
+                                   (None, len(body), False), (good, None, False)]:
+            with self.subTest(digest=digest, length=length):
+                response = SimpleNamespace(length=length, status=200,
+                                           read1=io.BytesIO(body).read,
+                                           getheader=lambda _, digest=digest: digest,
+                                           close=lambda: None)
+                with patch("dissect3d_conformance.harness.http.client.HTTPSConnection") as constructor:
+                    constructor.return_value.getresponse.return_value = response
+                    if ok:
+                        self.assertEqual(host.manifest("res_1"), (200, {"files": []}))
+                    else:
+                        with self.assertRaisesRegex(harness.HarnessError, "manifest"):
+                            host.manifest("res_1")
 
 
 class ArgumentTests(unittest.TestCase):
@@ -532,7 +592,8 @@ class InputTests(unittest.TestCase):
         self.assertEqual([frame["kind"] for frame in received][-2:], ["progress", "cancel_ack"])
 
     def test_offline_and_fallback_reuse_guarded_direct_lifecycle(self):
-        target = SimpleNamespace(runtime={"declared_cpu_fallbacks": []})
+        target = SimpleNamespace(runtime={"declared_cpu_fallbacks": []}, runtime_ref="rt@1.0",
+                                 documents=[])
         run = checks.Run(target, None, sys.executable, "outbound_network_connect")
         run.nominal.update(submit_status=201, snapshot={"state": "succeeded"},
                            manifest_status=200, manifest={
@@ -549,6 +610,124 @@ class InputTests(unittest.TestCase):
             self.assertFalse(checks.undeclared_fallback_disabled(run)["passed"])
         self.assertEqual(direct.call_count, 1)
         self.assertEqual(direct.call_args.kwargs, {"fault": "outbound_network_connect"})
+
+    JOB, ATTEMPT = "job_" + "1" * 32, "att_" + "2" * 32
+
+    def _offline_run(self):
+        """A quiet run with complete same-attempt evidence."""
+        target = SimpleNamespace(runtime={"declared_cpu_fallbacks": []}, runtime_ref="rt@1.0",
+                                 documents=[({"kind": "runtime", "ref": "rt@1.0",
+                                              "sha256": "c" * 64}, {})])
+        run = checks.Run(target, None, sys.executable, None)
+        run.direct = [], [], []
+        run.nominal.update(
+            submit_status=201,
+            snapshot={"job_id": self.JOB, "attempt_id": self.ATTEMPT, "state": "succeeded",
+                      "outcome": None, "result_ids": ["res_1"]},
+            manifest_status=200, verified_artifacts=2,
+            manifest={"result_id": "res_1", "job_id": self.JOB, "attempt_id": self.ATTEMPT,
+                      "files": [{}, {}]},
+            results=["res_1"],
+            offline={"job_id": self.JOB, "attempt_id": self.ATTEMPT, "launch_id": "a" * 64,
+                     "environment": dict.fromkeys(checks.OFFLINE_ENVIRONMENT, True),
+                     "intercepted": 0})
+        return run
+
+    def test_offline_check_passes_only_on_complete_same_attempt_evidence(self):
+        row = checks.offline_network_denied(self._offline_run())
+        self.assertTrue(row["passed"], row)
+        seen = row["observations"]
+        self.assertIs(seen["validated_download"], True)
+        self.assertIs(seen["offline_env_active"], True)
+        self.assertEqual((seen["intercepted_python_connections"], seen["result_count"]), (0, 1))
+        self.assertEqual(seen["evidence_scope"], {
+            "kind": "same_attempt", "job_id": self.JOB, "attempt_id": self.ATTEMPT,
+            "launch_id": "a" * 64})
+        self.assertEqual(seen["runtime_identity"]["runtime_sha256"], "c" * 64)
+        self.assertEqual(seen["guard_scope"], "in_process_python_socket_connect")
+        self.assertNotIn("cleanup", seen)
+
+        def without_variable(nominal, name):
+            nominal["offline"]["environment"][name] = False
+
+        breaks = {
+            "artifacts not downloaded": lambda n: n.pop("verified_artifacts"),
+            "one artifact skipped": lambda n: n.update(verified_artifacts=1),
+            "manifest of another attempt": lambda n: n["manifest"].update(attempt_id="att_other"),
+            "guard evidence absent": lambda n: n.update(offline=None),
+            "guard evidence from another attempt":
+                lambda n: n["offline"].update(attempt_id="att_" + "3" * 32),
+            "connection intercepted": lambda n: n["offline"].update(intercepted=1),
+            "result absent from the live list": lambda n: n.update(results=[]),
+            "unexpected second result": lambda n: n.update(results=["res_1", "res_2"]),
+            **{f"{name} inactive": lambda n, name=name: without_variable(n, name)
+               for name in checks.OFFLINE_ENVIRONMENT},
+        }
+        self.assertEqual(len(checks.OFFLINE_ENVIRONMENT), 4)
+        for name, change in breaks.items():
+            with self.subTest(broken=name):
+                run = self._offline_run()
+                change(run.nominal)
+                row = checks.offline_network_denied(run)
+                self.assertFalse(row["passed"], row)
+                self.assertTrue(row["details"])
+
+    def test_offline_faults_keep_their_outcome_and_prove_zero_publication(self):
+        for code, intercepted in (("network_denied", 1), ("offline_dependency_missing", 0)):
+            with self.subTest(code=code):
+                run = self._offline_run()
+                run.nominal["snapshot"].update(state="failed", result_ids=[],
+                                               outcome={"code": code, "retryable": False})
+                for key in ("manifest", "manifest_status", "verified_artifacts"):
+                    del run.nominal[key]
+                run.nominal["results"] = []
+                run.nominal["offline"]["intercepted"] = intercepted
+                row = checks.offline_network_denied(run)
+                self.assertFalse(row["passed"])
+                seen = row["observations"]
+                self.assertEqual((seen["outcome"], seen["result_count"]), (code, 0))
+                self.assertEqual(seen["intercepted_python_connections"], intercepted)
+                self.assertIs(seen["validated_download"], False)
+                self.assertFalse(any("published" in problem for problem in row["details"]))
+                run.nominal["results"] = ["res_leak"]
+                row = checks.offline_network_denied(run)
+                self.assertEqual(row["observations"]["result_count"], 1)
+                self.assertTrue(any("published" in problem for problem in row["details"]))
+                run.nominal["snapshot"]["outcome"]["retryable"] = True
+                row = checks.offline_network_denied(run)
+                self.assertTrue(any("retryable" in problem for problem in row["details"]))
+
+    def test_nominal_job_runs_first_and_collects_live_evidence(self):
+        calls = []
+        guard = {"kind": "offline_guard", "intercepted": 0,
+                 "environment": dict.fromkeys(checks.OFFLINE_ENVIRONMENT, True)}
+
+        class Evidence:
+            launch_id = "a" * 64
+
+            def collect(self, job, attempt, timeout):
+                calls.append("evidence")
+                return [{"kind": "native_cleanup", "confirmed": True}, guard]
+
+        host = SimpleNamespace(
+            evidence=Evidence(), request=lambda *_: (200, {}),
+            wait=lambda job: {"state": "succeeded", "job_id": job, "attempt_id": self.ATTEMPT,
+                              "result_ids": ["res_1"]},
+            manifest=lambda result_id: (200, {"files": [{"n": 1}, {"n": 2}]}),
+            verify_artifact=lambda entry: calls.append(entry["n"]),
+            results=lambda: ["res_1"])
+        run = checks.Run(SimpleNamespace(support_ref="s"), None, sys.executable)
+        with patch.object(checks.Run, "submit_valid",
+                          return_value=(201, {"job_id": self.JOB}, {}, {})), \
+                patch("dissect3d_conformance.checks._admission_vectors",
+                      side_effect=lambda *_: calls.append("admission")):
+            checks._nominal(run, host, ["offline_network_denied", "admission_rejection"])
+        self.assertEqual(calls, [1, 2, "evidence", "admission"])
+        self.assertEqual(run.nominal["verified_artifacts"], 2)
+        self.assertEqual(run.nominal["results"], ["res_1"])
+        self.assertEqual(run.nominal["offline"], {
+            "job_id": self.JOB, "attempt_id": self.ATTEMPT, "launch_id": "a" * 64,
+            "environment": guard["environment"], "intercepted": 0})
 
     def test_part_findings_require_the_expected_reason_and_component_identity(self):
         finding = {"severity": "error", "code": "overlapping_face_assignment"}

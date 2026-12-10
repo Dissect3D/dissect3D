@@ -56,6 +56,10 @@ fn terminal_for(end: AttemptEnd) -> Option<(&'static str, &'static str)> {
         AttemptEnd::UndeclaredCpuFallback => {
             ("failed", dissect3d_api::UNDECLARED_CPU_FALLBACK_CODE)
         }
+        AttemptEnd::NetworkDenied => ("failed", dissect3d_api::NETWORK_DENIED_CODE),
+        AttemptEnd::OfflineDependencyMissing => {
+            ("failed", dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE)
+        }
         // The worker schema's `engine_shutdown` reason (WE-005: interrupted).
         AttemptEnd::Stopped(StopIntent::EngineShutdown) => ("interrupted", "engine_shutdown"),
         // A user stop follows committed cancellation: never a running outcome.

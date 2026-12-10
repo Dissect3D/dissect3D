@@ -452,7 +452,6 @@ pub(super) const fn gate_status(gate: crate::preparation::gate::GateError) -> St
         GateError::Forbidden => StatusCode::FORBIDDEN,
         GateError::IncompatibleProfile
         | GateError::AcquisitionPrerequisiteMissing
-        | GateError::EvaluationConsentRequired
-        | GateError::OfflineIsolationUnavailable => StatusCode::CONFLICT,
+        | GateError::EvaluationConsentRequired => StatusCode::CONFLICT,
     }
 }

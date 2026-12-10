@@ -19,8 +19,8 @@ from .gate import (
     bind_granted_device, cuda_driver_visible_uuid, verify_granted_device, wait_start_gate,
 )
 from .context import (
-    AdapterContext, AttemptInputs, NetworkDeniedError, UndeclaredFallbackError,
-    deny_network, diagnostic_environment,
+    AdapterContext, AttemptInputs, NetworkDeniedError, OfflineDependencyMissingError,
+    UndeclaredFallbackError, deny_network, diagnostic_environment,
 )
 from .protocol import (
     BUFFERED_FRAMES, FRAME_BYTES, VERSION, Reporter, adopt, decode, is_id, open_control,
@@ -143,8 +143,25 @@ def _check_network(network_denial):
         raise NetworkDeniedError("outbound connection denied")
 
 
+def _report_guard(network_denial):
+    if network_denial is not None:
+        network_denial.report()
+
+
 def _network_was_denied(network_denial):
     return network_denial is not None and network_denial.is_set()
+
+
+def _failure_code(error, network_denial, other):
+    if isinstance(error, UndeclaredFallbackError):
+        return "undeclared_cpu_fallback"
+    # An intercepted connection is the cause even when a library replaced it
+    # with its own "not cached" error.
+    if isinstance(error, NetworkDeniedError) or _network_was_denied(network_denial):
+        return "network_denied"
+    if isinstance(error, (OfflineDependencyMissingError, ModuleNotFoundError)):
+        return "offline_dependency_missing"
+    return other
 
 
 def _check_fallback(context):
@@ -165,12 +182,9 @@ def _load(adapter, resolution, raw, resources, context, events, network_denial):
         _check_fallback(context)
         if loaded.get("loaded") is not True:
             raise ValueError("adapter failed to load")
-    except UndeclaredFallbackError:
-        events.put(("load_failed", {"code": "undeclared_cpu_fallback"}))
-    except NetworkDeniedError:
-        events.put(("load_failed", {"code": "network_denied"}))
-    except Exception:
-        events.put(("load_failed", {"code": "adapter_load_failed"}))
+    except Exception as error:
+        events.put(("load_failed", {
+            "code": _failure_code(error, network_denial, "adapter_load_failed")}))
     else:
         events.put(("loaded", {"grant_id": resources["grant_id"],
                                "resolution_sha256": hashlib.sha256(raw).hexdigest()}))
@@ -199,12 +213,9 @@ def _execute(adapter, payload, context, events, network_denial):
         with (context.staging_dir / name).open("xb") as output:
             output.write(encoded)
         events.put(("candidate", {"description_handle": name, "files": files}))
-    except UndeclaredFallbackError:
-        events.put(("execution_failed", {"code": "undeclared_cpu_fallback"}))
-    except NetworkDeniedError:
-        events.put(("execution_failed", {"code": "network_denied"}))
-    except Exception:
-        events.put(("execution_failed", {"code": "adapter_execution_failed"}))
+    except Exception as error:
+        events.put(("execution_failed", {
+            "code": _failure_code(error, network_denial, "adapter_execution_failed")}))
 
 
 def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_device=False):
@@ -241,6 +252,9 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
                 active = None
                 load_event = event in ("loaded", "load_failed")
                 if cancel is None and shutdown is None:
+                    # The engine contains a failed worker without a shutdown.
+                    if event in ("load_failed", "execution_failed"):
+                        _report_guard(network_denial)
                     reporter.send(event, value, reply=load_reply if load_event else None,
                                   assignment=assignment)
                     loaded = loaded or event == "loaded"
@@ -326,6 +340,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
                 _check_network(network_denial)
             if cancel is not None or not fallback_already_denied:
                 _check_fallback(context)
+        _report_guard(network_denial)
         if cancel is not None:
             reporter.send("cancel_ack", {"observed": True}, reply=cancel, assignment=assignment)
         else:

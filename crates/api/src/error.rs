@@ -57,7 +57,6 @@ pub enum ErrorCode {
     OperationCursorExpired,
     EvaluationConsentRequired,
     AcquisitionPrerequisiteMissing,
-    OfflineIsolationUnavailable,
     AlreadyPrepared,
     IntegrityCheckFailed,
 }

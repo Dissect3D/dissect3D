@@ -297,20 +297,7 @@ wire_struct! {
         /// Strings keep capability discovery readable when a newer engine adds kinds.
         pub supported_kinds: Vec<String>,
         pub supported_provisioners: Vec<String>,
-        pub offline_isolation_status: OfflineIsolationStatus,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub offline_policy_revision: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub offline_coverage_revision: Option<String>,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OfflineIsolationStatus {
-    Ready,
-    SetupRequired,
-    Unsupported,
 }
 
 wire_struct! {

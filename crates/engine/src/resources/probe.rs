@@ -150,9 +150,9 @@ pub(super) fn with_legacy_identities(outcome: ProbeOutcome) -> ProbeOutcome {
     ProbeOutcome::Report(report)
 }
 
-/// The probe inherits no environment except, on Windows, the system
-/// directory variables that loaders and interpreters need to start.
-fn probe_environment() -> Vec<(OsString, OsString)> {
+/// A contained probe inherits no environment except, on Windows, the system
+/// directory variables that loaders, Winsock and interpreters need to start.
+pub(crate) fn probe_environment() -> Vec<(OsString, OsString)> {
     #[cfg(windows)]
     {
         ["SystemRoot", "windir"]

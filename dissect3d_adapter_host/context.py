@@ -1,17 +1,25 @@
 """Attempt-scoped adapter services."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import socket
-from threading import Event
+from threading import Event, Lock
 
 from .protocol import adopt
 
+# Guard-line field for each offline variable the engine launch sets (MI-007).
+_OFFLINE = {
+    "hf_hub_offline": "HF_HUB_OFFLINE",
+    "transformers_offline": "TRANSFORMERS_OFFLINE",
+    "offline_mode": "DISSECT3D_OFFLINE_MODE",
+    "network_denied": "DISSECT3D_NETWORK_DENIED",
+}
 _LOGGABLE = frozenset({
     "DISSECT3D_WORKER_SESSION", "PYTORCH_ENABLE_MPS_FALLBACK", "CUDA_VISIBLE_DEVICES",
-    "PYTHONUTF8", "DISSECT3D_OFFLINE_MODE", "DISSECT3D_DISALLOW_UNDECLARED_FALLBACK",
+    "PYTHONUTF8", "DISSECT3D_DISALLOW_UNDECLARED_FALLBACK", *_OFFLINE.values(),
 })
 
 
@@ -23,16 +31,56 @@ class NetworkDeniedError(RuntimeError):
     pass
 
 
+class OfflineDependencyMissingError(RuntimeError):
+    """A local asset, weight or import the adapter needs is not prepared."""
+
+
 def diagnostic_environment(environment):
     return {key: value if key in _LOGGABLE else "[REDACTED]"
             for key, value in environment.items()}
 
 
+def _offline_environment():
+    return {field: os.environ.get(name) == "1" for field, name in _OFFLINE.items()}
+
+
+class NetworkDenials:
+    """Python socket connects this process intercepted. Not an OS firewall."""
+
+    def __init__(self):
+        self.count = 0
+        self._lock = Lock()
+        self._initial = _offline_environment()
+        self._reported = False
+
+    def record(self):
+        with self._lock:
+            self.count += 1
+
+    def is_set(self):
+        return self.count > 0
+
+    def report(self):
+        """Write the one guard line to diagnostics before the final report."""
+        if self._reported:
+            return
+        self._reported = True
+        current = _offline_environment()
+        line = json.dumps({**{field: initial and current[field]
+                              for field, initial in self._initial.items()},
+                           "intercepted": self.count})
+        try:
+            # Start on a fresh line: adapter output may not end with one.
+            os.write(2, f"\ndissect3d-offline-guard {line}\n".encode("ascii"))
+        except OSError:
+            pass  # Closed diagnostics leave no observation, which fails closed.
+
+
 def deny_network():
-    observed = Event()
+    observed = NetworkDenials()
 
     def denied(*args, **kwargs):
-        observed.set()
+        observed.record()
         raise NetworkDeniedError("outbound connection denied")
 
     socket.socket.connect = denied

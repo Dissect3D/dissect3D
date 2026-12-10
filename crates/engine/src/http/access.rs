@@ -696,7 +696,6 @@ fn error_message(code: ErrorCode) -> &'static str {
         ErrorCode::OperationCursorExpired => "Operation cursor expired",
         ErrorCode::EvaluationConsentRequired => "Evaluation consent is required",
         ErrorCode::AcquisitionPrerequisiteMissing => "An acquisition prerequisite is missing",
-        ErrorCode::OfflineIsolationUnavailable => "Offline isolation is unavailable",
         ErrorCode::AlreadyPrepared => {
             "An active realization already exists. Verify its readiness before preparing again"
         }

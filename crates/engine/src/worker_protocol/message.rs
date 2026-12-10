@@ -74,20 +74,25 @@ pub(crate) struct CandidateReport {
 }
 
 /// The only facts kept from a declared failure's untrusted `code`
-/// (CR-WK-02): two typed accelerator failures; any other text is discarded.
+/// (`CR-WK-02`, `CR-WK-03`, `CR-WK-06`): typed accelerator, fallback and
+/// offline failures; any other text is discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerFailureCode {
     OutOfMemory,
     DeviceLost,
     UndeclaredCpuFallback,
+    NetworkDenied,
+    OfflineDependencyMissing,
     Other,
 }
 impl WorkerFailureCode {
-    fn classify(code: &str, execution: bool) -> Self {
+    fn classify(code: &str) -> Self {
         match code {
             "out_of_memory" => Self::OutOfMemory,
             "device_lost" => Self::DeviceLost,
-            "undeclared_cpu_fallback" if execution => Self::UndeclaredCpuFallback,
+            "undeclared_cpu_fallback" => Self::UndeclaredCpuFallback,
+            dissect3d_api::NETWORK_DENIED_CODE => Self::NetworkDenied,
+            dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE => Self::OfflineDependencyMissing,
             _ => Self::Other,
         }
     }
@@ -268,7 +273,7 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
                 ))
                 .ok_or(ProtocolViolation::InvalidRecord)
         }),
-        "load_failed" => failure(value, shape(true, true), false, WorkerReport::LoadFailed),
+        "load_failed" => failure(value, shape(true, true), WorkerReport::LoadFailed),
         "progress" => decode_as::<ProgressPayload>(value, shape(false, true)).and_then(|(c, p)| {
             let fraction_ok = p
                 .fraction
@@ -302,12 +307,7 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
             })
         }
         "rejected" => code(value, shape(false, true), WorkerReport::Rejected),
-        "execution_failed" => failure(
-            value,
-            shape(false, true),
-            true,
-            WorkerReport::ExecutionFailed,
-        ),
+        "execution_failed" => failure(value, shape(false, true), WorkerReport::ExecutionFailed),
         "cancel_ack" => {
             decode_as::<ObservedPayload>(value, shape(true, true)).and_then(|(c, p)| {
                 p.observed
@@ -409,12 +409,11 @@ fn code(
 fn failure(
     value: Value,
     shape: Shape,
-    execution: bool,
     report: fn(WorkerFailureCode) -> WorkerReport,
 ) -> Result<(Correlation, WorkerReport), ProtocolViolation> {
     let (c, p) = decode_as::<CodePayload>(value, shape)?;
     bounded(&p.code, 128)
-        .then(|| (c, report(WorkerFailureCode::classify(&p.code, execution))))
+        .then(|| (c, report(WorkerFailureCode::classify(&p.code))))
         .ok_or(ProtocolViolation::InvalidRecord)
 }
 

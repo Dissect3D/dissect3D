@@ -15,6 +15,12 @@ pub const EXECUTION_FEATURE: &str = "job_execution.we-0.1";
 /// Safe job outcome for a worker that used an undeclared accelerator CPU
 /// fallback (`MI-012`, `CR-JL-02`); never retryable.
 pub const UNDECLARED_CPU_FALLBACK_CODE: &str = "undeclared_cpu_fallback";
+/// Safe job outcome for a worker whose Python outbound connection the offline
+/// guard intercepted (`MI-007`, `CR-JL-04`); never retryable.
+pub const NETWORK_DENIED_CODE: &str = "network_denied";
+/// Safe job outcome for a missing local asset, weight or import during
+/// offline execution (`MI-007`, `CR-JL-04`); never retryable.
+pub const OFFLINE_DEPENDENCY_MISSING_CODE: &str = "offline_dependency_missing";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

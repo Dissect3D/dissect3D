@@ -25,8 +25,7 @@ fn capabilities(instance: InstanceId) -> Value {
     info["preparation"] = json!({
         "contract_version": "prep-1.0",
         "supported_kinds": ["models.prepare", "models.verify", "runtimes.prepare", "runtimes.verify"],
-        "supported_provisioners": [],
-        "offline_isolation_status": "ready"
+        "supported_provisioners": []
     });
     info["discovery"] = json!({
         "version": "1.0",

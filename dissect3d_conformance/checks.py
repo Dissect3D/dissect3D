@@ -9,12 +9,14 @@ fault. Only hosts needed by the selected checks are started.
 Faults reach the adapter as ``DISSECT3D_TEST_ADAPTER_FAULT``. The kit expects a
 test-support adapter to honor the fault names in ``PART_FAULTS`` (or
 ``SEGMENTATION_FAULTS`` for segmentation), ``cancel_wait``,
-``outbound_network_connect`` and ``undeclared_cpu_fallback``; an adapter that
-ignores one fails the corresponding check rather than passing silently.
+``outbound_network_connect``, ``offline_dependency_missing`` and
+``undeclared_cpu_fallback``; an adapter that ignores one fails the
+corresponding check rather than passing silently.
 """
 
 import hashlib
 import json
+import platform
 import secrets
 import tempfile
 import time
@@ -22,6 +24,7 @@ from pathlib import Path
 
 from dissect3d_adapter_host.protocol import decode
 from . import CHECK_IDS, KIT_VERSION, REPORT_VERSION, evidence, harness, inputs, wire_schema
+from .harness import OFFLINE_ENVIRONMENT
 from .target import Target, TargetError, _open_regular, _read_bounded, load_target, sha256
 
 TASK_SHAPES = {"image_part_count", "image_part_mask", "mesh_part_segmentation",
@@ -42,6 +45,10 @@ PART_FINDING_CODES = {
     "segmentation_oob_face": "face_index_out_of_bounds",
     "segmentation_omitted_face": "segmentation_incomplete_face_coverage",
 }
+# The guard covers Python socket connect, connect_ex and create_connection in
+# the adapter host process. It is not an OS firewall.
+GUARD_SCOPE = "in_process_python_socket_connect"
+OFFLINE_OUTCOMES = ("network_denied", "offline_dependency_missing")
 GUARDS = ("--network-denied", "--disallow-undeclared-cpu-fallback")
 NOMINAL_CHECKS = {"protocol_legality_and_wire_fixtures", "declaration_validity",
                   "admission_rejection", "offline_network_denied",
@@ -128,7 +135,8 @@ def _selected_constraints(target):
 def run_checks(run, selected):
     if NOMINAL_CHECKS & set(selected):
         try:
-            with run.host(run.fault) as host:
+            with run.host(run.fault,
+                          private_evidence="offline_network_denied" in selected) as host:
                 _nominal(run, host, selected)
         except (harness.HarnessError, OSError, AttributeError, KeyError, TypeError,
                 ValueError, RecursionError) as error:
@@ -156,30 +164,58 @@ def _safe_failure(error):
 
 
 def _nominal(run, host, selected):
-    """Discovery, then the rejection vectors, then one valid job."""
+    """Discovery, one valid job, then the rejection vectors.
+
+    The valid job runs first: private evidence covers only a host's first
+    attempt, and the live result surface then holds at most that job's result.
+    """
     nominal = run.nominal
     nominal["model_status"], nominal["model"] = host.request(
         "GET", f"/v1/models/{run.target.support_ref}")
-    if "admission_rejection" in selected:
-        nominal["admission"] = _admission_vectors(run, host)
     status, body, uploaded, parameters = run.submit_valid(host, "conformance-nominal")
     nominal.update(submit_status=status, uploaded=uploaded, parameters=parameters)
-    if status != 201:
+    if status == 201:
+        _nominal_outcome(run, host, body["job_id"], selected)
+    else:
         nominal["submit_error"] = (body.get("error") or {}).get("code") if isinstance(
             body, dict) else None
-        return
-    snapshot = host.wait(body["job_id"])
-    nominal["snapshot"] = snapshot
+    if "admission_rejection" in selected:
+        nominal["admission"] = _admission_vectors(run, host)
+
+
+def _nominal_outcome(run, host, job, selected):
+    nominal = run.nominal
+    nominal["snapshot"] = snapshot = host.wait(job)
     if snapshot.get("state") == "succeeded" and snapshot.get("result_ids"):
-        nominal["manifest_status"], nominal["manifest"] = host.request(
-            "GET", f"/v1/results/{snapshot['result_ids'][0]}/manifest")
-        if "provenance_completeness" in selected and nominal["manifest_status"] == 200:
+        nominal["manifest_status"], nominal["manifest"] = host.manifest(snapshot["result_ids"][0])
+        if (nominal["manifest_status"] == 200
+                and {"provenance_completeness", "offline_network_denied"} & set(selected)):
             files = nominal["manifest"]["files"]
             if not isinstance(files, list) or not 1 <= len(files) <= 64:
                 raise harness.HarnessError("manifest artifact inventory exceeds its limits")
             for descriptor in files:
                 host.verify_artifact(descriptor)
             nominal["verified_artifacts"] = len(files)
+    if "offline_network_denied" in selected:
+        nominal["results"] = host.results()
+        try:
+            facts = host.evidence.collect(job, snapshot.get("attempt_id"),
+                                          timeout=harness.remaining(run.deadline, 2))
+        except harness.HarnessError:
+            facts = []
+        guards = [fact for fact in facts if fact["kind"] == "offline_guard"]
+        # Cleanup facts on the same stream belong to cancellation_and_cleanup.
+        nominal["offline"] = None if len(guards) != 1 else {
+            "job_id": job, "attempt_id": snapshot["attempt_id"],
+            "launch_id": host.evidence.launch_id, "environment": guards[0]["environment"],
+            "intercepted": guards[0]["intercepted"]}
+
+
+def _cleanup_facts(host, snapshot, job, deadline):
+    """Native facts without the guard observation, which proves no cleanup."""
+    facts = host.evidence.collect(job, snapshot.get("attempt_id"),
+                                  timeout=harness.remaining(deadline, 2))
+    return [fact for fact in facts if fact["kind"] != "offline_guard"]
 
 
 def _nominal_job(run, check):
@@ -307,7 +343,7 @@ def _direct_session(run, problems, cancel=False, fault=None):
                     if kind != "candidate":
                         code = (frame or {}).get("payload", {})
                         code = code.get("code") if isinstance(code, dict) else None
-                        if code in ("network_denied", "undeclared_cpu_fallback"):
+                        if code in (*OFFLINE_OUTCOMES, "undeclared_cpu_fallback"):
                             raise harness.HarnessError(f"adapter failed with {code}")
                         raise harness.HarnessError("adapter did not produce a candidate")
                     _check_candidate(target, staging, frame["payload"], problems, host.deadline)
@@ -535,6 +571,7 @@ def _admission_vectors(run, host):
     plan = {role: (media, rep) for role, media, rep in inputs.input_plan(target.input_schema)}
     outcomes = []
     malformed_errors = []
+    jobs_before = host.job_count()
     status, body = host.request("POST", "/v1/inputs", b"conformance plain text", "text/plain")
     outcomes.append(("unsupported_media_type", status))
     if status != 415 or _error_code(body) != "unsupported_media_type":
@@ -622,11 +659,13 @@ def _admission_vectors(run, host):
                 submit_constraint(f"{kind}:{index}:{name}", chosen, values, control)
             if before == len(outcomes):
                 skipped.append(f"{kind}:{index}")
-    jobs_created = host.job_count()
+    jobs_created = host.job_count() - jobs_before
     companion_results = []
     for number, (name, (chosen, values)) in enumerate(controls.values()):
-        status, _ = host.submit(target, chosen, values, f"conformance-valid-control-{number}")
+        status, body = host.submit(target, chosen, values, f"conformance-valid-control-{number}")
         companion_results.append((name, status))
+        if status == 201:
+            host.wait(body["job_id"])  # Leave no worker running for later checks.
     return {"vectors": outcomes, "skipped": skipped, "jobs_created": jobs_created,
             "malformed_errors": malformed_errors, "companions": companion_results}
 
@@ -670,14 +709,62 @@ def offline_network_denied(run):
     snapshot, failure = _nominal_job(run, check)
     if failure:
         return failure
+    target, nominal = run.target, run.nominal
+    attempt = {"job_id": snapshot.get("job_id"), "attempt_id": snapshot.get("attempt_id")}
     outcome = _outcome(snapshot)
+    del outcome["cleanup"]  # Reported by cancellation_and_cleanup only.
+    results = nominal.get("results")
+    manifest = _manifest(run)
+    validated = (
+        manifest is not None and outcome["state"] == "succeeded"
+        and [manifest.get("result_id")] == outcome["result_ids"] == results
+        and all(manifest.get(key) == value for key, value in attempt.items())
+        and bool(manifest["files"])
+        and nominal.get("verified_artifacts") == len(manifest["files"]))
+    guard = nominal.get("offline")
+    if guard is not None and any(guard[key] != value for key, value in attempt.items()):
+        guard = None
+    environment = {} if guard is None else guard["environment"]
+    inactive = [name for name in OFFLINE_ENVIRONMENT if environment.get(name) is not True]
+    intercepted = None if guard is None else guard["intercepted"]
+
     direct, _, _ = _guarded_direct(run)
     problems = [f"guarded direct lifecycle: {problem}" for problem in direct]
+    if guard is None:
+        problems.append("the attempt left no offline guard observation")
+    else:
+        if inactive:
+            problems.append(f"offline environment was not active: {', '.join(inactive)}")
+        if intercepted != 0:
+            problems.append(f"{intercepted} Python outbound connection(s) intercepted")
     if outcome["state"] != "succeeded":
-        problems.append(f"engine execution under the Python socket guard failed: {outcome}")
-    problems.append("complete native outbound coverage and attempt evidence are unavailable")
-    return result(check, False, problems, {
-        "guard": "--network-denied", "guard_scope": "Python socket connect calls",
+        problems.append(f"offline execution ended {outcome['state']} ({outcome['outcome']})")
+        if results != [] or outcome["result_ids"]:
+            problems.append("a failed offline run published a result")
+        if outcome["outcome"] in OFFLINE_OUTCOMES and snapshot["outcome"].get(
+                "retryable") is not False:
+            problems.append("an offline failure was reported retryable")
+    elif not validated:
+        problems.append("published result was not downloaded and verified in full")
+    details = problems or ["quiet offline run published and every download was verified; "
+                           "no Python socket connect was intercepted"]
+    return result(check, not problems, details, {
+        "evidence_scope": None if guard is None else {
+            "kind": "same_attempt", **attempt, "launch_id": guard["launch_id"]},
+        "host_identity": {"system": platform.system(), "release": platform.release(),
+                          "version": platform.version(), "machine": platform.machine()},
+        "runtime_identity": {
+            "runtime_ref": target.runtime_ref,
+            "runtime_sha256": next((entry["sha256"] for entry, _ in target.documents
+                                    if entry["kind"] == "runtime"
+                                    and entry["ref"] == target.runtime_ref), None),
+            "python": harness.python_identity(run.python_bin, run.deadline)},
+        "guard": "--network-denied", "guard_scope": GUARD_SCOPE,
+        "validated_download": validated,
+        "offline_env_active": guard is not None and not inactive,
+        "offline_environment": environment,
+        "intercepted_python_connections": intercepted,
+        "result_count": None if results is None else len(results),
         "direct_lifecycle_passed": not direct, **outcome})
 
 
@@ -737,8 +824,7 @@ def cancellation_and_cleanup(run):
         snapshot = host.wait(job)
         outcome = _outcome(snapshot)
         try:
-            facts = host.evidence.collect(job, snapshot.get("attempt_id"),
-                                          timeout=harness.remaining(run.deadline, 2))
+            facts = _cleanup_facts(host, snapshot, job, run.deadline)
         except harness.HarnessError as error:
             problems.append(str(error))
             facts = []
@@ -781,8 +867,7 @@ def part_set_validation(run):
             snapshot = host.wait(body["job_id"])
             if omission:
                 try:
-                    facts = host.evidence.collect(body["job_id"], snapshot.get("attempt_id"),
-                                                  timeout=harness.remaining(run.deadline, 2))
+                    facts = _cleanup_facts(host, snapshot, body["job_id"], run.deadline)
                     if facts != [{"kind": "native_cleanup", "confirmed": True},
                                  {"kind": "lowest_omitted_face", "index": 3}]:
                         problems.append("segmentation omission lacks the private face 3 witness")

@@ -18,8 +18,8 @@ use crate::store::{
 };
 use crate::support::Catalog;
 use dissect3d_api::{
-    ErrorCode, IdempotencyKey, OfflineIsolationStatus, OperationId, OperationListQuery,
-    OperationPage, PREPARATION_CONTRACT_VERSION, PreparationCapability, PreparationOperationKind,
+    ErrorCode, IdempotencyKey, OperationId, OperationListQuery, OperationPage,
+    PREPARATION_CONTRACT_VERSION, PreparationCapability, PreparationOperationKind,
     PreparationOperationReceipt, PreparationOperationRequest, PreparationOperationSnapshot,
     RedactedString,
 };
@@ -203,9 +203,6 @@ impl PreparationService {
                 .collect(),
             // ENG-016 stays open: the realization kinds the seam accepts.
             supported_provisioners: vec!["curated_bundle".to_owned(), "wheel_closure".to_owned()],
-            offline_isolation_status: self.host_facts().offline_isolation,
-            offline_policy_revision: None,
-            offline_coverage_revision: None,
         }
     }
 
@@ -437,15 +434,9 @@ impl SubmitError {
     }
 }
 
-/// Production offline-isolation readiness until the `FEAT-15` Option 2b
-/// launch boundary is integrated (T-10): never `ready`.
-pub(crate) fn production_offline_isolation(os: gate::HostOs) -> OfflineIsolationStatus {
-    match os {
-        gate::HostOs::Windows => OfflineIsolationStatus::SetupRequired,
-        _ => OfflineIsolationStatus::Unsupported,
-    }
-}
-
+#[cfg(test)]
+#[cfg(windows)]
+mod package_tests;
 #[cfg(test)]
 #[path = "preparation_tests.rs"]
 mod tests;

@@ -1,5 +1,6 @@
 use super::*;
 use clap::CommandFactory;
+use dissect3d_platform::{OwnedRoot, RelativePath, RootPurpose};
 
 const CANARY: &str = "d3d_canary_cli_unit_42";
 
@@ -47,13 +48,11 @@ fn prepare_help_offers_consent_and_protected_credentials_but_no_secret_argument(
 fn a_secret_is_one_nonempty_line() {
     let read = |contents: &[u8]| {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cred");
-        std::fs::write(&path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        let path = dir.path().join("private/cred");
+        let root = OwnedRoot::create_private(path.parent().unwrap(), RootPurpose::ClientConfig);
+        root.unwrap()
+            .write_atomic(&RelativePath::parse("cred").unwrap(), contents)
+            .unwrap();
         read_acquisition_secret(&AcquisitionCredentialArgs {
             acquisition_credentials_file: Some(path),
             acquisition_credentials_stdin: false,
@@ -128,7 +127,6 @@ fn engine_rejections_map_to_the_plan_exit_codes() {
         (C::EvaluationConsentRequired, 6),
         (C::NotPrepared, 6),
         (C::AcquisitionPrerequisiteMissing, 6),
-        (C::OfflineIsolationUnavailable, 6),
         (C::IncompatibleProfile, 5),
         (C::OperationUnavailable, 5),
         (C::IncompatibleContract, 5),

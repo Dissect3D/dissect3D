@@ -56,6 +56,16 @@ fn write_attempt(
             AttemptFact::LowestOmittedFace { index } => {
                 json!({"kind": "lowest_omitted_face", "index": index})
             }
+            AttemptFact::OfflineGuard(guard) => json!({
+                "kind": "offline_guard",
+                "environment": {
+                    "HF_HUB_OFFLINE": guard.hf_hub_offline,
+                    "TRANSFORMERS_OFFLINE": guard.transformers_offline,
+                    "DISSECT3D_OFFLINE_MODE": guard.offline_mode,
+                    "DISSECT3D_NETWORK_DENIED": guard.network_denied,
+                },
+                "intercepted": guard.intercepted,
+            }),
             AttemptFact::End => json!({"kind": "end", "complete": !lost.load(Ordering::Acquire)}),
         };
         let row = json!({

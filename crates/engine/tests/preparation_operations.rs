@@ -85,8 +85,6 @@ async fn normal_engine_advertises_preparation_and_refuses_without_accepting() {
     let (status, info) = get("/v1/info".to_owned()).await;
     assert_eq!(status, 200);
     assert_eq!(info["preparation"]["contract_version"], "prep-1.0");
-    // Production offline isolation is never ready before FEAT-15 Option 2b.
-    assert_ne!(info["preparation"]["offline_isolation_status"], "ready");
     let (status, page) = get("/v1/operations".to_owned()).await;
     assert_eq!((status, page["items"].clone()), (200, json!([])));
 
@@ -113,7 +111,17 @@ async fn normal_engine_advertises_preparation_and_refuses_without_accepting() {
     for entry in std::fs::read_dir(&path).expect("root listing") {
         let file = entry.expect("entry").path();
         if file.is_file() {
-            let bytes = std::fs::read(&file).expect("file");
+            let bytes = match std::fs::read(&file) {
+                // The live authority lease locks its range against readers.
+                Err(error)
+                    if cfg!(windows)
+                        && error.raw_os_error() == Some(33)
+                        && file.file_name() == Some("authority.lock".as_ref()) =>
+                {
+                    continue;
+                }
+                read => read.expect("file"),
+            };
             assert!(!bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
         }
     }

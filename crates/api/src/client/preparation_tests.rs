@@ -1,8 +1,8 @@
 use super::preparation::{acquisition_header, operations_path, validate_preparation_capability};
 use super::*;
 use crate::{
-    OfflineIsolationStatus, OperationListQuery, OperationState, PreparationCapability,
-    PreparationOperationKind, RedactedString,
+    OperationListQuery, OperationState, PreparationCapability, PreparationOperationKind,
+    RedactedString,
 };
 
 #[test]
@@ -54,9 +54,6 @@ fn preparation_negotiation_rejects_absent_incompatible_and_ungranted_capabilitie
         contract_version: "prep-1.0".to_owned(),
         supported_kinds: grants.clone(),
         supported_provisioners: Vec::new(),
-        offline_isolation_status: OfflineIsolationStatus::Ready,
-        offline_policy_revision: None,
-        offline_coverage_revision: None,
     };
     assert_eq!(
         validate_preparation_capability(None, &grants, kind),

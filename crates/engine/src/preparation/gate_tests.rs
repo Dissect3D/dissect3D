@@ -1,22 +1,20 @@
 use super::*;
 
-fn windows_cuda(offline: OfflineIsolationStatus) -> HostFacts {
+fn windows_cuda() -> HostFacts {
     HostFacts {
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
             driver_version: Some("552.12".to_owned()),
         },
-        offline_isolation: offline,
     }
 }
 
-fn mac_mps(offline: OfflineIsolationStatus) -> HostFacts {
+fn mac_mps() -> HostFacts {
     HostFacts {
         os: HostOs::Macos,
         arch: HostArch::Aarch64,
         accelerator: HostAccelerator::AppleMps,
-        offline_isolation: offline,
     }
 }
 
@@ -67,27 +65,24 @@ fn evaluate(host: HostFacts, request: &GateRequest<'_>) -> Result<GateDecision, 
 fn tier_one_rejects_out_of_scope_hosts_even_with_evaluation_consent() {
     let profile = cuda_profile();
     let request = request(&profile);
-    let ready = OfflineIsolationStatus::Ready;
     let out_of_scope = [
         HostFacts {
             os: HostOs::Linux,
-            ..windows_cuda(ready)
+            ..windows_cuda()
         },
         HostFacts {
             accelerator: HostAccelerator::CpuOnly,
-            ..windows_cuda(ready)
+            ..windows_cuda()
         },
         HostFacts {
             os: HostOs::Macos,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::CpuOnly,
-            offline_isolation: ready,
         },
         HostFacts {
             os: HostOs::Macos,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::AppleMps,
-            offline_isolation: ready,
         },
     ];
     for host in out_of_scope {
@@ -103,31 +98,30 @@ fn tier_one_rejects_out_of_scope_hosts_even_with_evaluation_consent() {
         ..cuda_profile()
     };
     assert_eq!(
-        evaluate(windows_cuda(ready), &self::request(&cpu)),
+        evaluate(windows_cuda(), &self::request(&cpu)),
         Err(GateError::IncompatibleProfile)
     );
 }
 
 #[test]
 fn tier_two_rejects_known_incompatibility_and_unassessed_mps() {
-    let ready = OfflineIsolationStatus::Ready;
     let unassessed = mps_profile(false);
     assert_eq!(
-        evaluate(mac_mps(ready), &request(&unassessed)),
+        evaluate(mac_mps(), &request(&unassessed)),
         Err(GateError::IncompatibleProfile)
     );
     let assessed = mps_profile(true);
     assert_eq!(
-        evaluate(mac_mps(ready), &request(&assessed)),
+        evaluate(mac_mps(), &request(&assessed)),
         Ok(GateDecision::Qualification)
     );
     // A CUDA profile on an Apple host, and the reverse, are incompatible.
     assert_eq!(
-        evaluate(mac_mps(ready), &request(&cuda_profile())),
+        evaluate(mac_mps(), &request(&cuda_profile())),
         Err(GateError::IncompatibleProfile)
     );
     assert_eq!(
-        evaluate(windows_cuda(ready), &request(&assessed)),
+        evaluate(windows_cuda(), &request(&assessed)),
         Err(GateError::IncompatibleProfile)
     );
     let known = ProfileFacts {
@@ -136,7 +130,7 @@ fn tier_two_rejects_known_incompatibility_and_unassessed_mps() {
         ..cuda_profile()
     };
     assert_eq!(
-        evaluate(windows_cuda(ready), &request(&known)),
+        evaluate(windows_cuda(), &request(&known)),
         Err(GateError::IncompatibleProfile)
     );
     // An old or unknown driver fails closed.
@@ -145,7 +139,7 @@ fn tier_two_rejects_known_incompatibility_and_unassessed_mps() {
             accelerator: HostAccelerator::NvidiaCuda {
                 driver_version: driver,
             },
-            ..windows_cuda(ready)
+            ..windows_cuda()
         };
         assert_eq!(
             evaluate(host, &request(&cuda_profile())),
@@ -156,7 +150,6 @@ fn tier_two_rejects_known_incompatibility_and_unassessed_mps() {
 
 #[test]
 fn tier_three_requires_the_declared_provider_credential_and_a_valid_declaration() {
-    let ready = OfflineIsolationStatus::Ready;
     let gated = ProfileFacts {
         access: AccessPrerequisite::TokenRequired {
             provider_id: "huggingface".to_owned(),
@@ -166,17 +159,17 @@ fn tier_three_requires_the_declared_provider_credential_and_a_valid_declaration(
     };
     let mut missing = request(&gated);
     assert_eq!(
-        evaluate(windows_cuda(ready), &missing),
+        evaluate(windows_cuda(), &missing),
         Err(GateError::AcquisitionPrerequisiteMissing)
     );
     missing.acquisition_provider = Some("other-provider");
     assert_eq!(
-        evaluate(windows_cuda(ready), &missing),
+        evaluate(windows_cuda(), &missing),
         Err(GateError::AcquisitionPrerequisiteMissing)
     );
     missing.acquisition_provider = Some("huggingface");
     assert_eq!(
-        evaluate(windows_cuda(ready), &missing),
+        evaluate(windows_cuda(), &missing),
         Ok(GateDecision::TestedSupport)
     );
     // Verification never acquires, so it needs no credential.
@@ -186,7 +179,7 @@ fn tier_three_requires_the_declared_provider_credential_and_a_valid_declaration(
         ..request(&gated)
     };
     assert_eq!(
-        evaluate(windows_cuda(ready), &verify),
+        evaluate(windows_cuda(), &verify),
         Ok(GateDecision::TestedSupport)
     );
     let invalid = ProfileFacts {
@@ -195,13 +188,13 @@ fn tier_three_requires_the_declared_provider_credential_and_a_valid_declaration(
         ..cuda_profile()
     };
     assert_eq!(
-        evaluate(windows_cuda(ready), &request(&invalid)),
+        evaluate(windows_cuda(), &request(&invalid)),
         Err(GateError::InvalidDeclaration)
     );
     // Tier one still wins over a missing credential.
     let host = HostFacts {
         os: HostOs::Linux,
-        ..windows_cuda(ready)
+        ..windows_cuda()
     };
     assert_eq!(
         evaluate(host, &request(&gated)),
@@ -212,13 +205,12 @@ fn tier_three_requires_the_declared_provider_credential_and_a_valid_declaration(
 #[test]
 fn tier_four_qualification_matrix_never_confers_tested_support() {
     let profile = cuda_profile();
-    let ready = OfflineIsolationStatus::Ready;
     let no_grant = GateRequest {
         holds_qualify_grant: false,
         ..request(&profile)
     };
     assert_eq!(
-        evaluate(windows_cuda(ready), &no_grant),
+        evaluate(windows_cuda(), &no_grant),
         Err(GateError::Forbidden)
     );
     let no_consent = GateRequest {
@@ -226,20 +218,11 @@ fn tier_four_qualification_matrix_never_confers_tested_support() {
         ..request(&profile)
     };
     assert_eq!(
-        evaluate(windows_cuda(ready), &no_consent),
+        evaluate(windows_cuda(), &no_consent),
         Err(GateError::EvaluationConsentRequired)
     );
-    for offline in [
-        OfflineIsolationStatus::SetupRequired,
-        OfflineIsolationStatus::Unsupported,
-    ] {
-        assert_eq!(
-            evaluate(windows_cuda(offline), &request(&profile)),
-            Err(GateError::OfflineIsolationUnavailable)
-        );
-    }
     assert_eq!(
-        evaluate(windows_cuda(ready), &request(&profile)),
+        evaluate(windows_cuda(), &request(&profile)),
         Ok(GateDecision::Qualification)
     );
     assert!(!profile.tested_support);
@@ -254,10 +237,7 @@ fn tier_four_qualification_matrix_never_confers_tested_support() {
         ..request(&tested)
     };
     assert_eq!(
-        evaluate(
-            windows_cuda(OfflineIsolationStatus::SetupRequired),
-            &ordinary
-        ),
+        evaluate(windows_cuda(), &ordinary),
         Ok(GateDecision::TestedSupport)
     );
 }
@@ -278,10 +258,6 @@ fn errors_map_to_their_contract_codes() {
         (
             GateError::EvaluationConsentRequired,
             ErrorCode::EvaluationConsentRequired,
-        ),
-        (
-            GateError::OfflineIsolationUnavailable,
-            ErrorCode::OfflineIsolationUnavailable,
         ),
     ];
     // The HTTP status of each tier is pinned in `http::jobs` tests.

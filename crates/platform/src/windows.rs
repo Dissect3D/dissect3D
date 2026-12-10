@@ -1448,22 +1448,21 @@ pub(crate) fn list_installation_directory(
     relative: &RelativePath,
     maximum: usize,
 ) -> Result<Vec<ListedEntry>, PlatformError> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_LIST_DIRECTORY, READ_CONTROL, ReOpenFile, SYNCHRONIZE,
-    };
-    let (_, directories) = open_installation_directory(root, relative)?;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, READ_CONTROL, SYNCHRONIZE};
+    let (path, directories) = open_installation_directory(root, relative)?;
     let validated = directories.last().ok_or(PlatformError::InvalidPath)?;
-    // SAFETY: validated holds a live sealed directory object. ReOpenFile
-    // obtains listing access to that same object without resolving its name.
-    let handle = unsafe {
-        ReOpenFile(
-            validated.as_raw_handle(),
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    let directory = file_from_handle(handle)?;
+    // ReOpenFile refuses to add listing access to a directory handle, so open
+    // the name again and require the same object. The validated handle stays
+    // open, so its identity cannot be reused meanwhile.
+    let directory = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(map_io)?;
+    if file_identity(&directory)? != file_identity(validated)? {
+        return Err(PlatformError::InvalidFile);
+    }
     let entries = list_attempt_directory(&directory, maximum)?;
     drop(verify_root_identity(root)?);
     Ok(entries)

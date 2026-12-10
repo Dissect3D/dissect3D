@@ -255,7 +255,6 @@ pub(super) fn compatibility(
 ) -> Result<(), gate::GateError> {
     // Verification measures the target and the local prerequisites. Holding
     // a verify grant does not award tested support or qualification rights.
-    let isolation = host.offline_isolation;
     gate::evaluate_admission(
         &AdmissionContext { host },
         &GateRequest {
@@ -266,9 +265,6 @@ pub(super) fn compatibility(
             evaluation_consent: true,
         },
     )?;
-    if isolation != dissect3d_api::OfflineIsolationStatus::Ready {
-        return Err(gate::GateError::OfflineIsolationUnavailable);
-    }
     Ok(())
 }
 
@@ -372,9 +368,6 @@ impl VerifyFailure {
             code: error.code(),
             finding: compatibility_finding(error),
             invalidation: match error {
-                gate::GateError::OfflineIsolationUnavailable => {
-                    Some(ReadinessInvalidationReason::OfflineIsolationUnavailable)
-                }
                 gate::GateError::IncompatibleProfile => {
                     Some(ReadinessInvalidationReason::HostEnvironmentChanged)
                 }
@@ -394,11 +387,6 @@ fn finding(code: &str, field: &str, guidance: &str) -> ObservationReason {
 
 fn compatibility_finding(error: gate::GateError) -> ObservationReason {
     match error {
-        gate::GateError::OfflineIsolationUnavailable => finding(
-            "offline_isolation_unavailable",
-            "offline_isolation",
-            "configure_the_native_offline_boundary",
-        ),
         gate::GateError::IncompatibleProfile => finding(
             "incompatible_profile",
             "compatibility",
@@ -545,13 +533,13 @@ fn invalidation_finding(reason: &ReadinessInvalidationReason) -> ObservationReas
         ReadinessInvalidationReason::AssetIntegrityFailed => "asset_integrity_failed",
         ReadinessInvalidationReason::RuntimeIntegrityFailed => "runtime_integrity_failed",
         ReadinessInvalidationReason::HostEnvironmentChanged => "host_environment_changed",
-        ReadinessInvalidationReason::PolicyRevisionChanged => "policy_revision_changed",
-        ReadinessInvalidationReason::CoverageRevisionChanged => "coverage_revision_changed",
         ReadinessInvalidationReason::ConformanceKitVersionChanged => {
             "conformance_kit_version_changed"
         }
-        ReadinessInvalidationReason::OfflineIsolationUnavailable => "offline_isolation_unavailable",
         ReadinessInvalidationReason::OfflineDependencyMissing => "offline_dependency_missing",
+        ReadinessInvalidationReason::PolicyRevisionChanged => "policy_revision_changed",
+        ReadinessInvalidationReason::CoverageRevisionChanged => "coverage_revision_changed",
+        ReadinessInvalidationReason::OfflineIsolationUnavailable => "offline_isolation_unavailable",
     };
     finding(code, "readiness", "verify_the_selected_realization")
 }
@@ -569,9 +557,8 @@ mod tests {
             host_os_build: Some("controlled-build-a".into()),
             accelerator_identity: Some("controlled-device-a".into()),
             driver_version: Some("controlled-driver-a".into()),
-            offline_policy_revision: Some("controlled-policy-a".into()),
-            offline_coverage_revision: Some("controlled-coverage-a".into()),
             conformance_kit_version: Some("controlled-kit-a".into()),
+            ..ReadinessScope::default()
         };
         let digest = ContentDigest::parse("1".repeat(64)).unwrap();
         let hash = initial.fingerprint(&digest).unwrap();
@@ -597,20 +584,6 @@ mod tests {
                     ..initial.clone()
                 },
                 Reason::HostEnvironmentChanged,
-            ),
-            (
-                ReadinessScope {
-                    offline_policy_revision: None,
-                    ..initial.clone()
-                },
-                Reason::PolicyRevisionChanged,
-            ),
-            (
-                ReadinessScope {
-                    offline_coverage_revision: None,
-                    ..initial.clone()
-                },
-                Reason::CoverageRevisionChanged,
             ),
             (
                 ReadinessScope {

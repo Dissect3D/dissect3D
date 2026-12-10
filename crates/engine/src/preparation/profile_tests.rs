@@ -116,7 +116,6 @@ fn host() -> HostFacts {
         accelerator: HostAccelerator::NvidiaCuda {
             driver_version: Some("552.0".into()),
         },
-        offline_isolation: dissect3d_api::OfflineIsolationStatus::SetupRequired,
     }
 }
 

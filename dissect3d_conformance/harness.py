@@ -39,6 +39,9 @@ ARTIFACT_BYTES_MAX = 268_435_456
 DIAGNOSTIC_BYTES_MAX = 1_048_576
 TEARDOWN_SECONDS = 1.0
 ADAPTER_HOST_MODULE = "dissect3d_adapter_host"
+# Set by the engine for every offline worker (MI-007).
+OFFLINE_ENVIRONMENT = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "DISSECT3D_OFFLINE_MODE",
+                       "DISSECT3D_NETWORK_DENIED")
 
 
 class HarnessError(RuntimeError):
@@ -91,6 +94,7 @@ class PrivateEvidenceReader:
     """Read at most one bounded native-attempt observation stream."""
 
     def __init__(self, pipe):
+        self.launch_id = None
         self.frames = queue.Queue(maxsize=5)
         self.reader = threading.Thread(target=self._drain, args=(pipe,), daemon=True)
         self.reader.start()
@@ -134,6 +138,7 @@ class PrivateEvidenceReader:
                 break
             fact = row["fact"]
             if fact == {"kind": "end", "complete": True} and type(fact["complete"]) is bool:
+                self.launch_id = launch
                 return facts
             if not (
                 fact == {"kind": "cancel_acknowledged"}
@@ -141,10 +146,20 @@ class PrivateEvidenceReader:
                     and type(fact["confirmed"]) is bool)
                 or (set(fact) == {"kind", "index"} and fact["kind"] == "lowest_omitted_face"
                     and type(fact["index"]) is int and 0 <= fact["index"] <= 1_000_000)
+                or _is_guard_fact(fact)
             ):
                 break
             facts.append(fact)
         raise HarnessError("native evidence is missing, incomplete or mismatched")
+
+
+def _is_guard_fact(fact):
+    if set(fact) != {"kind", "environment", "intercepted"} or fact["kind"] != "offline_guard":
+        return False
+    environment = fact["environment"]
+    return (isinstance(environment, dict) and set(environment) == set(OFFLINE_ENVIRONMENT)
+            and all(type(active) is bool for active in environment.values())
+            and type(fact["intercepted"]) is int and 0 <= fact["intercepted"] < 2**32)
 
 
 class Binaries:
@@ -172,6 +187,8 @@ class Binaries:
 def _cli_environment(config):
     environment = {k: v for k, v in os.environ.items() if not k.startswith("DISSECT3D_")}
     environment["DISSECT3D_CONFIG_FILE"] = str(config)
+    # Enrollment replies after a durable commit, which can outlast the CLI's 1 s default.
+    environment["DISSECT3D_CONNECT_TIMEOUT_MS"] = str(int(REQUEST_SECONDS * 1000))
     return environment
 
 
@@ -192,6 +209,14 @@ def _run(command, environment=None, timeout=30, capture=False):
     if code != 0:
         raise HarnessError(f"{Path(command[0]).name} failed ({code})")
     return data
+
+
+def python_identity(python_bin, deadline):
+    """Implementation and version of the interpreter that runs the adapter host."""
+    code = "import platform; print(platform.python_implementation(), platform.python_version())"
+    output = _run([str(python_bin), "-I", "-B", "-c", code],
+                  timeout=remaining(deadline, HOST_START_SECONDS), capture=True)
+    return output.decode("ascii", "replace").strip()[:64]
 
 
 class EngineHost:
@@ -297,7 +322,7 @@ class EngineHost:
                 self.root = None
 
     def request(self, method, path, body=None, media_type="application/json", headers=None,
-                verify_artifact=None):
+                verify_artifact=None, verify_manifest=False):
         deadline = min(self.deadline, time.monotonic() + REQUEST_SECONDS)
         connection = http.client.HTTPSConnection(self.host, self.port, context=self.context,
                                                  timeout=remaining(deadline, REQUEST_SECONDS))
@@ -354,6 +379,10 @@ class EngineHost:
                 if digest.hexdigest() != expected:
                     raise HarnessError("committed artifact digest differs from the manifest")
                 return response.status, None
+            if verify_manifest and response.status == 200 and (
+                    declared is None or response.getheader("X-Content-SHA256")
+                    != hashlib.sha256(raw).hexdigest()):
+                raise HarnessError("result manifest differs from its committed digest or length")
         except (OSError, http.client.HTTPException) as error:
             raise HarnessError(f"engine request failed: {type(error).__name__}") from None
         finally:
@@ -366,6 +395,17 @@ class EngineHost:
             return response.status, decode(raw)
         except ValueError:
             raise HarnessError("engine emitted an invalid JSON control response") from None
+
+    def manifest(self, result_id):
+        """The published manifest, verified against its committed digest and length."""
+        return self.request("GET", f"/v1/results/{result_id}/manifest", verify_manifest=True)
+
+    def results(self):
+        """Every result ID the live result surface lists for this host."""
+        status, body = self.request("GET", "/v1/results")
+        if status != 200 or body["truncated"] is not False:
+            raise HarnessError("live result list is unavailable or incomplete")
+        return [item["result_id"] for item in body["items"]]
 
     def verify_artifact(self, descriptor):
         artifact = descriptor["artifact_id"]
@@ -415,7 +455,7 @@ class EngineHost:
                             headers=dict(JOB_CONTRACT, **{"Idempotency-Key": f"cancel-{job_id}"}))
 
     def job_count(self):
-        status, body = self.request("GET", "/v1/jobs")
+        status, body = self.request("GET", "/v1/jobs", headers=JOB_CONTRACT)
         if status != 200:
             raise HarnessError(f"job list returned {status}")
         return len(body["items"])

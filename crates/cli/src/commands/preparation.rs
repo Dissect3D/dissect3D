@@ -591,11 +591,6 @@ pub(crate) fn preparation_error(error: ClientError) -> CommandError {
             "This target needs an upstream acquisition credential; pass --acquisition-credentials-file or --acquisition-credentials-stdin",
             6,
         ),
-        C::OfflineIsolationUnavailable => failure(
-            "offline_isolation_unavailable",
-            "Qualification needs offline isolation, which is not set up on this host",
-            6,
-        ),
         C::IncompatibleProfile => failure(
             "incompatible_profile",
             "This host or profile is not supported for preparation",

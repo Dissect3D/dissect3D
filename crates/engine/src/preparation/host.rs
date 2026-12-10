@@ -33,9 +33,8 @@ impl HostSource {
                         HostAccelerator::NvidiaCuda { driver_version } => driver_version.clone(),
                         _ => None,
                     },
-                    offline_policy_revision: Some("controlled-1".into()),
-                    offline_coverage_revision: Some("controlled-1".into()),
                     conformance_kit_version: Some("controlled-1".into()),
+                    ..ReadinessScope::default()
                 },
             ),
         }
@@ -90,10 +89,9 @@ fn live_snapshot(resources: &ResourceMonitor) -> (HostFacts, ReadinessScope) {
             os,
             arch: current_arch(),
             accelerator,
-            offline_isolation: super::production_offline_isolation(os),
         },
-        // Exact native build and policy/coverage/kit revisions have no live
-        // provider before the production package and offline boundary gates.
+        // Exact native build and kit revisions are populated as production
+        // qualification evidence is established.
         ReadinessScope {
             accelerator_identity: device.map(|device| device.device_id.clone()),
             driver_version,

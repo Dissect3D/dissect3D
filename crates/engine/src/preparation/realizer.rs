@@ -1,5 +1,6 @@
 //! Provider-independent handoff from verified content to a staged runtime.
 
+use crate::resources::probe::probe_environment;
 use crate::support::declarations::{RealizationDescriptor, RealizationKind, VerifyProbe};
 use dissect3d_api::ErrorCode;
 use dissect3d_platform::preparation_files::{StagedPreparationFile, VerifiedBlobFile};
@@ -117,6 +118,7 @@ pub(super) fn run_verify_probes(
             ]
             .into_iter()
             .map(|(key, value)| (key.into(), value.into()))
+            .chain(probe_environment())
             .collect(),
             timeout: timeout.min(Duration::from_secs(60)),
             max_stdout_bytes: 4096,

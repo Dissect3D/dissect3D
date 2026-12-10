@@ -309,7 +309,6 @@ fn unload_error(error: ClientError) -> CommandError {
         | C::OperationCursorExpired
         | C::EvaluationConsentRequired
         | C::AcquisitionPrerequisiteMissing
-        | C::OfflineIsolationUnavailable
         | C::AlreadyPrepared
         | C::IntegrityCheckFailed => {
             failure("unload_failed", "The engine could not unload the model", 19)

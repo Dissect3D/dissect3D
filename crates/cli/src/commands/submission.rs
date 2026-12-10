@@ -706,7 +706,6 @@ fn rejected_error(
         ErrorCode::OperationCursorExpired => "operation_cursor_expired",
         ErrorCode::EvaluationConsentRequired => "evaluation_consent_required",
         ErrorCode::AcquisitionPrerequisiteMissing => "acquisition_prerequisite_missing",
-        ErrorCode::OfflineIsolationUnavailable => "offline_isolation_unavailable",
         ErrorCode::AlreadyPrepared => "already_prepared",
         ErrorCode::IntegrityCheckFailed => "integrity_check_failed",
         ErrorCode::ActiveExecutionProtected => "active_execution_protected",

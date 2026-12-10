@@ -7,6 +7,8 @@
     reason = "integration test harness; engineering.md Rule 9 allows expect in test setup"
 )]
 
+#[cfg(windows)]
+use dissect3d_platform::{OwnedRoot, RelativePath, RootPurpose};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,8 +62,20 @@ fn credential_file(dir: &Path, name: &str, mode: u32) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
             .expect("credential mode");
     }
-    #[cfg(not(unix))]
-    let _ = mode;
+    // Windows has no mode bits: a file written above keeps the temporary
+    // directory's inherited access, and only an owned root writes a private one.
+    #[cfg(windows)]
+    if mode == 0o600 {
+        let owned = dir.join(format!("{name}-root"));
+        OwnedRoot::create_private(&owned, RootPurpose::ClientConfig)
+            .expect("private root")
+            .write_atomic(
+                &RelativePath::parse(name).expect("name"),
+                format!("{CANARY}\n").as_bytes(),
+            )
+            .expect("private credential");
+        return owned.join(name);
+    }
     path
 }
 

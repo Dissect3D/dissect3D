@@ -27,6 +27,7 @@ const ADAPTER_FAULTS: &[&str] = &[
     "segmentation_oob_face",
     "segmentation_omitted_face",
     "outbound_network_connect",
+    "offline_dependency_missing",
     "undeclared_cpu_fallback",
     "cancel_wait",
 ];

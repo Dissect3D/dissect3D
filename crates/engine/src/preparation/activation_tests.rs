@@ -7,12 +7,63 @@ use std::time::Duration;
 use url::Url;
 
 const PIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const LAUNCHER: &str = "#!/bin/sh\n[ \"$PYTORCH_ENABLE_MPS_FALLBACK\" = 0 ] && [ \"$DISSECT3D_DISALLOW_UNDECLARED_FALLBACK\" = 1 ] && [ -z \"$HTTPS_PROXY\" ]\n";
 const SHARD: &str = "declared fixture shard";
 const SECOND_SHARD: &str = "another fixture shard!";
 
-fn digest(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
+/// What the stand-in interpreter does when a probe runs it.
+#[derive(Clone, Copy)]
+enum Launcher {
+    Guarded,
+    Loop,
+    StartedLoop,
+    DamageAsset,
+    #[cfg(unix)]
+    DropExecute,
+    Refuse,
+}
+
+impl Launcher {
+    #[cfg(unix)]
+    fn image(self) -> Vec<u8> {
+        match self {
+            Self::Guarded => "#!/bin/sh\n[ \"$PYTORCH_ENABLE_MPS_FALLBACK\" = 0 ] && [ \"$DISSECT3D_DISALLOW_UNDECLARED_FALLBACK\" = 1 ] && [ -z \"$HTTPS_PROXY\" ]\n",
+            Self::Loop => "#!/bin/sh\nwhile :; do :; done\n",
+            Self::StartedLoop => {
+                "#!/bin/sh\numask 077\n: > \"${0%/*}/probe_started\"\nwhile :; do :; done\n"
+            }
+            Self::DamageAsset => {
+                "#!/bin/sh\nprintf damage > \"${0%/*}/../assets/shards/a.bin\"\n"
+            }
+            Self::DropExecute => "#!/bin/sh\n/bin/chmod 600 \"$0\"\n",
+            Self::Refuse => "#!/bin/sh\nexit 1\n",
+        }
+        .into()
+    }
+
+    /// Windows starts only native images, so each behavior is one prebuilt
+    /// image followed by its mode.
+    #[cfg(windows)]
+    fn image(self) -> Vec<u8> {
+        let test = std::env::current_exe().unwrap();
+        let built = test.parent().unwrap().parent().unwrap();
+        let launcher = built.join("examples/preparation_fixture_launcher.exe");
+        let mut image = std::fs::read(&launcher).expect(
+            "build the preparation_fixture_launcher example first (`cargo build -p dissect3d-engine --examples`)",
+        );
+        let mode: &[u8] = match self {
+            Self::Guarded => b"\nguarded",
+            Self::Loop => b"\nloop",
+            Self::StartedLoop => b"\nstarted-loop",
+            Self::DamageAsset => b"\ndamage-asset",
+            Self::Refuse => b"\nrefuse",
+        };
+        image.extend_from_slice(mode);
+        image
+    }
+}
+
+fn digest(content: impl AsRef<[u8]>) -> String {
+    Sha256::digest(content.as_ref())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -23,11 +74,11 @@ async fn upstream() -> (
     Arc<Mutex<Vec<(String, bool)>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    upstream_launcher(LAUNCHER).await
+    upstream_launcher(Launcher::Guarded).await
 }
 
 async fn upstream_launcher(
-    launcher: &'static str,
+    launcher: Launcher,
 ) -> (
     Url,
     Arc<Mutex<Vec<(String, bool)>>>,
@@ -37,7 +88,7 @@ async fn upstream_launcher(
 }
 
 async fn upstream_with_gate(
-    launcher: &'static str,
+    launcher: Launcher,
     gate: Option<Arc<tokio::sync::Semaphore>>,
 ) -> (
     Url,
@@ -49,9 +100,11 @@ async fn upstream_with_gate(
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
+    let launcher = launcher.image();
     let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
         let captured = captured.clone();
         let gate = gate.clone();
+        let launcher = launcher.clone();
         async move {
             let path = uri.path();
             let authorized = headers
@@ -59,23 +112,23 @@ async fn upstream_with_gate(
                 .is_some_and(|value| value.to_str().unwrap() == format!("Bearer {CANARY}"));
             captured.lock().unwrap().push((path.to_owned(), authorized));
             if path == "/api/models/repo/fixture/revision/main" {
-                return (StatusCode::OK, json!({"sha": PIN}).to_string());
+                return (StatusCode::OK, json!({"sha": PIN}).to_string().into_bytes());
             }
             if path == "/fixture.zip" {
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
                 }
-                return (StatusCode::OK, launcher.to_owned());
+                return (StatusCode::OK, launcher);
             }
             if path == format!("/repo/fixture/resolve/{PIN}/shards/a.bin")
                 || path == format!("/repo/fixture/resolve/{PIN}/shards/a.bin.partial")
             {
-                return (StatusCode::OK, SHARD.to_owned());
+                return (StatusCode::OK, SHARD.into());
             }
             if path == format!("/repo/fixture/resolve/{PIN}/shards/b.bin") {
-                return (StatusCode::OK, SECOND_SHARD.to_owned());
+                return (StatusCode::OK, SECOND_SHARD.into());
             }
-            (StatusCode::NOT_FOUND, String::new())
+            (StatusCode::NOT_FOUND, Vec::new())
         }
     });
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -83,18 +136,30 @@ async fn upstream_with_gate(
 }
 
 fn composed_catalog(base: &Url, asset_digest: String) -> Catalog {
-    composed_catalog_launcher(base, asset_digest, LAUNCHER)
+    composed_catalog_launcher(base, asset_digest, Launcher::Guarded)
 }
 
-fn composed_catalog_launcher(base: &Url, asset_digest: String, launcher: &str) -> Catalog {
+fn composed_catalog_launcher(base: &Url, asset_digest: String, launcher: Launcher) -> Catalog {
     let mut catalog = crate::support::fixture_catalog();
-    let launcher_digest = digest(launcher);
+    let launcher = launcher.image();
+    let launcher_digest = digest(&launcher);
+    let (architecture, accelerator) = if cfg!(windows) {
+        (
+            "x86_64-pc-windows-msvc",
+            json!({"kind":"nvidia_cuda","os":"windows","arch":"x86_64"}),
+        )
+    } else {
+        (
+            "aarch64-apple-darwin",
+            json!({"kind":"apple_mps","os":"macos","arch":"aarch64"}),
+        )
+    };
     let runtime: RealizationDescriptor = serde_json::from_value(json!({
         "kind": "curated_bundle",
         "python_spec": {"version":"3.11.9", "abi":"cp311",
-            "architecture":"aarch64-apple-darwin", "sha256":launcher_digest},
+            "architecture":architecture, "sha256":launcher_digest},
         "components": [],
-        "accelerator_target":{"kind":"apple_mps","os":"macos","arch":"aarch64"},
+        "accelerator_target":accelerator,
         "verify_probes":[{"kind":"fallback_guard_check"}]
     }))
     .unwrap();
@@ -165,32 +230,38 @@ async fn start(base: Url, asset_digest: String) -> Host {
 }
 
 async fn start_catalog(base: Url, catalog: Catalog) -> Host {
-    Host::start_composed(
-        HostFacts {
-            os: HostOs::Macos,
-            arch: HostArch::Aarch64,
-            accelerator: HostAccelerator::AppleMps,
-            offline_isolation: OfflineIsolationStatus::Ready,
+    let (host, profile) = controlled_host();
+    Host::start_composed(host, Some(profile), catalog, Some(base)).await
+}
+
+fn controlled_host() -> (HostFacts, ProfileFacts) {
+    let cuda = cuda_profile(
+        true,
+        AccessPrerequisite::TokenRequired {
+            provider_id: "huggingface".into(),
         },
-        Some(ProfileFacts {
-            target: Some(ProfileTarget {
-                accelerator: TargetAccelerator::AppleMps,
+    );
+    if cfg!(windows) {
+        (windows_host(), cuda)
+    } else {
+        (
+            HostFacts {
                 os: HostOs::Macos,
                 arch: HostArch::Aarch64,
-                min_driver_version: None,
-            }),
-            mps_assessment_permits: true,
-            ..cuda_profile(
-                true,
-                AccessPrerequisite::TokenRequired {
-                    provider_id: "huggingface".into(),
-                },
-            )
-        }),
-        catalog,
-        Some(base),
-    )
-    .await
+                accelerator: HostAccelerator::AppleMps,
+            },
+            ProfileFacts {
+                target: Some(ProfileTarget {
+                    accelerator: TargetAccelerator::AppleMps,
+                    os: HostOs::Macos,
+                    arch: HostArch::Aarch64,
+                    min_driver_version: None,
+                }),
+                mps_assessment_permits: true,
+                ..cuda
+            },
+        )
+    }
 }
 
 #[tokio::test]
@@ -406,10 +477,10 @@ fn verify_probe_timeout_kills_process_tree_and_aborts_activation() {
     let root =
         OwnedRoot::create_private(&dir.path().join("engine"), RootPurpose::EngineData).unwrap();
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    let script = b"#!/bin/sh\nwhile :; do :; done\n";
-    let digest = digest(std::str::from_utf8(script).unwrap());
-    let mut blob = root.begin_blob(&digest, script.len() as u64).unwrap();
-    blob.write_chunk(script).unwrap();
+    let image = Launcher::Loop.image();
+    let digest = digest(&image);
+    let mut blob = root.begin_blob(&digest, image.len() as u64).unwrap();
+    blob.write_chunk(&image).unwrap();
     let blob = blob.finish().unwrap();
     let stage = RelativePath::parse("staging/prep/op_fixture").unwrap();
     let interpreter = RelativePath::parse("staging/prep/op_fixture/runtime/loop").unwrap();
@@ -481,10 +552,8 @@ async fn connected_prepare_acquisition_refuses_truncated_and_unconfined_shards()
 
 #[tokio::test]
 async fn shutdown_clock_drains_inflight_prep_without_activating_partial_staging() {
-    const BLOCKED_PROBE: &str =
-        "#!/bin/sh\numask 077\n: > \"${0%/*}/probe_started\"\nwhile :; do :; done\n";
-    let (base, _, upstream) = upstream_launcher(BLOCKED_PROBE).await;
-    let catalog = composed_catalog_launcher(&base, digest(SHARD), BLOCKED_PROBE);
+    let (base, _, upstream) = upstream_launcher(Launcher::StartedLoop).await;
+    let catalog = composed_catalog_launcher(&base, digest(SHARD), Launcher::StartedLoop);
     let mut host = start_catalog(base, catalog).await;
     let (status, receipt) = host
         .prepare(
@@ -551,9 +620,11 @@ async fn shutdown_clock_drains_inflight_prep_without_activating_partial_staging(
 
 #[tokio::test]
 async fn changed_staged_file_after_probe_refuses_activation() {
-    const MUTATING_PROBE: &str = "#!/bin/sh\nprintf damage > \"${0%/*}/../assets/shards/a.bin\"\n";
-    const MODE_PROBE: &str = "#!/bin/sh\n/bin/chmod 600 \"$0\"\n";
-    for launcher in [MUTATING_PROBE, MODE_PROBE] {
+    for launcher in [
+        Launcher::DamageAsset,
+        #[cfg(unix)]
+        Launcher::DropExecute,
+    ] {
         let (base, _, upstream) = upstream_launcher(launcher).await;
         let catalog = composed_catalog_launcher(&base, digest(SHARD), launcher);
         let host = start_catalog(base, catalog).await;
@@ -646,6 +717,29 @@ async fn unprepared_verification_settles_with_durable_findings_and_zero_fetches(
     upstream.abort();
 }
 
+/// Open one sealed installation entry for tampering, then restore the seal so
+/// only the tampered content is wrong.
+fn set_sealed(path: &std::path::Path, sealed: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if sealed { 0o500 } else { 0o700 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let owner = std::env::var("USERNAME").unwrap();
+        let rights = if sealed { "(RX,D)" } else { "(F)" };
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant:r", &format!("{owner}:{rights}")])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
 #[tokio::test]
 async fn explicit_verify_checks_installed_runtime_without_fetching() {
     let (base, requests, upstream) = upstream().await;
@@ -701,24 +795,23 @@ async fn explicit_verify_checks_installed_runtime_without_fetching() {
     ))
     .unwrap();
     let path = host.store.preparation_root().path_for_native_vfs(&path);
-    use std::os::unix::fs::PermissionsExt;
     let runtime = path.parent().unwrap();
     let extra = runtime.join("unapproved");
-    std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_sealed(runtime, false);
     std::fs::write(&extra, b"unapproved library").unwrap();
-    std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o500)).unwrap();
+    set_sealed(runtime, true);
     let (_, added) = host.get(0x44, &discovery_path).await;
     let added = &added["item"]["observations"][0]["readiness"];
     assert_eq!(
         added["invalidation_reasons"][0]["code"],
         "runtime_integrity_failed"
     );
-    std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_sealed(runtime, false);
     std::fs::remove_file(&extra).unwrap();
-    std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o500)).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_sealed(runtime, true);
+    set_sealed(&path, false);
     std::fs::write(&path, b"changed content").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+    set_sealed(&path, true);
     let (_, changed) = host.get(0x44, &discovery_path).await;
     let changed = &changed["item"]["observations"][0]["readiness"];
     assert_eq!(changed["status"], "invalid", "{changed}");
@@ -760,11 +853,188 @@ async fn explicit_verify_checks_installed_runtime_without_fetching() {
     upstream.abort();
 }
 
+/// Earlier engines wrote the two retired offline revisions into every v2
+/// readiness scope and could store the retired invalidation reasons. Those
+/// records stay readable after reopening, and a new verify supersedes them.
+#[tokio::test]
+async fn prior_v2_readiness_survives_reopen_discovery_and_verify() {
+    for line in super::PRIOR_V2_READINESS.lines() {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        let name = record["check_id"].as_str().unwrap().to_owned();
+        let (base, requests, upstream) = upstream().await;
+        let host = start(base.clone(), digest(SHARD)).await;
+        let target = json!({"kind":"runtime","selector":RUNTIME});
+        let (status, prepared) = host
+            .prepare(
+                0x41,
+                "prepare-prior",
+                "runtimes.prepare",
+                target.clone(),
+                json!({}),
+                Some(credential("huggingface", CANARY)),
+            )
+            .await;
+        assert_eq!(status, 201);
+        let activated = settled(&host, &prepared).await;
+        assert_eq!(activated["phase"], "activated", "{activated}");
+        let realization = activated["active_realization_id"].as_str().unwrap();
+
+        // Keep the prior scope's shape and retired values. Only the facts that
+        // bind the record to this disposable installation and host change.
+        let catalog = composed_catalog(&base, digest(SHARD));
+        let (facts, profile) = controlled_host();
+        let planted = std::cell::RefCell::new(&mut record);
+        let host = host
+            .reopen(facts, Some(profile), catalog, Some(base), |database| {
+                plant_prior_readiness(database, realization, &mut planted.borrow_mut());
+            })
+            .await;
+
+        let path = format!("/v1/runtimes/{RUNTIME}");
+        let readiness = |view: &Value| view["item"]["observations"][0]["readiness"].clone();
+        let (status, view) = host.get(0x41, &path).await;
+        assert_eq!(status, 200);
+        let prior = readiness(&view);
+        assert_eq!(prior["check_id"], name.as_str(), "{name}: {prior}");
+        assert_eq!(prior["fingerprint"], record["fingerprint"], "{name}");
+        assert_eq!(prior["status"], record["status"], "{name}: {prior}");
+        assert_eq!(prior["freshness"], "fresh", "{name}: {prior}");
+        let codes = prior["invalidation_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reason| reason["code"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(json!(codes), record["invalidation_reasons"], "{name}");
+
+        let null_scope = record["scope"]["offline_policy_revision"].is_null();
+        if null_scope && record["status"] == "ready" {
+            // The prior fingerprint still matches, so nothing is fetched again.
+            let (_, repeat) = host
+                .prepare(
+                    0x41,
+                    "prepare-again",
+                    "runtimes.prepare",
+                    target.clone(),
+                    json!({}),
+                    Some(credential("huggingface", CANARY)),
+                )
+                .await;
+            let repeat = settled(&host, &repeat).await;
+            assert_eq!(repeat["phase"], "already_prepared", "{name}: {repeat}");
+        }
+
+        let (status, verify) = host
+            .prepare(
+                0x41,
+                "verify-prior",
+                "runtimes.verify",
+                target,
+                json!({}),
+                None,
+            )
+            .await;
+        assert_eq!(status, 201);
+        let verified = settled(&host, &verify).await;
+        assert_eq!(verified["phase"], "verified", "{name}: {verified}");
+        let (_, view) = host.get(0x44, &path).await;
+        let current = readiness(&view);
+        assert_eq!(current["status"], "ready", "{name}: {current}");
+        assert_eq!(current["invalidation_reasons"], json!([]), "{name}");
+        assert_ne!(current["check_id"], prior["check_id"], "{name}");
+        assert_eq!(requests.lock().unwrap().len(), 1, "{name}");
+        upstream.abort();
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Plants a record exactly as an earlier engine stored it; the Store no longer writes it"
+)]
+fn plant_prior_readiness(database: &std::path::Path, realization: &str, record: &mut Value) {
+    let db = rusqlite::Connection::open(database).unwrap();
+    let (current, sha256): (String, String) = db
+        .query_row(
+            "SELECT e.record_json,r.sha256 FROM readiness_records e
+             JOIN prepared_realizations r USING(realization_id) WHERE realization_id=?1",
+            [realization],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let current: Value = serde_json::from_str(&current).unwrap();
+    record["configuration_id"] = current["configuration_id"].clone();
+    record["realization_id"] = json!(realization);
+    for field in [
+        "host_os_build",
+        "accelerator_identity",
+        "driver_version",
+        "conformance_kit_version",
+    ] {
+        record["scope"][field] = current["scope"][field].clone();
+    }
+    record["fingerprint"] = json!(prior_v2_fingerprint(&sha256, &record["scope"]));
+    db.execute(
+        "UPDATE readiness_records SET check_id=?1,checked_at_ms=?2,record_json=?3
+         WHERE realization_id=?4",
+        rusqlite::params![
+            record["check_id"].as_str(),
+            record["checked_at_ms"].as_i64(),
+            record.to_string(),
+            realization
+        ],
+    )
+    .unwrap();
+}
+
+/// The fingerprint an earlier engine computed, independent of current code.
+fn prior_v2_fingerprint(realization: &str, scope: &Value) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"preparation-readiness-fingerprint-v1\n");
+    for field in [
+        Some(realization),
+        scope["host_os_build"].as_str(),
+        scope["accelerator_identity"].as_str(),
+        scope["driver_version"].as_str(),
+        scope["offline_policy_revision"].as_str(),
+        scope["offline_coverage_revision"].as_str(),
+        scope["conformance_kit_version"].as_str(),
+    ] {
+        match field {
+            Some(value) => {
+                hash.update([1]);
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value);
+            }
+            None => hash.update([0]),
+        }
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn prior_v2_fingerprints_keep_their_meaning() {
+    use crate::domain::preparation::ReadinessRecord;
+    let realization = dissect3d_api::ContentDigest::parse("2".repeat(64)).unwrap();
+    for line in super::PRIOR_V2_READINESS.lines() {
+        let stored: Value = serde_json::from_str(line).unwrap();
+        let expected = stored["fingerprint"].as_str().unwrap();
+        assert_eq!(
+            prior_v2_fingerprint(realization.as_str(), &stored["scope"]),
+            expected
+        );
+        let record: ReadinessRecord = serde_json::from_str(line).unwrap();
+        let scope = record.scope.unwrap();
+        assert_eq!(scope.fingerprint(&realization).unwrap().as_str(), expected);
+    }
+}
+
 #[tokio::test]
 async fn verification_checks_fallback_policy_even_without_declared_probes() {
-    const REFUSES_PROBE: &str = "#!/bin/sh\nexit 1\n";
-    let (base, _, upstream) = upstream_launcher(REFUSES_PROBE).await;
-    let mut catalog = composed_catalog_launcher(&base, digest(SHARD), REFUSES_PROBE);
+    let (base, _, upstream) = upstream_launcher(Launcher::Refuse).await;
+    let mut catalog = composed_catalog_launcher(&base, digest(SHARD), Launcher::Refuse);
     catalog
         .runtimes
         .get_mut(RUNTIME)
@@ -998,9 +1268,12 @@ async fn restarted_engine_interrupts_preparation_retains_activation_and_sweeps_s
         "check_restart_fixture"
     );
     drop(store);
+    #[cfg(unix)]
     make_fixture_installations_removable(&path.join("installations"));
 }
 
+/// Native Windows console interrupts need their own process-group witness.
+#[cfg(unix)]
 #[tokio::test]
 async fn connected_cli_ctrl_c_detaches_while_engine_activates() {
     use dissect3d_api::{BootstrapAddress, DiscoveryRecord, ProcessReference};
@@ -1097,7 +1370,7 @@ async fn connected_cli_ctrl_c_detaches_while_engine_activates() {
         "build dissect3d-cli or set DISSECT3D_TEST_CLI"
     );
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let (base, _, upstream) = upstream_with_gate(LAUNCHER, Some(gate.clone())).await;
+    let (base, _, upstream) = upstream_with_gate(Launcher::Guarded, Some(gate.clone())).await;
     let mut catalog = composed_catalog(&base, digest(SHARD));
     let model = catalog.models.get_mut(MODEL).unwrap();
     model.declaration["assets"] = serde_json::from_str(

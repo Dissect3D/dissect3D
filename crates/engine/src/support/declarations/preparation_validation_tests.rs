@@ -126,11 +126,69 @@ fn a_complete_realization_decodes_with_every_probe_kind() {
 }
 
 #[test]
+fn wheels_built_for_the_declared_windows_interpreter_are_accepted() {
+    // Every tag shape of the representative PartCrafter Windows closure,
+    // plus a platform-only wheel and a build number.
+    for filename in [
+        "torch_cluster-1.6.3+pt25cu124-cp311-cp311-win_amd64.whl",
+        "safetensors-0.7.0-cp38-abi3-win_amd64.whl",
+        "opencv_python-4.11.0.86-cp37-abi3-win_amd64.whl",
+        "einops-0.8.2-py3-none-any.whl",
+        "six-1.17.0-py2.py3-none-any.whl",
+        "ruff-0.15.22-py3-none-win_amd64.whl",
+        "torch-2.4.1-1-cp311-cp311-win_amd64.whl",
+    ] {
+        let mut value = realization();
+        value["components"][0]["filename"] = filename.into();
+        assert!(
+            validate_realization(&json(value), ReleaseStage::Released).is_ok(),
+            "{filename}"
+        );
+    }
+}
+
+#[test]
 fn unsafe_or_floating_components_fail_closed() {
     let mutations: Vec<(&str, Mutation)> = vec![
         (
             "sdist",
             Box::new(|r| r["components"][0]["filename"] = "torch-2.4.1.tar.gz".into()),
+        ),
+        (
+            "linux wheel",
+            Box::new(|r| {
+                r["components"][0]["filename"] =
+                    "torch-2.4.1+cu124-cp311-cp311-linux_x86_64.whl".into()
+            }),
+        ),
+        (
+            "macos wheel",
+            Box::new(|r| {
+                r["components"][0]["filename"] =
+                    "torch-2.4.1-cp311-none-macosx_11_0_arm64.whl".into()
+            }),
+        ),
+        (
+            "arm windows wheel",
+            Box::new(|r| {
+                r["components"][0]["filename"] = "torch-2.4.1-cp311-cp311-win_arm64.whl".into()
+            }),
+        ),
+        (
+            "newer interpreter wheel",
+            Box::new(|r| {
+                r["components"][0]["filename"] = "torch-2.4.1-cp312-cp312-win_amd64.whl".into()
+            }),
+        ),
+        (
+            "newer stable-abi wheel",
+            Box::new(|r| {
+                r["components"][0]["filename"] = "torch-2.4.1-cp312-abi3-win_amd64.whl".into()
+            }),
+        ),
+        (
+            "untagged wheel",
+            Box::new(|r| r["components"][0]["filename"] = "torch.whl".into()),
         ),
         (
             "vcs",

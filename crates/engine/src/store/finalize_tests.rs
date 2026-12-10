@@ -500,6 +500,39 @@ fn invalid_validation_findings_leave_attempt_and_store_untouched() {
     assert_eq!(event_count(&f, &job), before_events);
 }
 
+/// `CR-JL-04`: both offline outcomes are terminal, not retryable and publish
+/// nothing.
+#[test]
+fn offline_failures_fail_without_retry_or_publication() {
+    let f = Fixture::new();
+    for (key, end, code) in [
+        ("denied", AttemptEnd::NetworkDenied, "network_denied"),
+        (
+            "missing",
+            AttemptEnd::OfflineDependencyMissing,
+            "offline_dependency_missing",
+        ),
+    ] {
+        let (job, attempt) = running(&f, key);
+        f.store
+            .finalize_attempt(finalization(&attempt, end, confirmed(&attempt)))
+            .unwrap();
+        let (state, attempt_state, outcome, ..) = facts(&f, &job);
+        assert_eq!(
+            (state.as_str(), attempt_state.as_str(), outcome.as_deref()),
+            ("failed", "failed", Some(code))
+        );
+        let summary = f
+            .store
+            .execution_job_snapshot(f.auth.clone(), job)
+            .unwrap()
+            .summary;
+        assert!(summary.result_ids.is_empty());
+        let outcome = summary.outcome.unwrap();
+        assert_eq!((outcome.code.as_str(), outcome.retryable), (code, false));
+    }
+}
+
 #[test]
 fn an_undeclared_cpu_fallback_fails_without_retry() {
     let f = Fixture::new();

@@ -408,6 +408,10 @@ fn declared_failure_codes_keep_only_the_typed_accelerator_facts() {
     for (code, expected) in [
         ("out_of_memory", WorkerFailureCode::OutOfMemory),
         ("device_lost", WorkerFailureCode::DeviceLost),
+        (
+            "undeclared_cpu_fallback",
+            WorkerFailureCode::UndeclaredCpuFallback,
+        ),
         ("custom_err", WorkerFailureCode::Other),
         ("OUT_OF_MEMORY", WorkerFailureCode::Other),
     ] {
@@ -491,4 +495,39 @@ fn part_set_candidate_bound_and_fallback_decode_before_supervision() {
         crate::execution::types::AttemptEnd::declared(code),
         crate::execution::types::AttemptEnd::UndeclaredCpuFallback
     );
+}
+
+/// `CR-WK-06`: both offline failures are typed on load and on execution, and
+/// only for their exact codes.
+#[test]
+fn offline_failures_are_typed_on_load_and_execution() {
+    use crate::execution::types::AttemptEnd;
+    let scoped = [
+        ("job_id", Value::from(JOB)),
+        ("attempt_id", Value::from(ATT)),
+    ];
+    for (code, expected) in [
+        ("network_denied", AttemptEnd::NetworkDenied),
+        (
+            "offline_dependency_missing",
+            AttemptEnd::OfflineDependencyMissing,
+        ),
+        ("NETWORK_DENIED", AttemptEnd::WorkerFailed),
+        ("offline_dependency_missing ", AttemptEnd::WorkerFailed),
+    ] {
+        let failed = frame("execution_failed", json!({"code": code}), &scoped);
+        let WorkerReport::ExecutionFailed(execution) = decode_inbound(&failed).unwrap().report
+        else {
+            panic!("typed execution failure");
+        };
+        let mut reply = scoped.to_vec();
+        reply.push(("in_reply_to", random_id("cmd_").into()));
+        let failed = frame("load_failed", json!({"code": code}), &reply);
+        let WorkerReport::LoadFailed(load) = decode_inbound(&failed).unwrap().report else {
+            panic!("typed load failure");
+        };
+        assert_eq!(AttemptEnd::declared(execution), expected, "{code}");
+        assert_eq!(AttemptEnd::declared(load), expected, "{code}");
+        assert_eq!(expected.device_fault(), None);
+    }
 }

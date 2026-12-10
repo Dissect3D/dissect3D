@@ -93,10 +93,10 @@ fn capability_is_additive_and_authorize_scopes_is_closed() {
     round_trip::<EngineInfo>(info.clone()).unwrap();
     info["preparation"] = json!({
         "contract_version":"prep-1.0","supported_kinds":["models.prepare","models.verify","runtimes.prepare","runtimes.verify"],
-        "supported_provisioners":[],"offline_isolation_status":"setup_required","offline_policy_revision":"policy-v1"
+        "supported_provisioners":[]
     });
     round_trip::<EngineInfo>(info.clone()).unwrap();
-    info["preparation"] = json!(["prep-1.0", ["models.prepare"], [], "ready", null, null]);
+    info["preparation"] = json!(["prep-1.0", ["models.prepare"], []]);
     assert!(decode_json::<EngineInfo>(&serde_json::to_vec(&info).unwrap()).is_err());
     let scopes = json!(["preparation.v1", "evaluation.qualify"]);
     round_trip::<AuthorizeScopesRequest>(json!({"scopes":scopes})).unwrap();
@@ -127,10 +127,6 @@ fn error_and_header_tokens_are_exact() {
         (
             ErrorCode::AcquisitionPrerequisiteMissing,
             "acquisition_prerequisite_missing",
-        ),
-        (
-            ErrorCode::OfflineIsolationUnavailable,
-            "offline_isolation_unavailable",
         ),
         (ErrorCode::AlreadyPrepared, "already_prepared"),
         (ErrorCode::IntegrityCheckFailed, "integrity_check_failed"),

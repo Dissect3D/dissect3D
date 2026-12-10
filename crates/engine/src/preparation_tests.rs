@@ -18,16 +18,18 @@ use tokio::sync::oneshot;
 
 const MODEL: &str = "test.mesh-copy@fixture-r1";
 const RUNTIME: &str = "test.cpu@fixture-r1";
+/// Captured from the engine that still wrote the retired offline revisions.
+const PRIOR_V2_READINESS: &str =
+    include_str!("../tests/fixtures/preparation/readiness_v2_prior.jsonl");
 const CANARY: &str = "d3d_canary_upstream_secret_987654";
 
-fn windows_host(offline: OfflineIsolationStatus) -> HostFacts {
+fn windows_host() -> HostFacts {
     HostFacts {
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
             driver_version: Some("552.12".to_owned()),
         },
-        offline_isolation: offline,
     }
 }
 
@@ -53,7 +55,6 @@ struct Host {
     ca_der: Vec<u8>,
     store: Arc<Store>,
     stop: Option<oneshot::Sender<()>>,
-    #[cfg(unix)]
     task: Option<tokio::task::JoinHandle<Result<(), crate::http::HttpError>>>,
 }
 
@@ -142,6 +143,41 @@ impl Host {
         );
         enroll(&store, &identity, 0x43, &[]);
         enroll(&store, &identity, 0x44, &[ScopeBundle::Preparation]);
+        Self::serve(dir, store, host, profile, catalog, provider).await
+    }
+
+    /// Stop the engine, let `edit` change the closed database, and open it again.
+    async fn reopen(
+        mut self,
+        host: HostFacts,
+        profile: Option<ProfileFacts>,
+        catalog: Catalog,
+        provider: Option<url::Url>,
+        edit: impl FnOnce(&std::path::Path),
+    ) -> Self {
+        self.stop.take().unwrap().send(()).unwrap();
+        self.task.take().unwrap().await.unwrap().unwrap();
+        let path = self.dir.path().join("engine");
+        // Moving the folder out keeps the unix cleanup in `drop` away from it.
+        let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
+        assert_eq!(Arc::strong_count(&self.store), 1, "the Store stays open");
+        drop(self);
+        edit(&path.join("metadata.sqlite3"));
+        let root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
+        let lease = AuthorityLease::acquire(&root).unwrap();
+        let store = Arc::new(Store::open(root, lease, &CorePolicy::default()).unwrap());
+        Self::serve(dir, store, host, profile, catalog, provider).await
+    }
+
+    async fn serve(
+        dir: tempfile::TempDir,
+        store: Arc<Store>,
+        host: HostFacts,
+        profile: Option<ProfileFacts>,
+        catalog: Catalog,
+        provider: Option<url::Url>,
+    ) -> Self {
+        let path = dir.path().join("engine");
         let tls_root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
         let server = HttpServer::bind_composed(
             &tls_root,
@@ -165,15 +201,14 @@ impl Host {
         let base_url = server.base_url();
         let ca_der = server.trust_anchor().0.to_vec();
         let (stop, stopped) = oneshot::channel();
-        let _task = tokio::spawn(server.run(stopped));
+        let task = tokio::spawn(server.run(stopped));
         Self {
             dir,
             base_url,
             ca_der,
             store,
             stop: Some(stop),
-            #[cfg(unix)]
-            task: Some(_task),
+            task: Some(task),
         }
     }
 
@@ -265,11 +300,7 @@ async fn info_advertises_preparation_and_durable_prepare_replays_by_key() {
     let gated = AccessPrerequisite::TokenRequired {
         provider_id: "huggingface".to_owned(),
     };
-    let host = Host::start(
-        windows_host(OfflineIsolationStatus::SetupRequired),
-        Some(cuda_profile(true, gated)),
-    )
-    .await;
+    let host = Host::start(windows_host(), Some(cuda_profile(true, gated))).await;
     let (status, info) = host.get(0x41, "/v1/info").await;
     assert_eq!(status, 200);
     assert_eq!(info["preparation"]["contract_version"], "prep-1.0");
@@ -281,10 +312,6 @@ async fn info_advertises_preparation_and_durable_prepare_replays_by_key() {
             "runtimes.prepare",
             "runtimes.verify"
         ])
-    );
-    assert_eq!(
-        info["preparation"]["offline_isolation_status"],
-        "setup_required"
     );
     assert!(
         info["granted_operations"]
@@ -368,7 +395,17 @@ async fn info_advertises_preparation_and_durable_prepare_replays_by_key() {
     for entry in std::fs::read_dir(host.dir.path().join("engine")).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = match std::fs::read(&path) {
+                // The live authority lease locks its range against readers.
+                Err(error)
+                    if cfg!(windows)
+                        && error.raw_os_error() == Some(33)
+                        && path.file_name() == Some("authority.lock".as_ref()) =>
+                {
+                    continue;
+                }
+                read => read.unwrap(),
+            };
             assert!(
                 !bytes
                     .windows(CANARY.len())
@@ -383,7 +420,7 @@ async fn info_advertises_preparation_and_durable_prepare_replays_by_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operations_list_is_paginated_creator_private_and_strict() {
     let host = Host::start(
-        windows_host(OfflineIsolationStatus::Ready),
+        windows_host(),
         Some(cuda_profile(true, AccessPrerequisite::None)),
     )
     .await;
@@ -438,7 +475,7 @@ async fn operations_list_is_paginated_creator_private_and_strict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_shapes_grants_deferred_kinds_and_credential_edge_fail_closed() {
     let host = Host::start(
-        windows_host(OfflineIsolationStatus::Ready),
+        windows_host(),
         Some(cuda_profile(true, AccessPrerequisite::None)),
     )
     .await;
@@ -540,7 +577,7 @@ async fn request_shapes_grants_deferred_kinds_and_credential_edge_fail_closed() 
 async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
     // S-08: untested profile on an eligible target.
     let host = Host::start(
-        windows_host(OfflineIsolationStatus::SetupRequired),
+        windows_host(),
         Some(cuda_profile(false, AccessPrerequisite::None)),
     )
     .await;
@@ -559,30 +596,9 @@ async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
         .prepare(0x42, "q-b", "models.prepare", model(), json!({}), None)
         .await;
     assert_eq!((status, code(&body)), (409, "evaluation_consent_required"));
-    let (status, body) = host
-        .prepare(
-            0x42,
-            "q-c",
-            "models.prepare",
-            model(),
-            json!({"evaluation_consent": true}),
-            None,
-        )
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (409, "offline_isolation_unavailable")
-    );
     let (_, page) = host.get(0x42, "/v1/operations").await;
     assert_eq!(page["items"], json!([]));
-    drop(host);
-
-    let ready = Host::start(
-        windows_host(OfflineIsolationStatus::Ready),
-        Some(cuda_profile(false, AccessPrerequisite::None)),
-    )
-    .await;
-    let (status, body) = ready
+    let (status, body) = host
         .prepare(
             0x42,
             "q-d",
@@ -593,13 +609,13 @@ async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
         )
         .await;
     assert_eq!(status, 201, "{body}");
-    drop(ready);
+    drop(host);
 
     // S-07: an out-of-scope host refuses even with consent and the grant.
     let linux = Host::start(
         HostFacts {
             os: HostOs::Linux,
-            ..windows_host(OfflineIsolationStatus::Ready)
+            ..windows_host()
         },
         Some(cuda_profile(true, AccessPrerequisite::None)),
     )
@@ -618,7 +634,7 @@ async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
     drop(linux);
 
     // Real declarations without a realization are CPU-only profiles.
-    let undeclared = Host::start(windows_host(OfflineIsolationStatus::Ready), None).await;
+    let undeclared = Host::start(windows_host(), None).await;
     let (status, body) = undeclared
         .prepare(
             0x42,
@@ -657,7 +673,7 @@ fn job_admission_gates_only_production_selections() {
         Arc::new(catalog.clone()),
         HostSource::Fixed(HostFacts {
             os: HostOs::Linux,
-            ..windows_host(OfflineIsolationStatus::Ready)
+            ..windows_host()
         }),
     );
     // Test-only fixtures keep their own admission path.
@@ -671,19 +687,15 @@ fn job_admission_gates_only_production_selections() {
         catalog.clone(),
         HostSource::Fixed(HostFacts {
             os: HostOs::Linux,
-            ..windows_host(OfflineIsolationStatus::Ready)
+            ..windows_host()
         }),
     );
     assert_eq!(
         linux.admit_job(&context, &request),
         Err(ErrorCode::IncompatibleProfile)
     );
-    let untested = PreparationService::new(
-        store,
-        catalog,
-        HostSource::Fixed(windows_host(OfflineIsolationStatus::Ready)),
-    )
-    .with_profile_override(cuda_profile(false, AccessPrerequisite::None));
+    let untested = PreparationService::new(store, catalog, HostSource::Fixed(windows_host()))
+        .with_profile_override(cuda_profile(false, AccessPrerequisite::None));
     assert_eq!(
         untested.admit_job(&context, &request),
         Err(ErrorCode::Forbidden)
@@ -693,7 +705,7 @@ fn job_admission_gates_only_production_selections() {
 #[tokio::test]
 async fn preparation_replay_uses_durable_binding_after_host_eligibility_changes() {
     let host = Host::start(
-        windows_host(OfflineIsolationStatus::Ready),
+        windows_host(),
         Some(cuda_profile(true, AccessPrerequisite::None)),
     )
     .await;
@@ -720,19 +732,15 @@ async fn preparation_replay_uses_durable_binding_after_host_eligibility_changes(
     let ready = PreparationService::new(
         store.clone(),
         catalog.clone(),
-        HostSource::Fixed(windows_host(OfflineIsolationStatus::Ready)),
+        HostSource::Fixed(windows_host()),
     )
     .with_profile_override(cuda_profile(true, AccessPrerequisite::None));
     let initial = ready
         .submit(context.clone(), key(), request(), None)
         .await
         .unwrap();
-    let now_ineligible = PreparationService::new(
-        store,
-        catalog,
-        HostSource::Fixed(windows_host(OfflineIsolationStatus::SetupRequired)),
-    )
-    .with_profile_override(profile);
+    let now_ineligible = PreparationService::new(store, catalog, HostSource::Fixed(windows_host()))
+        .with_profile_override(profile);
     let replay = now_ineligible
         .submit(context.clone(), key(), request(), None)
         .await
@@ -768,7 +776,6 @@ async fn verify_admission_accepts_unprepared_profiles_for_compatibility_findings
             os: HostOs::Linux,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::CpuOnly,
-            offline_isolation: OfflineIsolationStatus::Unsupported,
         },
         Some(cuda_profile(false, AccessPrerequisite::None)),
     )
@@ -792,6 +799,5 @@ async fn verify_admission_accepts_unprepared_profiles_for_compatibility_findings
     }
 }
 
-#[cfg(unix)]
 #[path = "preparation/activation_tests.rs"]
 mod activation_tests;

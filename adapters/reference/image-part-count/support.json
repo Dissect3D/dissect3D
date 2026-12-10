@@ -20,7 +20,7 @@
   "adapter": {
     "id": "ref.image-part-count.adapter",
     "revision": "1.0",
-    "sha256": "5d3cfdbfd19667c7ec0323a6d4048914e59cd41eb734a657f46e43cea1880506",
+    "sha256": "f9f64e9cac7291180fb599f4a8a249c9acd79ae1559bbf0081755f46ba626549",
     "interface_version": "1.0",
     "required_worker_features": [],
     "entrypoint": {

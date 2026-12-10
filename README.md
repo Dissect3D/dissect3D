@@ -45,11 +45,16 @@ accepted platform or model support.
   controlled-spine parity (`PH-2-PRE`) and the scoped native Windows adapter
   foundation (`FEAT-15` Group A, conformance kit 1.1) are verified across the
   workspace test graphs and live `test.mesh-copy@fixture-r2` / reference-adapter
-  suites. Controlled native Windows pre-GPU offline-denial proof (`FEAT-15`
-  Group B / Option 2b) remains open, and exact-profile
-  production qualification (`FEAT-08a` / `FEAT-12`), ordinary model support,
-  NVIDIA CUDA inference, installers, and physical power-loss durability remain
-  separate open gates.
+  suites. Offline execution uses Dissect3D's application-level offline
+  execution boundary (explicit preparation-only downloads, engine-set offline
+  env vars including `HF_HUB_OFFLINE=1`, adapter `local_files_only=True`,
+  Python adapter-host network guard, and atomic Job containment; OS-enforced
+  WFP network blocking was deleted on 2026-12-10). Conformance kit 1.2 checks
+  this boundary with the CPU reference adapters. The guard covers Python socket
+  connects and is not an OS firewall. Exact-profile production
+  qualification (`FEAT-08a` / `FEAT-12`), ordinary model support, NVIDIA CUDA
+  inference, installers, and physical power-loss durability remain separate
+  open gates.
 - **macOS.** Worker trees that never fork reach confirmed cleanup in native
   tests; a tree that forks is reported as unconfirmed until forked-descendant
   closure is implemented.

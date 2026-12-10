@@ -179,11 +179,14 @@ pub(crate) enum ReadinessInvalidationReason {
     AssetIntegrityFailed,
     RuntimeIntegrityFailed,
     HostEnvironmentChanged,
-    PolicyRevisionChanged,
-    CoverageRevisionChanged,
     ConformanceKitVersionChanged,
-    OfflineIsolationUnavailable,
     OfflineDependencyMissing,
+    /// Retired (`CR-CAT-05`): read back from earlier v2 records, never raised.
+    PolicyRevisionChanged,
+    /// Retired (`CR-CAT-05`): read back from earlier v2 records, never raised.
+    CoverageRevisionChanged,
+    /// Retired (`CR-CAT-05`): read back from earlier v2 records, never raised.
+    OfflineIsolationUnavailable,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +195,13 @@ pub(crate) struct ReadinessScope {
     pub(crate) host_os_build: Option<String>,
     pub(crate) accelerator_identity: Option<String>,
     pub(crate) driver_version: Option<String>,
+    /// Retired: earlier v2 records carry it, usually as null. Nothing writes
+    /// or compares it now; it only keeps those records readable and their
+    /// fingerprints reproducible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) offline_policy_revision: Option<String>,
+    /// Retired together with `offline_policy_revision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) offline_coverage_revision: Option<String>,
     pub(crate) conformance_kit_version: Option<String>,
 }
@@ -207,6 +216,7 @@ impl ReadinessScope {
             self.host_os_build.as_deref(),
             self.accelerator_identity.as_deref(),
             self.driver_version.as_deref(),
+            // Both retired positions stay in the v1 preimage.
             self.offline_policy_revision.as_deref(),
             self.offline_coverage_revision.as_deref(),
             self.conformance_kit_version.as_deref(),
@@ -234,12 +244,6 @@ impl ReadinessScope {
             &previous.driver_version,
         ) {
             reasons.push(Reason::HostEnvironmentChanged);
-        }
-        if self.offline_policy_revision != previous.offline_policy_revision {
-            reasons.push(Reason::PolicyRevisionChanged);
-        }
-        if self.offline_coverage_revision != previous.offline_coverage_revision {
-            reasons.push(Reason::CoverageRevisionChanged);
         }
         if self.conformance_kit_version != previous.conformance_kit_version {
             reasons.push(Reason::ConformanceKitVersionChanged);

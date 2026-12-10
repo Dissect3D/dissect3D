@@ -17,6 +17,7 @@ working. Line endings are pinned to LF in `.gitattributes`.
 Copied 2026-12-05 byte for byte; `worker.schema.json` updated 2026-12-08 for
 already-approved `CR-WK-02` optional `device_grant` on `load`/`execute` (strictly
 additive/compatible; does not alter kit 1.1 CPU checks or invalidate kit 1.1 CPU
-foundation evidence, so `KIT_VERSION` stays `1.1`). A change to an accepted
+foundation evidence, so that change kept `KIT_VERSION` at `1.1`). Kit 1.2 uses
+these same copies. A change to an accepted
 schema needs a new copy, a new pin and, if it changes what the kit checks, a new
 kit version.

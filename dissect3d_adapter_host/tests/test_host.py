@@ -16,11 +16,11 @@ import unittest
 from unittest.mock import patch
 
 from dissect3d_adapter_host.context import (
-    AdapterContext, AttemptInputs, NetworkDeniedError, UndeclaredFallbackError,
-    diagnostic_environment, deny_network,
+    AdapterContext, AttemptInputs, NetworkDeniedError, OfflineDependencyMissingError,
+    UndeclaredFallbackError, diagnostic_environment, deny_network,
 )
 from dissect3d_adapter_host.host import (
-    _check_command, _execute, _load_adapter_module, compute_host_build_sha256,
+    _check_command, _execute, _load, _load_adapter_module, compute_host_build_sha256,
 )
 from dissect3d_adapter_host.gate import (
     DeviceVerificationError, StartGateError, bind_granted_device, parse_start_gate,
@@ -211,6 +211,149 @@ class HostTests(unittest.TestCase):
                 adapter = SimpleNamespace(execute=execute(action, exception))
                 _execute(adapter, {}, context, events, observed)
                 self.assertEqual(events.get_nowait(), ("execution_failed", {"code": code}))
+
+    def test_denials_are_counted_per_connection(self):
+        with patch.object(socket.socket, "connect"), patch.object(socket.socket, "connect_ex"), \
+                patch.object(socket, "create_connection"):
+            observed = deny_network()
+            self.assertEqual(observed.count, 0)
+            for expected in (1, 2):
+                with self.assertRaises(NetworkDeniedError):
+                    socket.create_connection(("127.0.0.1", 1))
+                self.assertEqual(observed.count, expected)
+
+    def test_offline_environment_is_loggable_and_secrets_are_not(self):
+        offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                   "DISSECT3D_OFFLINE_MODE": "1", "DISSECT3D_NETWORK_DENIED": "1"}
+        self.assertEqual(diagnostic_environment({**offline, "HF_TOKEN": "hidden"}),
+                         {**offline, "HF_TOKEN": "[REDACTED]"})
+
+    def test_missing_local_dependency_is_typed_on_load_and_execute(self):
+        def failing(error):
+            def call(*_):
+                raise error
+            return call
+
+        context = SimpleNamespace(denied_fallback=False, is_canceled=lambda: False)
+        for error, suffix in [
+            (OfflineDependencyMissingError("weights"), None),
+            (ModuleNotFoundError("torch"), None),
+            (FileNotFoundError("scratch"), "failed"),
+        ]:
+            with self.subTest(error=type(error).__name__):
+                events = queue.Queue()
+                adapter = SimpleNamespace(validate=lambda *_: [], load=failing(error),
+                                          execute=failing(error))
+                _load(adapter, {}, b"{}", {"grant_id": "grt"}, context, events, None)
+                _execute(adapter, {}, context, events, None)
+                typed = "offline_dependency_missing"
+                self.assertEqual(events.get_nowait(), (
+                    "load_failed", {"code": "adapter_load_failed" if suffix else typed}))
+                self.assertEqual(events.get_nowait(), (
+                    "execution_failed", {"code": "adapter_execution_failed" if suffix else typed}))
+                self.assertTrue(events.empty(), "a failure also produced a candidate")
+
+    def test_an_observed_denial_outranks_the_error_it_caused(self):
+        def recovers(*_):
+            try:
+                socket.create_connection(("127.0.0.1", 1))
+            except NetworkDeniedError:
+                raise OfflineDependencyMissingError("not cached") from None
+
+        with patch.object(socket.socket, "connect"), patch.object(socket.socket, "connect_ex"), \
+                patch.object(socket, "create_connection"):
+            events = queue.Queue()
+            _execute(SimpleNamespace(execute=recovers), {}, None, events, deny_network())
+            self.assertEqual(events.get_nowait(), ("execution_failed", {"code": "network_denied"}))
+
+    def test_guard_line_reports_this_process_once_before_the_final_report(self):
+        adapter = """
+import os
+import socket
+from dissect3d_adapter_host.context import NetworkDeniedError, OfflineDependencyMissingError
+
+class Probe:
+    def describe(self):
+        return dict(adapter_id="probe", adapter_revision="1.0", features=[])
+
+    def validate(self, request, context):
+        return []
+
+    def load(self, resolution, resources, context):
+        mode = os.environ["DISSECT3D_TEST_ADAPTER_FAULT"]
+        if mode == "connect":
+            socket.create_connection(("127.0.0.1", 1))
+        if mode == "missing":
+            raise OfflineDependencyMissingError("weights")
+        if mode == "unset":
+            del os.environ["HF_HUB_OFFLINE"]
+        return {"loaded": True}
+
+    def release(self, context):
+        return {"released": True}
+"""
+        offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                   "DISSECT3D_OFFLINE_MODE": "1", "DISSECT3D_NETWORK_DENIED": "1"}
+        complete = dict(hf_hub_offline=True, transformers_offline=True, offline_mode=True,
+                        network_denied=True, intercepted=0)
+        for mode, changes, last, code, expected in [
+            ("quiet", {}, "shutdown_ack", None, complete),
+            ("connect", {}, "load_failed", "network_denied", dict(complete, intercepted=1)),
+            ("missing", {}, "load_failed", "offline_dependency_missing", complete),
+            ("unset", {}, "shutdown_ack", None, dict(complete, hf_hub_offline=False)),
+            ("quiet", {"TRANSFORMERS_OFFLINE": "0"}, "shutdown_ack", None,
+             dict(complete, transformers_offline=False)),
+            ("quiet", {"DISSECT3D_NETWORK_DENIED": ""}, "shutdown_ack", None, None),
+        ]:
+            with self.subTest(mode=mode, changes=changes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "probe.py").write_text(adapter, encoding="utf-8")
+                resolution = root / "resolution.json"
+                resolution.write_text("{}", encoding="utf-8")
+                session = "ses_" + "1" * 32
+                env = dict(os.environ, PYTHONPATH=tmp, DISSECT3D_WORKER_SESSION=session,
+                           DISSECT3D_TEST_ADAPTER_FAULT=mode, **{**offline, **changes})
+                # The killed worker cannot remove its scratch folder; keep it here.
+                env.update(TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+                env.pop("DISSECT3D_WORKER_CONTROL", None)
+
+                def command(number, kind, payload, **extra):
+                    return json.dumps(dict(
+                        kind=kind, payload=payload, session_id=session,
+                        protocol_version="d3d-worker/1", message_id=f"msg_{number:032x}",
+                        command_id=f"cmd_{number:032x}", **extra)).encode() + b"\n"
+
+                with subprocess.Popen(
+                    [sys.executable, "-m", "dissect3d_adapter_host", "--adapter-module", "probe",
+                     "--adapter-class", "Probe"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                ) as worker:
+                    watchdog = threading.Timer(15, worker.kill)
+                    watchdog.start()
+                    try:
+                        worker.stdin.write(command(1, "configure", dict(
+                            resolution_handle=str(resolution), features=[],
+                            limits=dict(frame_bytes=65536, buffered_frames=32))))
+                        worker.stdin.write(command(2, "load", dict(
+                            grant_id="grt_" + "4" * 32, resolution_handle=str(resolution)),
+                            job_id="job_" + "2" * 32, attempt_id="att_" + "3" * 32))
+                        worker.stdin.flush()
+                        frames = [json.loads(worker.stdout.readline()) for _ in range(3)]
+                        if code is None:
+                            worker.stdin.write(command(3, "shutdown", {"reason": "done"}))
+                            worker.stdin.flush()
+                            frames += [json.loads(worker.stdout.readline()) for _ in range(2)]
+                        # A contained worker is ended here, so the line must already be out.
+                        worker.kill()
+                        diagnostics = worker.stderr.read()
+                    finally:
+                        watchdog.cancel()
+                self.assertEqual((frames[-1]["kind"], frames[-1]["payload"].get("code")), (last, code))
+                lines = [line for line in diagnostics.splitlines()
+                         if line.startswith(b"dissect3d-offline-guard ")]
+                self.assertEqual(
+                    [json.loads(line.split(b" ", 1)[1]) for line in lines],
+                    [] if expected is None else [expected])
 
     def test_lifecycle_on_direct_pipes(self):
         self._exercise_cancel(during_load=False)
