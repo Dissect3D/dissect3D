@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
+#[path = "outside_in_provider.rs"]
+mod outside_in_provider;
+
 const PIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHARD: &str = "declared fixture shard";
 const SECOND_SHARD: &str = "another fixture shard!";
@@ -95,6 +98,18 @@ async fn upstream_with_gate(
     Arc<Mutex<Vec<(String, bool)>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    upstream_with_gate_path(launcher, gate, "/fixture.zip".to_owned()).await
+}
+
+async fn upstream_with_gate_path(
+    launcher: Launcher,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    gate_path: String,
+) -> (
+    Url,
+    Arc<Mutex<Vec<(String, bool)>>>,
+    tokio::task::JoinHandle<()>,
+) {
     use axum::http::{HeaderMap, StatusCode, Uri};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -104,6 +119,7 @@ async fn upstream_with_gate(
     let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
         let captured = captured.clone();
         let gate = gate.clone();
+        let gate_path = gate_path.clone();
         let launcher = launcher.clone();
         async move {
             let path = uri.path();
@@ -111,13 +127,15 @@ async fn upstream_with_gate(
                 .get("authorization")
                 .is_some_and(|value| value.to_str().unwrap() == format!("Bearer {CANARY}"));
             captured.lock().unwrap().push((path.to_owned(), authorized));
+            if path == gate_path
+                && let Some(gate) = gate
+            {
+                gate.acquire().await.unwrap().forget();
+            }
             if path == "/api/models/repo/fixture/revision/main" {
                 return (StatusCode::OK, json!({"sha": PIN}).to_string().into_bytes());
             }
             if path == "/fixture.zip" {
-                if let Some(gate) = gate {
-                    gate.acquire().await.unwrap().forget();
-                }
                 return (StatusCode::OK, launcher);
             }
             if path == format!("/repo/fixture/resolve/{PIN}/shards/a.bin")
@@ -232,6 +250,147 @@ async fn start(base: Url, asset_digest: String) -> Host {
 async fn start_catalog(base: Url, catalog: Catalog) -> Host {
     let (host, profile) = controlled_host();
     Host::start_composed(host, Some(profile), catalog, Some(base)).await
+}
+
+async fn hybrid_origin(
+    serve_wheel: bool,
+) -> (
+    Url,
+    Catalog,
+    Arc<Mutex<Vec<(String, bool)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use crate::support::declarations::RealizationKind;
+    use std::io::{Cursor, Write};
+
+    let executable = Launcher::Guarded.image();
+    let interpreter_path = if cfg!(windows) {
+        "python/python.exe"
+    } else {
+        "python/bin/python3"
+    };
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o755);
+    header.set_size(executable.len() as u64);
+    archive
+        .append_data(&mut header, interpreter_path, executable.as_slice())
+        .unwrap();
+    let interpreter = archive.into_inner().unwrap().finish().unwrap();
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("tool.py", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(b"compiled runtime fixture").unwrap();
+    let wheel = archive.finish().unwrap().into_inner();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let mut catalog = composed_catalog(&base, digest(SHARD));
+    let runtime = catalog
+        .runtimes
+        .get_mut(RUNTIME)
+        .unwrap()
+        .realization
+        .as_mut()
+        .unwrap();
+    runtime.kind = RealizationKind::Hybrid;
+    runtime.python_spec.sha256 = digest(&interpreter);
+    let origin = runtime.components[0].clone();
+    let components = [
+        ("interpreter_archive", "python.tar.gz", interpreter),
+        ("wheel", "tool-1.0-py3-none-any.whl", wheel),
+    ];
+    runtime.components = components
+        .iter()
+        .map(|(role, filename, bytes)| RealizationComponent {
+            role: (*role).into(),
+            name: (*role).into(),
+            filename: (*filename).into(),
+            source_uri: base.join(filename).unwrap().to_string(),
+            sha256: digest(bytes),
+            byte_length: bytes.len() as u64,
+            ..origin.clone()
+        })
+        .collect();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let upstream = tokio::spawn(async move {
+        let router = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                observed.lock().unwrap().push((
+                    uri.path().to_owned(),
+                    headers.contains_key(axum::http::header::AUTHORIZATION),
+                ));
+                let payload = components
+                    .iter()
+                    .find(|(role, filename, _)| {
+                        (serve_wheel || *role != "wheel")
+                            && uri.path().strip_prefix('/') == Some(*filename)
+                    })
+                    .map(|(_, _, body)| body.clone());
+                async move {
+                    payload.map_or_else(
+                        || (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                        |payload| (axum::http::StatusCode::OK, payload),
+                    )
+                }
+            },
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, catalog, requests, upstream)
+}
+
+#[tokio::test]
+async fn connected_hybrid_activation_and_verify_retain_the_exact_inventory() {
+    let (base, catalog, _, upstream) = hybrid_origin(true).await;
+    let host = start_catalog(base.clone(), catalog.clone()).await;
+    let target = json!({"kind":"runtime","selector":RUNTIME});
+    let (status, receipt) = host
+        .prepare(
+            0x41,
+            "prepare-hybrid",
+            "runtimes.prepare",
+            target.clone(),
+            json!({}),
+            Some(credential("huggingface", CANARY)),
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    let active = settled(&host, &receipt).await;
+    assert_eq!(active["phase"], "activated", "{active}");
+    let id = active["active_realization_id"].as_str().unwrap();
+    let runtime_id = active["target"]["selector"].as_str().unwrap();
+    let short = dissect3d_platform::preparation_files::runtime_short_id(runtime_id, id);
+    let root = host.store.preparation_root();
+    let inventory =
+        RelativePath::parse(format!("installations/r/{short}/hybrid-manifest.json")).unwrap();
+    assert!(root.open_read_only(&inventory).is_ok());
+    drop(root);
+    upstream.abort();
+
+    let (facts, profile) = controlled_host();
+    let host = host
+        .reopen(facts, Some(profile), catalog, Some(base), |_| {})
+        .await;
+    let (status, receipt) = host
+        .prepare(
+            0x41,
+            "verify-hybrid",
+            "runtimes.verify",
+            target,
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    let verified = settled(&host, &receipt).await;
+    assert_eq!(verified["phase"], "verified", "{verified}");
+    assert_eq!(verified["active_realization_id"], id);
 }
 
 fn controlled_host() -> (HostFacts, ProfileFacts) {
@@ -790,10 +949,8 @@ async fn explicit_verify_checks_installed_runtime_without_fetching() {
 
     let id = activated["target"]["selector"].as_str().unwrap();
     let realization = activated["active_realization_id"].as_str().unwrap();
-    let path = RelativePath::parse(format!(
-        "installations/runtimes/{id}/{realization}/runtime/fixture.zip"
-    ))
-    .unwrap();
+    let short = dissect3d_platform::preparation_files::runtime_short_id(id, realization);
+    let path = RelativePath::parse(format!("installations/r/{short}/runtime/fixture.zip")).unwrap();
     let path = host.store.preparation_root().path_for_native_vfs(&path);
     let runtime = path.parent().unwrap();
     let extra = runtime.join("unapproved");
@@ -878,6 +1035,35 @@ async fn prior_v2_readiness_survives_reopen_discovery_and_verify() {
         let activated = settled(&host, &prepared).await;
         assert_eq!(activated["phase"], "activated", "{activated}");
         let realization = activated["active_realization_id"].as_str().unwrap();
+        let id = activated["target"]["selector"].as_str().unwrap();
+        let root = host.store.preparation_root();
+        let short = dissect3d_platform::preparation_files::runtime_short_id(id, realization);
+        let shortened = RelativePath::parse(format!("installations/r/{short}")).unwrap();
+        let legacy =
+            RelativePath::parse(format!("installations/runtimes/{id}/{realization}")).unwrap();
+        let op = realization.strip_prefix("rel_").unwrap();
+        let staged = RelativePath::parse(format!("staging/prep/{op}")).unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        use dissect3d_platform::preparation_files::{
+            discard_preparation_candidate, publish_immutable_dir, return_short_runtime_candidate,
+            stage_preparation_entry,
+        };
+        return_short_runtime_candidate(&root, &shortened, &staged, id).unwrap();
+        discard_preparation_candidate(&root, &staged).unwrap();
+        let fixture = Launcher::Guarded.image();
+        let staged_file =
+            RelativePath::parse(format!("{}/runtime/fixture.zip", staged.as_str())).unwrap();
+        stage_preparation_entry(
+            &root,
+            &staged_file,
+            fixture.as_slice(),
+            fixture.len() as u64,
+            true,
+            &cancelled,
+        )
+        .unwrap();
+        publish_immutable_dir(&root, &staged, &legacy).unwrap();
+        std::fs::remove_dir(root.path().join("installations").join("r")).unwrap();
 
         // Keep the prior scope's shape and retired values. Only the facts that
         // bind the record to this disposable installation and host change.

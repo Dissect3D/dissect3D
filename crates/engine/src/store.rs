@@ -127,13 +127,7 @@ pub(crate) mod operations;
 pub(crate) mod reauthorization;
 pub(crate) mod unload_release;
 // WE-P07/4 restart reconciliation reads; only the execution host uses them.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(
-        dead_code,
-        reason = "restart reconciliation reads are used only by the test-support execution host"
-    )
-)]
+
 pub(crate) mod recovery;
 #[expect(
     dead_code,

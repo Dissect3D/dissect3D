@@ -370,6 +370,12 @@ pub(super) fn finish(
     {
         return Err(ErrorCode::CapacityExceeded.into());
     }
+    if let Some(revision) = &candidate.installed_catalog_revision
+        && !super::preparation::matches_installed_job(&transaction, &candidate.resolved, revision)
+            .map_err(|_| invalid_store())?
+    {
+        return Err(ErrorCode::NotPrepared.into());
+    }
     if !candidate.has_complete_input_validation() {
         return Err(ErrorCode::InvalidInput.into());
     }

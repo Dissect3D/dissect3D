@@ -35,13 +35,6 @@ pub(crate) enum HoldTarget {
     /// A job attempt's grant: released with the job's cleanup revision.
     Job(AttemptRef),
     /// A standalone idle grant: released by an allocation-only write.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(
-            dead_code,
-            reason = "only the explicit execution host recovers idle grants"
-        )
-    )]
     Standalone(AllocationId),
 }
 

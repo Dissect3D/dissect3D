@@ -26,11 +26,14 @@ pub(crate) struct PreparedRetrySelection {
     pub(crate) readiness: PreparedReadiness,
 }
 
+pub(crate) type LiveReadinessCheck = std::sync::Arc<dyn Fn(&ResolvedJob) -> bool + Send + Sync>;
+
 /// Engine facts a fresh retry needs beyond SQL; replay never consults them.
 #[derive(Clone)]
 pub(crate) struct RetryPrerequisites {
     /// The currently prepared, verified support resolutions.
     pub(crate) prepared: Vec<PreparedRetrySelection>,
+    pub(crate) live_readiness: Option<LiveReadinessCheck>,
     /// Startup input/job reconciliation has finished.
     pub(crate) reconciled: bool,
 }
@@ -54,8 +57,21 @@ struct Source {
     storage: String,
     resolved: String,
     timeout_ms: Option<i64>,
+    outcome_code: Option<String>,
     /// Each referenced input's current identity, or `None` if unavailable.
     inputs: Vec<(String, Option<InputIdentity>)>,
+}
+
+impl Source {
+    fn has_terminal_offline_failure(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "succeeded" | "partial" | "failed" | "canceled" | "interrupted"
+        ) && matches!(
+            self.outcome_code.as_deref(),
+            Some("network_denied" | "offline_dependency_missing")
+        )
+    }
 }
 
 pub(super) struct RetryRead {
@@ -96,7 +112,7 @@ fn source(db: &Connection, auth: &AuthContext, id: &JobId) -> Result<Option<Sour
             "SELECT e.state,e.cleanup_status,a.cleanup_status,
                     EXISTS(SELECT 1 FROM resource_reservations r
                            WHERE r.attempt_id=a.attempt_id AND r.released=0),
-                    j.storage_status,j.resolved_json,e.timeout_ms
+                    j.storage_status,j.resolved_json,e.timeout_ms,e.outcome_code
              FROM jobs j
              JOIN job_execution e USING(job_id)
              LEFT JOIN job_attempts a USING(job_id)
@@ -111,6 +127,7 @@ fn source(db: &Connection, auth: &AuthContext, id: &JobId) -> Result<Option<Sour
                     storage: r.get(4)?,
                     resolved: r.get(5)?,
                     timeout_ms: r.get(6)?,
+                    outcome_code: r.get(7)?,
                     inputs: Vec::new(),
                 })
             },
@@ -119,6 +136,9 @@ fn source(db: &Connection, auth: &AuthContext, id: &JobId) -> Result<Option<Sour
     let Some(mut source) = row else {
         return Ok(None);
     };
+    if source.has_terminal_offline_failure() {
+        return Ok(Some(source));
+    }
     let now = read_now(db)?;
     let mut statement = sql(
         db.prepare("SELECT input_id FROM job_inputs WHERE job_id=?1 ORDER BY input_id LIMIT 65")
@@ -151,7 +171,20 @@ pub(super) fn read_retry(
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Deferred))?;
     require_active_grant(&tx, auth, "jobs.retry")?;
     let binding = retry_binding(&tx, auth, key)?;
-    // Replay is decided by the binding alone; the source is not consulted.
+    // An owned binding cannot reveal the existence of another creator's job.
+    if let Some(bound) = &binding
+        && bound.source != source_id.as_str()
+    {
+        let visible: bool = sql(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id=?1 AND client_id=?2)",
+            rusqlite::params![source_id.as_str(), auth.client_id.as_str()],
+            |row| row.get(0),
+        ))?;
+        if !visible {
+            return Err(ErrorCode::NotFound.into());
+        }
+    }
+    // Same-source replay is decided by the binding alone.
     let source = match binding {
         Some(_) => None,
         None => source(&tx, auth, source_id)?,
@@ -268,13 +301,14 @@ fn fresh(
     if !prerequisites.reconciled {
         return Err(ErrorCode::EngineRecovering.into());
     }
-    // Every terminal outcome may be retried explicitly; WE-003 requires only a
-    // terminal source. A retry is always a new job; the source never changes.
     if !matches!(
         source.state.as_str(),
         "succeeded" | "partial" | "failed" | "canceled" | "interrupted"
     ) {
         return Err(ErrorCode::JobNotTerminal.into());
+    }
+    if source.has_terminal_offline_failure() {
+        return Err(ErrorCode::RetryPrerequisiteUnavailable.into());
     }
     let unresolved = |status: &str| matches!(status, "pending" | "fault");
     if unresolved(&source.cleanup)
@@ -303,7 +337,11 @@ fn fresh(
     // The exact retained resolution must be the one currently prepared.
     if !prerequisites.prepared.iter().any(|prepared| {
         prepared.selection == resolved.selection && prepared.readiness == resolved.readiness
-    }) {
+    }) && !prerequisites
+        .live_readiness
+        .as_ref()
+        .is_some_and(|check| check(&resolved))
+    {
         return Err(unavailable());
     }
     // The actor assigns the sequence; budgets use the maximum width.

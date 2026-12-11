@@ -311,10 +311,10 @@ def _direct_session(run, problems, cancel=False, fault=None):
                 problems.append("hello names another adapter identity")
             if hello["worker_build_sha256"] != compute_host_build_sha256():
                 problems.append("hello worker_build_sha256 is not the shared host build")
-            if "cooperative_cancel" not in hello["features"]:
-                problems.append("adapter host does not announce cooperative_cancel")
+            if not {"cooperative_cancel", "release_outcome"}.issubset(hello["features"]):
+                problems.append("adapter host does not announce cooperative_cancel and release_outcome")
             reply = command("configure", {
-                "resolution_handle": str(resolution), "features": ["cooperative_cancel"],
+                "resolution_handle": str(resolution), "features": ["cooperative_cancel", "release_outcome"],
                 "limits": {"frame_bytes": harness.FRAME_BYTES, "buffered_frames": 32}},
                 assigned=False)
             expect("configured", reply)

@@ -119,6 +119,7 @@ pub(crate) enum WorkerReport {
     Released {
         grant_id: String,
     },
+    ReleaseFailed,
     ShutdownAck,
     Pong,
 }
@@ -315,16 +316,26 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
                     .ok_or(ProtocolViolation::InvalidRecord)
             })
         }
-        "released" => decode_as::<GrantPayload>(value, shape(false, true)).and_then(|(c, p)| {
-            is_id(&p.grant_id, "grt_")
-                .then_some((
-                    c,
-                    WorkerReport::Released {
-                        grant_id: p.grant_id,
-                    },
-                ))
-                .ok_or(ProtocolViolation::InvalidRecord)
-        }),
+        "released" => {
+            let shape = shape(value.get("in_reply_to").is_some(), true);
+            decode_as::<GrantPayload>(value, shape).and_then(|(c, p)| {
+                is_id(&p.grant_id, "grt_")
+                    .then_some((
+                        c,
+                        WorkerReport::Released {
+                            grant_id: p.grant_id,
+                        },
+                    ))
+                    .ok_or(ProtocolViolation::InvalidRecord)
+            })
+        }
+        "release_failed" => {
+            decode_as::<CodePayload>(value, shape(true, true)).and_then(|(c, p)| {
+                (p.code == "network_denied")
+                    .then_some((c, WorkerReport::ReleaseFailed))
+                    .ok_or(ProtocolViolation::InvalidRecord)
+            })
+        }
         "shutdown_ack" => {
             decode_as::<ObservedPayload>(value, shape(true, false)).and_then(|(c, p)| {
                 p.observed

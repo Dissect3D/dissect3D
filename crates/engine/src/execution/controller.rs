@@ -429,27 +429,27 @@ pub(crate) enum ShutdownOutcome {
 pub(crate) fn start<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
 ) -> ExecutionHandle {
-    #[cfg(feature = "test-support")]
-    return start_with_holds(deps, ExecutionTestHolds::default());
-    #[cfg(not(feature = "test-support"))]
-    {
-        let (wake, wakes) = mpsc::channel(1);
-        let owned = Arc::new(Owned {
-            stops: StopRegistry::default(),
-            report: Mutex::new(Report::default()),
-            blocked: Mutex::new(HashMap::new()),
-            loaded: Arc::new(LoadedWorkers::default()),
-            resources: None,
-            clock: Arc::default(),
-            unresolved: Arc::default(),
-            stopping: AtomicBool::new(false),
-            active: watch::channel(0).0,
-        });
-        tokio::spawn(own_turns(deps, wakes, Arc::clone(&owned)));
-        let handle = ExecutionHandle { wake, owned };
-        handle.wake();
-        handle
-    }
+    start_controller(
+        deps,
+        Arc::new(LoadedWorkers::default()),
+        None,
+        #[cfg(feature = "test-support")]
+        ExecutionTestHolds::default(),
+    )
+}
+
+pub(crate) fn start_prepared<S: ControllerStore, A: AttemptSource>(
+    deps: ExecutionDependencies<S, A>,
+    loaded: Arc<LoadedWorkers>,
+    resources: Arc<ResourceMonitor>,
+) -> ExecutionHandle {
+    start_controller(
+        deps,
+        loaded,
+        Some(resources),
+        #[cfg(feature = "test-support")]
+        ExecutionTestHolds::default(),
+    )
 }
 
 /// Start the controller with host-side `test-support` holds (`WE-P09`).
@@ -471,6 +471,15 @@ pub(crate) fn start_with_resources<S: ControllerStore, A: AttemptSource>(
     loaded: Arc<LoadedWorkers>,
     resources: Option<Arc<ResourceMonitor>>,
 ) -> ExecutionHandle {
+    start_controller(deps, loaded, resources, holds)
+}
+
+fn start_controller<S: ControllerStore, A: AttemptSource>(
+    deps: ExecutionDependencies<S, A>,
+    loaded: Arc<LoadedWorkers>,
+    resources: Option<Arc<ResourceMonitor>>,
+    #[cfg(feature = "test-support")] holds: ExecutionTestHolds,
+) -> ExecutionHandle {
     let (wake, wakes) = mpsc::channel(1);
     let owned = Arc::new(Owned {
         stops: StopRegistry::default(),
@@ -482,7 +491,9 @@ pub(crate) fn start_with_resources<S: ControllerStore, A: AttemptSource>(
         unresolved: Arc::default(),
         stopping: AtomicBool::new(false),
         active: watch::channel(0).0,
+        #[cfg(feature = "test-support")]
         holds,
+        #[cfg(feature = "test-support")]
         shutdown_signal: watch::channel(false).0,
     });
     tokio::spawn(own_turns(deps, wakes, Arc::clone(&owned)));

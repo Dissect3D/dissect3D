@@ -20,7 +20,10 @@ use dissect3d_api::{
 use serde::{Deserialize, Serialize};
 
 mod installations;
-use installations::{activate, latest_readiness, read_active, record_blob, record_readiness};
+use installations::{
+    activate, active_readiness, latest_readiness, read_active, record_blob, record_readiness,
+};
+pub(super) use installations::{invalidate_job_readiness_in_tx, matches_installed_job};
 
 pub(super) fn add_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     sql(tx.execute_batch(
@@ -82,6 +85,11 @@ pub(super) fn add_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
 pub(crate) struct VerificationSettlement {
     pub(crate) operation_id: OperationId,
     pub(crate) error: Option<ErrorCode>,
+}
+
+pub(crate) struct ActiveReadiness {
+    pub(crate) installation: PreparedRealizationRecord,
+    pub(crate) readiness: Option<ReadinessRecord>,
 }
 
 pub(crate) struct OperationUpdate {
@@ -177,6 +185,19 @@ pub(super) enum PreparationCommand {
     QueryActiveInstallation(
         ResolvedPreparationTarget,
         Reply<Option<PreparedRealizationRecord>>,
+    ),
+    QueryActiveReadiness(
+        ResolvedPreparationTarget,
+        String,
+        Reply<Option<ActiveReadiness>>,
+    ),
+    BindJobPreparationRefs(
+        dissect3d_api::JobId,
+        String,
+        ResolvedPreparationTarget,
+        String,
+        dissect3d_api::PreparedReadiness,
+        Reply<()>,
     ),
     QueryLatestReadiness(String, Reply<Option<ReadinessRecord>>),
     InterruptUnfinishedOnStartup(Reply<()>),
@@ -707,6 +728,18 @@ pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping:
         QueryActiveInstallation(target, reply) => {
             let _ = reply.send(read_active(db, &target));
         }
+        QueryActiveReadiness(target, revision, reply) => {
+            let _ = reply.send(active_readiness(db, &target, &revision));
+        }
+        BindJobPreparationRefs(job, attempt, target, revision, admitted, reply) => {
+            let _ = reply.send(if stopping {
+                Err(CoreError::Busy)
+            } else {
+                installations::bind_job_preparation_refs(
+                    db, &job, &attempt, &target, &revision, &admitted,
+                )
+            });
+        }
         QueryLatestReadiness(id, reply) => {
             let _ = reply.send(latest_readiness(db, &id));
         }
@@ -885,6 +918,40 @@ impl Store {
     ) -> Result<Option<PreparedRealizationRecord>, CoreError> {
         self.request(|reply| {
             Command::Preparation(PreparationCommand::QueryActiveInstallation(target, reply))
+        })
+    }
+
+    pub(crate) fn query_active_readiness(
+        &self,
+        target: ResolvedPreparationTarget,
+        catalog_revision: String,
+    ) -> Result<Option<ActiveReadiness>, CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::QueryActiveReadiness(
+                target,
+                catalog_revision,
+                reply,
+            ))
+        })
+    }
+
+    pub(crate) fn bind_job_preparation_refs(
+        &self,
+        job: dissect3d_api::JobId,
+        attempt: String,
+        target: ResolvedPreparationTarget,
+        catalog_revision: String,
+        admitted: dissect3d_api::PreparedReadiness,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::BindJobPreparationRefs(
+                job,
+                attempt,
+                target,
+                catalog_revision,
+                admitted,
+                reply,
+            ))
         })
     }
 

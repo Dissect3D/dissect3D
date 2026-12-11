@@ -115,6 +115,19 @@ fn enroll(store: &Store, identity: &StoreIdentity, n: u8, scopes: &[ScopeBundle]
     }
 }
 
+fn enroll_preparation_clients(store: &Store) {
+    let identity = store.identity().unwrap();
+    enroll(store, &identity, 0x41, &[ScopeBundle::Preparation]);
+    enroll(
+        store,
+        &identity,
+        0x42,
+        &[ScopeBundle::Preparation, ScopeBundle::Qualification],
+    );
+    enroll(store, &identity, 0x43, &[]);
+    enroll(store, &identity, 0x44, &[ScopeBundle::Preparation]);
+}
+
 impl Host {
     /// Clients 0x41 (preparation), 0x42 (preparation + qualification),
     /// 0x43 (core only) and 0x44 (preparation, a second creator).
@@ -133,16 +146,7 @@ impl Host {
         let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).unwrap();
         let lease = AuthorityLease::acquire(&root).unwrap();
         let store = Arc::new(Store::open(root, lease, &CorePolicy::default()).unwrap());
-        let identity = store.identity().unwrap();
-        enroll(&store, &identity, 0x41, &[ScopeBundle::Preparation]);
-        enroll(
-            &store,
-            &identity,
-            0x42,
-            &[ScopeBundle::Preparation, ScopeBundle::Qualification],
-        );
-        enroll(&store, &identity, 0x43, &[]);
-        enroll(&store, &identity, 0x44, &[ScopeBundle::Preparation]);
+        enroll_preparation_clients(&store);
         Self::serve(dir, store, host, profile, catalog, provider).await
     }
 
@@ -178,26 +182,15 @@ impl Host {
         provider: Option<url::Url>,
     ) -> Self {
         let path = dir.path().join("engine");
-        let tls_root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
-        let server = HttpServer::bind_composed(
-            &tls_root,
+        let server = bind_preparation_host(
+            &path,
             store.clone(),
-            CorePolicy::default(),
-            Arc::new(catalog),
-            ResourceMonitor::disabled(),
-            Box::new(move |store, catalog, _| {
-                let mut service = PreparationService::new(store, catalog, HostSource::Fixed(host));
-                if let Some(provider) = provider {
-                    service = service.with_fixture_realizer(provider);
-                }
-                match profile {
-                    Some(facts) => service.with_profile_override(facts),
-                    None => service,
-                }
-            }),
+            HostSource::Fixed(host),
+            profile,
+            catalog,
+            provider,
         )
-        .await
-        .unwrap();
+        .await;
         let base_url = server.base_url();
         let ca_der = server.trust_anchor().0.to_vec();
         let (stop, stopped) = oneshot::channel();
@@ -281,6 +274,36 @@ impl Host {
             .await;
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
+}
+
+async fn bind_preparation_host(
+    path: &std::path::Path,
+    store: Arc<Store>,
+    host: HostSource,
+    profile: Option<ProfileFacts>,
+    catalog: Catalog,
+    provider: Option<url::Url>,
+) -> HttpServer {
+    let tls_root = OwnedRoot::open(path, RootPurpose::EngineData).unwrap();
+    HttpServer::bind_composed(
+        &tls_root,
+        store,
+        CorePolicy::default(),
+        Arc::new(catalog),
+        ResourceMonitor::disabled(),
+        Box::new(move |store, catalog, _| {
+            let mut service = PreparationService::new(store, catalog, host);
+            if let Some(provider) = provider {
+                service = service.with_fixture_realizer(provider);
+            }
+            match profile {
+                Some(facts) => service.with_profile_override(facts),
+                None => service,
+            }
+        }),
+    )
+    .await
+    .unwrap()
 }
 
 fn model() -> Value {
@@ -677,7 +700,7 @@ fn job_admission_gates_only_production_selections() {
         }),
     );
     // Test-only fixtures keep their own admission path.
-    assert_eq!(fixture.admit_job(&context, &request), Ok(()));
+    assert_eq!(fixture.admit_job(&context, &request), Ok(None));
     for model in catalog.models.values_mut() {
         model.test_only = false;
     }

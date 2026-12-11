@@ -8,6 +8,7 @@
 
 pub(crate) mod adapter_platform;
 pub(crate) mod attempt_observation;
+pub(crate) mod attempt_outcome;
 #[cfg(feature = "test-support")]
 pub(crate) mod conformance;
 pub(crate) mod input_policy;

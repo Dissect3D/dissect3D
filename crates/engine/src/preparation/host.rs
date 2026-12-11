@@ -13,6 +13,8 @@ pub(crate) enum HostSource {
     Live(Arc<ResourceMonitor>),
     #[cfg(test)]
     Fixed(HostFacts),
+    #[cfg(test)]
+    FixedScope(HostFacts, ReadinessScope),
 }
 
 impl HostSource {
@@ -23,6 +25,8 @@ impl HostSource {
     pub(super) fn snapshot(&self) -> (HostFacts, ReadinessScope) {
         match self {
             Self::Live(resources) => live_snapshot(resources),
+            #[cfg(test)]
+            Self::FixedScope(facts, scope) => (facts.clone(), scope.clone()),
             #[cfg(test)]
             Self::Fixed(facts) => (
                 facts.clone(),

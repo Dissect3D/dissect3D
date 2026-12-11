@@ -220,7 +220,6 @@ impl LoadedWorkers {
     /// Restart reconstruction of an earlier attempt's unresolved hold
     /// (FEAT-07b T-05): its memory stays tracked and it shows as loaded with
     /// unconfirmed cleanup until the Store releases it.
-    #[cfg(feature = "test-support")]
     pub(crate) fn restore_unconfirmed(
         &self,
         attempt_id: &str,

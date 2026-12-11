@@ -69,13 +69,6 @@ impl Drop for CancelProbe {
 
 /// What dispatch may do with one device right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "only the explicit execution host gates on devices"
-    )
-)]
 pub(crate) enum DeviceDispatchState {
     Available {
         descriptor: ProbeDeviceDescriptor,
@@ -463,10 +456,6 @@ impl ResourceMonitor {
     }
 
     /// The current ordinal of a physical GPU in the latest observation.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "only the explicit execution host recovers holds")
-    )]
     pub(crate) fn ordinal_of(&self, physical_id: &PhysicalDeviceId) -> Option<String> {
         self.state()
             .devices
@@ -483,13 +472,6 @@ impl ResourceMonitor {
             .map(|entry| entry.descriptor.device_id.clone())
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only the explicit execution host gates on devices"
-        )
-    )]
     pub(crate) fn device_state(&self, device_id: &str, tracked_bytes: u64) -> DeviceDispatchState {
         let state = self.state();
         let Some(device) = state.device(device_id) else {
@@ -511,13 +493,6 @@ impl ResourceMonitor {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only the explicit execution host schedules recovery probes"
-        )
-    )]
     pub(crate) fn any_unhealthy(&self) -> bool {
         self.state()
             .devices

@@ -1,14 +1,6 @@
 //! Accelerator grants, resource policy and conservative memory arithmetic
 //! shared by the store and the resource services (FEAT-07a, Behaviour rules
 //! 2 and 3). Depends only on `dissect3d-api` and `std`.
-#![cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "the normal engine composes no accelerator dispatch (FEAT-07a)"
-    )
-)]
-
 use dissect3d_api::{AcceleratorKind, MemoryModel};
 use std::time::Instant;
 

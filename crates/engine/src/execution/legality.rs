@@ -63,6 +63,7 @@ pub(crate) enum Observation {
     ExecutionFailed(WorkerFailureCode),
     CancelAcknowledged,
     Released,
+    ReleaseFailed,
     ShutdownAcknowledged,
     /// Control-loop responsiveness only: never progress, never a renewal.
     Pong,
@@ -108,6 +109,13 @@ impl Session {
     pub(crate) fn with_device_grant(mut self, device_grant: Option<DeviceGrant>) -> Self {
         self.device_grant = device_grant;
         self
+    }
+
+    pub(crate) fn requires_release_outcome(&self) -> bool {
+        self.expectation
+            .required_features
+            .iter()
+            .any(|f| f == "release_outcome")
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -349,6 +357,19 @@ impl Session {
                 if grant_id != self.identity.grant_id {
                     return Err(ProtocolViolation::WrongGrant);
                 }
+                if self.requires_release_outcome()
+                    && self.reported
+                    && self.phase != Phase::Canceling
+                {
+                    if self.phase != Phase::ShuttingDown
+                        || reply.is_none()
+                        || reply != self.outstanding.as_ref()
+                    {
+                        return Err(ProtocolViolation::StaleAcknowledgement);
+                    }
+                } else if reply.is_some() {
+                    return Err(ProtocolViolation::InvalidRecord);
+                }
                 if !self.loaded
                     || !matches!(
                         self.phase,
@@ -358,6 +379,13 @@ impl Session {
                     return Err(ProtocolViolation::IllegalSequence);
                 }
                 Ok(Observation::Released)
+            }
+            WorkerReport::ReleaseFailed => {
+                if !self.requires_release_outcome() || !self.reported {
+                    return Err(ProtocolViolation::IllegalSequence);
+                }
+                self.acknowledge(reply, Phase::ShuttingDown)?;
+                Ok(Observation::ReleaseFailed)
             }
             WorkerReport::ShutdownAck => {
                 self.acknowledge(reply, Phase::ShuttingDown)?;

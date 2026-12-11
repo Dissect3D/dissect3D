@@ -11,13 +11,11 @@ pub fn publish_immutable_dir(
     final_name: &RelativePath,
 ) -> Result<(), PlatformError> {
     let mut source = staged.components();
-    let mut destination = final_name.components();
+    let destination: Vec<_> = final_name.components().collect();
     if source.next() != Some("staging")
         || source.next() != Some("prep")
         || source.count() != 1
-        || destination.next() != Some("installations")
-        || !matches!(destination.next(), Some("models" | "runtimes"))
-        || destination.count() != 2
+        || installation_depth(&destination) != Some(destination.len())
     {
         return Err(PlatformError::InvalidPath);
     }
@@ -43,24 +41,55 @@ pub fn return_preparation_candidate(
     published: &RelativePath,
     staged: &RelativePath,
 ) -> Result<(), PlatformError> {
-    let mut source = published.components();
+    return_candidate(root, published, staged, None)
+}
+
+/// The caller retains the full runtime ID so only the operation's own
+/// abbreviated publication can be returned to private staging.
+pub fn return_short_runtime_candidate(
+    root: &OwnedRoot,
+    published: &RelativePath,
+    staged: &RelativePath,
+    runtime_id: &str,
+) -> Result<(), PlatformError> {
+    return_candidate(root, published, staged, Some(runtime_id))
+}
+
+pub fn runtime_short_id(runtime_id: &str, realization_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = format!("runtime-dir-v1\n{runtime_id}\n{realization_id}\n");
+    super::hex(&Sha256::digest(identity)[..8])
+}
+
+fn return_candidate(
+    root: &OwnedRoot,
+    published: &RelativePath,
+    staged: &RelativePath,
+    runtime_id: Option<&str>,
+) -> Result<(), PlatformError> {
     let mut destination = staged.components();
-    if source.next() != Some("installations")
-        || !matches!(source.next(), Some("models" | "runtimes"))
-        || source.next().is_none()
-        || destination.next() != Some("staging")
-        || destination.next() != Some("prep")
-    {
+    if destination.next() != Some("staging") || destination.next() != Some("prep") {
         return Err(PlatformError::InvalidPath);
     }
     let operation = destination.next().ok_or(PlatformError::InvalidPath)?;
     let name = format!("rel_{operation}");
-    if !operation.starts_with("op_")
-        || source.next() != Some(&name)
-        || source.next().is_some()
-        || destination.next().is_some()
-    {
+    let source: Vec<_> = published.components().collect();
+    let matches_operation = match (source.as_slice(), runtime_id) {
+        (["installations", "models" | "runtimes", _, realization], None) => *realization == name,
+        (["installations", "r", short], Some(runtime)) => {
+            *short == runtime_short_id(runtime, &name)
+        }
+        _ => false,
+    };
+    if !operation.starts_with("op_") || !matches_operation || destination.next().is_some() {
         return Err(PlatformError::InvalidPath);
+    }
+    // If rename never took place, the source staging directory still exists.
+    // An unrelated abbreviated directory may occupy the destination.
+    match entry_is_directory(root, staged) {
+        Err(PlatformError::NotFound) => {}
+        Ok(_) => return Err(PlatformError::Busy),
+        Err(error) => return Err(error),
     }
     #[cfg(unix)]
     make_writable(root, published, true)?;
@@ -198,11 +227,39 @@ fn open_dir(root: &OwnedRoot, path: &RelativePath) -> Result<std::fs::File, Plat
     crate::files::open_subdirectory(&parent, &name, false)
 }
 
+pub(crate) fn installation_depth(parts: &[&str]) -> Option<usize> {
+    match parts {
+        ["installations", "models" | "runtimes", _, _, ..] => Some(4),
+        ["installations", "r", id, ..]
+            if id.len() == 16
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            Some(3)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn is_installation_file(path: &RelativePath) -> bool {
-    let mut parts = path.components();
-    parts.next() == Some("installations")
-        && matches!(parts.next(), Some("models" | "runtimes"))
-        && parts.count() >= 3
+    let parts: Vec<_> = path.components().collect();
+    installation_depth(&parts).is_some_and(|depth| parts.len() > depth)
+}
+
+/// Look for a sealed realization directory without following aliases.
+pub fn installation_exists(root: &OwnedRoot, path: &RelativePath) -> Result<bool, PlatformError> {
+    #[cfg(unix)]
+    let result = open_installation_directory(root, path);
+    #[cfg(windows)]
+    let result = crate::windows::open_installation_directory(root, path);
+    #[cfg(not(any(unix, windows)))]
+    let result: Result<(), _> = Err(PlatformError::UnsupportedRoot);
+    match result {
+        Ok(_) => Ok(true),
+        Err(PlatformError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Only the read side of the installation namespace accepts sealed
@@ -257,13 +314,10 @@ fn open_installation_directory(
     use rustix::fs::{Mode, OFlags, openat};
     use std::os::unix::fs::MetadataExt;
     let parts: Vec<_> = path.components().collect();
-    if parts.len() < 4 || parts[0] != "installations" || !matches!(parts[1], "models" | "runtimes")
-    {
-        return Err(PlatformError::InvalidPath);
-    }
-    let realization = RelativePath::parse(parts[..4].join("/"))?;
+    let depth = installation_depth(&parts).ok_or(PlatformError::InvalidPath)?;
+    let realization = RelativePath::parse(parts[..depth].join("/"))?;
     let (mut parent, root_name) = root.open_parent(&realization, false)?;
-    for name in std::iter::once(root_name.as_str()).chain(parts[4..].iter().copied()) {
+    for name in std::iter::once(root_name.as_str()).chain(parts[depth..].iter().copied()) {
         let descriptor = openat(
             &parent,
             name,

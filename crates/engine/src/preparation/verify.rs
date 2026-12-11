@@ -2,9 +2,11 @@
 
 use super::SubmitError;
 use super::coordinator::{
-    Coordinator, Work, installation_path, platform_error, store_error, update_phase,
+    Coordinator, Work, installation_path, legacy_installation_path, platform_error, store_error,
+    update_phase,
 };
 use super::gate::{self, AdmissionContext, GateRequest, HostFacts, ProfileFacts};
+use super::hybrid_realizer::check_inventory_binding;
 use super::realizer::{StagingDir, check_cancelled, run_verify_probes};
 use crate::domain::preparation::{
     PreparedRealizationRecord, ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord,
@@ -16,14 +18,15 @@ use crate::store::{
 };
 use crate::support::Catalog;
 use dissect3d_api::{
-    ErrorCode, ObservationReason, OperationId, PreparationOperationPhase as Phase,
+    ErrorCode, ObservationReason, OperationId, PreparationOperationPhase as Phase, ResolvedJob,
 };
 
 use dissect3d_platform::RelativePath;
 use dissect3d_platform::preparation_files::{
-    StagedPreparationFile, verify_installed_preparation_file,
+    StagedPreparationFile, installation_exists, verify_installed_preparation_file,
     verify_installed_preparation_membership,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
@@ -123,8 +126,16 @@ impl Coordinator {
         active: &PreparedRealizationRecord,
     ) -> Result<InstalledFiles, VerifyFailure> {
         use VerifyFailure;
-        let path = installation_path(&active.target, &active.realization_id)
+        let mut path = installation_path(&active.target, &active.realization_id)
             .map_err(VerifyFailure::runtime)?;
+        if matches!(active.target, ResolvedPreparationTarget::Runtime { .. })
+            && !installation_exists(&self.root, &path)
+                .map_err(platform_error)
+                .map_err(VerifyFailure::runtime)?
+        {
+            path = legacy_installation_path(&active.target, &active.realization_id)
+                .map_err(VerifyFailure::runtime)?;
+        }
         let installed = StagingDir {
             root: &self.root,
             path: &path,
@@ -134,6 +145,10 @@ impl Coordinator {
             .realizer
             .inspect(&work.runtime, &installed)
             .map_err(VerifyFailure::runtime)?;
+        if work.runtime.kind == crate::support::declarations::RealizationKind::Hybrid {
+            check_inventory_binding(&runtime, &installed, &active.blobs)
+                .map_err(VerifyFailure::runtime)?;
+        }
         let mut assets = Vec::new();
         for file in work.assets.iter().flat_map(|asset| &asset.files) {
             let path = installed
@@ -239,6 +254,132 @@ struct InstalledFiles {
     path: RelativePath,
     runtime: super::realizer::StagedRuntime,
     assets: Vec<StagedPreparationFile>,
+}
+
+/// Paths from the exact sealed installation whose readiness was captured.
+pub(crate) struct PreparedExecution {
+    pub(crate) target: ResolvedPreparationTarget,
+    pub(crate) interpreter: PathBuf,
+    pub(crate) python_home: PathBuf,
+    pub(crate) module_dir: RelativePath,
+    pub(crate) runtime_files: Vec<StagedPreparationFile>,
+    pub(crate) asset_files: std::collections::BTreeMap<String, Vec<PathBuf>>,
+    pub(crate) accelerator: Option<String>,
+}
+
+impl super::PreparationService {
+    /// Queue polling compares only durable readiness and cached host scope.
+    /// The attempt preparation path verifies the sealed files before launch.
+    pub(crate) fn prepared_dispatch_device(
+        &self,
+        admitted: &ResolvedJob,
+    ) -> Result<Option<String>, ErrorCode> {
+        let selected = &admitted.selection;
+        let target = ResolvedPreparationTarget::Model {
+            model_id: selected.support_id.clone(),
+            runtime_id: selected.runtime_id.clone(),
+            variant: Some(selected.variant.clone()),
+        };
+        let active = self
+            .store
+            .query_active_readiness(target.clone(), self.catalog.revision.clone())
+            .map_err(store_error)?
+            .filter(|active| {
+                active.installation.target == target
+                    && active.installation.realization_id == admitted.readiness.runtime_realization
+                    && active.installation.digest == admitted.readiness.integrity_sha256
+            })
+            .ok_or(ErrorCode::NotPrepared)?;
+        let (_, scope) = self.host.snapshot();
+        let ready = active.readiness.filter(|record| {
+            record.ready_and_fresh()
+                && record.check_id == admitted.readiness.check_id
+                && record.fingerprint == admitted.readiness.fingerprint
+                && record
+                    .scope
+                    .as_ref()
+                    .is_some_and(|prior| scope.invalidations_from(prior).is_empty())
+        });
+        if ready.is_none() {
+            return Err(ErrorCode::NotPrepared);
+        }
+        Ok(scope.accelerator_identity)
+    }
+
+    pub(crate) fn prepared_execution(
+        &self,
+        admitted: &ResolvedJob,
+    ) -> Result<PreparedExecution, ErrorCode> {
+        let selected = &admitted.selection;
+        let (host, scope) = self.host.snapshot();
+        let resolved = super::profile::resolve(
+            &self.catalog,
+            &dissect3d_api::PreparationTarget::Model {
+                selector: selected.support_ref.clone(),
+                runtime_selector: Some(selected.runtime_ref.clone()),
+                variant: Some(selected.variant.clone()),
+            },
+            &host,
+        )
+        .map_err(SubmitError::code)?;
+        #[cfg(test)]
+        let profile = self.profile_override.as_ref().unwrap_or(&resolved.facts);
+        #[cfg(not(test))]
+        let profile = &resolved.facts;
+        let (readiness, active) = self
+            .verified_job_readiness(&resolved.target, profile)?
+            .ok_or(ErrorCode::NotPrepared)?;
+        if readiness != admitted.readiness || active.target != resolved.target {
+            return Err(ErrorCode::NotPrepared);
+        }
+        let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
+        let kind = dissect3d_api::PreparationOperationKind::ModelsPrepare;
+        let accelerator = scope.accelerator_identity.clone();
+        let work = coordinator
+            .work(&self.catalog, resolved.target.clone(), kind, scope)
+            .map_err(SubmitError::code)?;
+        let installed = coordinator
+            .installed_files(&work, &active)
+            .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+        let context = StagingDir {
+            root: &coordinator.root,
+            path: &installed.path,
+            cancelled: &coordinator.cancel,
+        };
+        let module_dir = context.child(&format!(
+            "runtime/{}",
+            super::hybrid_realizer::site_packages(&work.runtime)
+        ))?;
+        let asset_files = work
+            .assets
+            .iter()
+            .map(|asset| {
+                let files = asset
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let path =
+                            context.child(&format!("assets/{}", file.relative_path.as_str()))?;
+                        Ok(coordinator.root.path_for_native_vfs(&path))
+                    })
+                    .collect::<Result<Vec<_>, ErrorCode>>()?;
+                Ok((asset.asset_id.clone(), files))
+            })
+            .collect::<Result<_, ErrorCode>>()?;
+        Ok(PreparedExecution {
+            target: resolved.target,
+            interpreter: coordinator
+                .root
+                .path_for_native_vfs(&installed.runtime.interpreter),
+            python_home: coordinator
+                .root
+                .path_for_native_vfs(&context.child("runtime")?),
+            module_dir,
+            runtime_files: installed.runtime.files,
+            asset_files,
+            accelerator,
+        })
+    }
 }
 
 pub(super) struct Verification {
@@ -358,7 +499,7 @@ impl VerifyFailure {
     fn scope_changed(reason: ReadinessInvalidationReason) -> Self {
         Self {
             code: ErrorCode::IncompatibleProfile,
-            finding: invalidation_finding(&reason),
+            finding: reason.finding(),
             invalidation: Some(reason),
         }
     }
@@ -446,11 +587,11 @@ impl crate::support::ObservationSource for PreparationFacts {
         let Ok(resolved) = super::profile::resolve(&service.catalog, &target, &host) else {
             return facts;
         };
-        let active = match service
+        let selection = match service
             .store
-            .query_active_installation(resolved.target.clone())
+            .query_active_readiness(resolved.target.clone(), service.catalog.revision.clone())
         {
-            Ok(Some(active)) if active.target == resolved.target => active,
+            Ok(Some(selection)) => selection,
             Ok(_) => return facts,
             Err(_) => {
                 facts.unknowns.push(finding(
@@ -461,15 +602,13 @@ impl crate::support::ObservationSource for PreparationFacts {
                 return facts;
             }
         };
+        let active = selection.installation;
         facts.installation_status = "installed".into();
         facts.realization = Some(active.realization_id.clone());
         facts
             .blockers
             .retain(|reason| reason.code != "not_prepared");
-        let configuration = resolved
-            .target
-            .readiness_configuration(&active.realization_id, &service.catalog.revision);
-        let Ok(Some(record)) = service.store.query_latest_readiness(configuration) else {
+        let Some(record) = selection.readiness else {
             facts.readiness_status = "not_checked".into();
             facts.freshness = "stale".into();
             return facts;
@@ -501,7 +640,11 @@ impl crate::support::ObservationSource for PreparationFacts {
         facts.check_id = Some(record.check_id);
         facts.checked_at_ms = u64::try_from(record.checked_at_ms).ok();
         facts.findings = record.findings;
-        facts.invalidation_reasons = reasons.iter().map(invalidation_finding).collect();
+        facts.invalidation_reasons = reasons
+            .iter()
+            .copied()
+            .map(ReadinessInvalidationReason::finding)
+            .collect();
         facts.readiness_status =
             if !reasons.is_empty() || record.status == ReadinessStatus::Invalid {
                 "invalid"
@@ -526,22 +669,6 @@ impl crate::support::ObservationSource for PreparationFacts {
             .extend(facts.invalidation_reasons.iter().cloned());
         facts
     }
-}
-
-fn invalidation_finding(reason: &ReadinessInvalidationReason) -> ObservationReason {
-    let code = match reason {
-        ReadinessInvalidationReason::AssetIntegrityFailed => "asset_integrity_failed",
-        ReadinessInvalidationReason::RuntimeIntegrityFailed => "runtime_integrity_failed",
-        ReadinessInvalidationReason::HostEnvironmentChanged => "host_environment_changed",
-        ReadinessInvalidationReason::ConformanceKitVersionChanged => {
-            "conformance_kit_version_changed"
-        }
-        ReadinessInvalidationReason::OfflineDependencyMissing => "offline_dependency_missing",
-        ReadinessInvalidationReason::PolicyRevisionChanged => "policy_revision_changed",
-        ReadinessInvalidationReason::CoverageRevisionChanged => "coverage_revision_changed",
-        ReadinessInvalidationReason::OfflineIsolationUnavailable => "offline_isolation_unavailable",
-    };
-    finding(code, "readiness", "verify_the_selected_realization")
 }
 
 #[cfg(test)]

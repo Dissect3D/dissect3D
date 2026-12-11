@@ -38,10 +38,6 @@ impl PlatformLauncher {
     /// the environment, so neither client nor ambient settings can replace
     /// it and it never reaches diagnostics. CPU and MPS launches stay ungated
     /// unless a fixture needs the barrier.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "composed with evidence-backed dispatch in T-04")
-    )]
     pub(crate) fn with_start_gate(
         mut self,
         expected_device: Option<&PhysicalDeviceId>,

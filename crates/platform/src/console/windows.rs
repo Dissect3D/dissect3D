@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
-    INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, SetConsoleMode,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, INPUT_RECORD, KEY_EVENT,
+    STD_INPUT_HANDLE, SetConsoleMode,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
@@ -31,6 +32,49 @@ use windows_sys::Win32::System::Threading::{
 const RECORDS_PER_READ: usize = 16;
 /// Most records one arming may retire before it gives up.
 const ARM_RETIRE_LIMIT: usize = 4096;
+
+type ReadConsoleInputEx =
+    unsafe extern "system" fn(HANDLE, *mut INPUT_RECORD, u32, *mut u32, u16) -> i32;
+
+fn resolve_nonblocking_read() -> Option<ReadConsoleInputEx> {
+    // SAFETY: Kernel32 is already loaded and retained for the process lifetime.
+    let kernel = unsafe { GetModuleHandleW(windows_sys::core::w!("kernel32.dll")) };
+    if kernel.is_null() {
+        return None;
+    }
+    // SAFETY: Kernel32 exports the documented ReadConsoleInputExW signature.
+    let read = unsafe { GetProcAddress(kernel, c"ReadConsoleInputExW".as_ptr().cast()) }?;
+    // SAFETY: the export has the signature declared above and remains loaded.
+    Some(unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadConsoleInputEx>(read)
+    })
+}
+
+fn dequeue(
+    read_console: ReadConsoleInputEx,
+    input: HANDLE,
+    records: &mut [INPUT_RECORD],
+) -> Option<usize> {
+    const CONSOLE_READ_NOWAIT: u16 = 0x0002;
+    let mut read = 0;
+    #[cfg(test)]
+    before_dequeue();
+    // SAFETY: the input handle is live and both output buffers are writable.
+    // Readiness does not reserve records. NOWAIT returns even if another
+    // console consumer emptied the queue before this call.
+    let ok = unsafe {
+        read_console(
+            input,
+            records.as_mut_ptr(),
+            records.len() as u32,
+            &mut read,
+            CONSOLE_READ_NOWAIT,
+        )
+    };
+    (ok != 0)
+        .then_some(read as usize)
+        .filter(|&count| count <= records.len())
+}
 
 /// A raw handle moved to the reader thread.
 struct SendHandle(HANDLE);
@@ -67,6 +111,7 @@ where
     if unsafe { GetConsoleMode(input, &mut original_mode) } == 0 {
         return Err(EscUnavailableReason::NotInteractiveTerminal);
     }
+    let read_console = resolve_nonblocking_read().ok_or(EscUnavailableReason::SetupFailed)?;
     let new_mode = (original_mode
         & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT))
         | ENABLE_PROCESSED_INPUT;
@@ -100,7 +145,14 @@ where
         .name("dissect3d-esc-reader".into())
         .spawn(move || {
             let (input, cancel, arm_wake) = handles;
-            run_console_reader(input.0, cancel.0, arm_wake.0, &reader_arm, &mut on_event);
+            run_console_reader(
+                read_console,
+                input.0,
+                cancel.0,
+                arm_wake.0,
+                &reader_arm,
+                &mut on_event,
+            );
             reader_arm.close();
         });
     match spawned {
@@ -156,6 +208,7 @@ fn restore(input: HANDLE, original_mode: CONSOLE_MODE) {
 /// The reader: disarmed (consuming records unclassified) until an arming
 /// request retires pending records, then the bare-`Esc` key filter.
 fn run_console_reader<F>(
+    read_console: ReadConsoleInputEx,
     input: HANDLE,
     cancel_event: HANDLE,
     arm_event: HANDLE,
@@ -185,7 +238,7 @@ fn run_console_reader<F>(
                     WAIT_OBJECT_0 => Control::Stop,
                     woke if woke == WAIT_OBJECT_0 + 1 => Control::Arm,
                     woke if woke == WAIT_OBJECT_0 + 2 => {
-                        if !read_records(input, armed, &mut witness, on_event) {
+                        if !read_records(read_console, input, armed, &mut witness, on_event) {
                             return;
                         }
                         Control::Idle
@@ -203,7 +256,7 @@ fn run_console_reader<F>(
                 if armed {
                     continue;
                 }
-                match arm_reader(input, cancel_event, arm, &mut witness) {
+                match arm_reader(read_console, input, cancel_event, arm, &mut witness) {
                     Control::Arm => armed = true,
                     Control::Stop => return,
                     Control::Idle => {}
@@ -216,6 +269,7 @@ fn run_console_reader<F>(
 /// One read of pending records. Disarmed, every record is consumed and
 /// ignored; armed, bare `Esc` key-downs are delivered. False on failure.
 fn read_records<F>(
+    read_console: ReadConsoleInputEx,
     input: HANDLE,
     armed: bool,
     witness: &mut ReaderWitness,
@@ -225,25 +279,12 @@ where
     F: FnMut(TerminalKey),
 {
     let mut records: [INPUT_RECORD; RECORDS_PER_READ] = Default::default();
-    let mut read = 0u32;
-    // SAFETY: `records` holds `RECORDS_PER_READ` writable records and
-    // `read` is a valid out pointer. One read per wake keeps the cancel
-    // event responsive; non-key records are consumed and ignored.
-    let ok = unsafe {
-        ReadConsoleInputW(
-            input,
-            records.as_mut_ptr(),
-            RECORDS_PER_READ as u32,
-            &mut read,
-        )
-    };
-    if ok == 0 {
+    let Some(count) = dequeue(read_console, input, &mut records) else {
         return false;
-    }
+    };
     if !armed {
         return true;
     }
-    let count = usize::try_from(read).unwrap_or(0).min(RECORDS_PER_READ);
     let observed_at = Instant::now();
     for record in &records[..count] {
         if is_bare_escape_record(record) {
@@ -266,6 +307,7 @@ fn is_bare_escape_record(record: &INPUT_RECORD) -> bool {
 /// Service one arming request: `Arm` when armed, `Idle` when arming failed
 /// (records stay unclassified) and `Stop` when the reader must exit.
 fn arm_reader(
+    read_console: ReadConsoleInputEx,
     input: HANDLE,
     cancel_event: HANDLE,
     arm: &ArmSlot,
@@ -287,7 +329,7 @@ fn arm_reader(
         on_armed(Err(EscUnavailableReason::SetupFailed));
         return Control::Stop;
     }
-    match retire_pending(input, cancel_event) {
+    match retire_pending(read_console, input, cancel_event) {
         Ok(discarded) => {
             let boundary = Instant::now();
             witness.armed(Some(discarded));
@@ -306,7 +348,11 @@ fn arm_reader(
 /// [`ARM_RETIRE_DEADLINE`] and [`ARM_RETIRE_LIMIT`]. Returns the number of
 /// retired bare `Esc` key-downs, or `Err(true)` when cancellation arrived and
 /// `Err(false)` when no clean boundary could be established.
-fn retire_pending(input: HANDLE, cancel_event: HANDLE) -> Result<usize, bool> {
+fn retire_pending(
+    read_console: ReadConsoleInputEx,
+    input: HANDLE,
+    cancel_event: HANDLE,
+) -> Result<usize, bool> {
     let deadline = Instant::now() + ARM_RETIRE_DEADLINE;
     let (mut total, mut escapes) = (0usize, 0usize);
     loop {
@@ -314,37 +360,155 @@ fn retire_pending(input: HANDLE, cancel_event: HANDLE) -> Result<usize, bool> {
         if unsafe { WaitForMultipleObjects(1, &cancel_event, 0, 0) } == WAIT_OBJECT_0 {
             return Err(true);
         }
-        if Instant::now() >= deadline || total > ARM_RETIRE_LIMIT {
+        if Instant::now() >= deadline || total >= ARM_RETIRE_LIMIT {
             return Err(false);
-        }
-        let mut pending = 0u32;
-        // SAFETY: `pending` is a valid out pointer for a Console input handle.
-        if unsafe { GetNumberOfConsoleInputEvents(input, &mut pending) } == 0 {
-            return Err(false);
-        }
-        if pending == 0 {
-            return Ok(escapes);
         }
         let mut records: [INPUT_RECORD; RECORDS_PER_READ] = Default::default();
-        let mut read = 0u32;
-        // SAFETY: records are pending, so this read returns without blocking;
-        // `records` holds `RECORDS_PER_READ` writable records.
-        let ok = unsafe {
-            ReadConsoleInputW(
-                input,
-                records.as_mut_ptr(),
-                RECORDS_PER_READ as u32,
-                &mut read,
-            )
-        };
-        if ok == 0 {
-            return Err(false);
+        let limit = RECORDS_PER_READ.min(ARM_RETIRE_LIMIT - total);
+        let count = dequeue(read_console, input, &mut records[..limit]).ok_or(false)?;
+        if count == 0 {
+            return Ok(escapes);
         }
-        let count = usize::try_from(read).unwrap_or(0).min(RECORDS_PER_READ);
         escapes += records[..count]
             .iter()
             .filter(|record| is_bare_escape_record(record))
             .count();
         total += count;
+    }
+}
+#[cfg(test)]
+static BEFORE_DEQUEUE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn before_dequeue() {
+    let hook = BEFORE_DEQUEUE.lock().expect("dequeue hook lock").take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, WriteConsoleInputW};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    #[test]
+    fn console_dequeue_survives_competing_drain() {
+        const CHILD: &str = "DISSECT3D_TEST_CONSOLE_COMPETING_DRAIN";
+        if std::env::var_os(CHILD).is_some() {
+            run_competing_drain();
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "console::windows::tests::console_dequeue_survives_competing_drain",
+            ])
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .expect("isolated native console");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll console regression") {
+                assert!(status.success(), "native competing drain failed: {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("stop console regression");
+                panic!("native console regression exceeded outer deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn run_competing_drain() {
+        use std::os::windows::io::AsRawHandle;
+        let console = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .expect("fresh console input");
+        // SAFETY: the isolated child owns the console and the file stays live through the test.
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::System::Console::SetStdHandle(
+                    STD_INPUT_HANDLE,
+                    console.as_raw_handle(),
+                )
+            },
+            0
+        );
+        // SAFETY: the child installed a live input handle above.
+        let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        {
+            let mut original = 0;
+            // SAFETY: the child owns its console and both out pointers are writable.
+            assert_ne!(unsafe { GetConsoleMode(input, &mut original) }, 0);
+            // SAFETY: only this regression uses the child's input buffer.
+            assert_ne!(unsafe { FlushConsoleInputBuffer(input) }, 0);
+            let (drained_tx, drained_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let competing_input = SendHandle(input);
+            *BEFORE_DEQUEUE.lock().expect("dequeue hook lock") = Some(Box::new(move || {
+                let competing_input = competing_input;
+                // SAFETY: this models a competing consumer of the live shared input buffer.
+                assert_ne!(unsafe { FlushConsoleInputBuffer(competing_input.0) }, 0);
+                drained_tx.send(()).expect("signal drain");
+                resume_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("resume dequeue");
+            }));
+            let guard = activate(|_| panic!("drained record must not be delivered"))
+                .expect("active native console");
+            let (arm_tx, arm_rx) = mpsc::channel();
+            let request_arm = |guard: &WindowsEscGuard, arm_tx: mpsc::Sender<_>| {
+                guard
+                    .request_arm(Box::new(move |result| {
+                        arm_tx.send(result).expect("signal arm");
+                    }))
+                    .expect("request arm");
+            };
+            let mut record = INPUT_RECORD {
+                EventType: KEY_EVENT as u16,
+                ..Default::default()
+            };
+            record.Event.KeyEvent = windows_sys::Win32::System::Console::KEY_EVENT_RECORD {
+                bKeyDown: 1,
+                wVirtualKeyCode: super::super::VK_ESCAPE,
+                wRepeatCount: 1,
+                ..Default::default()
+            };
+            let mut written = 0;
+            // SAFETY: one initialized input record and a writable count.
+            assert_ne!(
+                unsafe { WriteConsoleInputW(input, &record, 1, &mut written) },
+                0
+            );
+            assert_eq!(written, 1);
+            drained_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("competing drain");
+            resume_tx.send(()).expect("resume dequeue");
+            request_arm(&guard, arm_tx);
+            match arm_rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(Ok(_)) => {}
+                other => {
+                    eprintln!("reader did not return to arming after competing drain: {other:?}");
+                    std::process::exit(70);
+                }
+            }
+            drop(guard);
+            let mut restored = 0;
+            // SAFETY: the child's input handle is still live.
+            assert_ne!(unsafe { GetConsoleMode(input, &mut restored) }, 0);
+            assert_eq!(restored, original);
+        }
     }
 }

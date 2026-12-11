@@ -596,9 +596,20 @@ impl PrivateInputWriter {
     pub(crate) fn finish_closed(
         self,
         final_name: &RelativePath,
+        checkpoint: impl FnMut(PublicationStep) -> Result<(), PlatformError>,
+    ) -> Result<DurableFile, PlatformError> {
+        if self.length == 0 {
+            return Err(PlatformError::InvalidFile);
+        }
+        self.finish_closed_entry(final_name, checkpoint)
+    }
+
+    pub(crate) fn finish_closed_entry(
+        self,
+        final_name: &RelativePath,
         mut checkpoint: impl FnMut(PublicationStep) -> Result<(), PlatformError>,
     ) -> Result<DurableFile, PlatformError> {
-        if self.failed || self.length == 0 || self.staged == *final_name {
+        if self.failed || self.staged == *final_name {
             return Err(PlatformError::InvalidFile);
         }
         if self.file.metadata().map_err(|_| PlatformError::Io)?.len() != self.length {

@@ -10,10 +10,7 @@ pub(super) enum Command {
     },
     ExecutionRead(execution_reads::ReadCommand),
     ResultRead(results_reads::ResultReadCommand),
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "private execution consumers follow in WE-P04/06")
-    )]
+
     Execution(execution::ExecutionCommand),
     Allocation(allocations::AllocationCommand),
     #[cfg_attr(
@@ -210,6 +207,10 @@ impl Command {
             | Command::ReadRetry(..)
             | Command::ShowJob(..)
             | Command::ListJobs(..)
+            | Command::Preparation(
+                preparation::PreparationCommand::QueryActiveInstallation(..)
+                | preparation::PreparationCommand::QueryActiveReadiness(..),
+            )
             | Command::InputFileKnown(..)
             | Command::JobAuditBatch(..) => Keeps,
             // In-memory pins plus a forward clock write; finish rechecks expiry

@@ -28,8 +28,8 @@ mod support_validation;
 mod values;
 pub(crate) use preparation_validation::{
     AccessPrerequisite, AssetClosure, DeclaredAccelerator, DeclaredArch, DeclaredOs,
-    RealizationDescriptor, RealizationKind, ReleaseStage, VerifyProbe,
-    validate_manifest_relative_path,
+    HybridComponentRole, PythonArchitecture, RealizationDescriptor, RealizationKind, ReleaseStage,
+    VerifyProbe, validate_manifest_relative_path,
 };
 #[cfg(test)]
 pub(crate) use preparation_validation::{AssetFileSpec, RealizationComponent};
@@ -42,6 +42,12 @@ use schema_validation::*;
 use section_validation::*;
 use support_validation::*;
 use values::*;
+
+#[cfg(test)]
+pub(crate) fn check_fixture_realization(document: &[u8]) -> Result<(), CatalogError> {
+    let value = decode_json(document).map_err(|_| CatalogError::InvalidPackage)?;
+    validate_realization(&value, ReleaseStage::Released).map(drop)
+}
 
 fn part_set_validator(validator: &Value) -> bool {
     validator["id"] == PART_SET_OUTPUT_VALIDATOR_ID

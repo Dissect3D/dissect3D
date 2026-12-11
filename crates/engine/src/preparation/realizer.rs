@@ -35,6 +35,20 @@ pub(super) struct StagedRuntime {
 
 pub(super) trait RuntimeRealizer: Send + Sync {
     fn kind(&self) -> RealizationKind;
+
+    /// Bound the full staging write before any member can reach disk.
+    fn staging_bytes(
+        &self,
+        _manifest: &RealizationDescriptor,
+        blobs: &VerifiedBlobSet,
+        _staging: &StagingDir<'_>,
+    ) -> Result<u64, PreparationError> {
+        blobs
+            .iter()
+            .try_fold(0_u64, |total, blob| total.checked_add(blob.length()))
+            .ok_or(ErrorCode::CapacityExceeded)
+    }
+
     fn realize(
         &self,
         manifest: &RealizationDescriptor,

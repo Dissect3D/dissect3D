@@ -226,6 +226,9 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
     if (not _bounded(hello["adapter_id"], 128) or not _bounded(hello["adapter_revision"], 128)
             or not _features(hello["features"])):
         raise ValueError("invalid adapter identity")
+    hello["features"] = list(dict.fromkeys([*hello["features"], "release_outcome"]))
+    if not _features(hello["features"]):
+        raise ValueError("too many adapter features")
     hello["worker_build_sha256"] = compute_host_build_sha256()
     reporter.send("hello", hello)
     events = Queue()
@@ -239,6 +242,8 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
     executed = False
     load_reply = None
     loaded = False
+    candidate_sent = False
+    completing_candidate = False
     released = False
     cancel = None
     shutdown = None
@@ -257,6 +262,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
                         _report_guard(network_denial)
                     reporter.send(event, value, reply=load_reply if load_event else None,
                                   assignment=assignment)
+                    candidate_sent = event == "candidate"
                     loaded = loaded or event == "loaded"
                     continue
                 break
@@ -267,7 +273,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
             if kind == "ping":
                 reporter.send("pong", {}, reply=reply)
             elif kind == "configure" and resolution_handle is None:
-                if not set(payload["features"]).issubset(hello["features"]):
+                if "release_outcome" not in payload["features"] or not set(payload["features"]).issubset(hello["features"]):
                     raise ValueError("incompatible features")
                 resolution_handle = payload["resolution_handle"]
                 reporter.send("configured", {"accepted": True}, reply=reply)
@@ -323,6 +329,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
                 if active is None:
                     break
             elif kind == "shutdown":
+                completing_candidate = candidate_sent and payload["reason"] == "attempt_complete"
                 shutdown = reply
                 if active is None:
                     break
@@ -334,7 +341,18 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
             released = True
             network_already_denied = _network_was_denied(network_denial)
             fallback_already_denied = context.denied_fallback
-            if adapter.release(context).get("released") is not True:
+            try:
+                release_result = adapter.release(context)
+            except Exception:
+                if not (completing_candidate and cancel is None and _network_was_denied(network_denial)):
+                    raise
+                release_result = None
+            if completing_candidate and cancel is None and _network_was_denied(network_denial):
+                _report_guard(network_denial)
+                reporter.send("release_failed", {"code": "network_denied"}, reply=shutdown,
+                              assignment=assignment)
+                return 0
+            if release_result.get("released") is not True:
                 raise ValueError("adapter failed to release")
             if cancel is not None or not network_already_denied:
                 _check_network(network_denial)
@@ -345,7 +363,8 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
             reporter.send("cancel_ack", {"observed": True}, reply=cancel, assignment=assignment)
         else:
             if loaded:
-                reporter.send("released", {"grant_id": grant_id}, assignment=assignment)
+                reporter.send("released", {"grant_id": grant_id},
+                              reply=shutdown if completing_candidate else None, assignment=assignment)
             reporter.send("shutdown_ack", {"observed": True}, reply=shutdown)
         return 0
     finally:

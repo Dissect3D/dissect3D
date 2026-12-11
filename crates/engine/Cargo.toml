@@ -26,6 +26,10 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws
 futures-util = "=0.3.34"
 # FEAT-08a acquisition; redirects are followed by the engine, never reqwest.
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std", "hash"] }
+tar = { version = "=0.4.46", default-features = false }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
 # build.rs: the r2 fixture worker's build-closure digest (WE-P05/3).

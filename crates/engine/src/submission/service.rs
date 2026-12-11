@@ -1,7 +1,7 @@
 //! Engine-owned submission orchestration; files never cross into the actor.
 
 use super::SubmissionError;
-use super::admission::{AdmissionError, PreparedAdmissionSet, build_candidate};
+use super::admission::{AdmissionError, PreparedAdmission, PreparedAdmissionSet, build_candidate};
 use super::equivalence::SubmittedJobRequest;
 use crate::{AuthContext, Store, support::Catalog};
 use dissect3d_api::{AcceptanceReceipt, ErrorCode, IdempotencyKey, JobRequest};
@@ -123,7 +123,16 @@ impl SubmissionService {
         key: IdempotencyKey,
         source: dissect3d_api::JobId,
     ) -> Result<dissect3d_api::ExecutionAcceptance, SubmissionError> {
+        let live_readiness = self.preparation.clone().map(|preparation| {
+            let catalog = self.catalog.clone();
+            let check: crate::store::retry::LiveReadinessCheck = Arc::new(move |retained| {
+                catalog.matches_snapshot(&retained.selection)
+                    && preparation.prepared_execution(retained).is_ok()
+            });
+            check
+        });
         let prerequisites = crate::store::retry::RetryPrerequisites {
+            live_readiness,
             prepared: self.prepared.retry_selections(),
             reconciled: self.inputs.is_reconciled() && self.jobs.is_reconciled(),
         };
@@ -248,6 +257,7 @@ impl SubmissionService {
         let test_hooks = self.test_hooks.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let production;
             let prepared = match prepared.for_request(&catalog, request.base()) {
                 Ok(prepared) => prepared,
                 // C-07: an unprepared production selection reports its gate
@@ -257,12 +267,21 @@ impl SubmissionService {
                 Err(
                     error @ (AdmissionError::NotPrepared | AdmissionError::UnsupportedSelection),
                 ) => {
-                    if let Some(preparation) = &preparation {
-                        preparation
-                            .admit_job(&auth, request.base())
-                            .map_err(SubmissionError::from)?;
-                    }
-                    return Err(admission_error(error));
+                    let Some(preparation) = &preparation else {
+                        return Err(admission_error(error));
+                    };
+                    let Some((selection, readiness)) = preparation
+                        .admit_job(&auth, request.base())
+                        .map_err(SubmissionError::from)?
+                    else {
+                        return Err(admission_error(error));
+                    };
+                    production = PreparedAdmission::from_verified_profile(
+                        selection,
+                        readiness,
+                        &catalog.revision,
+                    );
+                    &production
                 }
                 Err(error) => return Err(admission_error(error)),
             };

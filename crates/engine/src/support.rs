@@ -111,10 +111,6 @@ pub(crate) struct RuntimeRecord {
     pub(crate) description: String,
     pub(crate) test_only: bool,
     pub(crate) declaration: dissect3d_api::DeclarationValue,
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "read only by the test-support adapter host")
-    )]
     pub(crate) declared_cpu_fallbacks: Vec<String>,
     /// FEAT-08a: released (immutable pins) or development declaration.
     pub(crate) release_stage: declarations::ReleaseStage,
@@ -138,10 +134,6 @@ pub(crate) struct TaskBindingRecord {
     pub(crate) description: String,
     pub(crate) binding: dissect3d_api::DeclarationValue,
     pub(crate) task_shape: Option<crate::domain::adapter_platform::TaskShape>,
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "read only by the test-support adapter host")
-    )]
     pub(crate) output_policy: Option<crate::domain::adapter_platform::PartSetOutputPolicy>,
     pub(crate) schemas: Vec<SchemaAttachment>,
     pub(crate) unresolved_paths: Vec<String>,
@@ -312,6 +304,19 @@ impl Catalog {
         self.runtimes.get(reference)
     }
 
+    pub(crate) fn resolve_job_request(
+        &self,
+        request: &dissect3d_api::JobRequest,
+    ) -> Result<ResolvedSelection, DiscoveryError> {
+        self.resolve(&Selection {
+            support_ref: request.support_ref.clone(),
+            task: TaskKey::new(&request.task.id, &request.task.version)
+                .map_err(|_| DiscoveryError::InvalidRequest)?,
+            runtime_ref: request.runtime_ref.clone(),
+            variant: request.variant.clone(),
+        })
+    }
+
     pub(crate) fn resolve(
         &self,
         selection: &Selection,
@@ -427,6 +432,7 @@ pub fn check_controlled_packages(
                 realization_kind: runtime.realization.as_ref().map(|r| match r.kind {
                     RealizationKind::WheelClosure => "wheel_closure",
                     RealizationKind::CuratedBundle => "curated_bundle",
+                    RealizationKind::Hybrid => "hybrid",
                 }),
                 verify_probes: runtime
                     .realization

@@ -12,9 +12,12 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 
 mod directories;
+#[cfg(windows)]
+pub(crate) use directories::installation_depth;
 pub use directories::{
-    StagingSweep, StagingSweepTurn, discard_preparation_candidate, publish_immutable_dir,
-    return_preparation_candidate, sweep_staging_dir_bounded,
+    StagingSweep, StagingSweepTurn, discard_preparation_candidate, installation_exists,
+    publish_immutable_dir, return_preparation_candidate, return_short_runtime_candidate,
+    runtime_short_id, sweep_staging_dir_bounded,
 };
 pub(crate) use directories::{is_installation_file, open_installation_file};
 
@@ -377,6 +380,154 @@ impl StagedPreparationFile {
             executable,
         }
     }
+
+    pub fn path(&self) -> &RelativePath {
+        &self.path
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub fn executable(&self) -> bool {
+        self.executable
+    }
+}
+
+/// Stream one bounded archive member into the operation's private staging
+/// tree and close its handle before publishing its name.
+pub fn stage_preparation_entry(
+    root: &OwnedRoot,
+    destination: &RelativePath,
+    source: impl Read,
+    length: u64,
+    executable: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<StagedPreparationFile, PlatformError> {
+    stage_entry(
+        root,
+        destination,
+        source,
+        length,
+        executable,
+        cancelled,
+        false,
+    )
+}
+
+/// Replace only a private runtime member during application of an overlay.
+pub fn stage_preparation_entry_replace(
+    root: &OwnedRoot,
+    destination: &RelativePath,
+    source: impl Read,
+    length: u64,
+    executable: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<StagedPreparationFile, PlatformError> {
+    stage_entry(
+        root,
+        destination,
+        source,
+        length,
+        executable,
+        cancelled,
+        true,
+    )
+}
+
+fn stage_entry(
+    root: &OwnedRoot,
+    destination: &RelativePath,
+    mut source: impl Read,
+    length: u64,
+    executable: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+    replace: bool,
+) -> Result<StagedPreparationFile, PlatformError> {
+    use std::sync::atomic::Ordering;
+    let mut parts = destination.components();
+    if parts.next() != Some("staging") || parts.next() != Some("prep") {
+        return Err(PlatformError::InvalidPath);
+    }
+    let operation = parts.next().ok_or(PlatformError::InvalidPath)?;
+    match (parts.next(), parts.next(), replace) {
+        (Some("runtime"), Some(_), _) | (Some("hybrid-manifest.json"), None, false) => {}
+        _ => return Err(PlatformError::InvalidPath),
+    }
+    let partial = RelativePath::parse(format!("staging/prep/{operation}/.component.partial"))?;
+    let mut writer = root.begin_bounded_input(&partial, length)?;
+    let result = (|| {
+        let mut hasher = Sha256::new();
+        let mut read = 0_u64;
+        let mut buffer = vec![0; CHUNK_BYTES];
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(PlatformError::Busy);
+            }
+            let count = source
+                .read(&mut buffer)
+                .map_err(|_| PlatformError::InvalidFile)?;
+            if count == 0 {
+                break;
+            }
+            read = read
+                .checked_add(count as u64)
+                .ok_or(PlatformError::InvalidFile)?;
+            if read > length {
+                return Err(PlatformError::InvalidFile);
+            }
+            let mut full = false;
+            writer
+                .write_chunk_using(&buffer[..count], |file, bytes| {
+                    std::io::Write::write_all(file, bytes)
+                        .inspect_err(|error| full = is_full(error))
+                })
+                .map_err(|error| {
+                    if full {
+                        PlatformError::StorageFull
+                    } else {
+                        error
+                    }
+                })?;
+            hasher.update(&buffer[..count]);
+        }
+        if read != length {
+            return Err(PlatformError::InvalidFile);
+        }
+        if replace {
+            match root.remove_durable(destination) {
+                Ok(()) | Err(PlatformError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        writer.finish_closed_entry(destination, |_| Ok(()))?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            let file = root.open_read_only(destination)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| PlatformError::Io)?;
+            file.sync_all()
+                .map_err(crate::input_files::map_barrier_error)?;
+        }
+        Ok(StagedPreparationFile::new(
+            destination.clone(),
+            hex(&hasher.finalize()),
+            length,
+            executable,
+        ))
+    })();
+    if result.is_err() {
+        match root.remove_durable(&partial) {
+            Ok(()) | Err(PlatformError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    result
 }
 
 /// Materialize one verified blob inside a private preparation tree. Verify

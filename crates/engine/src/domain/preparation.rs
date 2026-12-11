@@ -189,6 +189,26 @@ pub(crate) enum ReadinessInvalidationReason {
     OfflineIsolationUnavailable,
 }
 
+impl ReadinessInvalidationReason {
+    pub(crate) fn finding(self) -> ObservationReason {
+        let code = match self {
+            Self::AssetIntegrityFailed => "asset_integrity_failed",
+            Self::RuntimeIntegrityFailed => "runtime_integrity_failed",
+            Self::HostEnvironmentChanged => "host_environment_changed",
+            Self::ConformanceKitVersionChanged => "conformance_kit_version_changed",
+            Self::OfflineDependencyMissing => "offline_dependency_missing",
+            Self::PolicyRevisionChanged => "policy_revision_changed",
+            Self::CoverageRevisionChanged => "coverage_revision_changed",
+            Self::OfflineIsolationUnavailable => "offline_isolation_unavailable",
+        };
+        ObservationReason {
+            code: code.into(),
+            field: "readiness".into(),
+            guidance: "verify_the_selected_realization".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadinessScope {

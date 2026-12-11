@@ -32,7 +32,7 @@ impl Terminal {
     pub fn open() -> io::Result<Self> {
         let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
         // SAFETY: `posix_openpt` returns a new descriptor or -1.
-        let master = unsafe { libc::posix_openpt(flags) };
+        let master = unsafe { libc::posix_openpt(flags | libc::O_NONBLOCK) };
         if master < 0 {
             return Err(io::Error::last_os_error());
         }

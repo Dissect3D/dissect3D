@@ -621,16 +621,41 @@ async fn run_engine_inner(
     #[cfg(not(feature = "test-support"))]
     let resource_management = false;
     // The execution controller, when this host composes one (WE-P07/3).
-    #[cfg(feature = "test-support")]
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
     let server = match composition {
         Composition::Catalog(catalog) => {
-            HttpServer::bind_with_catalog_and_resources(
+            let preparation = Arc::new(crate::preparation::PreparationService::live(
+                store.clone(),
+                catalog.clone(),
+                resources.clone(),
+            ));
+            if catalog
+                .models
+                .values()
+                .any(|model| !model.test_only && model.adapter_entrypoint.is_some())
+                && catalog
+                    .runtimes
+                    .values()
+                    .any(|runtime| !runtime.test_only && runtime.realization.is_some())
+            {
+                execution = Some(
+                    start_catalog_execution(
+                        store.clone(),
+                        catalog.clone(),
+                        preparation.clone(),
+                        resources.clone(),
+                    )
+                    .await?,
+                );
+            }
+            HttpServer::bind_catalog_execution(
                 &service_root,
                 store.clone(),
                 CorePolicy::default(),
                 catalog,
                 resources,
+                preparation,
+                execution.clone(),
             )
             .await
         }
@@ -902,7 +927,6 @@ async fn run_engine_inner(
     // WE-005: running attempts stop within the same core deadline, before
     // the final store/session completion. An early end (HTTP failure) still
     // stops them, with a fresh bounded deadline; its result is an error anyway.
-    #[cfg(feature = "test-support")]
     let execution_stop = match &execution {
         Some(handle) => {
             let deadline = match &end {
@@ -942,7 +966,6 @@ async fn run_engine_inner(
         }
     });
     // Uncertain worker cleanup is never a clean shutdown (WE-005).
-    #[cfg(feature = "test-support")]
     let result = result.and(
         if execution_stop == crate::execution::controller::ShutdownOutcome::Clean {
             Ok(())
@@ -965,6 +988,47 @@ async fn run_engine_inner(
     result
 }
 
+async fn start_catalog_execution(
+    store: Arc<Store>,
+    catalog: Arc<crate::support::Catalog>,
+    preparation: Arc<crate::preparation::PreparationService>,
+    resources: Arc<ResourceMonitor>,
+) -> Result<Arc<crate::execution::controller::ExecutionHandle>, StartupError> {
+    use crate::execution::{
+        controller, loaded::LoadedWorkers, production_source::ProductionAttemptSource,
+    };
+    let root = store.preparation_root();
+    let recover_from = Arc::clone(&root);
+    let recovery_store = Arc::clone(&store);
+    let recovered = tokio::task::spawn_blocking(move || {
+        crate::execution::recovery::reconcile_all(&recovery_store, &recover_from)
+    })
+    .await
+    .map_err(|_| StartupError::Runtime)?
+    .map_err(|_| StartupError::Store)?;
+    let loaded = Arc::new(LoadedWorkers::default());
+    restore_holds(&recovered.holds, &loaded, &resources);
+    let source = Arc::new(ProductionAttemptSource::new(
+        store.clone(),
+        catalog,
+        preparation,
+        resources.clone(),
+        loaded.clone(),
+    ));
+    let handle = controller::start_prepared(
+        controller::ExecutionDependencies {
+            store,
+            root,
+            source,
+            limits: controller::ExecutionLimits::CONTROLLED,
+        },
+        loaded,
+        resources,
+    );
+    handle.adopt_holds(recovered.holds);
+    Ok(Arc::new(handle))
+}
+
 enum LifetimeEnd {
     Shutdown(Result<Instant, StartupError>),
     HttpEnded,
@@ -974,7 +1038,6 @@ enum LifetimeEnd {
 /// unresolved (FEAT-07b T-05): tracked memory at the GPU's current ordinal,
 /// unconfirmed cleanup (unattributed if the GPU is absent), and a recorded reclamation fault on the GPU. The
 /// Store excludes their devices independently of this view.
-#[cfg(feature = "test-support")]
 fn restore_holds(
     holds: &[crate::execution::recovery::UnresolvedHold],
     loaded: &crate::execution::loaded::LoadedWorkers,
@@ -996,7 +1059,6 @@ fn restore_holds(
     }
 }
 
-#[cfg(feature = "test-support")]
 fn restore_device_fault(
     grant: &crate::store::allocations::AllocationGrant,
     reason: Option<&str>,
@@ -1014,7 +1076,6 @@ fn restore_device_fault(
     }
 }
 
-#[cfg(feature = "test-support")]
 fn restore_hold(
     key: &str,
     profile: crate::execution::loaded::LoadedProfile,

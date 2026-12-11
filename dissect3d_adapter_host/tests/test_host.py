@@ -332,7 +332,7 @@ class Probe:
                     watchdog.start()
                     try:
                         worker.stdin.write(command(1, "configure", dict(
-                            resolution_handle=str(resolution), features=[],
+                            resolution_handle=str(resolution), features=["release_outcome"],
                             limits=dict(frame_bytes=65536, buffered_frames=32))))
                         worker.stdin.write(command(2, "load", dict(
                             grant_id="grt_" + "4" * 32, resolution_handle=str(resolution)),
@@ -550,7 +550,7 @@ class Probe:
                     hello = receive("hello")
                     self.assertEqual(hello["adapter_id"], "probe")
                     self.assertEqual(hello["worker_build_sha256"], compute_host_build_sha256())
-                    send("configure", dict(resolution_handle=str(resolution), features=[],
+                    send("configure", dict(resolution_handle=str(resolution), features=["release_outcome"],
                                            limits=dict(frame_bytes=65536, buffered_frames=32)), 1)
                     receive("configured")
                     grant = "grt_" + "4" * 32
@@ -738,7 +738,7 @@ class Gated:
                             worker.stdin.write(json.dumps(frame).encode() + b"\n")
                             worker.stdin.flush()
 
-                        send("configure", dict(resolution_handle=str(resolution), features=[],
+                        send("configure", dict(resolution_handle=str(resolution), features=["release_outcome"],
                                                limits=dict(frame_bytes=65536,
                                                            buffered_frames=32)), 1)
                         worker.stdout.readline(65537)

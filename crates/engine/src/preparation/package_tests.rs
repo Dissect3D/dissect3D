@@ -134,8 +134,9 @@ fn representative_windows_package_loads_before_and_after_publication() {
     }
 
     probe(&root, &staged);
-    let installed =
-        RelativePath::parse("installations/runtimes/rtp_package/rel_op_package").unwrap();
+    let short_id =
+        dissect3d_platform::preparation_files::runtime_short_id("rtp_package", "rel_op_package");
+    let installed = RelativePath::parse(format!("installations/r/{short_id}")).unwrap();
     let started = Instant::now();
     publish_immutable_dir(&root, &staged, &installed).unwrap();
     println!("sealed and published in {:?}", started.elapsed());

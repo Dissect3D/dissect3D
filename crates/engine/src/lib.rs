@@ -48,7 +48,9 @@ pub use credentials::{AuthContext, VerifiedEnrollment};
 #[cfg(feature = "test-support")]
 pub use execution::controller::ExecutionTestHolds;
 #[cfg(feature = "test-support")]
-pub use execution::polling_refresh::{POLLING_REFRESH_BODY, POLLING_REFRESH_REQUEST};
+pub use execution::polling_refresh::{
+    POLLING_REFRESH_ACK, POLLING_REFRESH_NONCE_BYTES, POLLING_REFRESH_REQUEST,
+};
 #[cfg(feature = "test-support")]
 pub use execution_fixture::preparation::prepare_execution_fixture;
 #[cfg(feature = "test-support")]

@@ -5,7 +5,8 @@
 )]
 
 use dissect3d_platform::preparation_files::{
-    BLOB_DIRECTORY, BlobError, StagedPreparationFile, StagingSweep, publish_immutable_dir,
+    BLOB_DIRECTORY, BlobError, StagedPreparationFile, StagingSweep, discard_preparation_candidate,
+    publish_immutable_dir, return_short_runtime_candidate, runtime_short_id,
     sweep_staging_dir_bounded, verify_installed_preparation_file,
     verify_installed_preparation_membership,
 };
@@ -166,6 +167,53 @@ fn a_sealed_installation_is_listed_and_verified_in_place() {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
+}
+
+#[test]
+fn shortened_runtime_publication_seals_and_refuses_prefix_collisions() {
+    let parent = tempfile::tempdir().unwrap();
+    let root =
+        OwnedRoot::create_private(&parent.path().join("root"), RootPurpose::EngineData).unwrap();
+    let staged = RelativePath::parse("staging/prep/op_short").unwrap();
+    let file = RelativePath::parse("staging/prep/op_short/runtime/interpreter").unwrap();
+    root.write_recovery_record(&file, b"original").unwrap();
+    for bad in ["123", "Abcdef0123456789", "gggggggggggggggg"] {
+        let target = RelativePath::parse(format!("installations/r/{bad}")).unwrap();
+        assert_eq!(
+            publish_immutable_dir(&root, &staged, &target),
+            Err(PlatformError::InvalidPath)
+        );
+    }
+    let short_id = runtime_short_id("rtp_short", "rel_op_short");
+    assert_eq!(short_id, "60983963e8aa09b0");
+    let installed = RelativePath::parse(format!("installations/r/{short_id}")).unwrap();
+    publish_immutable_dir(&root, &staged, &installed).unwrap();
+    let installed_file =
+        RelativePath::parse(format!("{}/runtime/interpreter", installed.as_str())).unwrap();
+    let expected =
+        StagedPreparationFile::new(installed_file.clone(), sha256_hex(b"original"), 8, false);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    verify_installed_preparation_file(&root, &expected, &cancelled).unwrap();
+    verify_installed_preparation_membership(&root, &installed, [&expected], &cancelled).unwrap();
+    root.write_recovery_record(&file, b"contender").unwrap();
+    assert!(publish_immutable_dir(&root, &staged, &installed).is_err());
+    assert_eq!(
+        return_short_runtime_candidate(&root, &installed, &staged, "rtp_short"),
+        Err(PlatformError::Busy)
+    );
+    verify_installed_preparation_file(&root, &expected, &cancelled).unwrap();
+    discard_preparation_candidate(&root, &staged).unwrap();
+    assert_eq!(
+        return_short_runtime_candidate(&root, &installed, &staged, "rtp_other"),
+        Err(PlatformError::InvalidPath)
+    );
+    return_short_runtime_candidate(&root, &installed, &staged, "rtp_short").unwrap();
+    assert!(!root.path().join(installed.as_str()).exists());
+    assert_eq!(
+        std::fs::read(root.path().join(file.as_str())).unwrap(),
+        b"original"
+    );
+    discard_preparation_candidate(&root, &staged).unwrap();
 }
 
 #[cfg(unix)]

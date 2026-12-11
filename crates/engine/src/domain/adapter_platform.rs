@@ -5,6 +5,16 @@
 //! types. Depends only on `dissect3d-api` and the standard library.
 use dissect3d_api::ValidationFinding;
 
+/// The shared Python host evaluates PEP 604 union annotations at import time.
+pub(crate) fn supports_host_python(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.next() == Some("3")
+        && parts
+            .next()
+            .and_then(|minor| minor.parse::<u16>().ok())
+            .is_some_and(|minor| minor >= 10)
+}
+
 /// Closed `support.tasks[].task_shape` enum (`C-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TaskShape {

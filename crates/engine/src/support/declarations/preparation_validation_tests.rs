@@ -60,6 +60,49 @@ fn realization() -> serde_json::Value {
     })
 }
 
+#[test]
+fn hybrid_requires_a_pinned_interpreter_and_binary_wheels() {
+    let mut hybrid = realization();
+    hybrid["kind"] = "hybrid".into();
+    let mut interpreter = hybrid["components"][0].clone();
+    interpreter["role"] = "interpreter_archive".into();
+    interpreter["name"] = "python".into();
+    interpreter["filename"] = "python.tar.gz".into();
+    let mut overlay = interpreter.clone();
+    overlay["role"] = "overlay".into();
+    overlay["name"] = "maintainer-overlay".into();
+    overlay["filename"] = "overlay.zip".into();
+    hybrid["components"]
+        .as_array_mut()
+        .unwrap()
+        .extend([interpreter, overlay]);
+    assert!(validate_realization(&json(hybrid.clone()), ReleaseStage::Released).is_ok());
+    for change in [
+        (0, "role", "overlay"),
+        (0, "filename", "torch-2.4.1-cp312-cp312-win_amd64.whl"),
+        (
+            0,
+            "filename",
+            "torch-2.4.1-cp311-cp311-manylinux_x86_64.whl",
+        ),
+        (
+            1,
+            "sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (2, "role", "interpreter_archive"),
+        (2, "filename", "patch-1.0-py3-none-any.whl"),
+        (2, "role", "arbitrary"),
+    ] {
+        let mut invalid = hybrid.clone();
+        invalid["components"][change.0][change.1] = change.2.into();
+        assert!(
+            validate_realization(&json(invalid), ReleaseStage::Released).is_err(),
+            "{change:?}"
+        );
+    }
+}
+
 fn asset(extra: serde_json::Value) -> Value {
     let mut base = serde_json::json!({
         "id": "weights", "kind": "weights", "source": "https://huggingface.co/org/model",

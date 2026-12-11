@@ -29,6 +29,8 @@ pub const WITNESS_DIR_ENV: &str = "DISSECT3D_NATIVE_WITNESS_DIR";
 pub const RECEIPT: &str = "receipt";
 /// Marker: the foreground CLI entered ordinary accepted observation.
 pub const OBSERVATION_STARTED: &str = "observation-started";
+/// Marker: the armed foreground observer validated a real job read.
+pub const OBSERVATION_READ: &str = "observation-read";
 /// Marker: the reader is holding ordinary native dequeue.
 pub const DEQUEUE_FENCED: &str = "dequeue-fenced";
 /// Marker: the reader received an arming request and holds it.
@@ -77,11 +79,14 @@ impl NativeWitness {
     /// The body of a published marker or release.
     pub fn read(&self, name: &str) -> Option<String> {
         let path = self.dir.join(name);
-        let length = std::fs::metadata(&path).ok()?.len();
-        if length > MARKER_LIMIT {
-            return None;
-        }
-        std::fs::read_to_string(path).ok()
+        use std::io::Read;
+        let mut body = String::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(MARKER_LIMIT + 1)
+            .read_to_string(&mut body)
+            .ok()?;
+        (body.len() as u64 <= MARKER_LIMIT).then_some(body)
     }
 
     /// Whether `name` has been published.

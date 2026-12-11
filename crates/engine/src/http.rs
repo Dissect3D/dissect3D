@@ -188,6 +188,24 @@ impl HttpServer {
         resources: Arc<ResourceMonitor>,
         preparation: PreparationFactory,
     ) -> Result<Self, HttpError> {
+        let preparation = Arc::new(preparation(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
+        Self::bind_catalog_execution(root, store, policy, catalog, resources, preparation, None)
+            .await
+    }
+
+    pub(crate) async fn bind_catalog_execution(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        resources: Arc<ResourceMonitor>,
+        preparation: Arc<crate::preparation::PreparationService>,
+        execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
+    ) -> Result<Self, HttpError> {
         #[cfg(feature = "test-support")]
         return Self::bind_inner(
             root,
@@ -195,7 +213,7 @@ impl HttpServer {
             policy,
             catalog,
             None,
-            None,
+            execution,
             resources,
             None,
             preparation,
@@ -208,7 +226,7 @@ impl HttpServer {
             policy,
             catalog,
             (),
-            None,
+            execution,
             resources,
             preparation,
         )
@@ -223,6 +241,12 @@ impl HttpServer {
         catalog: Arc<Catalog>,
         readiness: PreparedReadiness,
     ) -> Result<Self, HttpError> {
+        let resources = ResourceMonitor::disabled();
+        let preparation = Arc::new(crate::preparation::PreparationService::live(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
         Self::bind_inner(
             root,
             store,
@@ -230,9 +254,9 @@ impl HttpServer {
             catalog,
             Some((readiness, Vec::new())),
             None,
-            ResourceMonitor::disabled(),
+            resources,
             None,
-            Box::new(crate::preparation::PreparationService::live),
+            preparation,
         )
         .await
     }
@@ -281,6 +305,11 @@ impl HttpServer {
         resources: Arc<ResourceMonitor>,
         device: Option<FixtureDevice>,
     ) -> Result<Self, HttpError> {
+        let preparation = Arc::new(crate::preparation::PreparationService::live(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
         Self::bind_inner(
             root,
             store,
@@ -290,7 +319,7 @@ impl HttpServer {
             Some(execution),
             resources,
             device,
-            Box::new(crate::preparation::PreparationService::live),
+            preparation,
         )
         .await
     }
@@ -309,7 +338,7 @@ impl HttpServer {
         execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
         resources: Arc<ResourceMonitor>,
         #[cfg(feature = "test-support")] device: Option<FixtureDevice>,
-        preparation: PreparationFactory,
+        preparation: Arc<crate::preparation::PreparationService>,
     ) -> Result<Self, HttpError> {
         let tls = TlsMaterial::load_or_create(root).map_err(|_| HttpError::Tls)?;
         let request_timeout = Duration::from_millis(u64::from(policy.request_timeout_ms));
@@ -351,18 +380,15 @@ impl HttpServer {
                         }),
                     ))
                 }
-                None => Arc::new(crate::support::PhaseTwoFacts),
+                None => Arc::new(crate::execution::production_source::ProductionFacts),
             },
+            #[cfg(not(feature = "test-support"))]
+            Some(_) => Arc::new(crate::execution::production_source::ProductionFacts),
             _ => Arc::new(crate::support::PhaseTwoFacts),
         };
         let jobs = Arc::new(crate::jobs::JobsService::new(
             store.clone(),
             diagnostic_root.clone(),
-        ));
-        let preparation = Arc::new(preparation(
-            store.clone(),
-            catalog.clone(),
-            resources.clone(),
         ));
         let observations = preparation.observations(observations);
         let submissions = Arc::new(
@@ -378,27 +404,30 @@ impl HttpServer {
         );
         // Resource management is active only on the explicit execution host.
         #[cfg(feature = "test-support")]
-        let unload = execution.as_ref().map(|handle| {
-            Arc::new(
-                crate::execution::unload::UnloadService::new(
-                    store.clone(),
-                    catalog.clone(),
-                    handle.loaded(),
-                    resources.clone(),
-                    {
-                        let wake = handle.wake.clone();
-                        Box::new(move || {
-                            let _ = wake.try_send(());
-                        })
-                    },
+        let unload = execution
+            .as_ref()
+            .filter(|_| prepared_readiness.is_some())
+            .map(|handle| {
+                Arc::new(
+                    crate::execution::unload::UnloadService::new(
+                        store.clone(),
+                        catalog.clone(),
+                        handle.loaded(),
+                        resources.clone(),
+                        {
+                            let wake = handle.wake.clone();
+                            Box::new(move || {
+                                let _ = wake.try_send(());
+                            })
+                        },
+                    )
+                    .with_recovery(
+                        handle.hold_queue(),
+                        handle.shutdown_clock(),
+                        diagnostic_root.clone(),
+                    ),
                 )
-                .with_recovery(
-                    handle.hold_queue(),
-                    handle.shutdown_clock(),
-                    diagnostic_root.clone(),
-                ),
-            )
-        });
+            });
         #[cfg(not(feature = "test-support"))]
         let unload = None;
         let state = Arc::new(ServiceState {

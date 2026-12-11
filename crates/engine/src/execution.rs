@@ -1,6 +1,5 @@
-//! Supervised worker execution (WE-P04, WE-P06). Only the explicit
-//! `test-support` execution host composes the controller and its routes; the
-//! normal engine keeps dispatch inactive.
+//! Supervised worker execution (WE-P04, WE-P06). Prepared catalog selections
+//! can dispatch through the controller. The empty normal catalog stays idle.
 //!
 //! `legality` is the pure session state machine, `progress` the pure
 //! coalescer, `supervisor` owns one process and its timers, `launcher` is the
@@ -23,10 +22,9 @@ pub(crate) mod polling_refresh;
 // FEAT-06a S-17 receipt and worker gates; only the native witness host.
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_receipt_fixture;
+pub(crate) mod production_source;
 pub(crate) mod progress;
 pub(crate) mod reclamation;
-// Restart reconciliation; only the execution host composes it.
-#[cfg(feature = "test-support")]
 pub(crate) mod recovery;
 pub(crate) mod scheduler;
 pub(crate) mod shutdown;

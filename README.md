@@ -14,17 +14,17 @@ auth setup/status/revoke, and read-only model/runtime/task support discovery.
 submission grants; it does not upgrade an existing profile. Bounded durable
 queued submission, exact-request recovery and creator-private list/show are
 implemented. The normal production catalog is empty, so it supplies no prepared
-support for new jobs. Explicitly prepared CPU test support exercises those paths
-in a separate maintainer host.
-Discovery describes declared support, not installed or validated inference.
-Production model preparation, inference, production worker execution and result publication,
-graphical clients, plugins, and installers remain unimplemented.
+support for new jobs. Controlled tests prepare a declared profile, launch its
+managed Python worker, and download verified results through the local API.
+A separate maintainer host provides CPU fixture workers.
+The engine serves managed preparation and verification operations. For a catalog
+with a compatible, declared profile it stages digest-pinned components, verifies
+the installed files, and records readiness in the Store. The shipped catalog
+contains no models or runtime packages. Graphical clients, plugins, installers,
+and model inference qualification remain open.
 
-Worker execution and result publication exist as engine code that only an
-explicit maintainer test host runs. The maintainers' feature records hold exact
-contents, recorded evidence and open gates; they are not needed to build or
-verify the code. Recorded tests and explicit test support do not establish
-accepted platform or model support.
+The maintainers' feature records identify the tested code, host, and fixture
+for each acceptance result.
 
 - **Normal engine.** Dispatch is inactive: no worker runs and nothing is
   published. On both Unix and Windows it serves read-only committed-result

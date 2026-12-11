@@ -279,6 +279,7 @@ const TERMINAL: [&str; 5] = ["succeeded", "partial", "failed", "canceled", "inte
 
 /// The attempt's current facts, after its exact identity matched.
 pub(super) struct AttemptFacts {
+    pub(super) phase: String,
     pub(super) state: String,
     pub(super) revision: i64,
     pub(super) cleanup: String,
@@ -295,7 +296,7 @@ pub(super) fn read_attempt(
     let row: Option<Row> = sql(tx
         .query_row(
             "SELECT a.session_id,a.grant_id,a.cleanup_status,e.state,e.snapshot_revision,
-                    e.cleanup_reason,e.outcome_code
+                    e.cleanup_reason,e.outcome_code,e.phase
              FROM job_attempts a JOIN job_execution e USING(job_id)
              WHERE a.attempt_id=?1 AND a.job_id=?2",
             rusqlite::params![attempt.attempt_id, attempt.job_id.as_str()],
@@ -309,6 +310,7 @@ pub(super) fn read_attempt(
                         revision: r.get(4)?,
                         reason: r.get(5)?,
                         outcome: r.get(6)?,
+                        phase: r.get(7)?,
                     },
                 ))
             },

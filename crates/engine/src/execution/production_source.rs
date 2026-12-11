@@ -1,0 +1,572 @@
+//! Prepared execution over the retained Store resolution and a sealed model tree.
+
+use super::attempt_files::{AttemptInput, attempt_folder, prepare_attempt_files};
+use super::controller::{AttemptSource, PreparedAttempt};
+use super::launcher::PlatformLauncher;
+use super::legality::WorkerExpectation;
+use super::loaded::LoadedWorkers;
+use super::scheduler::Eligibility;
+use super::shutdown::ShutdownClock;
+use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
+use crate::domain::adapter_platform::PartSetPublishContext;
+use crate::domain::adapter_platform::supports_host_python;
+use crate::domain::publication_policy::PublicationLimitsMode;
+use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
+use crate::preparation::{PreparationService, PreparedExecution};
+use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
+use crate::store::Store;
+use crate::store::allocations::DispatchEvidence;
+use crate::store::execution::{DispatchRecord, QueuedCandidate};
+use crate::support::Catalog;
+use dissect3d_api::{AcceleratorKind, ResolvedJob};
+use dissect3d_platform::{OwnedRoot, RelativePath, WorkerCommand};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const HOST_PACKAGE: &str = "dissect3d_adapter_host";
+const HOST_BOOTSTRAP: &str = "import sys\nif sys.path and sys.path[0] == '':\n    del sys.path[0]\nimport runpy\nrunpy.run_module('dissect3d_adapter_host', run_name='__main__', alter_sys=True)";
+const HOST_FILES: [&str; 6] = [
+    "__init__.py",
+    "__main__.py",
+    "context.py",
+    "gate.py",
+    "host.py",
+    "protocol.py",
+];
+const MODULE_MAX: u64 = 1 << 20;
+
+pub(crate) struct ProductionFacts;
+
+impl crate::support::ObservationSource for ProductionFacts {
+    fn facts(&self, scope: &crate::support::InspectionScope) -> crate::support::ObservationFacts {
+        let mut facts = crate::support::ObservationFacts::phase_two(scope);
+        facts
+            .blockers
+            .retain(|reason| reason.code != "execution_unavailable");
+        facts
+    }
+}
+
+pub(crate) struct ProductionAttemptSource {
+    store: Arc<Store>,
+    root: Arc<OwnedRoot>,
+    catalog: Arc<Catalog>,
+    preparation: Arc<PreparationService>,
+    resources: Arc<ResourceMonitor>,
+    loaded: Arc<LoadedWorkers>,
+    guardian: Option<PathBuf>,
+    #[cfg(test)]
+    controlled_cpu: bool,
+}
+
+impl ProductionAttemptSource {
+    pub(crate) fn new(
+        store: Arc<Store>,
+        catalog: Arc<Catalog>,
+        preparation: Arc<PreparationService>,
+        resources: Arc<ResourceMonitor>,
+        loaded: Arc<LoadedWorkers>,
+    ) -> Self {
+        let root = store.preparation_root();
+        let guardian = if cfg!(unix) {
+            std::env::current_exe()
+                .ok()
+                .map(|program| program.with_file_name("dissect3d-worker-guardian"))
+        } else {
+            None
+        };
+        Self {
+            store,
+            root,
+            catalog,
+            preparation,
+            resources,
+            loaded,
+            guardian,
+            #[cfg(test)]
+            controlled_cpu: false,
+        }
+    }
+
+    fn captured(&self, retained: &str) -> Result<ResolvedJob, ()> {
+        let resolved: ResolvedJob = serde_json::from_str(retained).map_err(|_| ())?;
+        let selected = &resolved.selection;
+        let model = self.catalog.model(&selected.support_ref).ok_or(())?;
+        let runtime = self.catalog.runtime(&selected.runtime_ref).ok_or(())?;
+        if model.test_only
+            || runtime.test_only
+            || runtime.declaration["execution_kind"] != "managed_python"
+            || !runtime
+                .realization
+                .as_ref()
+                .is_some_and(|runtime| supports_host_python(&runtime.python_spec.version))
+        {
+            return Err(());
+        }
+        if !self.catalog.matches_snapshot(selected) {
+            return Err(());
+        }
+        Ok(resolved)
+    }
+
+    fn command(
+        &self,
+        installation: &PreparedExecution,
+        module: &str,
+        class: &str,
+        adapter_digest: &str,
+        scratch: &Path,
+    ) -> Result<(WorkerCommand, String), ()> {
+        let adapter = member_path(
+            &installation.module_dir,
+            &format!("{}.py", module.replace('.', "/")),
+        )?;
+        let (source, _) = self.read_module(installation, &adapter, Some(adapter_digest))?;
+        let mut host_digest = Sha256::new();
+        for name in HOST_FILES {
+            let path = member_path(&installation.module_dir, &format!("{HOST_PACKAGE}/{name}"))?;
+            let (_, bytes) = self.read_module(installation, &path, None)?;
+            host_digest.update(name.as_bytes());
+            host_digest.update(b"\n");
+            host_digest.update(bytes);
+            host_digest.update(b"\n");
+        }
+        let mut command = WorkerCommand::new(installation.interpreter.clone());
+        command.guardian = self.guardian.clone();
+        command.args = [
+            "-B",
+            "-s",
+            "-S",
+            "-c",
+            HOST_BOOTSTRAP,
+            "--adapter-module",
+            module,
+            "--adapter-class",
+            class,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        command.args.extend([
+            "--adapter-file".into(),
+            self.root.path_for_native_vfs(&adapter).into_os_string(),
+            "--adapter-sha256".into(),
+            adapter_digest.into(),
+        ]);
+        #[cfg(windows)]
+        {
+            let handle = command
+                .inherit_windows_adapter_source(&source)
+                .map_err(|_| ())?;
+            command
+                .args
+                .extend(["--adapter-source-handle".into(), handle.to_string().into()]);
+        }
+        #[cfg(not(windows))]
+        drop(source);
+        command.environment = offline_environment(
+            &installation.python_home,
+            &self.root.path_for_native_vfs(&installation.module_dir),
+            scratch,
+        )?;
+        Ok((command, hex(&host_digest.finalize())))
+    }
+
+    fn read_module(
+        &self,
+        installation: &PreparedExecution,
+        path: &RelativePath,
+        declaration: Option<&str>,
+    ) -> Result<(File, Vec<u8>), ()> {
+        let member = installation
+            .runtime_files
+            .iter()
+            .find(|file| file.path() == path)
+            .filter(|member| member.length() <= MODULE_MAX)
+            .ok_or(())?;
+        if declaration.is_some_and(|expected| expected != member.sha256()) {
+            return Err(());
+        }
+        let mut file = self.root.open_read_only(path).map_err(|_| ())?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MODULE_MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ())?;
+        if bytes.len() as u64 != member.length() || hex(&Sha256::digest(&bytes)) != member.sha256()
+        {
+            return Err(());
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+        Ok((file, bytes))
+    }
+
+    fn queued_device(
+        &self,
+        candidate: &QueuedCandidate,
+    ) -> Result<(String, String, Option<u64>), Eligibility> {
+        let resolved = self
+            .captured(&candidate.resolved_json)
+            .map_err(|_| Eligibility::Blocked("not_prepared"))?;
+        let device = self
+            .preparation
+            .prepared_dispatch_device(&resolved)
+            .map_err(|_| Eligibility::Blocked("not_prepared"))?;
+        #[cfg(test)]
+        if self.controlled_cpu {
+            return Err(Eligibility::Ready {
+                resources: vec!["cpu:controlled-prepared".into()],
+            });
+        }
+        let device = device.ok_or(Eligibility::Blocked("hardware_unknown"))?;
+        if self.loaded.unconfirmed_on(&device) {
+            return Err(Eligibility::Blocked("cleanup_unconfirmed"));
+        }
+        let model = self
+            .catalog
+            .model(&resolved.selection.support_ref)
+            .ok_or(Eligibility::Blocked("not_prepared"))?;
+        let required = discrete_requirement(&model.declaration, &device);
+        let tracked = self
+            .loaded
+            .tracked_by_device()
+            .get(&device)
+            .copied()
+            .unwrap_or(0);
+        let state = self.resources.device_state(&device, tracked);
+        match state {
+            DeviceDispatchState::Available {
+                effective_free_bytes,
+                ..
+            } if insufficient_vram(required, effective_free_bytes) => {
+                Err(Eligibility::Blocked("insufficient_memory"))
+            }
+            DeviceDispatchState::Available { .. } => {
+                Ok((resolved.selection.support_id, device, required))
+            }
+            DeviceDispatchState::ProbeFailed => Err(Eligibility::Blocked("hardware_unknown")),
+            DeviceDispatchState::Unavailable => Err(Eligibility::Blocked("device_unavailable")),
+            DeviceDispatchState::Unhealthy(_) => Err(Eligibility::Blocked("device_unhealthy")),
+        }
+    }
+}
+
+impl AttemptSource for ProductionAttemptSource {
+    type Launcher = PlatformLauncher;
+
+    fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility {
+        match self.queued_device(candidate) {
+            Ok((_, device, _)) => Eligibility::Ready {
+                resources: vec![device],
+            },
+            Err(ineligible) => ineligible,
+        }
+    }
+
+    fn dispatch_eligibility(
+        &self,
+        candidate: &QueuedCandidate,
+        shutdown: &ShutdownClock,
+    ) -> Eligibility {
+        let (model_id, device, required_bytes) = match self.queued_device(candidate) {
+            Ok(target) => target,
+            Err(ineligible) => return ineligible,
+        };
+        let policy = self.resources.policy();
+        let deadline = Instant::now()
+            + Duration::from_millis(policy.probe_timeout_ms.min(policy.reclamation_timeout_ms));
+        let selector = DeviceSelector::Ordinal(device.clone());
+        let result = tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                _ = shutdown.started() => Err(Eligibility::Stopping),
+                result = self.resources.fresh_sample(&selector, deadline) => {
+                    result.map_err(|_| Eligibility::Blocked("hardware_unknown"))
+                }
+            }
+        });
+        let sample = match result {
+            Ok(sample) => sample,
+            Err(ineligible) => return ineligible,
+        };
+        let tracked_on_device = self
+            .loaded
+            .tracked_by_device()
+            .get(&device)
+            .copied()
+            .unwrap_or(0);
+        match &sample.memory {
+            SampledMemory::Discrete {
+                total_bytes,
+                free_bytes,
+                ..
+            } if device.starts_with("cuda:") => {
+                if insufficient_vram(
+                    required_bytes,
+                    effective_free_bytes(Some(*total_bytes), Some(*free_bytes), tracked_on_device),
+                ) {
+                    return Eligibility::Blocked("insufficient_memory");
+                }
+            }
+            SampledMemory::Unified if device.starts_with("mps:") => {}
+            _ => return Eligibility::Blocked("hardware_unknown"),
+        }
+        Eligibility::Observed(Box::new(DispatchEvidence {
+            model_id,
+            sample,
+            deadline,
+            required_bytes,
+            tracked_on_device,
+        }))
+    }
+
+    fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
+        let resolved = self.captured(&record.resolved_json)?;
+        let installation = self
+            .preparation
+            .prepared_execution(&resolved)
+            .map_err(|_| ())?;
+        let selected = &resolved.selection;
+        let model = self.catalog.model(&selected.support_ref).ok_or(())?;
+        let runtime = self.catalog.runtime(&selected.runtime_ref).ok_or(())?;
+        let entry = model.adapter_entrypoint.as_ref().ok_or(())?;
+        let task = model
+            .tasks
+            .iter()
+            .find(|task| task.id == selected.task_binding_id)
+            .ok_or(())?;
+        let task_shape = task.task_shape.ok_or(())?;
+        let output_policy = task.output_policy.clone().ok_or(())?;
+        let folder = attempt_folder(&record.attempt_id).map_err(|_| ())?;
+        let scratch = member_path(&folder, "scratch")?;
+        let mut required_features = selected.adapter.required_worker_features.clone();
+        for feature in ["cooperative_cancel", "release_outcome"] {
+            if !required_features.iter().any(|required| required == feature) {
+                required_features.push(feature.into());
+            }
+        }
+        let (mut command, host_digest) = self.command(
+            &installation,
+            &entry.module,
+            &entry.class_name,
+            &selected.adapter.sha256,
+            &self.root.path_for_native_vfs(&scratch),
+        )?;
+        let resolution = serde_json::to_vec(&serde_json::json!({
+            "resolution_version": "ap-prepared-1.0",
+            "support_ref": selected.support_ref,
+            "task": selected.task,
+            "task_shape": task_shape.as_str(),
+            "runtime_ref": selected.runtime_ref,
+            "variant": selected.variant,
+            "declared_cpu_fallbacks": runtime.declared_cpu_fallbacks,
+            "asset_files": installation.asset_files,
+        }))
+        .map_err(|_| ())?;
+        let parameters = serde_json::to_vec(&resolved.effective_parameters).map_err(|_| ())?;
+        let mut members = Vec::new();
+        for (role, identities) in resolved.inputs {
+            for identity in identities {
+                let path =
+                    RelativePath::parse(format!("inputs/data/{}.bin", identity.input_id.as_str()))
+                        .map_err(|_| ())?;
+                let reader = self.root.open_immutable_input(&path).map_err(|_| ())?;
+                let worker = self.root.open_immutable_input(&path).map_err(|_| ())?;
+                members.push((role.clone(), identity, worker, reader));
+            }
+        }
+        let inputs: Vec<_> = members
+            .iter()
+            .map(|(role, identity, worker, _)| AttemptInput {
+                role,
+                reader: worker,
+                sha256: identity.sha256.as_str(),
+                byte_length: identity.byte_length,
+            })
+            .collect();
+        let device = self.device_grant(record, &installation)?;
+        let handles = prepare_attempt_files(
+            &self.root,
+            &record.attempt_id,
+            &resolution,
+            &parameters,
+            &inputs,
+            &mut command,
+        )
+        .map_err(|_| ())?;
+        self.root
+            .ensure_private_directory(&scratch)
+            .map_err(|_| ())?;
+        let physical = record
+            .allocation
+            .as_ref()
+            .and_then(|grant| grant.physical_id.as_ref())
+            .filter(|_| {
+                device
+                    .as_ref()
+                    .is_some_and(|grant| grant.accelerator_kind == AcceleratorKind::Cuda)
+            });
+        let launcher = PlatformLauncher::new(command)
+            .with_start_gate(physical)
+            .map_err(|_| ())?;
+        self.store
+            .bind_job_preparation_refs(
+                record.job_id.clone(),
+                record.attempt_id.clone(),
+                installation.target,
+                self.catalog.revision.clone(),
+                resolved.readiness,
+            )
+            .map_err(|_| ())?;
+        let conformance_kit_version = model.declaration["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["runtime_ref"] == selected.runtime_ref.as_str())
+            .and_then(|item| item["conformance_kit_version"].as_str())
+            .map(str::to_owned);
+        Ok(PreparedAttempt {
+            plan: AttemptPlan {
+                expectation: WorkerExpectation {
+                    worker_build_sha256: host_digest,
+                    adapter_id: selected.adapter.id.clone(),
+                    adapter_revision: selected.adapter.revision.clone(),
+                    required_features,
+                    resolution_sha256: handles.resolution_sha256,
+                },
+                resolution_handle: handles.resolution_handle,
+                inputs: handles.inputs,
+                output_staging_handle: handles.output_staging_handle,
+                effective_parameters_handle: handles.effective_parameters_handle,
+                stage_policy: super::progress::StagePolicy::BoundedSafeCode,
+                publication_mode: PublicationLimitsMode::PartSet10,
+                limits: SupervisionLimits::CONTRACT,
+                device_grant: device,
+                #[cfg(feature = "test-support")]
+                evidence: None,
+            },
+            launcher,
+            staging: handles.staging,
+            inputs: members
+                .into_iter()
+                .map(|(role, identity, _, reader)| VerifiedAttemptInput {
+                    role,
+                    identity,
+                    reader,
+                })
+                .collect(),
+            part_set: Some(PartSetPublishContext {
+                task_shape,
+                output_policy,
+                declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
+                intentional_modifications: selected
+                    .code
+                    .patches
+                    .iter()
+                    .map(|patch| format!("patch:{}", patch.id))
+                    .collect(),
+                conformance_kit_version,
+                #[cfg(feature = "test-support")]
+                extra_required_features: Vec::new(),
+            }),
+        })
+    }
+}
+
+fn discrete_requirement(
+    declaration: &dissect3d_api::DeclarationValue,
+    device: &str,
+) -> Option<u64> {
+    if device.starts_with("cuda:") {
+        declaration["resources"]["vram_bytes"].as_u64()
+    } else {
+        None
+    }
+}
+
+fn insufficient_vram(required: Option<u64>, available: Option<u64>) -> bool {
+    required
+        .zip(available)
+        .is_some_and(|(required, available)| available < required)
+}
+
+impl ProductionAttemptSource {
+    fn device_grant(
+        &self,
+        record: &DispatchRecord,
+        installed: &PreparedExecution,
+    ) -> Result<Option<DeviceGrant>, ()> {
+        #[cfg(test)]
+        if self.controlled_cpu {
+            return Ok(None);
+        }
+        let grant = record.allocation.as_ref().ok_or(())?;
+        if installed.accelerator.as_deref() != Some(grant.device_id.as_str()) {
+            return Err(());
+        }
+        let accelerator_kind =
+            if grant.device_id.starts_with("cuda:") && grant.physical_id.is_some() {
+                AcceleratorKind::Cuda
+            } else if grant.device_id.starts_with("mps:") {
+                AcceleratorKind::Mps
+            } else {
+                return Err(());
+            };
+        Ok(Some(DeviceGrant {
+            device_id: grant.device_id.clone(),
+            accelerator_kind,
+            memory_budget_bytes: grant.tracked_bytes,
+        }))
+    }
+}
+
+fn offline_environment(
+    home: &Path,
+    packages: &Path,
+    scratch: &Path,
+) -> Result<Vec<(OsString, OsString)>, ()> {
+    let mut environment: Vec<(OsString, OsString)> = [
+        ("HF_HUB_OFFLINE", "1"),
+        ("TRANSFORMERS_OFFLINE", "1"),
+        ("DISSECT3D_OFFLINE_MODE", "1"),
+        ("DISSECT3D_NETWORK_DENIED", "1"),
+        ("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK", "1"),
+        ("PYTORCH_ENABLE_MPS_FALLBACK", "0"),
+        ("PYTHONUTF8", "1"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.into(), value.into()))
+    .collect();
+    environment.push(("PYTHONHOME".into(), home.into()));
+    environment.push((
+        "PYTHONPATH".into(),
+        std::env::join_paths([packages]).map_err(|_| ())?,
+    ));
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SYSTEMROOT").ok_or(())?;
+        environment.push(("SYSTEMROOT".into(), system_root));
+        environment.push(("TEMP".into(), scratch.into()));
+        environment.push(("TMP".into(), scratch.into()));
+    }
+    #[cfg(not(windows))]
+    environment.push(("TMPDIR".into(), scratch.into()));
+    Ok(environment)
+}
+
+fn member_path(base: &RelativePath, suffix: &str) -> Result<RelativePath, ()> {
+    RelativePath::parse(format!("{}/{suffix}", base.as_str())).map_err(|_| ())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+#[path = "production_source_tests.rs"]
+mod tests;

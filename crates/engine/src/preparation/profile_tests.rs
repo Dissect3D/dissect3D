@@ -211,3 +211,50 @@ fn mps_profiles_stay_unassessed_and_split_providers_never_load() {
         .is_none()
     );
 }
+
+#[test]
+fn ordinary_job_requires_its_own_tested_task_and_applicable_evidence() {
+    use crate::preparation::gate::HostArch;
+    use dissect3d_api::SubmittedTask;
+    let catalog = crate::support::fixture_catalog();
+    let mut model = catalog.models.values().next().unwrap().clone();
+    let runtime = catalog.runtimes.values().next().unwrap();
+    let task = SubmittedTask {
+        id: "task.a".into(),
+        version: "1.0".into(),
+    };
+    let other = SubmittedTask {
+        id: "task.b".into(),
+        version: "1.0".into(),
+    };
+    let host = HostFacts {
+        os: HostOs::Windows,
+        arch: HostArch::X86_64,
+        accelerator: HostAccelerator::NvidiaCuda {
+            driver_version: Some("1".into()),
+        },
+    };
+    let profile = json!({"runtime_ref":runtime.runtime_ref, "variant":"v1",
+        "platform":"windows-x86_64-nvidia_cuda", "task":task, "evidence_ids":["e1"]});
+    let evidence = json!({"id":"e1", "runtime_ref":runtime.runtime_ref, "conformance_validity_effect":"valid"});
+    let check = |model: &ModelRecord, task: &SubmittedTask| {
+        tested_support(model, runtime, Some("v1"), &host, Some(task))
+    };
+    model.declaration = json!({"tested_profiles":[profile],"evidence":[evidence]}).into();
+    assert!(check(&model, &task));
+    assert!(!check(&model, &other));
+    for invalid in ["revalidation_required", "invalidated"] {
+        let mut stale = evidence.clone();
+        stale["conformance_validity_effect"] = json!(invalid);
+        model.declaration = json!({"tested_profiles":[profile],"evidence":[stale]}).into();
+        assert!(!check(&model, &task));
+    }
+    let mut wrong_runtime = evidence.clone();
+    wrong_runtime["runtime_ref"] = json!("other@1");
+    model.declaration = json!({"tested_profiles":[profile],"evidence":[wrong_runtime]}).into();
+    assert!(!check(&model, &task));
+    let mut empty = profile.clone();
+    empty["evidence_ids"] = json!([]);
+    model.declaration = json!({"tested_profiles":[empty],"evidence":[evidence]}).into();
+    assert!(!check(&model, &task));
+}

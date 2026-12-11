@@ -20,6 +20,15 @@ pub(super) fn resolve(
     target: &PreparationTarget,
     host: &HostFacts,
 ) -> Result<ResolvedProfile, SubmitError> {
+    resolve_for_task(catalog, target, host, None)
+}
+
+pub(super) fn resolve_for_task(
+    catalog: &Catalog,
+    target: &PreparationTarget,
+    host: &HostFacts,
+    task: Option<&dissect3d_api::SubmittedTask>,
+) -> Result<ResolvedProfile, SubmitError> {
     match target {
         PreparationTarget::Runtime { selector } => {
             let runtime = catalog.runtime(selector).ok_or(SubmitError::NotFound)?;
@@ -38,7 +47,7 @@ pub(super) fn resolve(
             let model = catalog.model(selector).ok_or(SubmitError::NotFound)?;
             let runtime = model_runtime(catalog, model, runtime_selector.as_deref())?;
             let variant = model_variant(model, runtime, variant.as_deref())?;
-            let tested = tested_support(model, runtime, variant.as_deref(), host);
+            let tested = tested_support(model, runtime, variant.as_deref(), host, task);
             Ok(ResolvedProfile {
                 target: ResolvedPreparationTarget::Model {
                     model_id: model.id.clone(),
@@ -47,6 +56,13 @@ pub(super) fn resolve(
                 },
                 facts: ProfileFacts {
                     tested_support: tested,
+                    known_incompatibility: task.is_some()
+                        && runtime.declaration["execution_kind"] == "managed_python"
+                        && runtime.realization.as_ref().is_some_and(|realization| {
+                            !crate::domain::adapter_platform::supports_host_python(
+                                &realization.python_spec.version,
+                            )
+                        }),
                     ..runtime_facts(runtime, Some(model))
                 },
             })
@@ -121,6 +137,7 @@ fn tested_support(
     runtime: &RuntimeRecord,
     variant: Option<&str>,
     host: &HostFacts,
+    task: Option<&dissect3d_api::SubmittedTask>,
 ) -> bool {
     let (Some(platform), Some(variant)) = (host_platform_token(host), variant) else {
         return false;
@@ -132,6 +149,38 @@ fn tested_support(
                 profile["runtime_ref"] == runtime.runtime_ref.as_str()
                     && profile["variant"] == variant
                     && profile["platform"] == platform
+                    && task.is_none_or(|task| {
+                        profile["task"]["id"] == task.id.as_str()
+                            && profile["task"]["version"] == task.version.as_str()
+                            && has_applicable_job_evidence(
+                                &model.declaration,
+                                profile,
+                                &runtime.runtime_ref,
+                            )
+                    })
+            })
+        })
+}
+
+/// Historical records can omit the optional conformance fields. An explicit
+/// stale effect or a record for another runtime cannot authorize this job.
+fn has_applicable_job_evidence(model: &Value, profile: &Value, runtime_ref: &str) -> bool {
+    let Some(ids) = profile["evidence_ids"].as_array() else {
+        return false;
+    };
+    let Some(evidence) = model["evidence"].as_array() else {
+        return false;
+    };
+    !ids.is_empty()
+        && ids.iter().all(|id| {
+            evidence.iter().any(|record| {
+                record["id"] == *id
+                    && record
+                        .get("runtime_ref")
+                        .is_none_or(|value| value == runtime_ref)
+                    && record
+                        .get("conformance_validity_effect")
+                        .is_none_or(|effect| effect == "valid")
             })
         })
 }

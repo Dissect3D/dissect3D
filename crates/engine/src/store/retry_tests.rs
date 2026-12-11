@@ -37,6 +37,7 @@ pub(super) fn authorize(f: &Fixture) -> AuthContext {
 }
 pub(super) fn prerequisites(f: &Fixture) -> RetryPrerequisites {
     RetryPrerequisites {
+        live_readiness: None,
         prepared: vec![
             PreparedAdmission::from_verified_fixture(&f.prepared.readiness).retry_selection(),
         ],
@@ -238,6 +239,7 @@ fn same_key_replays_without_a_sequence_and_another_source_conflicts() {
             source,
             RetryPrerequisites {
                 prepared: Default::default(),
+                live_readiness: None,
                 reconciled: false,
             },
         )
@@ -470,6 +472,68 @@ fn unresolved_cleanup_or_held_reservation_is_refused_before_acceptance() {
 }
 
 #[test]
+fn linked_retry_checks_live_readiness_only_for_a_fresh_eligible_source() {
+    let f = std::sync::Arc::new(Fixture::new());
+    let auth = authorize(&f);
+    let source = canceled_source(&f, &auth, "live_source");
+    let captured = f.prepared.readiness.snapshot.clone();
+    let checked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = checked.clone();
+    let retained_fixture = f.clone();
+    let live = RetryPrerequisites {
+        prepared: vec![],
+        reconciled: true,
+        live_readiness: Some(std::sync::Arc::new(move |job| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A real live readiness lookup also visits the Store; preparation
+            // must execute on the blocking caller between the two actor turns.
+            retained_fixture
+                .store
+                .query_active_installation(
+                    crate::domain::preparation::ResolvedPreparationTarget::Model {
+                        model_id: job.selection.support_id.clone(),
+                        runtime_id: job.selection.runtime_id.clone(),
+                        variant: Some(job.selection.variant.clone()),
+                    },
+                )
+                .is_ok()
+                && job.readiness == captured
+        })),
+    };
+    let retry = |key: &str| {
+        f.store.retry_job(
+            auth.clone(),
+            IdempotencyKey::parse(key).unwrap(),
+            source.clone(),
+            live.clone(),
+        )
+    };
+    let first = retry("fresh_live").unwrap();
+    assert!(!first.replayed);
+    let calls_after_accept = checked.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(calls_after_accept > 0);
+    let replay = retry("fresh_live").unwrap();
+    assert!(replay.replayed);
+    assert_eq!(first.job_id, replay.job_id);
+    for code in ["network_denied", "offline_dependency_missing"] {
+        db(&f)
+            .execute(
+                "UPDATE job_execution SET state='failed',outcome_code=?2 WHERE job_id=?1",
+                rusqlite::params![source.as_str(), code],
+            )
+            .unwrap();
+        assert_eq!(
+            retry("new_offline_key").unwrap_err().code,
+            ErrorCode::RetryPrerequisiteUnavailable
+        );
+    }
+    assert_eq!(
+        checked.load(std::sync::atomic::Ordering::SeqCst),
+        calls_after_accept
+    );
+}
+
+#[test]
 fn unavailable_input_storage_fault_or_unprepared_resolution_is_refused() {
     let f = Fixture::new();
     let auth = authorize(&f);
@@ -496,6 +560,7 @@ fn unavailable_input_storage_fault_or_unprepared_resolution_is_refused() {
     // Normal empty catalog: nothing is prepared.
     let none = RetryPrerequisites {
         prepared: Default::default(),
+        live_readiness: None,
         reconciled: true,
     };
     assert_eq!(

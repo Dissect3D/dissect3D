@@ -122,6 +122,7 @@ struct Control<R, W> {
 enum Inbound {
     Frame(String),
     Eof,
+    ReadError,
     Violation(ProtocolViolation),
 }
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Control<R, W> {
@@ -155,7 +156,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Control<R, W> {
                 return Inbound::Eof;
             }
             match self.reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => {
+                Err(_) => return Inbound::ReadError,
+                Ok(0) => {
                     self.eof = true;
                     if let Err(violation) = self.decoder.finish() {
                         return Inbound::Violation(violation);
@@ -305,7 +307,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                         Inbound::Frame(text) => text,
                         Inbound::Violation(_) => return self.violation(),
                         // Exit or closed control before a final report.
-                        Inbound::Eof => return Verdict::End(AttemptEnd::WorkerFailed),
+                        Inbound::Eof | Inbound::ReadError => return Verdict::End(AttemptEnd::WorkerFailed),
                     };
                     let observation = match decode_inbound(&frame)
                         .and_then(|frame| self.session.accept(frame))
@@ -314,7 +316,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                         Err(_) => return self.violation(),
                     };
                     match observation {
-                        Observation::Candidate(report) => return Verdict::Candidate(report),
+                        Observation::Candidate(report) => {
+                            if self.session.requires_release_outcome() {
+                                return self.complete_candidate(report).await;
+                            }
+                            return Verdict::Candidate(report);
+                        }
+                        Observation::ReleaseFailed => return self.violation(),
                         Observation::LoadFailed(code) | Observation::ExecutionFailed(code) => {
                             self.note(DiagnosticCategory::WorkerDeclaredFailure);
                             return Verdict::End(AttemptEnd::declared(code));
@@ -371,6 +379,57 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
         }
     }
 
+    /// The candidate stays private until the assigned worker releases its grant
+    /// and acknowledges the same shutdown. Native cleanup follows separately.
+    async fn complete_candidate(&mut self, report: CandidateReport) -> Verdict {
+        let limit = self.shutdown.cap_cooperative(self.plan.limits.shutdown);
+        let deadline = self.dispatch.timing.deadline();
+        let Ok(command) = self.session.shutdown("attempt_complete") else {
+            return self.violation();
+        };
+        let complete = async {
+            if !self.control.send(command, limit).await {
+                return Verdict::End(AttemptEnd::WorkerFailed);
+            }
+            let mut released = false;
+            loop {
+                let frame = match self.control.next().await {
+                    Inbound::Frame(frame) => frame,
+                    Inbound::Violation(_) => return Verdict::End(AttemptEnd::ProtocolError),
+                    Inbound::Eof | Inbound::ReadError => {
+                        return Verdict::End(AttemptEnd::WorkerFailed);
+                    }
+                };
+                match decode_inbound(&frame).and_then(|frame| self.session.accept(frame)) {
+                    Ok(Observation::Released) if !released => released = true,
+                    Ok(Observation::ReleaseFailed) if !released => {
+                        return Verdict::End(AttemptEnd::ReleaseNetworkDenied);
+                    }
+                    Ok(Observation::ShutdownAcknowledged) if released => {
+                        return match self.control.next().await {
+                            Inbound::Eof => Verdict::Candidate(report),
+                            Inbound::ReadError => Verdict::End(AttemptEnd::WorkerFailed),
+                            Inbound::Frame(_) | Inbound::Violation(_) => {
+                                Verdict::End(AttemptEnd::ProtocolError)
+                            }
+                        };
+                    }
+                    Ok(Observation::Pong) => {}
+                    _ => return Verdict::End(AttemptEnd::ProtocolError),
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            changed = self.stop.changed() => {
+                let intent = if changed.is_ok() { *self.stop.borrow_and_update() } else { StopIntent::EngineShutdown };
+                Verdict::End(AttemptEnd::Stopped(intent))
+            }
+            () = sleep_until(deadline) => Verdict::End(AttemptEnd::DeadlineExceeded),
+            result = tokio::time::timeout(limit, complete) => result.unwrap_or(Verdict::End(AttemptEnd::WorkerFailed)),
+        }
+    }
+
     /// Cooperative stop within its own bound; then external termination
     /// always follows. Late reports (including a candidate) are ignored.
     async fn cooperate(&mut self, verdict: &Verdict) -> bool {
@@ -378,6 +437,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
         limits.shutdown = self.shutdown.cap_cooperative(limits.shutdown);
         limits.cooperative_cancel = self.shutdown.cap_cooperative(limits.cooperative_cancel);
         let reason = match verdict {
+            Verdict::Candidate(_) if self.session.requires_release_outcome() => return false,
             Verdict::Candidate(_) => {
                 if let Ok(frame) = self.session.shutdown("attempt_complete")
                     && self.control.send(frame, limits.shutdown).await

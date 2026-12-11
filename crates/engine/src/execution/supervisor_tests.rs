@@ -161,6 +161,143 @@ fn ended(exit: &AttemptExit) -> (AttemptEnd, &AttemptCleanup) {
     }
 }
 
+#[tokio::test]
+async fn negotiated_candidate_requires_release_before_publication() {
+    use super::fake_worker::ReleaseBehavior;
+    for (release, expected) in [
+        (ReleaseBehavior::Complete, None),
+        (
+            ReleaseBehavior::Denied,
+            Some(AttemptEnd::ReleaseNetworkDenied),
+        ),
+        (ReleaseBehavior::Duplicate, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::Early, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::WrongGrant, Some(AttemptEnd::ProtocolError)),
+        (
+            ReleaseBehavior::LateGarbage,
+            Some(AttemptEnd::ProtocolError),
+        ),
+        (
+            ReleaseBehavior::AckWithoutRelease,
+            Some(AttemptEnd::ProtocolError),
+        ),
+        (
+            ReleaseBehavior::WrongSuccessReply,
+            Some(AttemptEnd::ProtocolError),
+        ),
+        (
+            ReleaseBehavior::OpenAfterAck,
+            Some(AttemptEnd::DeadlineExceeded),
+        ),
+        (ReleaseBehavior::WrongReply, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::Missing, Some(AttemptEnd::WorkerFailed)),
+        (ReleaseBehavior::Malformed, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::Hang, Some(AttemptEnd::DeadlineExceeded)),
+    ] {
+        let (launcher, record) = FakeLauncher::new(Behavior {
+            release,
+            ..Behavior::default()
+        });
+        let mut profile = plan(limits());
+        profile
+            .expectation
+            .required_features
+            .push("release_outcome".into());
+        profile.limits.shutdown = Duration::from_secs(4);
+        let ledger = TestLedger::observing(LedgerMode::Accept, Some(Arc::clone(&record)));
+        let (_stop, receiver) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch(Some(Duration::from_secs(1))),
+            profile,
+            launcher,
+            ledger,
+            receiver,
+            &observations,
+        ))
+        .await;
+        if let Some(expected) = expected {
+            assert_eq!(ended(&exit).0, expected, "{release:?}");
+        } else {
+            assert!(matches!(exit, AttemptExit::Candidate { .. }));
+        }
+        assert_eq!(Record::count(&record.executes), 1);
+        if release == ReleaseBehavior::Early {
+            // The peer can be terminated before it reads the shutdown command.
+            assert_eq!(Record::count(&record.early_release_sent), 1);
+        } else {
+            assert_eq!(Record::count(&record.shutdowns), 1, "{release:?}");
+        }
+        assert_eq!(Record::count(&record.terminations), 1);
+    }
+}
+
+#[tokio::test]
+async fn negotiated_release_bounds_eof_and_records_cleanup_independently() {
+    use super::fake_worker::ReleaseBehavior;
+
+    for (release, expected) in [
+        (ReleaseBehavior::OpenAfterAck, AttemptEnd::WorkerFailed),
+        (ReleaseBehavior::Complete, AttemptEnd::CleanupUnconfirmed),
+        (ReleaseBehavior::Denied, AttemptEnd::ReleaseNetworkDenied),
+    ] {
+        let (mut launcher, record) = FakeLauncher::new(Behavior {
+            release,
+            ..Behavior::default()
+        });
+        launcher.cleanup = Err(CleanupFault::OwnershipLost);
+        let mut profile = plan(limits());
+        profile
+            .expectation
+            .required_features
+            .push("release_outcome".into());
+        let ledger = TestLedger::observing(LedgerMode::Accept, Some(Arc::clone(&record)));
+        let (_stop, receiver) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch(None),
+            profile,
+            launcher,
+            ledger,
+            receiver,
+            &observations,
+        ))
+        .await;
+        let (end, cleanup) = ended(&exit);
+        assert_eq!(end, expected, "{release:?}");
+        assert!(matches!(
+            cleanup,
+            AttemptCleanup::Fault("cleanup_ownership_lost")
+        ));
+        assert_eq!(Record::count(&record.terminations), 1);
+    }
+}
+
+#[tokio::test]
+async fn release_profile_refuses_matching_legacy_worker_before_execution_permission() {
+    let (launcher, record) = FakeLauncher::new(Behavior::default());
+    let mut profile = plan(limits());
+    profile
+        .expectation
+        .required_features
+        .push("release_outcome".into());
+    let ledger = TestLedger::observing(LedgerMode::Accept, Some(Arc::clone(&record)));
+    let (_stop, receiver) = watch::channel(StopIntent::Continue);
+    let (observations, _) = watch::channel(None);
+    let exit = bounded(WorkerSupervisor::run(
+        &dispatch(None),
+        profile,
+        launcher,
+        ledger,
+        receiver,
+        &observations,
+    ))
+    .await;
+    assert_eq!(ended(&exit).0, AttemptEnd::ProtocolError);
+    assert_eq!(Record::count(&record.executes), 0);
+    assert_eq!(Record::count(&record.terminations), 1);
+}
+
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn cancellation_ack_and_native_cleanup_are_distinct_launcher_bound_facts() {

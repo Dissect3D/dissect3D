@@ -4,20 +4,24 @@ use super::acquisition::{
     AcquisitionConfig, AcquisitionEngine, AcquisitionError, BlobFetchSpec, HttpTransport,
     OriginCredential, ResolvedRevision, resolve_file_url,
 };
+use super::hybrid_realizer::{INVENTORY_FILE, read_inventory, staging_entry_reserve};
 use super::realizer::{RuntimeRealizer, StagingDir, check_cancelled, run_verify_probes};
 use super::{AcquisitionAuth, SubmitError};
 use crate::domain::preparation::{
-    PreparedRealizationRecord, ReadinessFreshness, ReadinessRecord, ReadinessScope,
-    ReadinessStatus, ResolvedPreparationTarget,
+    PreparedBlobRecord, PreparedRealizationRecord, ReadinessFreshness, ReadinessRecord,
+    ReadinessScope, ReadinessStatus, ResolvedPreparationTarget,
 };
 use crate::execution::shutdown::ShutdownClock;
 use crate::store::preparation::{ActivationOutcome, ManagedPreparationGuard, OperationUpdate};
 use crate::store::{CoreError, Store};
 use crate::support::Catalog;
-use crate::support::declarations::{AccessPrerequisite, AssetClosure, RealizationDescriptor};
+use crate::support::declarations::{
+    AccessPrerequisite, AssetClosure, RealizationDescriptor, RealizationKind,
+};
 use dissect3d_api::{ContentDigest, ErrorCode, OperationId, PreparationOperationPhase as Phase};
 use dissect3d_platform::preparation_files::{
-    VerifiedBlobFile, publish_immutable_dir, return_preparation_candidate, stage_preparation_blob,
+    VerifiedBlobFile, publish_immutable_dir, return_preparation_candidate,
+    return_short_runtime_candidate, runtime_short_id, stage_preparation_blob,
     verify_preparation_tree,
 };
 use dissect3d_platform::{OwnedRoot, PlatformError, RelativePath};
@@ -290,16 +294,42 @@ impl Coordinator {
         digest: ContentDigest,
     ) -> Result<(), ErrorCode> {
         check_cancelled(&self.cancel)?;
-        let length = blobs
-            .iter()
-            .try_fold(0_u64, |total, (_, blob)| total.checked_add(blob.length()))
+        let staged = RelativePath::parse(format!("staging/prep/{}", operation.as_str()))
+            .map_err(platform_error)?;
+        let staging = StagingDir {
+            root: &self.root,
+            path: &staged,
+            cancelled: &self.cancel,
+        };
+        let mut asset_bytes = 0_u64;
+        let mut runtime_blobs = Vec::new();
+        let entry_overhead = if work.runtime.kind == RealizationKind::Hybrid {
+            staging_entry_reserve(&staging)?
+        } else {
+            0
+        };
+        for (path, blob) in &blobs {
+            if let Some(path) = path {
+                let overhead = entry_overhead
+                    .checked_mul(path.as_str().split('/').count() as u64 + 1)
+                    .ok_or(ErrorCode::CapacityExceeded)?;
+                asset_bytes = asset_bytes
+                    .checked_add(blob.length())
+                    .and_then(|total| total.checked_add(overhead))
+                    .ok_or(ErrorCode::CapacityExceeded)?;
+            } else {
+                runtime_blobs.push(blob.clone());
+            }
+        }
+        let length = work
+            .realizer
+            .staging_bytes(&work.runtime, &runtime_blobs, &staging)?
+            .checked_add(asset_bytes)
             .ok_or(ErrorCode::CapacityExceeded)?;
         let _space = self
             .store
             .reserve_preparation_bytes(length)
             .map_err(store_error)?;
-        let staged = RelativePath::parse(format!("staging/prep/{}", operation.as_str()))
-            .map_err(platform_error)?;
         self.root
             .ensure_private_directory(&staged)
             .map_err(platform_error)?;
@@ -342,6 +372,32 @@ impl Coordinator {
             }
         }
         let staged_runtime = work.realizer.realize(&work.runtime, &runtime, &staging)?;
+        if work.runtime.kind == RealizationKind::Hybrid {
+            let path = staging.child(INVENTORY_FILE)?;
+            let member = staged_runtime
+                .files
+                .iter()
+                .find(|file| file.path() == &path)
+                .ok_or(ErrorCode::IntegrityCheckFailed)?;
+            let bytes = read_inventory(&staging, &path)?;
+            let digest = ContentDigest::parse(member.sha256().to_owned())
+                .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+            let mut writer = self
+                .root
+                .begin_blob(digest.as_str(), member.length())
+                .map_err(inventory_storage_error)?;
+            writer
+                .write_chunk(&bytes)
+                .map_err(inventory_storage_error)?;
+            writer.finish().map_err(inventory_storage_error)?;
+            self.store
+                .record_verified_blob(PreparedBlobRecord {
+                    digest: digest.clone(),
+                    byte_length: member.length(),
+                })
+                .map_err(store_error)?;
+            digests.push(digest);
+        }
         update_phase(&self.store, operation.clone(), Phase::Verifying)?;
         run_verify_probes(
             &staging,
@@ -375,7 +431,7 @@ impl Coordinator {
         let published = active.is_none();
         if published && let Err(error) = publish_immutable_dir(&self.root, staged, &destination) {
             // Publication can fail after rename but before its durability barrier.
-            let _restored = return_preparation_candidate(&self.root, &destination, staged);
+            let _restored = return_candidate(&self.root, &work.target, &destination, staged);
             return Err(platform_error(error));
         }
         let outcome = self.store.activate_managed_preparation(
@@ -391,7 +447,7 @@ impl Coordinator {
                 | ActivationOutcome::AlreadyPreparedConflict,
             ) => {
                 if published {
-                    return_preparation_candidate(&self.root, &destination, staged)
+                    return_candidate(&self.root, &work.target, &destination, staged)
                         .map_err(platform_error)?;
                 }
                 if outcome == Ok(ActivationOutcome::AlreadyPreparedActiveReady) {
@@ -402,7 +458,7 @@ impl Coordinator {
             }
             Err(CoreError::Busy) => {
                 if published {
-                    return_preparation_candidate(&self.root, &destination, staged)
+                    return_candidate(&self.root, &work.target, &destination, staged)
                         .map_err(platform_error)?;
                 }
                 Err(ErrorCode::EngineStopping)
@@ -580,11 +636,50 @@ pub(super) fn installation_path(
     target: &ResolvedPreparationTarget,
     realization_id: &str,
 ) -> Result<RelativePath, ErrorCode> {
+    if let ResolvedPreparationTarget::Runtime { runtime_id } = target {
+        let short_id = runtime_short_id(runtime_id.as_str(), realization_id);
+        return RelativePath::parse(format!("installations/r/{short_id}")).map_err(platform_error);
+    }
+    legacy_installation_path(target, realization_id)
+}
+
+pub(super) fn legacy_installation_path(
+    target: &ResolvedPreparationTarget,
+    realization_id: &str,
+) -> Result<RelativePath, ErrorCode> {
     let (kind, identifier) = target.key();
     RelativePath::parse(format!(
         "installations/{kind}s/{identifier}/{realization_id}"
     ))
     .map_err(platform_error)
+}
+
+fn return_candidate(
+    root: &OwnedRoot,
+    target: &ResolvedPreparationTarget,
+    destination: &RelativePath,
+    staged: &RelativePath,
+) -> Result<(), PlatformError> {
+    match target {
+        ResolvedPreparationTarget::Runtime { runtime_id } => {
+            return_short_runtime_candidate(root, destination, staged, runtime_id.as_str())
+        }
+        ResolvedPreparationTarget::Model { .. } => {
+            return_preparation_candidate(root, destination, staged)
+        }
+    }
+}
+
+fn inventory_storage_error(error: dissect3d_platform::preparation_files::BlobError) -> ErrorCode {
+    use dissect3d_platform::preparation_files::BlobError;
+    match error {
+        BlobError::Storage(error) => platform_error(error),
+        BlobError::InsufficientSpace => ErrorCode::CapacityExceeded,
+        BlobError::DigestMismatch | BlobError::LengthMismatch | BlobError::InvalidSpec => {
+            ErrorCode::IntegrityCheckFailed
+        }
+        _ => ErrorCode::StorageUnavailable,
+    }
 }
 
 fn discard_candidate(root: &OwnedRoot, candidate: &RelativePath) {

@@ -867,6 +867,36 @@ pub(crate) fn available_space_bytes(root: &OwnedRoot) -> Result<u64, PlatformErr
     Ok(available)
 }
 
+pub(crate) fn allocation_unit_bytes(root: &OwnedRoot) -> Result<u64, PlatformError> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
+    let path = wide_path(root.path());
+    let mut volume = vec![0_u16; 32_768];
+    // SAFETY: the root path is NUL-terminated and the writable volume buffer
+    // contains exactly the number of UTF-16 code units supplied to the API.
+    if unsafe { GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+        return Err(PlatformError::Io);
+    }
+    let mut sectors = 0;
+    let mut sector_bytes = 0;
+    // SAFETY: the successful call above returned a NUL-terminated volume
+    // path. Both requested outputs refer to writable u32 values.
+    if unsafe {
+        GetDiskFreeSpaceW(
+            volume.as_ptr(),
+            &mut sectors,
+            &mut sector_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sectors == 0
+        || sector_bytes == 0
+    {
+        return Err(PlatformError::Io);
+    }
+    Ok(u64::from(sectors) * u64::from(sector_bytes))
+}
+
 /// A read-only handle to an existing private file: opened without following
 /// a reparse point, never created, written or truncated, and checked for a
 /// single link and the protected owner DACL on the handle itself.
@@ -1423,17 +1453,15 @@ pub(crate) fn open_installation_directory(
     relative: &RelativePath,
 ) -> Result<(PathBuf, Vec<File>), PlatformError> {
     let parts: Vec<_> = relative.components().collect();
-    if parts.len() < 4 || parts[0] != "installations" || !matches!(parts[1], "models" | "runtimes")
-    {
-        return Err(PlatformError::InvalidPath);
-    }
-    let realization = RelativePath::parse(parts[..4].join("/"))?;
+    let depth =
+        crate::preparation_files::installation_depth(&parts).ok_or(PlatformError::InvalidPath)?;
+    let realization = RelativePath::parse(parts[..depth].join("/"))?;
     let (mut path, name) = open_relative_parent(root, &realization, false)?;
     path.push(name);
     let (realization, _) = open_directory(&path, false, true)?;
     validate_owner_acl(&realization, true, OwnerAclAccess::Sealed)?;
     let mut held = vec![realization];
-    for name in &parts[4..] {
+    for name in &parts[depth..] {
         path.push(name);
         let (directory, _) = open_directory(&path, false, true)?;
         validate_owner_acl(&directory, true, OwnerAclAccess::Sealed)?;

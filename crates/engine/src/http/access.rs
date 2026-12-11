@@ -221,16 +221,28 @@ async fn authorize(
 }
 
 async fn serve_authorized(request: Request<Body>, next: Next) -> Response {
-    // FEAT-06a S-17: hold a committed submission's reply until released.
     #[cfg(feature = "test-support")]
-    let receipt_gate = (request.method() == Method::POST && request.uri().path() == "/v1/jobs")
-        .then(|| {
-            request
-                .extensions()
-                .get::<Arc<crate::execution::polling_receipt_fixture::ReceiptGate>>()
-                .cloned()
-        })
-        .flatten();
+    let receipt_gate = {
+        let gates = request
+            .extensions()
+            .get::<Arc<crate::execution::polling_receipt_fixture::ReceiptGate>>()
+            .cloned();
+        if let Some(gate) = &gates
+            && *request.method() != Method::GET
+            && !gate
+                .clone()
+                .trace_mutation(request.method().as_str(), request.uri().path())
+                .await
+        {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::PersistenceUnavailable,
+                false,
+            );
+        }
+        // Hold only the committed submission's reply until released.
+        gates.filter(|_| request.method() == Method::POST && request.uri().path() == "/v1/jobs")
+    };
     let response = serve_fixture_or_route(request, next).await;
     #[cfg(feature = "test-support")]
     if let Some(gate) = receipt_gate
@@ -487,10 +499,11 @@ async fn info(
         }
         info.supported_operations
             .extend(["jobs.cancel", "jobs.retry"].map(str::to_owned));
-        // Resource management is active only on the execution host (C-02).
-        info.supported_operations
-            .push(dissect3d_api::RESOURCE_MANAGEMENT_GRANT.to_owned());
-        info.resource_management = Some(state.resources.capability());
+        if state.unload.is_some() {
+            info.supported_operations
+                .push(dissect3d_api::RESOURCE_MANAGEMENT_GRANT.to_owned());
+            info.resource_management = Some(state.resources.capability());
+        }
         return Json(ExecutionInfo {
             core: info,
             job_execution: crate::execution::control::capability(),

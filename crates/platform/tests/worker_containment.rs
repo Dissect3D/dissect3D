@@ -1101,12 +1101,20 @@ fn worker_descriptor_set_with_inputs_is_exactly_stdio_control_and_inputs() {
         path
     });
     let mut command = command();
+    // The ungated helper publishes its report after closing the report file.
+    // Wait for it to reach the idle loop before sampling startup descriptors.
+    command.environment.push((
+        "D3D_WORKER_GATE_ROOT".into(),
+        temp.path().as_os_str().into(),
+    ));
     for path in &inputs {
         command
             .inherit_read_only(&std::fs::File::open(path).unwrap())
             .unwrap();
     }
     let mut worker = WorkerProcess::launch(command, [24; 16]).unwrap();
+    let report = wait_for(&temp.path().join("report"), Duration::from_secs(10)).unwrap();
+    assert_eq!(report.lines().next(), Some("ungated"));
     let identity = worker.identity();
     let table = |pid: u32| -> Vec<(i32, std::path::PathBuf)> {
         let mut entries: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/fd"))

@@ -990,6 +990,10 @@
         "attempt_id": {
           "type": "string",
           "pattern": "^att_[0-9a-f]{32}$"
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
         }
       }
     },
@@ -1110,6 +1114,60 @@
         "in_reply_to": {
           "type": "string",
           "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "release_failed"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "const": "network_denied"
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
         }
       }
     }

@@ -275,7 +275,10 @@ pub(crate) fn run_foreground(
             return Ok(render_foreground_end(&cancel_wait_end(job_id, stop)));
         }
 
-        witness_mark(WITNESS_OBSERVATION_STARTED, "");
+        witness_mark(
+            WITNESS_OBSERVATION_STARTED,
+            if controls.armed_at.is_some() { job_id.as_str() } else { "" },
+        );
         let session = poll_foreground_observation(
             client,
             capability,
@@ -486,6 +489,20 @@ impl ForegroundControls {
             esc,
             esc_guard,
         })
+    }
+
+    #[cfg(feature = "native-test-hooks")]
+    pub(crate) fn witness_observation_read(&self, job_id: &JobId) {
+        if self.armed_at.is_some()
+            && self.state.can_esc_detach()
+            && let Some(witness) = dissect3d_platform::native_witness::NativeWitness::from_env()
+            && witness.read(WITNESS_OBSERVATION_STARTED).as_deref() == Some(job_id.as_str())
+        {
+            witness.mark(
+                dissect3d_platform::native_witness::OBSERVATION_READ,
+                job_id.as_str(),
+            );
+        }
     }
 
     pub(crate) fn announcement(&self) -> ControlAnnouncement {

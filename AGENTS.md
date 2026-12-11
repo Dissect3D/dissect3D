@@ -7,14 +7,13 @@ connection/readiness, authenticated API, SQLite engine, and connected CLI
 packages, read-only support discovery, and bounded durable queued
 submission/recovery/list/show. Current core acceptance is incomplete; the README
 status and the maintainers' feature records list passed evidence and explicit
-native/non-native gates. Worker supervision and result publication run only in
-the explicit `test-support` execution host, on both Unix and Windows, with a
-controlled CPU fixture worker. The normal engine keeps dispatch inactive and
-publishes nothing; on both Unix and Windows it serves read-only result and
-storage routes over an empty result store. Controlled test support and recorded
-checks do not establish accepted platform or model support. Production
-model/runtime management and inference, Desktop, plugins, and installers are not
-implemented.
+native/non-native gates. The shipped engine uses an empty catalog, keeps dispatch inactive, and serves
+read-only result and storage routes. The internal prepared-catalog composition
+can run supervised managed Python workers and publish verified results. Native
+Windows and WSL2 controlled scenarios exercise that path. A separate explicit
+`test-support` host provides CPU fixture workers. The engine implements managed
+preparation and readiness for declared profiles. Production model inference,
+Desktop, plugins, and installers remain open.
 
 1. Read [README.md](README.md) for the project and current state.
 2. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the crate map, allowed

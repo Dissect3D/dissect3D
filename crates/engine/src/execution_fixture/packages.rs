@@ -32,7 +32,7 @@ const HOST_FILES: [&str; 6] = [
 ];
 const HOST_PACKAGE: &str = "dissect3d_adapter_host";
 /// Worker features the shared host announces and the engine requires.
-const HOST_FEATURES: &[&str] = &["cooperative_cancel"];
+const HOST_FEATURES: &[&str] = &["cooperative_cancel", "release_outcome"];
 const HOST_FILE_BYTES_MAX: u64 = 1_048_576;
 const PACKAGE_FILES_MAX: usize = 64;
 const PACKAGE_DOCUMENT_BYTES_MAX: u64 = 262_144;

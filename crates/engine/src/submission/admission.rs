@@ -19,12 +19,11 @@ use crate::domain::media::MediaError;
 use crate::store::{inputs::PinnedInputSet, retry::PreparedRetrySelection};
 #[cfg(feature = "test-support")]
 use crate::submission_fixture::PreparedReadiness as FixtureReadiness;
-use crate::support::{Catalog, DiscoveryError, ResolvedSelection, Selection};
+use crate::support::{Catalog, DiscoveryError, ResolvedSelection};
 use dissect3d_api::{
-    AcceptanceReceipt, AdapterSnapshot, AssetSnapshot, CodeSnapshot, ErrorCode, InputIdentity,
-    JobId, JobRequest, JobSnapshot, JobState, JobSummary, PART_SET_VALIDATOR_ID,
-    PART_SET_VALIDATOR_REVISION, PatchSnapshot, PreparedReadiness, ResolvedJob, SchemaSnapshot,
-    SelectionSnapshot, StorageStatus, SubmittedTask, TimestampMs, ValidationEvidence,
+    AcceptanceReceipt, ErrorCode, InputIdentity, JobId, JobRequest, JobSnapshot, JobState,
+    JobSummary, PART_SET_VALIDATOR_ID, PART_SET_VALIDATOR_REVISION, PreparedReadiness, ResolvedJob,
+    StorageStatus, TimestampMs, ValidationEvidence,
 };
 use serde::Serialize;
 #[cfg(all(test, feature = "test-support"))]
@@ -59,6 +58,7 @@ pub(crate) enum AdmissionError {
 }
 
 pub(crate) struct AdmissionCandidate {
+    pub(crate) installed_catalog_revision: Option<String>,
     pub(crate) canonical: CanonicalSubmission,
     pub(crate) resolved: ResolvedJob,
     pub(crate) original_inputs: BTreeMap<String, InputIdentity>,
@@ -86,6 +86,7 @@ impl AdmissionCandidate {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedAdmission {
+    installed_catalog_revision: Option<String>,
     resolved: ResolvedSelection,
     readiness: PreparedReadiness,
 }
@@ -94,17 +95,22 @@ impl PreparedAdmission {
     /// An exact resolution and verified readiness bind the prepared artifact.
     #[cfg(feature = "test-support")]
     pub(crate) fn from_verified_fixture(value: &FixtureReadiness) -> Self {
-        Self::from_verified_profile(value.resolved.clone(), value.snapshot.clone())
+        Self {
+            resolved: value.resolved.clone(),
+            readiness: value.snapshot.clone(),
+            installed_catalog_revision: None,
+        }
     }
 
-    #[cfg(feature = "test-support")]
     pub(crate) fn from_verified_profile(
         resolved: ResolvedSelection,
         readiness: PreparedReadiness,
+        catalog_revision: &str,
     ) -> Self {
         Self {
             resolved,
             readiness,
+            installed_catalog_revision: Some(catalog_revision.to_owned()),
         }
     }
 
@@ -112,13 +118,12 @@ impl PreparedAdmission {
     /// the same selection snapshot and readiness. Nothing is re-resolved.
     #[cfg(feature = "test-support")]
     pub(crate) fn covers(&self, resolved: &ResolvedJob) -> bool {
-        resolved.selection == selection_snapshot(&self.resolved)
-            && resolved.readiness == self.readiness
+        resolved.selection == self.resolved.snapshot() && resolved.readiness == self.readiness
     }
 
     pub(crate) fn retry_selection(&self) -> PreparedRetrySelection {
         PreparedRetrySelection {
-            selection: selection_snapshot(&self.resolved),
+            selection: self.resolved.snapshot(),
             readiness: self.readiness.clone(),
         }
     }
@@ -163,15 +168,8 @@ fn resolve_request(
     catalog: &Catalog,
     request: &JobRequest,
 ) -> Result<ResolvedSelection, AdmissionError> {
-    let task = dissect3d_api::TaskKey::new(&request.task.id, &request.task.version)
-        .map_err(|_| AdmissionError::UnsupportedSelection)?;
     catalog
-        .resolve(&Selection {
-            support_ref: request.support_ref.clone(),
-            task,
-            runtime_ref: request.runtime_ref.clone(),
-            variant: request.variant.clone(),
-        })
+        .resolve_job_request(request)
         .map_err(|error| match error {
             DiscoveryError::RequiredFeatureUnsupported => {
                 AdmissionError::RequiredFeatureUnsupported
@@ -395,7 +393,7 @@ fn build_candidate_inner(
         .map(|(id, identity)| (id.clone(), identity.clone()))
         .collect::<BTreeMap<_, _>>();
     let resolved = ResolvedJob {
-        selection: selection_snapshot(&resolved_selection),
+        selection: resolved_selection.snapshot(),
         effective_parameters,
         inputs: resolved_inputs,
         readiness: prepared.readiness.clone(),
@@ -447,6 +445,7 @@ fn build_candidate_inner(
     }
 
     Ok(AdmissionCandidate {
+        installed_catalog_revision: prepared.installed_catalog_revision.clone(),
         canonical,
         resolved,
         original_inputs,
@@ -599,69 +598,6 @@ fn metadata_size(
         .and_then(|size| size.checked_add(event_bytes))
         .ok_or(AdmissionError::CapacityExceeded)?;
     Ok((binding_bytes, metadata_bytes))
-}
-
-fn selection_snapshot(selection: &ResolvedSelection) -> SelectionSnapshot {
-    SelectionSnapshot {
-        support_id: selection.support_id.clone(),
-        support_ref: selection.support_ref.clone(),
-        support_sha256: selection.support_sha256.clone(),
-        code: CodeSnapshot {
-            upstream_repository: selection.code.upstream_repository.clone(),
-            upstream_revision: selection.code.upstream_revision.clone(),
-            executed_repository: selection.code.executed_repository.clone(),
-            executed_revision: selection.code.executed_revision.clone(),
-            patches: selection
-                .code
-                .patches
-                .iter()
-                .map(|patch| PatchSnapshot {
-                    id: patch.id.clone(),
-                    sha256: patch.sha256.clone(),
-                })
-                .collect(),
-            build_provenance: selection.code.build_provenance.clone(),
-        },
-        adapter: AdapterSnapshot {
-            id: selection.adapter.id.clone(),
-            revision: selection.adapter.revision.clone(),
-            sha256: selection.adapter.sha256.clone(),
-            interface_version: selection.adapter.interface_version.clone(),
-            required_worker_features: selection.adapter.required_worker_features.clone(),
-        },
-        assets: selection
-            .assets
-            .iter()
-            .map(|asset| AssetSnapshot {
-                id: asset.id.clone(),
-                kind: asset.kind.clone(),
-                source: asset.source.clone(),
-                revision: asset.revision.clone(),
-                sha256: asset.sha256.clone(),
-                byte_length: asset.byte_length,
-                prerequisites: asset.prerequisites.clone(),
-                rights_id: asset.rights_id.clone(),
-            })
-            .collect(),
-        task_binding_id: selection.task_binding_id.clone(),
-        task: SubmittedTask {
-            id: selection.task.id().to_owned(),
-            version: selection.task.version().to_owned(),
-        },
-        schemas: selection
-            .schemas
-            .iter()
-            .map(|schema| SchemaSnapshot {
-                id: schema.id.clone(),
-                version: schema.version.clone(),
-                sha256: schema.sha256.clone(),
-            })
-            .collect(),
-        runtime_id: selection.runtime_id.clone(),
-        runtime_ref: selection.runtime_ref.clone(),
-        runtime_sha256: selection.runtime_sha256.clone(),
-        variant: selection.variant.clone(),
-    }
 }
 
 fn response_fit_bytes(resolved: &ResolvedJob) -> Result<usize, AdmissionError> {

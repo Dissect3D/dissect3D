@@ -5,6 +5,7 @@ pub(crate) mod acquisition;
 mod coordinator;
 pub(crate) mod gate;
 mod host;
+mod hybrid_realizer;
 mod profile;
 mod realizer;
 pub(crate) mod recovery;
@@ -27,6 +28,7 @@ use gate::{AdmissionContext, GateError, GateRequest, HostFacts};
 use std::sync::Arc;
 
 pub(crate) use host::HostSource;
+pub(crate) use verify::PreparedExecution;
 
 /// The four kinds this engine serves.
 pub(crate) const SUPPORTED_KINDS: [PreparationOperationKind; 4] = [
@@ -138,7 +140,7 @@ impl PreparationService {
             .and_then(|provider| {
                 coordinator::Coordinator::new(
                     service.store.clone(),
-                    None,
+                    Some(Arc::new(hybrid_realizer::HybridRealizer)),
                     provider,
                     acquisition::AcquisitionConfig::default(),
                 )
@@ -149,19 +151,24 @@ impl PreparationService {
     }
 
     #[cfg(test)]
-    fn with_fixture_realizer(mut self, provider: url::Url) -> Self {
+    pub(crate) fn with_fixture_realizer(mut self, provider: url::Url) -> Self {
         let config = acquisition::AcquisitionConfig {
             allow_loopback_http: true,
             ..acquisition::AcquisitionConfig::default()
         };
+        let realizer: Arc<dyn realizer::RuntimeRealizer> =
+            if self.catalog.runtimes.values().any(|runtime| {
+                runtime.realization.as_ref().is_some_and(|realization| {
+                    realization.kind == crate::support::declarations::RealizationKind::Hybrid
+                })
+            }) {
+                Arc::new(hybrid_realizer::HybridRealizer)
+            } else {
+                Arc::new(realizer::FixtureRealizer)
+            };
         self.coordinator = Some(Arc::new(
-            coordinator::Coordinator::new(
-                self.store.clone(),
-                Some(Arc::new(realizer::FixtureRealizer)),
-                provider,
-                config,
-            )
-            .unwrap(),
+            coordinator::Coordinator::new(self.store.clone(), Some(realizer), provider, config)
+                .unwrap(),
         ));
         self
     }
@@ -201,8 +208,10 @@ impl PreparationService {
                 .iter()
                 .map(|kind| kind.as_str().to_owned())
                 .collect(),
-            // ENG-016 stays open: the realization kinds the seam accepts.
-            supported_provisioners: vec!["curated_bundle".to_owned(), "wheel_closure".to_owned()],
+            supported_provisioners: ["curated_bundle", "wheel_closure", "hybrid"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
@@ -342,19 +351,24 @@ impl PreparationService {
         .map_err(|_| SubmitError::Unavailable)?
     }
 
-    /// C-07 for `jobs.submit`: production (non-test-only) selections pass the
-    /// same tiers before durable acceptance. Readiness (`not_prepared`) stays
-    /// with submission admission; test-only fixtures keep their own path.
+    /// Admit only a catalog selection covered by the installed, current readiness check.
     pub(crate) fn admit_job(
         &self,
         context: &AuthContext,
         request: &dissect3d_api::JobRequest,
-    ) -> Result<(), ErrorCode> {
-        let Some(model) = self.catalog.model(&request.support_ref) else {
-            return Ok(());
-        };
-        if model.test_only {
-            return Ok(());
+    ) -> Result<
+        Option<(
+            crate::support::ResolvedSelection,
+            dissect3d_api::PreparedReadiness,
+        )>,
+        ErrorCode,
+    > {
+        if self
+            .catalog
+            .model(&request.support_ref)
+            .is_none_or(|model| model.test_only)
+        {
+            return Ok(None);
         }
         let host = self.host_facts();
         let target = dissect3d_api::PreparationTarget::Model {
@@ -367,7 +381,8 @@ impl PreparationService {
             expect(unused_mut, reason = "route tests fix profile facts")
         )]
         let mut resolved =
-            profile::resolve(&self.catalog, &target, &host).map_err(SubmitError::code)?;
+            profile::resolve_for_task(&self.catalog, &target, &host, Some(&request.task))
+                .map_err(SubmitError::code)?;
         #[cfg(test)]
         if let Some(facts) = &self.profile_override {
             resolved.facts = facts.clone();
@@ -385,8 +400,69 @@ impl PreparationService {
                 evaluation_consent: request.evaluation_consent,
             },
         )
-        .map(drop)
-        .map_err(GateError::code)
+        .map_err(GateError::code)?;
+        let Some((readiness, _installation)) =
+            self.verified_job_readiness(&resolved.target, &resolved.facts)?
+        else {
+            return Ok(None);
+        };
+        let selection = self
+            .catalog
+            .resolve_job_request(request)
+            .map_err(|error| match error {
+                crate::support::DiscoveryError::RequiredFeatureUnsupported => {
+                    ErrorCode::RequiredFeatureUnsupported
+                }
+                _ => ErrorCode::IncompatibleProfile,
+            })?;
+        Ok(Some((selection, readiness)))
+    }
+
+    pub(crate) fn verified_job_readiness(
+        &self,
+        target: &crate::domain::preparation::ResolvedPreparationTarget,
+        profile: &gate::ProfileFacts,
+    ) -> Result<
+        Option<(
+            dissect3d_api::PreparedReadiness,
+            crate::domain::preparation::PreparedRealizationRecord,
+        )>,
+        ErrorCode,
+    > {
+        let Some(coordinator) = &self.coordinator else {
+            return Ok(None);
+        };
+        let Some(active) = self
+            .store
+            .query_active_readiness(target.clone(), self.catalog.revision.clone())
+            .map_err(|_| ErrorCode::PersistenceUnavailable)?
+        else {
+            return Ok(None);
+        };
+        let Some(record) = active.readiness.as_ref().filter(|r| r.ready_and_fresh()) else {
+            return Ok(None);
+        };
+        let (host, scope) = self.host.snapshot();
+        if !coordinator
+            .current_invalidations(
+                &self.catalog,
+                &active.installation,
+                record,
+                host,
+                profile,
+                scope,
+            )
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let ready = dissect3d_api::PreparedReadiness {
+            check_id: record.check_id.clone(),
+            fingerprint: record.fingerprint.clone(),
+            runtime_realization: active.installation.realization_id.clone(),
+            integrity_sha256: active.installation.digest.clone(),
+        };
+        Ok(Some((ready, active.installation)))
     }
 
     pub(crate) async fn list(

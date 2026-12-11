@@ -146,7 +146,10 @@ fn resolvable_part_set_bindings_become_profiles_and_unknown_shapes_do_not() {
         .find(|profile| profile.readiness.resolved.task.id() == "ref.mesh-segment")
         .unwrap();
     assert_eq!(segment.module, "ref_mesh_part_processing");
-    assert_eq!(segment.required_features, ["cooperative_cancel"]);
+    assert_eq!(
+        segment.required_features,
+        ["cooperative_cancel", "release_outcome"]
+    );
     assert_eq!(
         segment.part_set.conformance_kit_version.as_deref(),
         Some("1.0")

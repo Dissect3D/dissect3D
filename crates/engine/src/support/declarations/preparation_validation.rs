@@ -29,6 +29,25 @@ pub(crate) enum ReleaseStage {
 pub(crate) enum RealizationKind {
     WheelClosure,
     CuratedBundle,
+    Hybrid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HybridComponentRole {
+    InterpreterArchive,
+    Wheel,
+    Overlay,
+}
+
+impl HybridComponentRole {
+    pub(crate) fn parse(role: &str) -> Option<Self> {
+        match role {
+            "interpreter_archive" => Some(Self::InterpreterArchive),
+            "wheel" => Some(Self::Wheel),
+            "overlay" => Some(Self::Overlay),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -344,6 +363,8 @@ pub(super) fn validate_realization(
     }
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut interpreter_count = 0;
+    let mut wheel_count = 0;
     for component in &realization.components {
         if !valid_name(&component.role)
             || !valid_name(&component.name)
@@ -369,10 +390,30 @@ pub(super) fn validate_realization(
             RealizationKind::CuratedBundle => {
                 lower.ends_with(".zip") || lower.ends_with(".tar") || lower.ends_with(".tar.zst")
             }
+            RealizationKind::Hybrid => {
+                let archive = [".zip", ".tar.gz", ".tar.zst"]
+                    .iter()
+                    .any(|suffix| lower.ends_with(suffix));
+                match HybridComponentRole::parse(&component.role) {
+                    Some(HybridComponentRole::InterpreterArchive) => {
+                        interpreter_count += 1;
+                        archive && component.sha256 == python.sha256
+                    }
+                    Some(HybridComponentRole::Wheel) => {
+                        wheel_count += 1;
+                        wheel_matches(&lower, python)
+                    }
+                    Some(HybridComponentRole::Overlay) => archive,
+                    None => false,
+                }
+            }
         };
         if !packaged {
             return Err(CatalogError::InvalidPackage);
         }
+    }
+    if realization.kind == RealizationKind::Hybrid && (interpreter_count != 1 || wheel_count == 0) {
+        return Err(CatalogError::InvalidPackage);
     }
     let target = &realization.accelerator_target;
     // The interpreter architecture fixes the OS and CPU; MPS needs macOS on

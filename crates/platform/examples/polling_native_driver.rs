@@ -17,13 +17,14 @@
 
 use dissect3d_platform::native_witness::{self, NativeWitness, driver::Terminal};
 use dissect3d_platform::{OwnedRoot, RelativePath, RootPurpose};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,13 +33,20 @@ const TETRAHEDRON: &[u8] =
 /// Each acknowledgment must arrive inside the protected 12-second step.
 const STEP_WAIT: Duration = Duration::from_secs(9);
 const CONTROL_IDLE: Duration = Duration::from_secs(12);
+/// All gate witnesses precede the host's earliest 30-second gate timeout.
+const WITNESS_WAIT: Duration = Duration::from_secs(27);
 /// Cleanup after control EOF stays inside the protected 8-second bound.
 const CLEANUP_WAIT: Duration = Duration::from_secs(7);
 const CLI_EXIT_WAIT: Duration = Duration::from_secs(2);
+const CLI_OUTPUT_WAIT: Duration = Duration::from_millis(500);
 const HOST_EXIT_WAIT: Duration = Duration::from_secs(1);
+/// Windows termination is asynchronous. Leave time to observe the actual exit.
+const FORCED_REAP_WAIT: Duration = Duration::from_millis(500);
 const LINE_LIMIT: usize = 4096;
 const OUTPUT_LIMIT: u64 = 262_144;
-const TRACE_LIMIT: usize = 512;
+const TRACE_LIMIT: usize = 16_384;
+const SETUP_JSON_LIMIT: usize = 32_768;
+const MUTATION_TRACE: &str = "native-witness-mutations.json";
 const POLL: Duration = Duration::from_millis(5);
 const RECEIPT_GATE: &str = "native-witness-receipt.release";
 const RECEIPT_HELD: &str = "native-witness-receipt.held";
@@ -73,7 +81,9 @@ fn main() -> ExitCode {
                 Ok(1..=LINE_LIMIT) => {}
                 _ => break,
             }
-            let Some(step) = step_name(&line) else { break };
+            let Ok(StepRequest { step }) = serde_json::from_str(&line) else {
+                break;
+            };
             if steps.try_send(step).is_err() {
                 break;
             }
@@ -87,13 +97,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut stdout = std::io::stdout();
+    let (replies, output) = mpsc::sync_channel::<String>(1);
+    let (written, acknowledgment) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut stdout = std::io::stdout().lock();
+        for reply in output {
+            let ok = writeln!(stdout, "{reply}")
+                .and_then(|()| stdout.flush())
+                .is_ok();
+            if written.send(ok).is_err() || !ok {
+                break;
+            }
+        }
+    });
     let mut failed = false;
     while let Ok(step) = input.recv_timeout(CONTROL_IDLE) {
         if driver.input_closed.load(Ordering::Relaxed) {
             break;
         }
-        let reply = driver.step(&step).and_then(|reply| {
+        let reply = driver.step(step).and_then(|reply| {
             (reply.len() < OUTPUT_LIMIT as usize)
                 .then_some(reply)
                 .ok_or_else(|| "driver reply exceeds the byte limit".to_owned())
@@ -102,14 +124,14 @@ fn main() -> ExitCode {
             Ok(reply) => reply,
             Err(error) => {
                 failed = true;
-                format!("{{\"step\":{},\"error\":{}}}", quote(&step), quote(&error))
+                serde_json::json!({ "step": step, "error": error }).to_string()
             }
         };
-        if writeln!(stdout, "{reply}")
-            .and_then(|()| stdout.flush())
-            .is_err()
+        if replies.try_send(reply).is_err()
+            || acknowledgment.recv_timeout(Duration::from_millis(500)) != Ok(true)
             || failed
         {
+            failed = true;
             break;
         }
     }
@@ -150,18 +172,16 @@ impl Binaries {
     }
 }
 
-/// Lines appended by a collector thread.
-type Lines = Arc<Mutex<Vec<String>>>;
-
 struct Running {
     child: Child,
-    stdout: JoinHandle<Vec<u8>>,
-    stderr: JoinHandle<Vec<u8>>,
+    stdout: JoinHandle<Option<Vec<u8>>>,
+    stderr: JoinHandle<Option<Vec<u8>>>,
 }
 
 struct Driver {
     input_closed: Arc<AtomicBool>,
     step_deadline: Instant,
+    witness_deadline: Instant,
     bins: Binaries,
     root: PathBuf,
     data: PathBuf,
@@ -170,8 +190,6 @@ struct Driver {
     witness: NativeWitness,
     terminal: Terminal,
     host: Option<Child>,
-    trace: Lines,
-    trace_thread: Option<JoinHandle<()>>,
     cli: Option<Running>,
     cli_result: Option<(i32, Vec<u8>, Vec<u8>)>,
     support_ref: String,
@@ -182,11 +200,10 @@ struct Driver {
     /// Injection sequences of `Esc` input the CLI delivered, in order.
     delivered: Vec<u64>,
     delivered_markers: usize,
-    trace_start: usize,
     mode_before: String,
     queued_sequence: Option<u64>,
     armed_sequence: Option<u64>,
-    armed_trace: usize,
+    watched: bool,
     job_id: Option<String>,
     worker_released: bool,
 }
@@ -226,16 +243,13 @@ impl Driver {
         host.args(["--polling-contract", "--native-witness-gates"]);
         host.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut host = host.spawn().map_err(|e| format!("host: {e}"))?;
-        let trace: Lines = Arc::default();
-        let trace_thread = host.stderr.take().map(|stderr| {
-            let lines = Arc::clone(&trace);
-            std::thread::spawn(move || collect_trace(stderr, &lines))
-        });
+            .stderr(Stdio::null());
+        let witness_deadline = Instant::now() + WITNESS_WAIT;
+        let host = host.spawn().map_err(|e| format!("host: {e}"))?;
         let mut driver = Self {
             input_closed,
             step_deadline: start_deadline,
+            witness_deadline,
             bins,
             root: root.to_path_buf(),
             data,
@@ -244,8 +258,6 @@ impl Driver {
             witness: NativeWitness::at(&witness_dir),
             terminal,
             host: Some(host),
-            trace,
-            trace_thread,
             cli: None,
             cli_result: None,
             support_ref: String::new(),
@@ -254,11 +266,10 @@ impl Driver {
             injected: VecDeque::new(),
             delivered: Vec::new(),
             delivered_markers: 0,
-            trace_start: 0,
             mode_before: String::new(),
             queued_sequence: None,
             armed_sequence: None,
-            armed_trace: 0,
+            watched: false,
             job_id: None,
             worker_released: false,
         };
@@ -291,9 +302,12 @@ impl Driver {
             Some(&self.input_closed),
             "write-provider-fixture",
         )?;
-        let text = std::fs::read_to_string(&fixture).map_err(|e| format!("fixture: {e}"))?;
-        self.support_ref = json_string(&text, "support_ref").ok_or("fixture support_ref")?;
-        self.runtime_ref = json_string(&text, "runtime_ref").ok_or("fixture runtime_ref")?;
+        let ProviderRefs {
+            support_ref,
+            runtime_ref,
+        } = read_json(&fixture, SETUP_JSON_LIMIT)?;
+        self.support_ref = support_ref;
+        self.runtime_ref = runtime_ref;
         Ok(())
     }
 
@@ -305,8 +319,8 @@ impl Driver {
             {
                 return Err(format!("host exited early: {status}"));
             }
-            if std::fs::read_to_string(&endpoint)
-                .is_ok_and(|text| text.contains("\"instance_id\"") && text.contains("base_url"))
+            if read_json::<Endpoint>(&endpoint, SETUP_JSON_LIMIT)
+                .is_ok_and(|p| !p.instance_id.is_empty() && p.base_url.starts_with("https://"))
             {
                 return Ok(());
             }
@@ -358,13 +372,6 @@ impl Driver {
             .map_err(|_| format!("could not release {name}"))
     }
 
-    fn trace_lines(&self) -> Vec<String> {
-        self.trace
-            .lock()
-            .map(|lines| lines.clone())
-            .unwrap_or_default()
-    }
-
     fn wait_until(&mut self, mut ready: impl FnMut(&mut Self) -> bool) -> bool {
         while Instant::now() < self.step_deadline && !self.input_closed.load(Ordering::Relaxed) {
             if ready(self) {
@@ -387,50 +394,64 @@ impl Driver {
             .as_mut()
             .is_some_and(|running| matches!(running.child.try_wait(), Ok(Some(_))));
         if exited && let Some(running) = self.cli.take() {
-            self.finish_cli(running);
+            self.finish_cli(running, self.step_deadline);
         }
     }
 
-    fn finish_cli(&mut self, mut running: Running) {
-        let code = running
+    fn finish_cli(&mut self, mut running: Running, deadline: Instant) -> bool {
+        let Some(code) = running
             .child
-            .wait()
+            .try_wait()
             .ok()
-            .and_then(|status| status.code())
-            .unwrap_or(-1);
-        let stdout = running.stdout.join().unwrap_or_default();
-        let stderr = running.stderr.join().unwrap_or_default();
+            .flatten()
+            .and_then(|exit| exit.code())
+        else {
+            return false;
+        };
+        let Some(stdout) = join_until(running.stdout, deadline).flatten() else {
+            return false;
+        };
+        let Some(stderr) = join_until(running.stderr, deadline).flatten() else {
+            return false;
+        };
         self.cli_result = Some((code, stdout, stderr));
+        true
     }
 
     /// Match newly delivered `Esc` markers to the oldest pending injection.
-    fn account_deliveries(&mut self) {
+    fn account_deliveries(&mut self) -> Result<(), String> {
         while self.witness.exists(&format!(
             "{}{}",
             native_witness::ESC_DELIVERED,
             self.delivered_markers + 1
         )) {
             self.delivered_markers += 1;
-            if let Some(sequence) = self.injected.pop_front() {
-                self.delivered.push(sequence);
-            }
+            let sequence = self
+                .injected
+                .pop_front()
+                .ok_or("unexpected native Esc delivery")?;
+            self.delivered.push(sequence);
         }
+        Ok(())
     }
 
-    fn step(&mut self, step: &str) -> Result<String, String> {
-        if step != "start" {
-            self.step_deadline = Instant::now() + STEP_WAIT;
+    fn step(&mut self, step: Step) -> Result<String, String> {
+        let now = Instant::now();
+        if now >= self.witness_deadline {
+            return Err("native witness gate deadline elapsed".to_owned());
+        }
+        if step != Step::Start {
+            self.step_deadline = (now + STEP_WAIT).min(self.witness_deadline);
         }
         match step {
-            "start" => self.start(),
-            "enqueue_old_escape" => self.enqueue_old_escape(),
-            "release_receipt" => self.release_receipt(),
-            "release_dequeue_or_arming" => self.release_dequeue_or_arming(),
-            "watch_after_disposition" => self.watch_after_disposition(),
-            "enqueue_fresh_escape" => self.enqueue_fresh_escape(),
-            "release_worker" => self.release_worker(),
-            "cli_outcome" => self.cli_outcome(),
-            _ => Err("unknown step".to_owned()),
+            Step::Start => self.start(),
+            Step::EnqueueOldEscape => self.enqueue_old_escape(),
+            Step::ReleaseReceipt => self.release_receipt(),
+            Step::ReleaseDequeueOrArming => self.release_dequeue_or_arming(),
+            Step::WatchAfterDisposition => self.watch_after_disposition(),
+            Step::EnqueueFreshEscape => self.enqueue_fresh_escape(),
+            Step::ReleaseWorker => self.release_worker(),
+            Step::CliOutcome => self.cli_outcome(),
         }
     }
 
@@ -442,7 +463,6 @@ impl Driver {
             .terminal
             .pending()
             .map_err(|e| format!("witness: {e}"))?;
-        self.trace_start = self.trace_lines().len();
         let mut command = self.cli_command(&self.config_a.clone());
         command.env(native_witness::WITNESS_DIR_ENV, self.witness_dir());
         let mesh = format!("mesh={}", self.root.join("tetra.obj").display());
@@ -590,17 +610,13 @@ impl Driver {
             }
             let sequence = self.next_sequence();
             self.armed_sequence = Some(sequence);
-            self.armed_trace = self.trace_lines().len();
             let body = self.witness.read(native_witness::ARMED).unwrap_or_default();
             let discarded = body
                 .trim()
                 .strip_prefix("discarded=")
                 .and_then(|count| count.parse::<usize>().ok());
-            let Some(discarded) = discarded else {
+            if discarded != Some(1) || self.injected.pop_front() != Some(queued) {
                 return self.disposition(queued, "arming_failed", sequence, false);
-            };
-            for _ in 0..discarded {
-                self.injected.pop_front();
             }
             ("arming_discarded", sequence, false)
         } else {
@@ -611,7 +627,7 @@ impl Driver {
                 return Err("ordinary dequeue delivered no Esc".to_owned());
             }
             let sequence = self.next_sequence();
-            self.account_deliveries();
+            self.account_deliveries()?;
             self.wait_until(|driver| !driver.cli_alive());
             let from_old = !self.cli_alive() && self.delivered.first() == Some(&queued);
             ("ordinary_dequeue_processed", sequence, from_old)
@@ -640,16 +656,23 @@ impl Driver {
 
     fn watch_after_disposition(&mut self) -> Result<String, String> {
         let armed = self.armed_sequence.ok_or("not armed")?;
-        let since = self.armed_trace;
         let watched = self.wait_until(|driver| {
-            driver
-                .trace_lines()
-                .get(since..)
-                .is_some_and(|lines| lines.iter().any(|line| line == "GET job_show Pass"))
+            observer_read_after_arm(
+                driver.job_id.as_deref(),
+                driver
+                    .witness
+                    .read(native_witness::OBSERVATION_STARTED)
+                    .as_deref(),
+                driver
+                    .witness
+                    .read(native_witness::OBSERVATION_READ)
+                    .as_deref(),
+            )
         });
         if !watched {
-            return Err("no authenticated observer read after arming".to_owned());
+            return Err("the armed CLI did not validate a read for the accepted job".to_owned());
         }
+        self.watched = true;
         let sequence = self.next_sequence();
         let alive = self.cli_alive();
         Ok(format!(
@@ -662,7 +685,7 @@ impl Driver {
     }
 
     fn enqueue_fresh_escape(&mut self) -> Result<String, String> {
-        if self.armed_sequence.is_none()
+        if !self.watched
             || self.witness.exists(native_witness::RELEASE_DEQUEUE)
             || !self.cli_alive()
         {
@@ -681,6 +704,9 @@ impl Driver {
     }
 
     fn release_worker(&mut self) -> Result<String, String> {
+        if !self.watched || self.worker_released || !self.cli_alive() {
+            return Err("worker release needs the live post-arm observer".to_owned());
+        }
         self.release_gate(WORKER_GATE)?;
         self.worker_released = true;
         let sequence = self.next_sequence();
@@ -693,14 +719,10 @@ impl Driver {
         if !self.wait_until(|driver| !driver.cli_alive()) {
             return Err("CLI did not exit".to_owned());
         }
-        self.account_deliveries();
+        self.account_deliveries()?;
         let (code, stdout, stderr) = self.cli_result.clone().ok_or("CLI result unavailable")?;
         let mode_after = self.terminal.mode().map_err(|e| format!("mode: {e}"))?;
-        let mutations: Vec<String> = self.trace_lines()[self.trace_start..]
-            .iter()
-            .filter(|line| !line.starts_with("GET "))
-            .map(|line| mutation(line))
-            .collect();
+        let mutations: Vec<Mutation> = read_json(&self.data.join(MUTATION_TRACE), TRACE_LIMIT)?;
         let input = self
             .delivered
             .last()
@@ -709,18 +731,19 @@ impl Driver {
         Ok(format!(
             "{{\"step\":\"cli_outcome\",\"sequence\":{sequence},\"exit\":{code},\
              \"stdout\":{},\"stderr\":{},\"terminal_mode_after\":{},\
-             \"observer_mutations\":[{}],\"input_sequence\":{input}}}",
+             \"observer_mutations\":{},\"input_sequence\":{input}}}",
             quote(&String::from_utf8_lossy(&stdout)),
             quote(&String::from_utf8_lossy(&stderr)),
             quote(&mode_after),
-            mutations.join(",")
+            serde_json::to_string(&mutations).map_err(|_| "invalid mutation trace")?
         ))
     }
 
     /// Release every fence, then reap the CLI and stop the host. True only
     /// when both ended by themselves inside their bounds.
     fn cleanup(&mut self) -> bool {
-        let deadline = Instant::now() + CLEANUP_WAIT;
+        let start = Instant::now();
+        let deadline = start + CLEANUP_WAIT;
         self.witness
             .mark(native_witness::RELEASE_ARMING, "release\n");
         self.witness
@@ -729,71 +752,111 @@ impl Driver {
         let _ = self.release_gate(WORKER_GATE);
         let mut clean = true;
         if let Some(mut running) = self.cli.take() {
-            if !wait_child(
-                &mut running.child,
-                (Instant::now() + CLI_EXIT_WAIT).min(deadline),
-                None,
-            ) {
+            let exit_deadline = start + CLI_EXIT_WAIT;
+            let reap_deadline = exit_deadline + FORCED_REAP_WAIT;
+            let exited = if wait_child(&mut running.child, exit_deadline, None) {
+                true
+            } else {
                 clean = false;
-                let _ = running.child.kill();
+                kill_and_reap(&mut running.child, reap_deadline)
+            };
+            if exited {
+                clean &= self.finish_cli(running, reap_deadline + CLI_OUTPUT_WAIT);
+            } else {
+                eprintln!("polling_native_driver cleanup: could not reap witness CLI");
             }
-            self.finish_cli(running);
         }
         if let Some(mut host) = self.host.take() {
+            let exit_deadline = deadline - FORCED_REAP_WAIT;
             let mut stop = self.cli_command(&self.config_b.clone());
             stop.args(["--json", "engine", "stop"]);
-            let stopped = run_bounded(&mut stop, deadline - HOST_EXIT_WAIT, None, "engine stop")
-                .inspect_err(|error| eprintln!("polling_native_driver cleanup: {error}"))
-                .is_ok();
-            if !stopped || !wait_child(&mut host, deadline, None) {
+            let stopped = run_bounded(
+                &mut stop,
+                exit_deadline - HOST_EXIT_WAIT,
+                None,
+                "engine stop",
+            )
+            .inspect_err(|error| eprintln!("polling_native_driver cleanup: {error}"))
+            .is_ok();
+            if !stopped || !wait_child(&mut host, exit_deadline, None) {
                 clean = false;
-                let _ = host.kill();
-                let _ = host.wait();
-            } else if !host.wait().is_ok_and(|status| status.success()) {
+                if !kill_and_reap(&mut host, deadline) {
+                    eprintln!("polling_native_driver cleanup: could not reap test host");
+                }
+            } else if !matches!(host.try_wait(), Ok(Some(status)) if status.success()) {
                 clean = false;
             }
-        }
-        if let Some(thread) = self.trace_thread.take() {
-            let _ = thread.join();
         }
         clean
     }
 }
 
-/// `POST input_create Pass` → `{"method":"POST","path":"/v1/inputs"}`.
-fn mutation(line: &str) -> String {
-    let mut fields = line.split(' ');
-    let method = fields.next().unwrap_or_default();
-    let path = match fields.next().unwrap_or_default() {
-        "input_create" => "/v1/inputs",
-        "jobs" => "/v1/jobs",
-        other => other,
-    };
-    format!("{{\"method\":{},\"path\":{}}}", quote(method), quote(path))
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Step {
+    Start,
+    EnqueueOldEscape,
+    ReleaseReceipt,
+    ReleaseDequeueOrArming,
+    WatchAfterDisposition,
+    EnqueueFreshEscape,
+    ReleaseWorker,
+    CliOutcome,
 }
 
-fn collect_trace(stderr: impl Read, lines: &Lines) {
-    for line in BufReader::new(stderr).lines() {
-        let Ok(line) = line else {
-            return;
-        };
-        if let Some(record) = line.strip_prefix("polling-contract ")
-            && let Ok(mut lines) = lines.lock()
-            && lines.len() < TRACE_LIMIT
-        {
-            lines.push(record.trim_end().to_owned());
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepRequest {
+    step: Step,
+}
+
+#[derive(Deserialize)]
+struct ProviderRefs {
+    support_ref: String,
+    runtime_ref: String,
+}
+
+#[derive(Deserialize)]
+struct Endpoint {
+    instance_id: String,
+    base_url: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Mutation {
+    method: String,
+    path: String,
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > limit {
+        return Err(format!("{} exceeds the byte limit", path.display()));
     }
+    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn collect_output(stream: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+fn collect_output(stream: Option<impl Read + Send + 'static>) -> JoinHandle<Option<Vec<u8>>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(stream) = stream {
-            let _ = stream.take(OUTPUT_LIMIT).read_to_end(&mut bytes);
-        }
-        bytes
+        stream?
+            .take(OUTPUT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= OUTPUT_LIMIT).then_some(bytes)
     })
+}
+
+fn join_until<T>(thread: JoinHandle<T>, deadline: Instant) -> Option<T> {
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    thread.is_finished().then(|| thread.join().ok()).flatten()
 }
 
 fn wait_child(child: &mut Child, deadline: Instant, input_closed: Option<&AtomicBool>) -> bool {
@@ -803,9 +866,15 @@ fn wait_child(child: &mut Child, deadline: Instant, input_closed: Option<&Atomic
         if matches!(child.try_wait(), Ok(Some(_))) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
     matches!(child.try_wait(), Ok(Some(_)))
+}
+
+fn kill_and_reap(child: &mut Child, deadline: Instant) -> bool {
+    // A child can exit between the final check and the kill request.
+    let _ = child.kill();
+    wait_child(child, deadline, None)
 }
 
 fn run_bounded(
@@ -814,7 +883,8 @@ fn run_bounded(
     input_closed: Option<&AtomicBool>,
     what: &str,
 ) -> Result<(), String> {
-    if deadline <= Instant::now()
+    let exit_deadline = deadline - FORCED_REAP_WAIT;
+    if exit_deadline <= Instant::now()
         || input_closed.is_some_and(|closed| closed.load(Ordering::Relaxed))
     {
         return Err(format!("{what} deadline elapsed or input closed"));
@@ -824,51 +894,80 @@ fn run_bounded(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = command.spawn().map_err(|e| format!("{what}: {e}"))?;
-    if !wait_child(&mut child, deadline, input_closed) {
-        let _ = child.kill();
-        let _ = child.wait();
+    if !wait_child(&mut child, exit_deadline, input_closed) {
+        if !kill_and_reap(&mut child, deadline) {
+            return Err(format!("{what} timed out and could not be reaped"));
+        }
         return Err(format!("{what} timed out"));
     }
-    match child.wait() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{what} failed: {status}")),
+    match child.try_wait() {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(format!("{what} failed: {status}")),
+        Ok(None) => Err(format!("{what} unexpectedly still running")),
         Err(error) => Err(format!("{what}: {error}")),
     }
 }
 
-/// The value of `{"step": "<name>"}`.
-fn step_name(line: &str) -> Option<String> {
-    let value = json_string(line, "step")?;
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-        .then_some(value)
-}
-
-/// A plain string member of a flat JSON object (no escapes needed by callers).
-fn json_string(text: &str, key: &str) -> Option<String> {
-    let start = text.find(&format!("\"{key}\""))? + key.len() + 2;
-    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let value = &rest[..end];
-    (!value.contains('\\')).then(|| value.to_owned())
-}
-
 fn quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if u32::from(ch) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
-            ch => out.push(ch),
+    serde_json::Value::String(value.to_owned()).to_string()
+}
+
+fn observer_read_after_arm(job: Option<&str>, started: Option<&str>, read: Option<&str>) -> bool {
+    job.is_some_and(|job| !job.is_empty() && started == Some(job) && read == Some(job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forced_cleanup_reaps_non_exiting_child() {
+        const CHILD: &str = "DISSECT3D_TEST_WITNESS_REAP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "tests::forced_cleanup_reaps_non_exiting_child"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("non-exiting test child");
+        assert!(!wait_child(&mut child, Instant::now() + POLL, None));
+        assert!(kill_and_reap(&mut child, Instant::now() + FORCED_REAP_WAIT));
+        assert!(matches!(child.try_wait(), Ok(Some(status)) if !status.success()));
+    }
+
+    #[test]
+    fn delayed_provider_trace_does_not_prove_observer_read() {
+        assert!(!observer_read_after_arm(Some("job_a"), Some("job_a"), None));
+        assert!(!observer_read_after_arm(
+            Some("job_a"),
+            Some(""),
+            Some("job_a")
+        ));
+        assert!(!observer_read_after_arm(
+            Some("job_a"),
+            Some("job_a"),
+            Some("job_b")
+        ));
+        assert!(observer_read_after_arm(
+            Some("job_a"),
+            Some("job_a"),
+            Some("job_a")
+        ));
+    }
+
+    #[test]
+    fn control_commands_have_a_closed_shape() {
+        assert!(serde_json::from_str::<StepRequest>(r#"{"step":"start"}"#).is_ok());
+        for command in [
+            r#"{"nested":{"step":"start"}}"#,
+            r#"{"step":"start","extra":true}"#,
+            r#"{"step":"start","step":"release_worker"}"#,
+        ] {
+            assert!(serde_json::from_str::<StepRequest>(command).is_err());
         }
     }
-    out.push('"');
-    out
 }
