@@ -326,21 +326,26 @@ class EngineHost:
         deadline = min(self.deadline, time.monotonic() + REQUEST_SECONDS)
         connection = http.client.HTTPSConnection(self.host, self.port, context=self.context,
                                                  timeout=remaining(deadline, REQUEST_SECONDS))
-        cutoff = None
+        canceled = threading.Event()
         response = None
         try:
             connection.connect()
+            remaining(deadline, REQUEST_SECONDS)
             transport = connection.sock
 
             def interrupt():
+                # A timed wait can return early on Windows. Recheck the absolute deadline.
+                while (seconds := deadline - time.monotonic()) > 0:
+                    if canceled.wait(seconds):
+                        return
+                if canceled.is_set():
+                    return
                 try:
                     transport.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
-            cutoff = threading.Timer(remaining(deadline, REQUEST_SECONDS), interrupt)
-            cutoff.daemon = True
-            cutoff.start()
+            threading.Thread(target=interrupt, daemon=True).start()
             sent = {"Authorization": f"Bearer {self.token}", "Host": f"{self.host}:{self.port}"}
             sent.update(headers or {})
             payload = None
@@ -384,10 +389,10 @@ class EngineHost:
                     != hashlib.sha256(raw).hexdigest()):
                 raise HarnessError("result manifest differs from its committed digest or length")
         except (OSError, http.client.HTTPException) as error:
+            remaining(deadline, REQUEST_SECONDS)
             raise HarnessError(f"engine request failed: {type(error).__name__}") from None
         finally:
-            if cutoff is not None:
-                cutoff.cancel()
+            canceled.set()
             if response is not None:
                 response.close()
             connection.close()

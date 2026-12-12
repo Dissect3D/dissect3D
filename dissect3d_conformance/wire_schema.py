@@ -146,8 +146,13 @@ def _check(value, schema, base, root, path, errors):
             errors.append(f"{path}: shorter than minLength")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errors.append(f"{path}: longer than maxLength")
-        if "pattern" in schema and re.search(schema["pattern"], value) is None:
-            errors.append(f"{path}: does not match pattern")
+        if "pattern" in schema:
+            pattern = schema["pattern"]
+            # The pinned schemas use ECMAScript end anchors. Python's `$` also
+            # matches immediately before a trailing newline during a search.
+            match = re.fullmatch if pattern.startswith("^") and pattern.endswith("$") else re.search
+            if match(pattern, value) is None:
+                errors.append(f"{path}: does not match pattern")
     elif _type_ok(value, "number"):
         if "minimum" in schema and value < schema["minimum"]:
             errors.append(f"{path}: below minimum")
