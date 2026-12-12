@@ -1,5 +1,4 @@
-//! Engine capture of worker output from one per-attempt staging folder
-//! (RP-P02/2-3; ENG-045, ENG-048).
+//! Engine capture of worker output from one per-attempt staging folder.
 //!
 //! The engine creates the folder (never reusing one) and keeps a handle on it
 //! for the attempt's life. After confirmed worker cleanup it lists the folder
@@ -111,7 +110,7 @@ impl OwnedRoot {
     /// `published`, writing through `staging` with the same verified barriers
     /// as input capture: exclusive create, data sync, no-replace publication,
     /// namespace syncs and the root check (Unix: every ancestor; Windows: the
-    /// DS-G04 owned-directory flushes and root identity recheck). Refused
+    /// owned-directory flushes and root identity recheck). Refused
     /// before any write where the root's durable mutation protocol is
     /// unsupported. A failure never yields a witness and leaves the staged or
     /// final name for the engine's reference-aware reclamation: nothing here
@@ -394,8 +393,8 @@ impl AttemptRoot {
     #[cfg(unix)]
     fn open_listed(&self, name: &str, key: FileKey) -> Result<(File, u64), PlatformError> {
         use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
-        // NONBLOCK: a planted FIFO cannot stall capture (reference: codex
-        // exec-server regular_file.rs opens untrusted regular files this way).
+        // Open with NONBLOCK so a FIFO cannot stall capture before fstat
+        // checks the file type.
         let descriptor = openat(
             &self.directory,
             name,

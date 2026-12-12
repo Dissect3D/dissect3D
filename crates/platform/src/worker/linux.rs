@@ -32,11 +32,15 @@ pub(super) const FIRST_INPUT_FD: u64 = 5;
 /// worker will see. A writable or non-regular descriptor is refused.
 pub(super) fn read_only_view(file: &File, index: usize) -> Result<(File, u64), PlatformError> {
     let fd = file.as_raw_fd();
-    // SAFETY: fcntl/fstat on a live descriptor borrowed from `file`.
+    // SAFETY: F_GETFL needs only the live descriptor borrowed from `file`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: A zero bit pattern is valid for every field of Linux libc::stat.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if flags < 0
         || flags & libc::O_ACCMODE != libc::O_RDONLY
+        // SAFETY: `file` owns the descriptor throughout the call and `stat`
+        // is live, aligned and writable. The next condition reads it only
+        // after fstat succeeds.
         || unsafe { libc::fstat(fd, &mut stat) } != 0
         || stat.st_mode & libc::S_IFMT != libc::S_IFREG
     {

@@ -1,11 +1,11 @@
-"""Single-use start gate and runtime device identity check (FEAT-07b T-02).
+"""Single-use start gate and runtime device identity check.
 
 A gated launch names one inherited pipe in DISSECT3D_WORKER_GATE. The worker
 waits there before any driver, adapter or child work. The engine writes
 ``d3d-gate/1 open`` (optionally `` device=<id>``) and a newline only after the
 launch identity is durably recorded, then closes it. End-of-file without that
 message means "never start". The expected device never travels in the
-environment or arguments, and no message here includes it.
+environment or arguments, and failure messages omit it.
 """
 
 import ctypes

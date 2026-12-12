@@ -110,7 +110,8 @@ pub(super) fn spawn(
         if descriptors.iter().any(|&(_, target)| target == source) {
             return Err(PlatformError::InvalidPath);
         }
-        // SAFETY: `files.0` is initialized and `source`/`destination` are descriptor numbers.
+        // SAFETY: `files.0` is initialized. This call records descriptor
+        // numbers; the caller retains the source owners through posix_spawn.
         check(unsafe {
             libc::posix_spawn_file_actions_adddup2(&mut files.0, source, destination)
         })?;
@@ -118,8 +119,9 @@ pub(super) fn spawn(
     let mut pid = 0;
     // CLOEXEC_DEFAULT closes everything except explicit file actions. Exact
     // posix_spawn has no PATH search or ENOEXEC shell fallback.
-    // SAFETY: `binary`, `argv`, and `envp` are NUL-terminated arrays whose backing
-    // `CString`s stay alive for the call; `files.0` and `attributes.0` are initialized.
+    // SAFETY: `pid` is writable, the path and strings are NUL-terminated,
+    // and both pointer arrays end in null. The initialized attributes and
+    // actions, source descriptor owners, and CStrings outlive the call.
     check(unsafe {
         libc::posix_spawn(
             &mut pid,
@@ -163,7 +165,8 @@ pub(super) fn observe(pid: i32) -> Result<ProcessIdentity, PlatformError> {
 /// (stdio, control and up to `MAX_WORKER_INPUTS` inputs).
 pub(super) fn relocate(fd: RawFd) -> Result<std::os::fd::OwnedFd, PlatformError> {
     use std::os::fd::FromRawFd;
-    // SAFETY: F_DUPFD_CLOEXEC creates a new descriptor or fails.
+    // SAFETY: F_DUPFD_CLOEXEC takes an integer minimum, borrows `fd` by
+    // number and either returns a new descriptor or fails.
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 64) };
     if copy < 0 {
         return Err(PlatformError::Io);

@@ -10,7 +10,7 @@ from threading import Event, Lock
 
 from .protocol import adopt
 
-# Guard-line field for each offline variable the engine launch sets (MI-007).
+# The guard reports whether each offline setting was enabled at both observations.
 _OFFLINE = {
     "hf_hub_offline": "HF_HUB_OFFLINE",
     "transformers_offline": "TRANSFORMERS_OFFLINE",
@@ -45,7 +45,7 @@ def _offline_environment():
 
 
 class NetworkDenials:
-    """Python socket connects this process intercepted. Not an OS firewall."""
+    """Count outbound Python socket connections intercepted in this process."""
 
     def __init__(self):
         self.count = 0
@@ -133,7 +133,7 @@ class AdapterContext:
         self.scratch_dir = scratch_dir
         self.staging_dir = None
         self.device_grant = None
-        # "cuda:0" when the launch bound its granted GPU (FEAT-07b T-02).
+        # The host sets "cuda:0" once a loaded CUDA grant matches the bound device.
         self.logical_device = None
         self.disallow_undeclared_fallback = (
             os.environ.get("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK") == "1"

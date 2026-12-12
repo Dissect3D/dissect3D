@@ -12,8 +12,8 @@ version = "0.1.0-dev"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 
-# Codex-derived guardrails (patompong-docs/docs/engineering.md, Reference
-# codebases -> codex-main; Project Rules 5-6). Configuration in clippy.toml.
+# Workspace guardrails documented in docs/engineering.md. Clippy method and
+# test exceptions are configured in clippy.toml.
 [workspace.lints.clippy]
 await_holding_invalid_type = "deny"
 await_holding_lock = "deny"

@@ -23,6 +23,9 @@ impl Image {
         // CLOEXEC retains Command's exec-error pipe until successful exec, while
         // sealing all engine/helper descriptors outside the explicit set below
         // `first_sealed` (stdio plus any private channels mapped by the caller).
+        // SAFETY: The post-fork child passes only integer bounds and flags
+        // to the Linux kernel. No pointers or allocation are involved.
+        // `first_sealed` begins after stdio and any mapped private descriptors.
         if unsafe {
             libc::close_range(
                 self.first_sealed,

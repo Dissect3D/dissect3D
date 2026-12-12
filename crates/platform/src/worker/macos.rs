@@ -22,11 +22,15 @@ pub(super) fn read_only_view(
     index: usize,
 ) -> Result<(std::fs::File, u64), PlatformError> {
     let fd = file.as_raw_fd();
-    // SAFETY: fcntl/fstat on a live descriptor borrowed from `file`.
+    // SAFETY: F_GETFL takes no extra argument and borrows the live
+    // descriptor owned by `file`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: all fields of the Darwin C stat record permit zero.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if flags < 0
         || flags & libc::O_ACCMODE != libc::O_RDONLY
+        // SAFETY: `file` owns the descriptor throughout the call, and
+        // `stat` is a writable buffer of the required type.
         || unsafe { libc::fstat(fd, &mut stat) } != 0
         || stat.st_mode & libc::S_IFMT != libc::S_IFREG
     {
@@ -205,6 +209,10 @@ impl Drop for Worker {
         // may have been lost. The guardian must survive engine Drop to clean up.
         std::thread::spawn(move || {
             loop {
+                // SAFETY: `pid` is the positive PID returned when this
+                // worker spawned its direct guardian child. A null status
+                // pointer discards the exit status. If the child was
+                // already reaped, waitpid can return ECHILD.
                 let status = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
                 if status >= 0
                     || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)

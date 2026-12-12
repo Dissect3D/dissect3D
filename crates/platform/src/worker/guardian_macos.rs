@@ -170,9 +170,10 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
         if fd != 6 + forwarded as i32 {
             return Err(());
         }
-        // SAFETY: an all-zero `stat` is a valid plain C struct; fstat writes
-        // only that struct, and an invalid fd fails.
+        // SAFETY: all fields of the Darwin C stat record permit zero.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `stat` is writable for the call. The inherited descriptor
+        // is borrowed by number and an invalid number fails.
         if unsafe { libc::fstat(fd, &mut stat) } != 0
             || stat.st_mode & libc::S_IFMT != libc::S_IFDIR
         {

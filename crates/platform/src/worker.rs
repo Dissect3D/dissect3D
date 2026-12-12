@@ -492,9 +492,11 @@ fn wait_guardian_cleanup(
 /// with [`PlatformError::LaunchRestricted`] whenever this is false.
 #[cfg(unix)]
 pub fn child_exit_reaping_unclaimed() -> Result<bool, PlatformError> {
-    // SAFETY: a null new action only reads the current disposition into the
-    // zeroed, writable `current` record.
+    // SAFETY: every field of the C sigaction record permits zero, including
+    // the SIG_DFL disposition.
     let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: a null new action leaves the disposition alone, and `current`
+    // is writable sigaction storage for the duration of the call.
     if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut current) } != 0 {
         return Err(PlatformError::Io);
     }
@@ -552,8 +554,10 @@ fn adopt_input(value: u64) -> Result<File, PlatformError> {
     if fd < 5 {
         return Err(PlatformError::InvalidFile);
     }
+    // SAFETY: all fields of the C stat record permit zero.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat writes only the provided struct; an invalid fd fails.
+    // SAFETY: `stat` is writable for the call. The inherited descriptor is
+    // borrowed by number and an invalid number fails.
     if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(PlatformError::InvalidFile);
     }
@@ -562,7 +566,8 @@ fn adopt_input(value: u64) -> Result<File, PlatformError> {
     if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY {
         return Err(PlatformError::InvalidFile);
     }
-    // SAFETY: as above.
+    // SAFETY: F_SETFD takes an integer flag and updates the inherited
+    // descriptor without consuming it.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return Err(PlatformError::Io);
     }
@@ -581,10 +586,12 @@ fn adopt_input(value: u64) -> Result<File, PlatformError> {
     if handle.is_null() {
         return Err(PlatformError::InvalidFile);
     }
-    // SAFETY: both calls only query/update the handle table entry; an
-    // invalid value fails without touching memory.
+    // SAFETY: GetFileType takes a handle value without dereferencing it as
+    // caller memory. The launch holds the inherited entry open for adoption.
     if unsafe { GetFileType(handle) } != FILE_TYPE_DISK
         || !is_regular_file(handle)
+        // SAFETY: the checks above validated the inherited file handle.
+        // Clearing its inherit flag neither transfers nor closes it.
         || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
     {
         return Err(PlatformError::InvalidFile);
@@ -602,7 +609,8 @@ fn is_regular_file(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle,
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: writes only the provided struct; an invalid handle fails.
+    // SAFETY: `info` is writable for the call. The handle is borrowed and
+    // an invalid value fails.
     let queried = unsafe { GetFileInformationByHandle(handle, &mut info) };
     queried != 0 && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
 }
@@ -718,8 +726,10 @@ fn adopt(value: u64) -> Result<File, PlatformError> {
     if fd < 3 {
         return Err(PlatformError::InvalidFile);
     }
+    // SAFETY: all fields of the C stat record permit zero.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat writes only the provided struct; an invalid fd fails.
+    // SAFETY: `stat` is writable for the call. The inherited descriptor is
+    // borrowed by number and an invalid number fails.
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
         return Err(PlatformError::InvalidFile);
     }
@@ -732,8 +742,9 @@ fn adopt(value: u64) -> Result<File, PlatformError> {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return Err(PlatformError::Io);
     }
-    // SAFETY: the launch contract transfers this inherited descriptor to the
-    // worker, and CONTROL_TAKEN prevents a second owner in this process.
+    // SAFETY: the platform launch must supply distinct descriptors for
+    // the endpoints and gate with no existing File owner in the child.
+    // CONTROL_TAKEN and GATE_TAKEN guard their respective adoption calls.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -747,15 +758,18 @@ fn adopt(value: u64) -> Result<File, PlatformError> {
     if handle.is_null() {
         return Err(PlatformError::InvalidFile);
     }
-    // SAFETY: both calls only query/update the handle table entry; an
-    // invalid value fails without touching memory.
+    // SAFETY: GetFileType takes a handle value without dereferencing it as
+    // caller memory. The launch holds the inherited entry open for adoption.
     if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE
+        // SAFETY: GetFileType identified a live pipe handle. Clearing
+        // its inherit flag neither transfers nor closes it.
         || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
     {
         return Err(PlatformError::InvalidFile);
     }
-    // SAFETY: the launch contract transfers this inherited handle to the
-    // worker, and CONTROL_TAKEN prevents a second owner in this process.
+    // SAFETY: the platform launch must supply distinct handles for
+    // the endpoints and gate with no existing File owner in the child.
+    // CONTROL_TAKEN and GATE_TAKEN guard their respective adoption calls.
     Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
