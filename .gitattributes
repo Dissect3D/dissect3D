@@ -5,6 +5,8 @@
 # Default: detect text files and normalize them to LF in the repository.
 * text=auto
 
+/scripts/verify-unix.sh text eol=lf
+
 # Test fixtures are hashed or embedded byte for byte (include_bytes!, digests,
 # support-discovery vectors), so they stay LF even under Windows autocrlf.
 /crates/*/tests/fixtures/** text eol=lf

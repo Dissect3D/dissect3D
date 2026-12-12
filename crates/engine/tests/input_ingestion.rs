@@ -9,7 +9,7 @@ use dissect3d_api::{
     Client, ClientError, ClientId, ClientLimits, ConnectionMaterial, EnrollmentReceipt, ErrorCode,
     IdempotencyKey, InputReceipt, SecretToken, decode_json,
 };
-use dissect3d_engine::{CorePolicy, HttpServer, Store, serve_bootstrap_once};
+use dissect3d_engine::{CorePolicy, HttpError, HttpServer, Store, serve_bootstrap_once};
 use dissect3d_platform::{
     AuthorityLease, BootstrapListener, OwnedRoot, RelativePath, RootPurpose, connect_bootstrap,
     current_owner_identity,
@@ -17,32 +17,41 @@ use dissect3d_platform::{
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName},
 };
 
-const CLIENT_ID: &str = "cli_0123456789abcdef0123456789abcdef";
-const ENROLLMENT_ID: &str = "enr_0123456789abcdef0123456789abcdef";
-const SECRET_HEX: &str = "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+struct CaptureFixture {
+    client: Arc<Client>,
+    socket: SocketAddr,
+    connector: TlsConnector,
+    auth: String,
+    stop_tx: oneshot::Sender<Instant>,
+    server_task: JoinHandle<Result<(), HttpError>>,
+}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
-    let parent = TempDir::new().expect("temporary parent");
-    let root_path = parent.path().join("engine");
-    let root = OwnedRoot::create_private(&root_path, RootPurpose::EngineData)
-        .expect("private engine root");
+async fn start_capture(
+    root_path: &Path,
+    client_id: &str,
+    enrollment_id: &str,
+    secret_byte: u8,
+) -> CaptureFixture {
+    let root =
+        OwnedRoot::create_private(root_path, RootPurpose::EngineData).expect("private engine root");
     let lease = AuthorityLease::acquire(&root).expect("authority lease");
     let store = Store::open(root, lease, &CorePolicy::default()).expect("metadata store");
     let identity = store.identity().expect("store identity");
     let listener_root =
-        OwnedRoot::open(&root_path, RootPurpose::EngineData).expect("bootstrap listener root");
+        OwnedRoot::open(root_path, RootPurpose::EngineData).expect("bootstrap listener root");
     let listener = BootstrapListener::bind(&listener_root, identity.instance_id.as_str())
         .expect("bootstrap listener");
     let endpoint = listener.endpoint().clone();
@@ -54,13 +63,14 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     });
     let mut bootstrap = connect_bootstrap(&endpoint, &owner, Duration::from_secs(2))
         .expect("verified bootstrap connection");
+    let secret_hex = format!("{secret_byte:02x}").repeat(32);
     let body = format!(
         "{{\"bootstrap_version\":\"1.0\",\"kind\":\"enroll_submission\",\"installation_id\":\"{}\",\"instance_id\":\"{}\",\"enrollment_id\":\"{}\",\"client_id\":\"{}\",\"client_kind\":\"cli\",\"secret_hex\":\"{}\"}}",
         identity.installation_id.as_str(),
         identity.instance_id.as_str(),
-        ENROLLMENT_ID,
-        CLIENT_ID,
-        SECRET_HEX,
+        enrollment_id,
+        client_id,
+        secret_hex,
     );
     bootstrap
         .write_frame(body.as_bytes())
@@ -77,8 +87,8 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     drop(bootstrap);
     let store = server.join().expect("bootstrap server thread");
 
-    let tls_root = OwnedRoot::open(&root_path, RootPurpose::EngineData).expect("TLS root");
-    let http = HttpServer::bind(&tls_root, std::sync::Arc::new(store), CorePolicy::default())
+    let tls_root = OwnedRoot::open(root_path, RootPurpose::EngineData).expect("TLS root");
+    let http = HttpServer::bind(&tls_root, Arc::new(store), CorePolicy::default())
         .await
         .expect("HTTPS engine");
     let endpoint = http.base_url();
@@ -87,7 +97,7 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     let ca_der = ca_der.to_vec();
     let ca_sha256 = *ca_sha256;
     let connector = trusted_connector(&ca_der);
-    let (stop_tx, stop_rx) = oneshot::channel::<std::time::Instant>();
+    let (stop_tx, stop_rx) = oneshot::channel();
     let server_task = tokio::spawn(http.run_with_ready(stop_rx, None));
     let client = Arc::new(
         Client::new(
@@ -95,15 +105,52 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
                 endpoint,
                 identity.installation_id,
                 identity.instance_id,
-                ClientId::parse(CLIENT_ID).expect("client identity"),
+                ClientId::parse(client_id).expect("client identity"),
                 ca_der,
                 ca_sha256,
-                SecretToken::new(vec![42; 32]).expect("client secret"),
+                SecretToken::new(vec![secret_byte; 32]).expect("client secret"),
             ),
             ClientLimits::default(),
         )
         .expect("trusted engine client"),
     );
+    CaptureFixture {
+        client,
+        socket,
+        connector,
+        auth: format!("Bearer {client_id}.{secret_hex}"),
+        stop_tx,
+        server_task,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
+    // Each upload deadline uses its own Store, listener, and credential so
+    // the idle request cannot consume a slot in the capacity scenario.
+    tokio::join!(
+        capture_framing_capacity_and_control(),
+        idle_upload_cleanup()
+    );
+}
+
+async fn capture_framing_capacity_and_control() {
+    let parent = TempDir::new().expect("temporary parent");
+    let root_path = parent.path().join("engine");
+    let CaptureFixture {
+        client,
+        socket,
+        connector,
+        auth,
+        stop_tx,
+        server_task,
+    } = start_capture(
+        &root_path,
+        "cli_0123456789abcdef0123456789abcdef",
+        "enr_0123456789abcdef0123456789abcdef",
+        0x2a,
+    )
+    .await;
 
     let expected = b"immutable input bytes".to_vec();
     let (mut writer, reader) = tokio::io::duplex(64);
@@ -116,7 +163,7 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
         }
         expected
     });
-    let upload_started = std::time::Instant::now();
+    let upload_started = Instant::now();
     let receipt = client
         .create_input(
             reader,
@@ -153,7 +200,6 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     input.read_to_end(&mut bytes).expect("read captured bytes");
     assert_eq!(bytes, expected);
 
-    let auth = format!("Bearer {CLIENT_ID}.{SECRET_HEX}");
     let missing_auth = raw_request(
         socket,
         &connector,
@@ -250,24 +296,6 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
         response_status(&unsupported_media_type),
         415,
         "{unsupported_media_type}"
-    );
-
-    let idle_timeout = raw_request_with_timeout(
-        socket,
-        &connector,
-        format!(
-            "POST /v1/inputs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {auth}\r\nContent-Length: 1\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-            socket.port()
-        ),
-        false,
-        Duration::from_secs(35),
-    )
-    .await;
-    assert_ne!(response_status(&idle_timeout), 201, "{idle_timeout}");
-    assert_eq!(
-        owned_file_count(&root_path, "inputs/staging"),
-        0,
-        "an idle timeout leaves no staged input after confirmed cleanup"
     );
 
     let short_body = raw_upload(
@@ -534,13 +562,23 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     )
     .await;
     assert_eq!(response_status(&capacity), 429);
-    let body = capacity.split_once("\r\n\r\n").unwrap().1;
-    let error: dissect3d_api::ApiError = decode_json(body.as_bytes()).unwrap();
+    let body = capacity
+        .split_once("\r\n\r\n")
+        .expect("capacity response body")
+        .1;
+    let error: dissect3d_api::ApiError =
+        decode_json(body.as_bytes()).expect("typed capacity error");
     assert_eq!(
-        error.error.details.unwrap()["limit"],
+        error.error.details.expect("capacity limit details")["limit"],
         "upload_concurrency_max"
     );
-    let limits = client.info().await.unwrap().submission.unwrap().limits;
+    let limits = client
+        .info()
+        .await
+        .expect("authenticated engine info")
+        .submission
+        .expect("submission capabilities")
+        .limits;
     assert_eq!(limits["staged_input_records_max"], 1024);
     assert_eq!(limits["storage_free_reserve_bytes"], 1_073_741_824);
     assert_eq!(limits["upload_metadata_reserve_bytes"], 4_194_304);
@@ -566,7 +604,7 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
         client.info().await.expect("stopping info").phase,
         dissect3d_api::EnginePhase::Stopping
     );
-    let _ = stop_tx.send(std::time::Instant::now() + Duration::from_millis(200));
+    let _ = stop_tx.send(Instant::now() + Duration::from_millis(200));
     tokio::time::timeout(Duration::from_secs(2), server_task)
         .await
         .expect("stop drains or closes partial uploads within its deadline")
@@ -577,6 +615,58 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
     drop(third_source);
     let _ = tokio::time::timeout(Duration::from_secs(2), first_upload).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), second_upload).await;
+}
+
+async fn idle_upload_cleanup() {
+    let parent = TempDir::new().expect("temporary idle upload parent");
+    let root_path = parent.path().join("engine");
+    let CaptureFixture {
+        client,
+        socket,
+        connector,
+        auth,
+        stop_tx,
+        server_task,
+    } = start_capture(
+        &root_path,
+        "cli_1123456789abcdef0123456789abcdef",
+        "enr_1123456789abcdef0123456789abcdef",
+        0x2b,
+    )
+    .await;
+    let seed = b"immutable input bytes";
+    client
+        .create_input(&seed[..], seed.len() as u64, "application/octet-stream")
+        .await
+        .expect("successful capture before the idle request");
+
+    let idle_started = Instant::now();
+    let idle_timeout = raw_request_with_timeout(
+        socket,
+        &connector,
+        format!(
+            "POST /v1/inputs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {auth}\r\nContent-Length: 1\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+            socket.port()
+        ),
+        false,
+        Duration::from_secs(35),
+    )
+    .await;
+    assert_eq!(response_status(&idle_timeout), 400, "{idle_timeout}");
+    assert!(idle_started.elapsed() >= Duration::from_secs(30));
+    assert_eq!(
+        owned_file_count(&root_path, "inputs/staging"),
+        0,
+        "an idle timeout leaves no staged input after confirmed cleanup"
+    );
+
+    let _ = stop_tx.send(Instant::now() + Duration::from_millis(200));
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("stop idle upload server")
+        .expect("idle upload server task")
+        .expect("idle upload server");
+    parent.close().expect("remove idle upload fixture");
 }
 
 fn trusted_connector(ca_der: &[u8]) -> TlsConnector {
