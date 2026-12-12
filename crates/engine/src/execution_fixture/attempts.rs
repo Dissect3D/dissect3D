@@ -10,25 +10,30 @@
 //! files and hands the worker only inherited read-only handles and one staging
 //! folder. The worker is launched only through the contained platform launcher.
 //!
-//! A host started with `--fixture-require-device` gates eligibility on that
-//! accelerator (FEAT-07a): the job reserves the device itself, so one attempt
-//! holds it at a time, and the worker receives it as its device grant.
+//! A host started with `--fixture-require-device` gates the legacy r2
+//! fixture on that accelerator (FEAT-07a). The job reserves the device and
+//! its worker receives a device grant. Python profiles continue to use CPU.
+use super::packages::{HostLaunch, PythonProfile};
 use super::preparation::PreparedExecutionFixture;
 use super::{ADAPTER_ID, ADAPTER_REVISION, FEATURES, FixtureParameters, STAGES};
-use crate::domain::resources::DeviceGrant;
+use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::execution::attempt_files::{AttemptInput, prepare_attempt_files};
 use crate::execution::controller::{AttemptSource, PreparedAttempt};
 use crate::execution::launcher::PlatformLauncher;
 use crate::execution::legality::WorkerExpectation;
 use crate::execution::loaded::LoadedWorkers;
 use crate::execution::scheduler::Eligibility;
+use crate::execution::shutdown::ShutdownClock;
 use crate::execution::types::{AttemptPlan, SupervisionLimits};
-use crate::resources::{DeviceDispatchState, ResourceMonitor};
+use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
+use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::submission::admission::PreparedAdmission;
 use dissect3d_api::{AcceleratorKind, InputIdentity, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The one resource the CPU fixture profile reserves (WE-002).
 pub(crate) const CPU_RESOURCE: &str = "cpu:fixture";
@@ -43,6 +48,21 @@ struct Captured {
     parameters: FixtureParameters,
 }
 
+/// The prepared profile a captured job belongs to.
+enum Profile<'a> {
+    Fixture(Captured),
+    Python(&'a PythonProfile, Box<ResolvedJob>),
+}
+
+/// FEAT-15 Python adapter profiles of this host and their launch options.
+pub(crate) struct PythonHost {
+    pub(crate) profiles: Vec<PythonProfile>,
+    pub(crate) launch: HostLaunch,
+    pub(crate) host_sha256: String,
+    pub(crate) repo_root: PathBuf,
+    pub(crate) evidence: Option<crate::domain::conformance::EvidenceObserver>,
+}
+
 /// The accelerator a fixture host's profile requires.
 pub(crate) struct DeviceGate {
     pub(crate) resources: Arc<ResourceMonitor>,
@@ -53,6 +73,62 @@ pub(crate) struct DeviceGate {
 }
 
 impl DeviceGate {
+    async fn observe_dispatch(&self, model_id: String, shutdown: &ShutdownClock) -> Eligibility {
+        if self.loaded.unconfirmed_on(&self.device_id) {
+            return Eligibility::Blocked("cleanup_unconfirmed");
+        }
+        if self.loaded.is_unloading_for_device(&self.device_id) {
+            return Eligibility::Blocked("insufficient_memory");
+        }
+        if matches!(
+            self.resources.device_state(&self.device_id, 0),
+            DeviceDispatchState::Unhealthy(_)
+        ) {
+            return Eligibility::Blocked("device_unhealthy");
+        }
+        let policy = self.resources.policy();
+        let deadline = Instant::now()
+            + Duration::from_millis(policy.probe_timeout_ms.min(policy.reclamation_timeout_ms));
+        let selector = DeviceSelector::Ordinal(self.device_id.clone());
+        let sample = tokio::select! {
+            biased;
+            _ = shutdown.started() => return Eligibility::Stopping,
+            sample = self.resources.fresh_sample(&selector, deadline) => sample,
+        };
+        let Ok(sample) = sample else {
+            return Eligibility::Blocked("hardware_unknown");
+        };
+        let tracked_on_device = self
+            .loaded
+            .tracked_by_device()
+            .get(&self.device_id)
+            .copied()
+            .unwrap_or(0);
+        match &sample.memory {
+            SampledMemory::Discrete {
+                total_bytes,
+                free_bytes,
+                ..
+            } if self.device_id.starts_with("cuda:") => {
+                if self.required_vram_bytes.is_some_and(|required| {
+                    effective_free_bytes(Some(*total_bytes), Some(*free_bytes), tracked_on_device)
+                        .is_some_and(|free| free < required)
+                }) {
+                    return Eligibility::Blocked("insufficient_memory");
+                }
+            }
+            SampledMemory::Unified if self.device_id.starts_with("mps:") => {}
+            _ => return Eligibility::Blocked("hardware_unknown"),
+        }
+        Eligibility::Observed(Box::new(DispatchEvidence {
+            model_id,
+            sample,
+            deadline,
+            required_bytes: self.required_vram_bytes,
+            tracked_on_device,
+        }))
+    }
+
     /// Whether the device can take this attempt now, from live facts.
     fn eligibility(&self) -> Eligibility {
         let tracked = self
@@ -114,6 +190,7 @@ pub(crate) struct FixtureAttempts {
     device: Option<DeviceGate>,
     /// A failure code the next `fail_execution` attempt reports, once.
     fail_code_once: Mutex<Option<String>>,
+    python: Option<(PythonHost, Vec<PreparedAdmission>)>,
 }
 
 impl FixtureAttempts {
@@ -127,7 +204,21 @@ impl FixtureAttempts {
             limits: SupervisionLimits::CONTRACT,
             device: None,
             fail_code_once: Mutex::new(None),
+            python: None,
         }
+    }
+
+    /// Also execute the FEAT-15 Python adapter profiles (`C-06`).
+    pub(crate) fn with_python(mut self, host: Option<PythonHost>) -> Self {
+        self.python = host.map(|host| {
+            let admissions = host
+                .profiles
+                .iter()
+                .map(|profile| PreparedAdmission::from_verified_fixture(&profile.readiness))
+                .collect();
+            (host, admissions)
+        });
+        self
     }
 
     /// The next `fail_execution` attempt declares `code` (FEAT-07a S-06).
@@ -153,7 +244,20 @@ impl FixtureAttempts {
         self
     }
 
-    /// The captured job, if it is exactly this prepared profile.
+    /// The prepared profile of a captured job, if any covers it exactly.
+    fn profile(&self, resolved_json: &str) -> Option<Profile<'_>> {
+        if let Some(captured) = self.captured(resolved_json) {
+            return Some(Profile::Fixture(captured));
+        }
+        let (host, admissions) = self.python.as_ref()?;
+        let resolved: ResolvedJob = serde_json::from_str(resolved_json).ok()?;
+        let index = admissions
+            .iter()
+            .position(|admission| admission.covers(&resolved))?;
+        Some(Profile::Python(&host.profiles[index], Box::new(resolved)))
+    }
+
+    /// The captured job, if it is exactly the r2 fixture profile.
     fn captured(&self, resolved_json: &str) -> Option<Captured> {
         let resolved: ResolvedJob = serde_json::from_str(resolved_json).ok()?;
         if !self.admission.covers(&resolved) {
@@ -169,34 +273,189 @@ impl FixtureAttempts {
         let parameters = FixtureParameters::parse(&parameters)?;
         Some(Captured { input, parameters })
     }
+
+    fn legacy_device(&self, resolved_json: &str) -> Option<&DeviceGate> {
+        let device = self.device.as_ref()?;
+        self.captured(resolved_json).map(|_| device)
+    }
+
+    fn python_cuda_mismatch(&self) -> bool {
+        self.python
+            .as_ref()
+            .is_some_and(|(host, _)| host.launch.fixture_cuda_mismatch)
+    }
+}
+
+impl FixtureAttempts {
+    /// Prepare one shared-host attempt: every captured input as a role-tagged
+    /// inherited handle, the profile's resolution document, a private scratch
+    /// folder, and a part-set publication bound to the declared policy.
+    fn prepare_python(
+        &self,
+        record: &DispatchRecord,
+        profile: &PythonProfile,
+        resolved: ResolvedJob,
+    ) -> Result<PreparedAttempt<PlatformLauncher>, ()> {
+        let (host, _) = self.python.as_ref().ok_or(())?;
+        let parameters = serde_json::to_vec(&resolved.effective_parameters).map_err(|_| ())?;
+        let mut roles = Vec::new();
+        for (role, identity) in resolved.inputs.into_iter().flat_map(|(role, identities)| {
+            identities
+                .into_iter()
+                .map(move |input| (role.clone(), input))
+        }) {
+            let path =
+                RelativePath::parse(format!("inputs/data/{}.bin", identity.input_id.as_str()))
+                    .map_err(|_| ())?;
+            // Separate opens: the worker's view may share its file offset.
+            let worker_view = self.root.open_immutable_input(&path).map_err(|_| ())?;
+            let reader = self.root.open_immutable_input(&path).map_err(|_| ())?;
+            roles.push((role, identity, worker_view, reader));
+        }
+        let folder =
+            crate::execution::attempt_files::attempt_folder(&record.attempt_id).map_err(|_| ())?;
+        let scratch_path = self.root.path_for_native_vfs(&folder).join("scratch");
+        let mut command = profile
+            .command(
+                &host.launch,
+                &host.repo_root,
+                self.fixture.guardian(),
+                &scratch_path,
+            )
+            .map_err(|_| ())?;
+        let attempt_inputs: Vec<AttemptInput<'_>> = roles
+            .iter()
+            .map(|(role, identity, view, _)| AttemptInput {
+                role,
+                reader: view,
+                sha256: identity.sha256.as_str(),
+                byte_length: identity.byte_length,
+            })
+            .collect();
+        let handles = prepare_attempt_files(
+            &self.root,
+            &record.attempt_id,
+            &profile.resolution_document,
+            &parameters,
+            &attempt_inputs,
+            &mut command,
+        )
+        .map_err(|_| ())?;
+        let scratch =
+            RelativePath::parse(format!("{}/scratch", folder.as_str())).map_err(|_| ())?;
+        self.root
+            .ensure_private_directory(&scratch)
+            .map_err(|_| ())?;
+        let mut launcher = PlatformLauncher::new(command);
+        // The shared Python host recognizes the CUDA gate. The legacy CPU
+        // executable never receives it, even when testing synthetic VRAM.
+        let device_grant = if let Some(grant) = &record.allocation {
+            if let Some(physical) = &grant.physical_id {
+                launcher = launcher.with_start_gate(Some(physical)).map_err(|_| ())?;
+                Some(DeviceGrant {
+                    device_id: grant.device_id.clone(),
+                    accelerator_kind: AcceleratorKind::Cuda,
+                    memory_budget_bytes: grant.tracked_bytes,
+                })
+            } else {
+                return Err(());
+            }
+        } else {
+            None
+        };
+        let plan = AttemptPlan {
+            expectation: WorkerExpectation {
+                worker_build_sha256: host.host_sha256.clone(),
+                adapter_id: profile.adapter_id.clone(),
+                adapter_revision: profile.adapter_revision.clone(),
+                required_features: profile.required_features.clone(),
+                resolution_sha256: handles.resolution_sha256,
+            },
+            resolution_handle: handles.resolution_handle,
+            inputs: handles.inputs,
+            output_staging_handle: handles.output_staging_handle,
+            effective_parameters_handle: handles.effective_parameters_handle,
+            stage_policy: crate::execution::progress::StagePolicy::BoundedSafeCode,
+            publication_mode: crate::domain::publication_policy::PublicationLimitsMode::PartSet10,
+            limits: self.limits,
+            device_grant,
+            #[cfg(feature = "test-support")]
+            evidence: host.evidence.clone(),
+        };
+        let inputs = roles
+            .into_iter()
+            .map(
+                |(role, identity, _, reader)| crate::execution::types::VerifiedAttemptInput {
+                    role,
+                    identity,
+                    reader,
+                },
+            )
+            .collect();
+        Ok(PreparedAttempt {
+            plan,
+            launcher,
+            staging: handles.staging,
+            inputs,
+            part_set: Some(profile.part_set.clone()),
+        })
+    }
 }
 
 impl AttemptSource for FixtureAttempts {
     type Launcher = PlatformLauncher;
 
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility {
-        match (self.captured(&candidate.resolved_json), &self.device) {
+        match (self.profile(&candidate.resolved_json), &self.device) {
             (None, _) => Eligibility::Blocked(NOT_EXECUTABLE),
-            (Some(_), Some(device)) => device.eligibility(),
-            (Some(_), None) => Eligibility::Ready {
+            (Some(Profile::Fixture(_)), Some(device)) => device.eligibility(),
+            (Some(Profile::Python(..)), Some(device)) if self.python_cuda_mismatch() => {
+                device.eligibility()
+            }
+            (Some(_), _) => Eligibility::Ready {
                 resources: vec![CPU_RESOURCE.to_owned()],
             },
         }
     }
 
-    fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
-        self.device.as_ref().map(|device| device.device_id.clone())
+    fn dispatch_eligibility(
+        &self,
+        candidate: &QueuedCandidate,
+        clock: &ShutdownClock,
+    ) -> Eligibility {
+        let uses_fixture_device = match self.profile(&candidate.resolved_json) {
+            Some(Profile::Fixture(_)) => true,
+            Some(Profile::Python(..)) => self.python_cuda_mismatch(),
+            None => false,
+        };
+        let Some(device) = self.device.as_ref().filter(|_| uses_fixture_device) else {
+            return self.eligibility(candidate);
+        };
+        let Ok(resolved) = serde_json::from_str::<ResolvedJob>(&candidate.resolved_json) else {
+            return Eligibility::Blocked(NOT_EXECUTABLE);
+        };
+        tokio::runtime::Handle::current()
+            .block_on(device.observe_dispatch(resolved.selection.support_id, clock))
     }
 
-    fn memory_bytes(&self, _record: &DispatchRecord) -> u64 {
-        self.device
-            .as_ref()
+    fn device_id(&self, record: &DispatchRecord) -> Option<String> {
+        self.legacy_device(&record.resolved_json)
+            .map(|device| device.device_id.clone())
+    }
+
+    fn memory_bytes(&self, record: &DispatchRecord) -> u64 {
+        self.legacy_device(&record.resolved_json)
             .and_then(|device| device.required_vram_bytes)
             .unwrap_or(0)
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<PlatformLauncher>, ()> {
-        let Captured { input, parameters } = self.captured(&record.resolved_json).ok_or(())?;
+        let Captured { input, parameters } = match self.profile(&record.resolved_json).ok_or(())? {
+            Profile::Fixture(captured) => captured,
+            Profile::Python(profile, resolved) => {
+                return self.prepare_python(record, profile, *resolved);
+            }
+        };
         // Re-verifies the installed worker (and guardian) bytes first.
         let mut command = self.fixture.command(&self.root).map_err(|_| ())?;
         // Consumed only once this attempt is fully prepared (below).
@@ -247,9 +506,12 @@ impl AttemptSource for FixtureAttempts {
             inputs: handles.inputs,
             output_staging_handle: handles.output_staging_handle,
             effective_parameters_handle: handles.effective_parameters_handle,
-            stages: STAGES,
+            stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
+            publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             limits: self.limits,
             device_grant: self.device.as_ref().and_then(DeviceGate::grant),
+            #[cfg(feature = "test-support")]
+            evidence: None,
         };
         if fail_code.is_some() {
             // Prepared: this attempt launches with the one-shot code.
@@ -262,8 +524,12 @@ impl AttemptSource for FixtureAttempts {
             plan,
             launcher: PlatformLauncher::new(command),
             staging: handles.staging,
-            input,
-            input_reader,
+            inputs: vec![crate::execution::types::VerifiedAttemptInput {
+                role: MESH_ROLE.into(),
+                identity: input,
+                reader: input_reader,
+            }],
+            part_set: None,
         })
     }
 }
@@ -322,6 +588,9 @@ mod device_gate_tests {
                 assert_eq!(resources, vec![gate.device_id.clone()], "the device itself");
                 None
             }
+            Eligibility::Observed(_) | Eligibility::Stopping => {
+                panic!("expected cached eligibility")
+            }
         }
     }
 
@@ -338,12 +607,102 @@ mod device_gate_tests {
             profile,
             vec![gate.device_id.clone()],
             Reservation {
+                allocation: None,
                 device_id: Some(gate.device_id.clone()),
                 memory_bytes: bytes,
                 baseline_free_bytes: Some(16_000_000_000),
                 memory_model: Some(MemoryModel::DiscreteVram),
             },
         );
+    }
+
+    #[test]
+    fn legacy_device_gate_leaves_the_python_profile_on_cpu() {
+        use super::super::packages::{load_package, python_profiles, repo_root};
+        use super::super::preparation::load;
+        use crate::execution::supervisor_tests::dispatch;
+        use crate::submission_fixture::{PreparedReadiness, selection_snapshot_value};
+        use crate::support::{Catalog, DiscoveryLimits};
+        use dissect3d_platform::RootPurpose;
+        use serde_json::json;
+
+        let (_temp, root) = super::super::preparation_tests::prepared();
+        let root = Arc::new(OwnedRoot::open(&root, RootPurpose::EngineData).unwrap());
+        let fixture = load(&root).unwrap();
+        let repo_root = repo_root();
+        let package = load_package(&repo_root.join("adapters/reference/image-part-count")).unwrap();
+        let catalog =
+            Catalog::from_packages(vec![package.package.clone()], DiscoveryLimits::default())
+                .unwrap();
+        let launch = HostLaunch::default();
+        let host_sha256 = "a".repeat(64);
+        let profiles = python_profiles(&catalog, &[package], &launch, &host_sha256).unwrap();
+        let resolution = |readiness: &PreparedReadiness, inputs| {
+            json!({
+                "selection": selection_snapshot_value(&readiness.resolved),
+                "effective_parameters": {},
+                "inputs": inputs,
+                "readiness": readiness.snapshot,
+                "validation": [],
+                "evidence_scope": "controlled-test-only",
+            })
+            .to_string()
+        };
+        let legacy = resolution(
+            &fixture.readiness,
+            json!({"mesh": [{
+                "input_id": format!("inp_{}", "a".repeat(32)),
+                "media_type": "model/obj",
+                "byte_length": 1,
+                "sha256": "a".repeat(64),
+            }]}),
+        );
+        let python = resolution(&profiles[0].readiness, json!({}));
+        let device = "cuda:0";
+        let budget = 4_000_000_000;
+        let monitor = monitor(Some(16_000_000_000));
+        let attempts = FixtureAttempts::new(fixture, root)
+            .with_python(Some(PythonHost {
+                profiles,
+                launch,
+                host_sha256,
+                repo_root,
+                evidence: None,
+            }))
+            .with_device(Some(gate(Arc::clone(&monitor), device, Some(budget))));
+
+        let mut record = dispatch(None);
+        let candidate = |resolved_json| QueuedCandidate {
+            job_id: record.job_id.clone(),
+            acceptance_sequence: 1,
+            snapshot_revision: 1,
+            resolved_json,
+            storage_verified: true,
+        };
+        assert!(matches!(
+            attempts.eligibility(&candidate(legacy.clone())),
+            Eligibility::Ready { resources } if resources == [device]
+        ));
+        assert!(matches!(
+            attempts.eligibility(&candidate(python.clone())),
+            Eligibility::Ready { resources } if resources == [CPU_RESOURCE]
+        ));
+        monitor.mark_unhealthy(device, "reclamation_timeout");
+        assert!(matches!(
+            attempts.eligibility(&candidate(legacy.clone())),
+            Eligibility::Blocked("device_unhealthy")
+        ));
+        assert!(matches!(
+            attempts.eligibility(&candidate(python.clone())),
+            Eligibility::Ready { resources } if resources == [CPU_RESOURCE]
+        ));
+
+        record.resolved_json = legacy;
+        assert_eq!(attempts.device_id(&record).as_deref(), Some(device));
+        assert_eq!(attempts.memory_bytes(&record), budget);
+        record.resolved_json = python;
+        assert_eq!(attempts.device_id(&record), None);
+        assert_eq!(attempts.memory_bytes(&record), 0);
     }
 
     #[test]

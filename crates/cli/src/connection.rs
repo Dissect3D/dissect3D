@@ -729,4 +729,5 @@ mod submission_enrollment_tests {
 mod control_lease_tests;
 
 pub(crate) mod execution;
+pub(crate) mod preparation;
 pub(crate) mod resources;

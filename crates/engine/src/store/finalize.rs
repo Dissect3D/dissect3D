@@ -13,8 +13,11 @@ use super::cleanup::{
 use super::execution::{ExecutionCommand, LiveAttempts, is_safe_code, record_event};
 use super::launch_identity::CleanupBasis;
 use super::*;
-use crate::execution::progress::ObservationUpdate;
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
+use crate::domain::adapter_platform::ValidationFindings;
+use crate::domain::attempt_observation::{ObservationUpdate, safe_stage};
+use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
+use crate::domain::preparation::ReadinessInvalidationReason;
+use crate::execution::types::AttemptCleanup;
 
 /// Typed failure/interruption report for one attempt. Never success.
 #[derive(Debug)]
@@ -22,6 +25,8 @@ pub(crate) struct AttemptFinalization {
     pub(crate) attempt: AttemptRef,
     pub(crate) end: AttemptEnd,
     pub(crate) cleanup: AttemptCleanup,
+    /// Part-set validation findings, persisted only when non-empty.
+    pub(crate) validation_findings: ValidationFindings,
 }
 
 /// Which transition a finalization took.
@@ -50,6 +55,15 @@ fn terminal_for(end: AttemptEnd) -> Option<(&'static str, &'static str)> {
         AttemptEnd::CleanupUnconfirmed => ("failed", "cleanup_unconfirmed"),
         AttemptEnd::ResultValidationFailed => ("failed", "result_validation_failed"),
         AttemptEnd::ResultStorageFailed => ("failed", "result_storage_failed"),
+        AttemptEnd::UndeclaredCpuFallback => {
+            ("failed", dissect3d_api::UNDECLARED_CPU_FALLBACK_CODE)
+        }
+        AttemptEnd::NetworkDenied | AttemptEnd::ReleaseNetworkDenied => {
+            ("failed", dissect3d_api::NETWORK_DENIED_CODE)
+        }
+        AttemptEnd::OfflineDependencyMissing => {
+            ("failed", dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE)
+        }
         // The worker schema's `engine_shutdown` reason (WE-005: interrupted).
         AttemptEnd::Stopped(StopIntent::EngineShutdown) => ("interrupted", "engine_shutdown"),
         // A user stop follows committed cancellation: never a running outcome.
@@ -66,8 +80,14 @@ fn cleanup_basis(cleanup: &AttemptCleanup) -> CleanupBasis<'_> {
 }
 
 impl AttemptFinalization {
+    fn findings_json(&self) -> Result<Option<String>, CoreError> {
+        self.validation_findings
+            .to_json_opt()
+            .map_err(|_| CoreError::Conflict)
+    }
     fn validate(&self) -> Result<(), CoreError> {
         self.attempt.validate()?;
+        self.findings_json()?;
         match self.cleanup {
             AttemptCleanup::Fault(code) if !is_safe_code(code) => Err(CoreError::Conflict),
             _ => Ok(()),
@@ -85,7 +105,7 @@ impl AttemptObservation {
     fn validate(&self) -> Result<(), CoreError> {
         self.attempt.validate()?;
         let progress_ok = self.update.progress.as_ref().is_none_or(|p| {
-            is_safe_code(p.stage) && p.fraction.is_finite() && (0.0..=1.0).contains(&p.fraction)
+            safe_stage(&p.stage) && p.fraction.is_finite() && (0.0..=1.0).contains(&p.fraction)
         });
         if !progress_ok {
             return Err(CoreError::Conflict);
@@ -142,19 +162,46 @@ pub(super) fn finalize(
             path: FinalizationPath::Cancellation,
         },
         "running" => {
-            let (state, code) = terminal_for(finalization.end).ok_or(CoreError::Conflict)?;
+            let end = if matches!(finalization.end, AttemptEnd::ReleaseNetworkDenied)
+                && facts.phase == super::execution::SHUTDOWN_PHASE
+            {
+                AttemptEnd::Stopped(StopIntent::EngineShutdown)
+            } else {
+                finalization.end
+            };
+            let (state, code) = terminal_for(end).ok_or(CoreError::Conflict)?;
             if facts.cleanup != "pending" {
                 return Err(CoreError::InvalidStore);
             }
             write_cleanup_facts(&tx, attempt, basis)?;
+            let now = now_ms()?;
             sql(tx.execute(
                 "UPDATE job_execution
                  SET state=?2,phase=?2,outcome_code=?3,snapshot_revision=snapshot_revision+1,
                      updated_at_ms=?4
                  WHERE job_id=?1 AND state='running'",
-                rusqlite::params![attempt.job_id.as_str(), state, code, now_ms()?],
+                rusqlite::params![attempt.job_id.as_str(), state, code, now],
             ))?;
+            if let Some(findings) = finalization.findings_json()? {
+                sql(tx.execute(
+                    "UPDATE job_execution SET validation_findings_json=?2 WHERE job_id=?1",
+                    rusqlite::params![attempt.job_id.as_str(), findings],
+                ))?;
+                sql(tx.execute(
+                    "UPDATE job_attempts SET validation_findings_json=?2 WHERE attempt_id=?1",
+                    rusqlite::params![attempt.attempt_id.as_str(), findings],
+                ))?;
+            }
             record_event(&tx, attempt.job_id.as_str())?;
+            if end == AttemptEnd::OfflineDependencyMissing {
+                super::preparation::invalidate_job_readiness_in_tx(
+                    &tx,
+                    attempt.job_id.as_str(),
+                    attempt.attempt_id.as_str(),
+                    ReadinessInvalidationReason::OfflineDependencyMissing,
+                    now,
+                )?;
+            }
             FinalizationReceipt {
                 receipt: CleanupReceipt {
                     snapshot_revision: facts.revision + 1,

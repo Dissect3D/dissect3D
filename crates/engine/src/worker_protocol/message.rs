@@ -5,6 +5,7 @@
 //! record with exact field names and bounds. A kind the engine sends, or one the
 //! schema does not define, is an unknown kind when it arrives from a worker.
 use super::{FRAME_BYTES_MAX, PROTOCOL_VERSION, ProtocolViolation};
+use crate::domain::publication_policy::PART_SET_FILES_PER_ATTEMPT_MAX;
 use crate::domain::resources::DeviceGrant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,11 +74,15 @@ pub(crate) struct CandidateReport {
 }
 
 /// The only facts kept from a declared failure's untrusted `code`
-/// (CR-WK-02): two typed accelerator failures; any other text is discarded.
+/// (`CR-WK-02`, `CR-WK-03`, `CR-WK-06`): typed accelerator, fallback and
+/// offline failures; any other text is discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerFailureCode {
     OutOfMemory,
     DeviceLost,
+    UndeclaredCpuFallback,
+    NetworkDenied,
+    OfflineDependencyMissing,
     Other,
 }
 impl WorkerFailureCode {
@@ -85,6 +90,9 @@ impl WorkerFailureCode {
         match code {
             "out_of_memory" => Self::OutOfMemory,
             "device_lost" => Self::DeviceLost,
+            "undeclared_cpu_fallback" => Self::UndeclaredCpuFallback,
+            dissect3d_api::NETWORK_DENIED_CODE => Self::NetworkDenied,
+            dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE => Self::OfflineDependencyMissing,
             _ => Self::Other,
         }
     }
@@ -111,6 +119,7 @@ pub(crate) enum WorkerReport {
     Released {
         grant_id: String,
     },
+    ReleaseFailed,
     ShutdownAck,
     Pong,
 }
@@ -282,7 +291,8 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
         }),
         "candidate" => {
             decode_as::<CandidatePayload>(value, shape(false, true)).and_then(|(c, p)| {
-                let files_ok = (1..=16).contains(&p.files.len())
+                // Publication checks file sizes against the selected attempt mode.
+                let files_ok = (1..=PART_SET_FILES_PER_ATTEMPT_MAX).contains(&p.files.len())
                     && p.files.iter().all(|f| {
                         bounded(&f.relative_name, 256) && f.byte_length >= 1 && is_sha256(&f.sha256)
                     });
@@ -306,16 +316,26 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
                     .ok_or(ProtocolViolation::InvalidRecord)
             })
         }
-        "released" => decode_as::<GrantPayload>(value, shape(false, true)).and_then(|(c, p)| {
-            is_id(&p.grant_id, "grt_")
-                .then_some((
-                    c,
-                    WorkerReport::Released {
-                        grant_id: p.grant_id,
-                    },
-                ))
-                .ok_or(ProtocolViolation::InvalidRecord)
-        }),
+        "released" => {
+            let shape = shape(value.get("in_reply_to").is_some(), true);
+            decode_as::<GrantPayload>(value, shape).and_then(|(c, p)| {
+                is_id(&p.grant_id, "grt_")
+                    .then_some((
+                        c,
+                        WorkerReport::Released {
+                            grant_id: p.grant_id,
+                        },
+                    ))
+                    .ok_or(ProtocolViolation::InvalidRecord)
+            })
+        }
+        "release_failed" => {
+            decode_as::<CodePayload>(value, shape(true, true)).and_then(|(c, p)| {
+                (p.code == "network_denied")
+                    .then_some((c, WorkerReport::ReleaseFailed))
+                    .ok_or(ProtocolViolation::InvalidRecord)
+            })
+        }
         "shutdown_ack" => {
             decode_as::<ObservedPayload>(value, shape(true, false)).and_then(|(c, p)| {
                 p.observed

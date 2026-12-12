@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dissect3d:durable-submission:wire:ds-0.1",
+  "title": "Draft Stage 3 records; validate using the named definition",
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_id": {"type": "string", "pattern": "^inp_[0-9a-f]{32}$"},
+    "job_id": {"type": "string", "pattern": "^job_[0-9a-f]{32}$"},
+    "timestamp": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "task": {
+      "type": "object", "additionalProperties": false, "required": ["id", "version"],
+      "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 1024}, "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$", "maxLength": 32}}
+    },
+    "input_identity": {
+      "type": "object", "required": ["input_id", "media_type", "byte_length", "sha256"],
+      "properties": {
+        "input_id": {"$ref": "#/$defs/input_id"},
+        "media_type": {"type": "string", "pattern": "^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$", "maxLength": 128},
+        "byte_length": {"type": "integer", "minimum": 1, "maximum": 268435456},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "input_receipt": {
+      "allOf": [{"$ref": "#/$defs/input_identity"}],
+      "type": "object", "required": ["api_version", "complete", "completed_at_ms", "expires_at_ms"],
+      "properties": {"api_version": {"const": "1.0"}, "complete": {"const": true}, "completed_at_ms": {"$ref": "#/$defs/timestamp"}, "expires_at_ms": {"$ref": "#/$defs/timestamp"}}
+    },
+    "job_request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["api_version", "support_ref", "task", "inputs", "parameters", "required_features", "evaluation_consent"],
+      "properties": {
+        "api_version": {"const": "1.0"},
+        "support_ref": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "task": {"$ref": "#/$defs/task"},
+        "runtime_ref": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "variant": {"type": "string", "minLength": 1, "maxLength": 128},
+        "inputs": {
+          "type": "object", "minProperties": 1, "maxProperties": 16,
+          "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,63}$"},
+          "additionalProperties": {
+            "type": "array", "minItems": 1, "maxItems": 64,
+            "items": {"type": "object", "additionalProperties": false, "required": ["input_id"], "properties": {"input_id": {"$ref": "#/$defs/input_id"}}}
+          }
+        },
+        "parameters": {"type": "object"},
+        "required_features": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "evaluation_consent": {"type": "boolean"}
+      }
+    },
+    "selection": {
+      "type": "object",
+      "required": ["support_id", "support_ref", "support_sha256", "code", "adapter", "assets", "task_binding_id", "task", "schemas", "runtime_id", "runtime_ref", "runtime_sha256", "variant"],
+      "properties": {
+        "support_id": {"type": "string", "pattern": "^mdl_[0-9a-f]{64}$"},
+        "support_ref": {"type": "string", "minLength": 1},
+        "support_sha256": {"$ref": "#/$defs/sha256"},
+        "runtime_id": {"type": "string", "pattern": "^rtp_[0-9a-f]{64}$"},
+        "runtime_ref": {"type": "string", "minLength": 1},
+        "runtime_sha256": {"$ref": "#/$defs/sha256"},
+        "task_binding_id": {"type": "string", "pattern": "^tsk_[0-9a-f]{64}$"},
+        "task": {"$ref": "#/$defs/task"},
+        "variant": {"type": "string", "minLength": 1},
+        "code": {"type": "object", "required": ["upstream_repository", "upstream_revision", "executed_repository", "executed_revision", "patches", "build_provenance"]},
+        "adapter": {"type": "object", "required": ["id", "revision", "sha256", "interface_version", "required_worker_features"]},
+        "assets": {"type": "array", "maxItems": 1024, "items": {"type": "object", "required": ["id", "kind", "source", "revision", "sha256", "byte_length", "prerequisites", "rights_id"]}},
+        "schemas": {"type": "array", "maxItems": 1024, "items": {"type": "object", "required": ["id", "version", "sha256"]}}
+      }
+    },
+    "resolved": {
+      "type": "object", "required": ["selection", "effective_parameters", "inputs", "readiness", "validation", "evidence_scope"],
+      "properties": {
+        "selection": {"$ref": "#/$defs/selection"},
+        "effective_parameters": {"type": "object"},
+        "inputs": {"type": "object", "minProperties": 1, "maxProperties": 16, "additionalProperties": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/input_identity"}}},
+        "readiness": {"type": "object", "required": ["check_id", "fingerprint", "runtime_realization", "integrity_sha256"], "properties": {"check_id": {"type": "string", "minLength": 1}, "fingerprint": {"$ref": "#/$defs/sha256"}, "runtime_realization": {"type": "string", "minLength": 1}, "integrity_sha256": {"$ref": "#/$defs/sha256"}}},
+        "validation": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "object", "required": ["validator_id", "revision", "status"], "properties": {"validator_id": {"type": "string", "minLength": 1}, "revision": {"type": "string", "minLength": 1}, "status": {"const": "passed"}}}},
+        "evidence_scope": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "acceptance_receipt": {
+      "type": "object", "required": ["api_version", "accepted", "job_id", "replayed", "acceptance_sequence", "snapshot_revision", "resolved"],
+      "properties": {"api_version": {"const": "1.0"}, "accepted": {"const": true}, "job_id": {"$ref": "#/$defs/job_id"}, "replayed": {"type": "boolean"}, "acceptance_sequence": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}, "snapshot_revision": {"const": 1}, "resolved": {"$ref": "#/$defs/resolved"}}
+    },
+    "job_summary": {
+      "type": "object", "required": ["job_id", "acceptance_sequence", "snapshot_revision", "state", "blockers", "created_at_ms"],
+      "properties": {"job_id": {"$ref": "#/$defs/job_id"}, "acceptance_sequence": {"type": "integer", "minimum": 1}, "snapshot_revision": {"type": "integer", "minimum": 1}, "state": {"const": "queued"}, "blockers": {"type": "array", "contains": {"const": "execution_unavailable"}}, "created_at_ms": {"$ref": "#/$defs/timestamp"}}
+    },
+    "job_snapshot": {
+      "allOf": [{"$ref": "#/$defs/job_summary"}], "type": "object", "required": ["api_version", "resolved", "storage_status"],
+      "properties": {"api_version": {"const": "1.0"}, "resolved": {"$ref": "#/$defs/resolved"}, "storage_status": {"enum": ["verified", "storage_integrity_fault"]}, "attempt_id": {"type": "null"}, "result_id": {"type": "null"}}
+    },
+    "job_page": {
+      "type": "object", "required": ["api_version", "items", "next_cursor", "truncated"],
+      "properties": {"api_version": {"const": "1.0"}, "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/job_summary"}}, "next_cursor": {"oneOf": [{"type": "null"}, {"type": "string", "minLength": 1, "maxLength": 1024}]}, "truncated": {"type": "boolean"}}
+    }
+  },
+  "$comment": "Named definitions only. Written contract adds strict decoding, aggregate budgets, exact immutable discovery identities, content/readiness/ownership, cursor binding, durability, and concurrency. Responses permit compatible optional fields; request envelopes are closed. JSON Schema alone cannot verify interactions."
+}

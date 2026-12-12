@@ -8,6 +8,7 @@ pub(crate) mod job_control;
 pub(crate) mod job_outcome;
 pub(crate) mod jobs;
 pub(crate) mod observe;
+pub(crate) mod preparation;
 pub(crate) mod results;
 pub(crate) mod submission;
 
@@ -48,6 +49,8 @@ pub(crate) struct CommandErrorContext {
     pub(crate) operation_id: Option<String>,
     pub(crate) data: Option<serde_json::Value>,
     pub(crate) raw_data: Option<Box<serde_json::value::RawValue>>,
+    pub(crate) observation: Option<crate::output::ObservationMetadata>,
+    pub(crate) warnings: Vec<String>,
 }
 
 impl CommandError {
@@ -65,6 +68,7 @@ impl CommandError {
                     "status": "unavailable",
                     "detail": "engine_unavailable"
                     })),
+                    ..Default::default()
                 })),
             },
             ConnectionError::Unauthorized => Self {
@@ -154,6 +158,7 @@ impl CommandError {
             operation_id,
             data: Some(data),
             raw_data: None,
+            ..Default::default()
         }));
         error
     }
@@ -364,14 +369,29 @@ pub(crate) fn auth(
         AuthCommand::Authorize {
             execution_access: true,
             resource_access: false,
+            preparation_access: false,
+            qualification_access: false,
         } => authorize::authorize_execution(&profile, &profile_control, &engine),
         AuthCommand::Authorize {
             execution_access: false,
             resource_access: true,
+            preparation_access: false,
+            qualification_access: false,
         } => resources::authorize_resources(&profile, &profile_control, &engine),
+        AuthCommand::Authorize {
+            execution_access: false,
+            resource_access: false,
+            preparation_access: true,
+            qualification_access,
+        } => preparation::authorize_preparation(
+            &profile,
+            &profile_control,
+            &engine,
+            qualification_access,
+        ),
         AuthCommand::Authorize { .. } => Err(CommandError {
             category: "usage_error",
-            message: "Specify exactly one of --execution-access or --resource-access",
+            message: "Specify exactly one of --execution-access, --resource-access or --preparation-access",
             exit_code: 2,
             context: None,
         }),
@@ -628,6 +648,7 @@ fn unconfirmed_stop_with_receipt(
                 "process_exit_confirmed": false,
                 "pending_record_saved": true
             })),
+            ..Default::default()
         })),
     }
 }

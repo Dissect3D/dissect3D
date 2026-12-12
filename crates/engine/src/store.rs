@@ -20,12 +20,49 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, limits,
 };
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const WAITING: u8 = 0;
+const STARTED: u8 = 1;
+const EXPIRED: u8 = 2;
+pub(crate) const CONTROL_WRITE_WINDOW: Duration = Duration::from_secs(2);
+
+/// A queued or preparing write expires until the actor enters COMMIT.
+pub(super) struct WriteDeadline {
+    at: Instant,
+    status: Arc<AtomicU8>,
+}
+
+impl WriteDeadline {
+    fn expired(&self) -> bool {
+        if Instant::now() >= self.at {
+            let _ =
+                self.status
+                    .compare_exchange(WAITING, EXPIRED, Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.status.load(Ordering::Acquire) == EXPIRED
+    }
+
+    fn enter_commit(&self) -> Result<(), CoreError> {
+        if self.expired()
+            || self
+                .status
+                .compare_exchange(WAITING, STARTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            || Instant::now() >= self.at
+        {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) mod inputs;
 use crate::domain::input_policy::{
@@ -33,14 +70,27 @@ use crate::domain::input_policy::{
     UPLOAD_METADATA_RESERVE_BYTES, UPLOAD_TTL_MS,
 };
 use inputs::{abandon_upload, complete_upload, reserve_upload};
+#[cfg(test)]
+mod adapter_platform;
 pub(crate) mod admission;
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "FEAT-07b T-04/T-05/T-06 wire dispatch evidence, recovery and unload"
+    )
+)]
+pub(crate) mod allocations;
 pub(crate) mod jobs;
 pub(crate) mod retry;
 pub(crate) mod submission;
 
-#[expect(
-    dead_code,
-    reason = "WE-P04/07 report attempt cleanup through this seam; dispatch stays inactive"
+#[cfg_attr(
+    not(all(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "WE-P04/07 report attempt cleanup through this seam; dispatch stays inactive"
+    )
 )]
 pub(crate) mod cleanup;
 #[cfg_attr(
@@ -75,14 +125,9 @@ pub(crate) mod finalize;
 pub(crate) mod launch_identity;
 pub(crate) mod operations;
 pub(crate) mod reauthorization;
+pub(crate) mod unload_release;
 // WE-P07/4 restart reconciliation reads; only the execution host uses them.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(
-        dead_code,
-        reason = "restart reconciliation reads are used only by the test-support execution host"
-    )
-)]
+
 pub(crate) mod recovery;
 #[expect(
     dead_code,
@@ -105,6 +150,8 @@ use results_schema::add_result_tables;
 mod actor;
 mod credentials;
 mod ids;
+mod preflight;
+pub(crate) mod preparation;
 mod schema;
 mod shutdown;
 use actor::*;
@@ -114,18 +161,11 @@ use ids::*;
 use schema::*;
 use shutdown::*;
 
-const APPLICATION_ID: i64 = 0x4433_4431;
-const SCHEMA_VERSION: i64 = 9;
+const APPLICATION_ID: i64 = 0x4433_4442;
+const SCHEMA_VERSION: i64 = 2;
 const DATABASE_NAME: &str = "metadata.sqlite3";
-// `recovery/metadata-upgrade.sqlite3` is a legacy artifact and is never opened
-// or replaced by this migration. Keep the v3 pre-upgrade image distinct.
-const RECOVERY_BACKUP: &str = "recovery/metadata-v3-upgrade.sqlite3";
-const RECOVERY_BACKUP_V4: &str = "recovery/metadata-v4-upgrade.sqlite3";
-const RECOVERY_BACKUP_V5: &str = "recovery/metadata-v5-upgrade.sqlite3";
-// Result publication (RP-P02/1). Earlier images are never replaced.
-const RECOVERY_BACKUP_V8: &str = "recovery/metadata-v8-upgrade.sqlite3";
+// Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;
-const RECOVERY_BACKUP_FREE_SPACE_FLOOR_BYTES: u64 = 1_073_741_824;
 pub(crate) const MAX_CORE_OPERATION_ROWS: i64 = 16_384;
 pub(crate) const MAX_CREDENTIAL_ROWS: i64 = 1_024;
 const MAX_CLEANUP_BATCH: usize = 64;
@@ -310,6 +350,16 @@ impl Store {
         operation_id: OperationId,
     ) -> Result<OperationSnapshot, CoreError> {
         self.request(|response| Command::ShowOperation(context, operation_id, response))
+    }
+
+    pub(crate) fn preparation_root(&self) -> Arc<OwnedRoot> {
+        self.preparation_root.clone()
+    }
+
+    /// Hold through the writer's final disk mutation. The actor charges live
+    /// preparation leases alongside durable upload reservations.
+    pub(crate) fn reserve_preparation_bytes(&self, length: u64) -> Result<Arc<()>, CoreError> {
+        self.request(|response| Command::ReservePreparationBytes(length, None, response))
     }
 
     pub(crate) fn reserve_upload(
@@ -673,16 +723,58 @@ impl Store {
         // Capacity-one replies make each request self-contained while try_send
         // keeps queue saturation observable instead of blocking producers.
         let (response_tx, response_rx) = mpsc::sync_channel(1);
-        match self.sender.try_send(command(response_tx)) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => return Err(CoreError::Busy.into()),
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                return Err(CoreError::StoreUnavailable.into());
-            }
-        }
+        self.enqueue(command(response_tx))?;
         response_rx
             .recv()
             .map_err(|_| E::from(CoreError::StoreUnavailable))?
+    }
+
+    fn enqueue(&self, command: Command) -> Result<(), CoreError> {
+        match self.sender.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Err(CoreError::Busy),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(CoreError::StoreUnavailable),
+        }
+    }
+
+    /// Expire commands that have not entered COMMIT. Once the actor enters it,
+    /// use its definitive reply so the caller cannot mistake a commit for a timeout.
+    fn request_before<T>(
+        &self,
+        deadline: Instant,
+        command: impl FnOnce(mpsc::SyncSender<Result<T, CoreError>>) -> Command,
+    ) -> Result<T, CoreError> {
+        if Instant::now() >= deadline {
+            return Err(CoreError::Busy);
+        }
+        let status = Arc::new(AtomicU8::new(WAITING));
+        let (reply, result) = mpsc::sync_channel(1);
+        self.enqueue(Command::Before {
+            command: Box::new(command(reply)),
+            deadline: WriteDeadline {
+                at: deadline,
+                status: Arc::clone(&status),
+            },
+        })?;
+        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if status.load(Ordering::Acquire) == EXPIRED {
+                    Err(CoreError::Busy)
+                } else {
+                    Err(CoreError::StoreUnavailable)
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if status.compare_exchange(WAITING, EXPIRED, Ordering::AcqRel, Ordering::Acquire)
+                    == Err(STARTED)
+                {
+                    result.recv().map_err(|_| CoreError::StoreUnavailable)?
+                } else {
+                    Err(CoreError::Busy)
+                }
+            }
+        }
     }
 }
 
@@ -702,9 +794,27 @@ fn sql<T>(value: rusqlite::Result<T>) -> Result<T, CoreError> {
     value.map_err(|_| CoreError::StoreUnavailable)
 }
 
+/// Map actual lock contention separately from an unavailable Store.
+fn control_sql<T>(value: rusqlite::Result<T>) -> Result<T, CoreError> {
+    value.map_err(|error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CoreError::Busy
+        }
+        _ => CoreError::StoreUnavailable,
+    })
+}
+
+fn control_commit(deadline: Option<&WriteDeadline>) -> Result<(), CoreError> {
+    deadline.map_or(Ok(()), WriteDeadline::enter_commit)
+}
+
 #[cfg(test)]
 #[path = "store/core_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "store/first_init_kill_tests.rs"]
+mod first_init_kill_tests;
 
 #[cfg(test)]
 #[path = "store/input_cleanup_tests.rs"]
@@ -729,3 +839,7 @@ mod native_authorization_tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod preparation_tests;
+
+#[cfg(test)]
+#[path = "store/managed_preparation_tests.rs"]
+mod managed_preparation_tests;

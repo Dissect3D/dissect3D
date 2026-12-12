@@ -30,6 +30,7 @@ pub enum PlatformError {
     UnsupportedRoot,
     UnsafeRoot,
     Io,
+    StorageFull,
     Busy,
     NotFound,
     InvalidFile,
@@ -390,6 +391,8 @@ pub(crate) fn map_errno(error: rustix::io::Errno) -> PlatformError {
         PlatformError::NotFound
     } else if error == rustix::io::Errno::EXIST {
         PlatformError::UnsafeRoot
+    } else if matches!(error, rustix::io::Errno::NOSPC | rustix::io::Errno::DQUOT) {
+        PlatformError::StorageFull
     } else {
         PlatformError::Io
     }

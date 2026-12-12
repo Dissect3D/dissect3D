@@ -186,6 +186,7 @@ fn finalize_late(f: &Fixture, attempt: &AttemptRef) -> Result<(), CoreError> {
             attempt: attempt.clone(),
             end: AttemptEnd::DeadlineExceeded,
             cleanup: AttemptCleanup::Confirmed(evidence(attempt)),
+            validation_findings: crate::domain::adapter_platform::ValidationFindings::default(),
         })
         .map(|_| ())
 }

@@ -1,19 +1,11 @@
 //! Supervisor-owned execution types (WE-P04; coordination "Shared internal
 //! interface proposal"). Nothing here is serialized or public API.
+use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::store::cleanup::CleanupEvidence;
 use crate::worker_protocol::{CandidateReport, DiagnosticSummary, ExecuteInput};
 use std::time::Duration;
 
-/// External stop request delivered on a `watch` channel. A deadline is not a
-/// stop intent: expiry is the supervisor's own typed failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StopIntent {
-    Continue,
-    /// Durable user cancellation is already committed (`cancel_requested`).
-    UserCancel,
-    /// The shutdown barrier is committed.
-    EngineShutdown,
-}
+pub(crate) use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 
 /// Separate finite supervision bounds (WE-004). They are never the attempt
 /// deadline, never renewed by a pong, and no bound proves termination.
@@ -67,10 +59,40 @@ pub(crate) struct AttemptPlan {
     pub(crate) output_staging_handle: String,
     pub(crate) effective_parameters_handle: String,
     /// Allowlisted progress stage identifiers for this adapter.
-    pub(crate) stages: &'static [&'static str],
+    pub(crate) stage_policy: super::progress::StagePolicy,
+    pub(crate) publication_mode: PublicationLimitsMode,
     pub(crate) limits: SupervisionLimits,
     /// The one accelerator the worker may use, if the attempt holds one.
     pub(crate) device_grant: Option<crate::domain::resources::DeviceGrant>,
+    #[cfg(feature = "test-support")]
+    pub(crate) evidence: Option<crate::domain::conformance::EvidenceObserver>,
+}
+
+pub(crate) use crate::domain::input_policy::PART_SET_ATTEMPT_INPUTS_MAX;
+pub(crate) use crate::publication::capture::VerifiedAttemptInput;
+
+const _: () = assert!(PART_SET_ATTEMPT_INPUTS_MAX + 2 == dissect3d_platform::MAX_WORKER_INPUTS);
+
+pub(super) fn attempt_inputs_max(mode: PublicationLimitsMode) -> usize {
+    match mode {
+        PublicationLimitsMode::Rp01 => 1,
+        PublicationLimitsMode::PartSet10 => PART_SET_ATTEMPT_INPUTS_MAX,
+    }
+}
+
+pub(super) fn valid_attempt_inputs(
+    inputs: &[VerifiedAttemptInput],
+    worker: &[ExecuteInput],
+    mode: PublicationLimitsMode,
+) -> bool {
+    let limit = attempt_inputs_max(mode);
+    (1..=limit).contains(&inputs.len())
+        && inputs.len() == worker.len()
+        && inputs.iter().zip(worker).all(|(input, sent)| {
+            input.role == sent.role
+                && input.identity.sha256.as_str() == sent.sha256
+                && input.identity.byte_length == sent.byte_length
+        })
 }
 
 /// Proof that the supervisor never started a process for this attempt.
@@ -102,30 +124,6 @@ pub(crate) enum AttemptCleanup {
     Fault(&'static str),
 }
 
-/// Why an attempt ended without a publishable candidate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttemptEnd {
-    DeadlineExceeded,
-    ProtocolError,
-    LaunchFailed,
-    /// Declared load/execution failure, rejection, crash or early exit.
-    WorkerFailed,
-    /// The worker declared `out_of_memory` on its granted device (CR-WK-02).
-    OutOfMemory,
-    /// The worker declared `device_lost` on its granted device (CR-WK-02).
-    DeviceLost,
-    /// A candidate arrived but termination could not be established.
-    CleanupUnconfirmed,
-    Stopped(StopIntent),
-    /// After confirmed cleanup, independent validation refused the candidate
-    /// (decision 2026-11-23: `result_validation_failed`).
-    ResultValidationFailed,
-    /// After confirmed cleanup, engine-side capture, input integrity,
-    /// preparation or commit storage failed with no committed result
-    /// (decision 2026-11-23: `result_storage_failed`).
-    ResultStorageFailed,
-}
-
 impl AttemptEnd {
     /// The end of a declared load or execution failure.
     pub(crate) fn declared(code: crate::worker_protocol::WorkerFailureCode) -> Self {
@@ -133,6 +131,9 @@ impl AttemptEnd {
         match code {
             WorkerFailureCode::OutOfMemory => Self::OutOfMemory,
             WorkerFailureCode::DeviceLost => Self::DeviceLost,
+            WorkerFailureCode::UndeclaredCpuFallback => Self::UndeclaredCpuFallback,
+            WorkerFailureCode::NetworkDenied => Self::NetworkDenied,
+            WorkerFailureCode::OfflineDependencyMissing => Self::OfflineDependencyMissing,
             WorkerFailureCode::Other => Self::WorkerFailed,
         }
     }

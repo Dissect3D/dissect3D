@@ -241,7 +241,7 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
         &connector,
         socket,
         &auth,
-        "Content-Length: 1\r\nContent-Type: image/png\r\n",
+        "Content-Length: 1\r\nContent-Type: text/plain\r\n",
         "x",
         false,
     )
@@ -332,6 +332,14 @@ async fn authenticated_capture_framing_capacity_and_control_are_bounded() {
         (2..=3).contains(&owned_file_count(&root_path, "inputs/data")),
         "the overlong source can leave one unreferenced capture if its declared bytes reached the server before the client detected excess source bytes"
     );
+
+    let typed = b"typed bytes checked against a task at admission";
+    let typed_receipt = client
+        .create_input(&typed[..], typed.len() as u64, "Image/PNG")
+        .await
+        .expect("typed input capture");
+    assert_eq!(typed_receipt.identity.media_type, "image/png");
+    assert_eq!(typed_receipt.identity.byte_length, typed.len() as u64);
 
     let stray_link = root_path
         .join("inputs")

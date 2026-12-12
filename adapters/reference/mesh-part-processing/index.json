@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "documents": [
+    {
+      "kind": "schema",
+      "ref": "ref.mesh-part-processing.input@1.0",
+      "sha256": "14a905a2ebb90ef4f79829eb8c06b44dc235583c9fb4375c39bc2f160f2c4c36",
+      "byte_length": 617
+    },
+    {
+      "kind": "schema",
+      "ref": "ref.mesh-part-processing.params@1.0",
+      "sha256": "dceab788c057ed430090a0c61226ac273eb51251a3f062208e267da06531e404",
+      "byte_length": 300
+    },
+    {
+      "kind": "schema",
+      "ref": "ref.mesh-segment.output@1.0",
+      "sha256": "977a525b5dda4d9d4c2e7f46dad8d0519e5f0235eb8252eb8879609d2af01abf",
+      "byte_length": 920
+    },
+    {
+      "kind": "schema",
+      "ref": "ref.mesh-complete.output@1.0",
+      "sha256": "16077eb83383aa448a444361cf0c68e1138e205527ee6cf3fcc95fac4d64527b",
+      "byte_length": 902
+    },
+    {
+      "kind": "runtime",
+      "ref": "test.python-cpu@1.0",
+      "sha256": "bb8f05d08520ff99ff5afde9d0f097e5c4ed993aaa2100bfa4f2de6384e49563",
+      "byte_length": 1470
+    },
+    {
+      "kind": "support",
+      "ref": "ref.mesh-part-processing@1.0",
+      "sha256": "29db30bc4ed3b45eb3241418958d7466af861f3b839585b3dce02676a30856e4",
+      "byte_length": 4473
+    }
+  ],
+  "aliases": []
+}

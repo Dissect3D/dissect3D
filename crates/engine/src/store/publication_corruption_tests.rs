@@ -20,7 +20,7 @@ use super::retry_tests::db;
 use super::*;
 use crate::publication::service::{PublishOutcome, publish_blocking};
 use crate::publication::storage::{
-    ArtifactFault, AuditCursor, audit_turn, read_committed, reclaim_turn,
+    ArtifactFault, AuditCursor, audit_turn, read_committed_until, reclaim_turn,
 };
 use std::path::Path;
 
@@ -156,7 +156,9 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
             .find(|file| file.role == FileRole::Manifest)
             .unwrap()
             .clone();
-        let exact = read_committed(&f.root, &artifact).unwrap();
+        let exact =
+            read_committed_until(&f.root, &artifact, Instant::now() + Duration::from_secs(5))
+                .unwrap();
         assert_eq!(exact.len() as u64, artifact.byte_length);
         // A file outside the owned root with exactly the committed bytes.
         let outside = f._parent.path().join("outside.obj");
@@ -222,13 +224,14 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
             _ => ArtifactFault::Integrity,
         };
         assert_eq!(
-            read_committed(&f.root, &artifact),
+            read_committed_until(&f.root, &artifact, Instant::now() + Duration::from_secs(5)),
             Err(expected),
             "{damage:?}"
         );
         // The undamaged manifest still reads exactly.
         assert_eq!(
-            read_committed(&f.root, &manifest).map(|bytes| bytes.len() as u64),
+            read_committed_until(&f.root, &manifest, Instant::now() + Duration::from_secs(5))
+                .map(|bytes| bytes.len() as u64),
             Ok(manifest.byte_length),
             "{damage:?}"
         );
@@ -252,7 +255,7 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
         }
         assert_eq!(std::fs::read(&outside).unwrap(), exact, "{damage:?}");
         assert_eq!(
-            read_committed(&f.root, &artifact),
+            read_committed_until(&f.root, &artifact, Instant::now() + Duration::from_secs(5)),
             Err(expected),
             "{damage:?}: still reported as found, never rebuilt"
         );
@@ -260,7 +263,7 @@ fn damaged_committed_bytes_are_reported_as_found_and_history_is_kept() {
         let f = offline(f, |_| {});
         assert_eq!(history(&f), committed, "{damage:?}");
         assert_eq!(
-            read_committed(&f.root, &artifact),
+            read_committed_until(&f.root, &artifact, Instant::now() + Duration::from_secs(5)),
             Err(expected),
             "{damage:?}"
         );
@@ -284,7 +287,7 @@ fn a_reference_that_is_not_a_generated_name_is_an_integrity_fault() {
             sha256: Sha256::digest(b"x").into(),
         };
         assert_eq!(
-            read_committed(&f.root, &file),
+            read_committed_until(&f.root, &file, Instant::now() + Duration::from_secs(5)),
             Err(ArtifactFault::Integrity),
             "{name}"
         );

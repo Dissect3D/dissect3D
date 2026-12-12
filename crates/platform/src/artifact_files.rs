@@ -6,8 +6,8 @@
 //! through that handle and requires exactly the expected entries, all regular
 //! files. Each file is then opened without following links, checked to be the
 //! very entry the listing saw (device and inode, or volume serial and file
-//! index on Windows), single-linked and owned by this user, and read once into
-//! bounded engine memory. No checked path is reopened, and a worker-reported
+//! index on Windows), single-linked and owned by this user, and read through
+//! the retained handle. No checked path is reopened, and a worker-reported
 //! name grants nothing by itself: it must be one component that the retained
 //! folder's listing contains verbatim.
 //!
@@ -20,9 +20,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Entries one staging folder may hold: the worker schema's 16 candidate files
-/// plus the output description.
-pub const ATTEMPT_ENTRIES_MAX: usize = 17;
+/// Entries one staging folder may hold: 64 candidate files plus the description.
+pub const ATTEMPT_ENTRIES_MAX: usize = 65;
 
 /// A private staging folder created for one attempt, held by handle.
 ///
@@ -146,6 +145,43 @@ impl OwnedRoot {
         }
         Ok(DurableArtifact {
             file: writer.finish_with_checkpoint(published, checkpoint)?,
+        })
+    }
+
+    /// Durably copy the exact length from a retained verified source.
+    /// A short read, trailing byte or failed read cannot publish a witness.
+    pub fn prepare_artifact_streaming(
+        &self,
+        staging: &RelativePath,
+        published: &RelativePath,
+        mut source: impl Read,
+        byte_length: u64,
+    ) -> Result<DurableArtifact, PlatformError> {
+        self.check_durable_mutation_support()?;
+        if !(1..=crate::input_files::MAX_INPUT_BYTES).contains(&byte_length) || staging == published
+        {
+            return Err(PlatformError::InvalidFile);
+        }
+        let mut writer = self.begin_input(staging)?;
+        let mut buffer = [0; PREPARE_CHUNK_BYTES];
+        let mut remaining = byte_length;
+        while remaining > 0 {
+            let len = remaining.min(PREPARE_CHUNK_BYTES as u64) as usize;
+            source
+                .read_exact(&mut buffer[..len])
+                .map_err(|_| PlatformError::Io)?;
+            writer.write_chunk(&buffer[..len])?;
+            remaining -= len as u64;
+        }
+        if source
+            .read(&mut buffer[..1])
+            .map_err(|_| PlatformError::Io)?
+            != 0
+        {
+            return Err(PlatformError::InvalidFile);
+        }
+        Ok(DurableArtifact {
+            file: writer.finish(published)?,
         })
     }
 
@@ -320,16 +356,7 @@ impl ClosedEntries<'_> {
         name: &RelativePath,
         max_bytes: u64,
     ) -> Result<PrivateArtifact, PlatformError> {
-        let key = self
-            .entries
-            .iter()
-            .find(|(listed, _)| listed == name.as_str())
-            .map(|(_, key)| *key)
-            .ok_or(PlatformError::InvalidPath)?;
-        let (file, length) = self.root.open_listed(name.as_str(), key)?;
-        if length > max_bytes {
-            return Err(PlatformError::InvalidFile);
-        }
+        let (file, length) = self.open_candidate(name, max_bytes)?;
         let mut bytes = Vec::with_capacity(length as usize);
         file.take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -341,6 +368,25 @@ impl ClosedEntries<'_> {
             name: name.clone(),
             bytes,
         })
+    }
+
+    /// Open a listed file once and retain the verified native handle.
+    pub fn open_candidate(
+        &self,
+        name: &RelativePath,
+        max_bytes: u64,
+    ) -> Result<(File, u64), PlatformError> {
+        let key = self
+            .entries
+            .iter()
+            .find(|(listed, _)| listed == name.as_str())
+            .map(|(_, key)| *key)
+            .ok_or(PlatformError::InvalidPath)?;
+        let (file, length) = self.root.open_listed(name.as_str(), key)?;
+        if length > max_bytes {
+            return Err(PlatformError::InvalidFile);
+        }
+        Ok((file, length))
     }
 }
 
@@ -395,6 +441,27 @@ impl AttemptRoot {
 mod tests {
     use crate::input_files::PublicationStep;
     use crate::{OwnedRoot, PlatformError, RelativePath, RootPurpose};
+
+    #[test]
+    fn closes_sixty_four_candidate_files_and_one_description() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = OwnedRoot::create_private(&temp.path().join("engine"), RootPurpose::EngineData)
+            .unwrap();
+        let attempt = root
+            .create_attempt_root(&RelativePath::parse("attempt/staging").unwrap())
+            .unwrap();
+        let mut expected = (0..64)
+            .map(|i| RelativePath::parse(format!("part_{i}.obj")).unwrap())
+            .collect::<Vec<_>>();
+        expected.push(RelativePath::parse("parts.json").unwrap());
+        for name in &expected {
+            std::fs::write(attempt.worker_path().join(name.as_path()), b"x").unwrap();
+        }
+        let closed = attempt.close_entries(&expected).unwrap();
+        assert_eq!(closed.open_candidate(&expected[63], 1).unwrap().1, 1);
+        expected.push(RelativePath::parse("unreported").unwrap());
+        assert!(attempt.close_entries(&expected).is_err());
+    }
 
     #[test]
     fn injected_failure_at_each_step_issues_no_witness_and_publishes_only_after_the_move() {

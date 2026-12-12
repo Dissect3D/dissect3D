@@ -46,6 +46,27 @@ impl From<&DispatchRecord> for AttemptRef {
 pub(crate) struct CleanupEvidence {
     identity: dissect3d_platform::WorkerIdentity,
     kind: EvidenceKind,
+    /// When this process established the termination. A reclamation sample
+    /// counts only if its probe started at or after this instant.
+    confirmed_at: std::time::Instant,
+    /// The same-device memory sample a discrete grant's release needs
+    /// (FEAT-07b CR-RM-01), evaluated in the confirming transaction.
+    reclamation: Option<Box<crate::domain::resources::DeviceSample>>,
+}
+
+/// Redacted private evidence key for the native launch, including its creation
+/// marker and session binding. This does not confer any cleanup authority.
+#[cfg(feature = "test-support")]
+pub(crate) fn conformance_launch_id(identity: &dissect3d_platform::WorkerIdentity) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(identity.session_nonce);
+    for process in std::iter::once(&identity.process).chain(identity.guardian.as_ref()) {
+        digest.update(process.pid.to_le_bytes());
+        digest.update((process.start_marker.len() as u64).to_le_bytes());
+        digest.update(process.start_marker.as_bytes());
+    }
+    digest.finalize().into()
 }
 /// What established the termination. Restart evidence stays distinguishable
 /// from a live witness in the recorded cleanup reason (decision 2026-11-24).
@@ -69,6 +90,8 @@ impl CleanupEvidence {
         Self {
             identity: witness.identity().clone(),
             kind: EvidenceKind::Witness,
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
     /// Restart reconciliation of an earlier instance's worker (WE-P07/4).
@@ -81,6 +104,8 @@ impl CleanupEvidence {
             } else {
                 EvidenceKind::OwnerDeathContainment
             },
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
     /// macOS restart reconciliation: the guardian's verdict, read only after
@@ -92,6 +117,8 @@ impl CleanupEvidence {
         Self {
             identity: verdict.identity().clone(),
             kind: EvidenceKind::GuardianCleanVerdict,
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
     /// The reason recorded with confirmed cleanup; a live witness has none.
@@ -106,6 +133,27 @@ impl CleanupEvidence {
             EvidenceKind::GuardianCleanVerdict => Some("guardian_clean_verdict"),
         }
     }
+    /// Attach a memory sample taken after this termination was established.
+    pub(crate) fn with_reclamation(
+        mut self,
+        sample: crate::domain::resources::DeviceSample,
+    ) -> Self {
+        self.reclamation = Some(Box::new(sample));
+        self
+    }
+    pub(crate) fn confirmed_at(&self) -> std::time::Instant {
+        self.confirmed_at
+    }
+    /// The attached sample, only if its probe started after the termination
+    /// was established: a reading from while the worker could still hold
+    /// memory never qualifies.
+    pub(super) fn reclamation(&self) -> Option<&crate::domain::resources::DeviceSample> {
+        self.reclamation.as_deref().filter(|sample| {
+            sample.started >= self.confirmed_at
+                && sample.started <= sample.observed
+                && sample.observed <= std::time::Instant::now()
+        })
+    }
     /// The native worker identity whose whole tree the witness confirmed.
     pub(crate) fn identity(&self) -> &dissect3d_platform::WorkerIdentity {
         &self.identity
@@ -116,6 +164,8 @@ impl CleanupEvidence {
         Self {
             identity,
             kind: EvidenceKind::Witness,
+            confirmed_at: std::time::Instant::now(),
+            reclamation: None,
         }
     }
 }
@@ -211,12 +261,25 @@ impl Store {
         report.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::Cleanup(report, reply)))
     }
+
+    /// Settle one autonomous recovery observation while the Store is serving.
+    pub(crate) fn record_recovered_cleanup(
+        &self,
+        report: CleanupReport,
+        deadline: Instant,
+    ) -> Result<CleanupReceipt, CoreError> {
+        report.validate()?;
+        self.request_before(deadline, |reply| {
+            Command::Execution(ExecutionCommand::Cleanup(report, reply))
+        })
+    }
 }
 
 const TERMINAL: [&str; 5] = ["succeeded", "partial", "failed", "canceled", "interrupted"];
 
 /// The attempt's current facts, after its exact identity matched.
 pub(super) struct AttemptFacts {
+    pub(super) phase: String,
     pub(super) state: String,
     pub(super) revision: i64,
     pub(super) cleanup: String,
@@ -233,7 +296,7 @@ pub(super) fn read_attempt(
     let row: Option<Row> = sql(tx
         .query_row(
             "SELECT a.session_id,a.grant_id,a.cleanup_status,e.state,e.snapshot_revision,
-                    e.cleanup_reason,e.outcome_code
+                    e.cleanup_reason,e.outcome_code,e.phase
              FROM job_attempts a JOIN job_execution e USING(job_id)
              WHERE a.attempt_id=?1 AND a.job_id=?2",
             rusqlite::params![attempt.attempt_id, attempt.job_id.as_str()],
@@ -247,6 +310,7 @@ pub(super) fn read_attempt(
                         revision: r.get(4)?,
                         reason: r.get(5)?,
                         outcome: r.get(6)?,
+                        phase: r.get(7)?,
                     },
                 ))
             },
@@ -270,6 +334,8 @@ pub(super) fn write_cleanup_facts(
     basis: CleanupBasis<'_>,
 ) -> Result<(), CoreError> {
     verify_release(tx, attempt, basis)?;
+    // Allocation facts first: a discrete grant requires a reclamation verdict.
+    super::allocations::settle_for_cleanup(tx, attempt, basis)?;
     let (next, reason) = (basis.status(), basis.reason());
     if next == "confirmed" {
         sql(tx.execute(
@@ -338,10 +404,11 @@ pub(super) fn record_cleanup(
     db: &mut Connection,
     live: &mut LiveAttempts,
     report: CleanupReport,
+    deadline: Option<&WriteDeadline>,
 ) -> Result<CleanupReceipt, CoreError> {
     report.validate()?;
     let attempt = &report.attempt;
-    let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let tx = control_sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let facts = read_attempt(&tx, attempt)?;
     let basis = match &report.outcome {
         CleanupOutcome::Confirmed(evidence) => CleanupBasis::Confirmed(evidence),
@@ -349,7 +416,8 @@ pub(super) fn record_cleanup(
     };
     let receipt = cleanup_transition(&tx, attempt, &facts, basis)?;
     if receipt.changed {
-        sql(tx.commit())?;
+        control_commit(deadline)?;
+        control_sql(tx.commit())?;
         if basis.status() == "confirmed" {
             // The attempt is over and no publication follows a terminal job.
             live.forget(&attempt.attempt_id);

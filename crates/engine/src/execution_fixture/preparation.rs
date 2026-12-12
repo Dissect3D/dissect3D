@@ -110,6 +110,9 @@ struct Report {
 /// Verified prepared r2 support: resolution plus a launchable worker.
 pub(crate) struct PreparedExecutionFixture {
     pub(crate) catalog: Catalog,
+    /// The r2 package bytes the catalog was built from, so an explicit
+    /// FEAT-15 host can add `--catalog-package` documents beside it.
+    pub(crate) package: ControlledPackage,
     pub(crate) resolved: ResolvedSelection,
     /// The exact resolution document handed to the worker.
     pub(crate) resolution_document: Vec<u8>,
@@ -126,6 +129,11 @@ pub(crate) struct PreparedExecutionFixture {
 }
 
 impl PreparedExecutionFixture {
+    /// The prepared (Unix) guardian, shared by FEAT-15 Python adapter launches.
+    pub(crate) fn guardian(&self) -> Option<PathBuf> {
+        self.guardian.clone()
+    }
+
     /// A launch command for the installed worker, after re-verifying the
     /// installed worker and guardian bytes against the prepared report.
     pub(crate) fn command(&self, report_root: &OwnedRoot) -> Result<WorkerCommand, FixtureError> {
@@ -239,7 +247,7 @@ fn material() -> Result<Material, FixtureError> {
             "sha256": sha256_hex(bytes),
             "byte_length": bytes.len(),
         })).collect::<Vec<_>>(),
-        "aliases": [],
+        "aliases": [{"kind": "model", "name": "test.mesh-copy-idle", "target": SUPPORT_REF}],
     }))
     .map_err(|_| FixtureError::Package)?;
     let catalog = Catalog::from_packages(
@@ -726,6 +734,14 @@ pub(crate) fn load(root: &OwnedRoot) -> Result<PreparedExecutionFixture, Fixture
     };
     Ok(PreparedExecutionFixture {
         readiness,
+        package: ControlledPackage {
+            index_bytes: material.index.clone(),
+            document_bytes: material
+                .documents
+                .iter()
+                .map(|(_, _, b)| b.clone())
+                .collect(),
+        },
         resolution_document: resolution_document(&material.resolved)?,
         catalog: material.catalog,
         resolved: material.resolved,

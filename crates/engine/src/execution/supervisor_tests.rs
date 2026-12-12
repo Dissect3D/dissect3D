@@ -6,7 +6,7 @@ use super::fake_worker::{
 };
 use super::legality_tests::expectation;
 use super::progress::{AttemptPhase, ObservationUpdate};
-use super::supervisor::{IDENTITY_UNRECORDED, WorkerSupervisor};
+use super::supervisor::{IDENTITY_UNRECORDED, StartGateFailed, WorkerSupervisor};
 use super::types::*;
 use crate::store::execution::{AttemptTiming, DispatchRecord};
 use crate::worker_protocol::{ExecuteInput, random_id};
@@ -55,9 +55,12 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         }],
         output_staging_handle: "out:1".into(),
         effective_parameters_handle: "par:1".into(),
-        stages: &["copy"],
+        stage_policy: crate::execution::progress::StagePolicy::Fixed(&["copy"]),
+        publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         limits,
         device_grant: None,
+        #[cfg(feature = "test-support")]
+        evidence: None,
     }
 }
 pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
@@ -70,6 +73,7 @@ pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
         resources: vec!["cpu:fixture".into()],
         timeout_ms: timeout.map(|t| t.as_millis() as u64),
         timing: Arc::new(AttemptTiming::for_supervision_test(timeout)),
+        allocation: None,
     }
 }
 
@@ -154,6 +158,262 @@ fn ended(exit: &AttemptExit) -> (AttemptEnd, &AttemptCleanup) {
     match exit {
         AttemptExit::Ended { end, cleanup, .. } => (*end, cleanup),
         AttemptExit::Candidate { .. } => panic!("unexpected candidate"),
+    }
+}
+
+#[tokio::test]
+async fn negotiated_candidate_requires_release_before_publication() {
+    use super::fake_worker::ReleaseBehavior;
+    for (release, expected) in [
+        (ReleaseBehavior::Complete, None),
+        (
+            ReleaseBehavior::Denied,
+            Some(AttemptEnd::ReleaseNetworkDenied),
+        ),
+        (ReleaseBehavior::Duplicate, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::Early, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::WrongGrant, Some(AttemptEnd::ProtocolError)),
+        (
+            ReleaseBehavior::LateGarbage,
+            Some(AttemptEnd::ProtocolError),
+        ),
+        (
+            ReleaseBehavior::AckWithoutRelease,
+            Some(AttemptEnd::ProtocolError),
+        ),
+        (
+            ReleaseBehavior::WrongSuccessReply,
+            Some(AttemptEnd::ProtocolError),
+        ),
+        (
+            ReleaseBehavior::OpenAfterAck,
+            Some(AttemptEnd::DeadlineExceeded),
+        ),
+        (ReleaseBehavior::WrongReply, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::Missing, Some(AttemptEnd::WorkerFailed)),
+        (ReleaseBehavior::Malformed, Some(AttemptEnd::ProtocolError)),
+        (ReleaseBehavior::Hang, Some(AttemptEnd::DeadlineExceeded)),
+    ] {
+        let (launcher, record) = FakeLauncher::new(Behavior {
+            release,
+            ..Behavior::default()
+        });
+        let mut profile = plan(limits());
+        profile
+            .expectation
+            .required_features
+            .push("release_outcome".into());
+        profile.limits.shutdown = Duration::from_secs(4);
+        let ledger = TestLedger::observing(LedgerMode::Accept, Some(Arc::clone(&record)));
+        let (_stop, receiver) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch(Some(Duration::from_secs(1))),
+            profile,
+            launcher,
+            ledger,
+            receiver,
+            &observations,
+        ))
+        .await;
+        if let Some(expected) = expected {
+            assert_eq!(ended(&exit).0, expected, "{release:?}");
+        } else {
+            assert!(matches!(exit, AttemptExit::Candidate { .. }));
+        }
+        assert_eq!(Record::count(&record.executes), 1);
+        if release == ReleaseBehavior::Early {
+            // The peer can be terminated before it reads the shutdown command.
+            assert_eq!(Record::count(&record.early_release_sent), 1);
+        } else {
+            assert_eq!(Record::count(&record.shutdowns), 1, "{release:?}");
+        }
+        assert_eq!(Record::count(&record.terminations), 1);
+    }
+}
+
+#[tokio::test]
+async fn negotiated_release_bounds_eof_and_records_cleanup_independently() {
+    use super::fake_worker::ReleaseBehavior;
+
+    for (release, expected) in [
+        (ReleaseBehavior::OpenAfterAck, AttemptEnd::WorkerFailed),
+        (ReleaseBehavior::Complete, AttemptEnd::CleanupUnconfirmed),
+        (ReleaseBehavior::Denied, AttemptEnd::ReleaseNetworkDenied),
+    ] {
+        let (mut launcher, record) = FakeLauncher::new(Behavior {
+            release,
+            ..Behavior::default()
+        });
+        launcher.cleanup = Err(CleanupFault::OwnershipLost);
+        let mut profile = plan(limits());
+        profile
+            .expectation
+            .required_features
+            .push("release_outcome".into());
+        let ledger = TestLedger::observing(LedgerMode::Accept, Some(Arc::clone(&record)));
+        let (_stop, receiver) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch(None),
+            profile,
+            launcher,
+            ledger,
+            receiver,
+            &observations,
+        ))
+        .await;
+        let (end, cleanup) = ended(&exit);
+        assert_eq!(end, expected, "{release:?}");
+        assert!(matches!(
+            cleanup,
+            AttemptCleanup::Fault("cleanup_ownership_lost")
+        ));
+        assert_eq!(Record::count(&record.terminations), 1);
+    }
+}
+
+#[tokio::test]
+async fn release_profile_refuses_matching_legacy_worker_before_execution_permission() {
+    let (launcher, record) = FakeLauncher::new(Behavior::default());
+    let mut profile = plan(limits());
+    profile
+        .expectation
+        .required_features
+        .push("release_outcome".into());
+    let ledger = TestLedger::observing(LedgerMode::Accept, Some(Arc::clone(&record)));
+    let (_stop, receiver) = watch::channel(StopIntent::Continue);
+    let (observations, _) = watch::channel(None);
+    let exit = bounded(WorkerSupervisor::run(
+        &dispatch(None),
+        profile,
+        launcher,
+        ledger,
+        receiver,
+        &observations,
+    ))
+    .await;
+    assert_eq!(ended(&exit).0, AttemptEnd::ProtocolError);
+    assert_eq!(Record::count(&record.executes), 0);
+    assert_eq!(Record::count(&record.terminations), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cancellation_ack_and_native_cleanup_are_distinct_launcher_bound_facts() {
+    use crate::domain::conformance::{AttemptFact, EvidenceObserver};
+    for (ack, cleanup) in [
+        (true, Ok(())),
+        (false, Ok(())),
+        (true, Err(CleanupFault::OwnershipLost)),
+    ] {
+        let mut attempt = plan(limits());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(3);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        attempt.evidence = Some(EvidenceObserver {
+            sender,
+            lost: lost.clone(),
+        });
+        let (mut launcher, _) = FakeLauncher::new(Behavior {
+            on_execute: OnExecute::Hang,
+            cancel_ack: ack,
+            ..Behavior::default()
+        });
+        launcher.cleanup = cleanup;
+        let dispatch = dispatch(Some(Duration::from_millis(100)));
+        let ledger = TestLedger::observing(LedgerMode::Accept, None);
+        let (_stop_tx, stop) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch,
+            attempt,
+            launcher,
+            ledger,
+            stop,
+            &observations,
+        ))
+        .await;
+        assert_eq!(ended(&exit).0, AttemptEnd::DeadlineExceeded);
+        let evidence = receiver.try_iter().collect::<Vec<_>>();
+        let mut expected = Vec::new();
+        if ack {
+            expected.push(AttemptFact::CancelAcknowledged);
+        }
+        expected.push(AttemptFact::NativeCleanup {
+            confirmed: cleanup.is_ok(),
+        });
+        expected.push(AttemptFact::End);
+        assert_eq!(
+            evidence.iter().map(|entry| entry.fact).collect::<Vec<_>>(),
+            expected
+        );
+        for entry in &evidence {
+            assert_eq!(entry.job_id, dispatch.job_id);
+            assert_eq!(entry.attempt_id, dispatch.attempt_id);
+            assert_eq!(entry.launch_id, evidence[0].launch_id);
+        }
+        assert!(!lost.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+/// The guard observation comes only from this attempt's own diagnostics, stays
+/// separate from the cleanup verdict and never replaces the typed outcome.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn offline_guard_observation_is_attempt_bound_and_separate_from_cleanup() {
+    use crate::domain::conformance::{AttemptFact, EvidenceObserver, OfflineGuard};
+    const ONE: &str = concat!(
+        "adapter noise\n",
+        "dissect3d-offline-guard {\"hf_hub_offline\":true,\"transformers_offline\":true,",
+        "\"offline_mode\":true,\"network_denied\":true,\"intercepted\":1}\n"
+    );
+    let observed = OfflineGuard {
+        hf_hub_offline: true,
+        transformers_offline: true,
+        offline_mode: true,
+        network_denied: true,
+        intercepted: 1,
+    };
+    for (text, cleanup, expected) in [
+        (ONE, Ok(()), Some(observed)),
+        (ONE, Err(CleanupFault::OwnershipLost), Some(observed)),
+        ("adapter noise\n", Ok(()), None),
+    ] {
+        let mut attempt = plan(limits());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        attempt.evidence = Some(EvidenceObserver {
+            sender,
+            lost: Arc::default(),
+        });
+        let (mut launcher, _) = FakeLauncher::new(Behavior {
+            on_execute: OnExecute::FailWith("network_denied"),
+            diagnostic_text: text,
+            ..Behavior::default()
+        });
+        launcher.cleanup = cleanup;
+        let dispatch = dispatch(None);
+        let (_stop_tx, stop) = watch::channel(StopIntent::Continue);
+        let (observations, _) = watch::channel(None);
+        let exit = bounded(WorkerSupervisor::run(
+            &dispatch,
+            attempt,
+            launcher,
+            TestLedger::new(LedgerMode::Accept),
+            stop,
+            &observations,
+        ))
+        .await;
+        assert_eq!(ended(&exit).0, AttemptEnd::NetworkDenied);
+        let evidence = receiver.try_iter().collect::<Vec<_>>();
+        let mut facts = vec![AttemptFact::NativeCleanup {
+            confirmed: cleanup.is_ok(),
+        }];
+        facts.extend(expected.map(AttemptFact::OfflineGuard));
+        facts.push(AttemptFact::End);
+        assert_eq!(evidence.iter().map(|e| e.fact).collect::<Vec<_>>(), facts);
+        for entry in &evidence {
+            assert_eq!(entry.attempt_id, dispatch.attempt_id);
+            assert_eq!(entry.launch_id, evidence[0].launch_id);
+        }
     }
 }
 fn categories(exit: &AttemptExit) -> Vec<&'static str> {
@@ -599,6 +859,68 @@ async fn an_unrecorded_launch_identity_terminates_the_worker_without_any_command
             "{categories:?}"
         );
         assert!(categories.contains(&"cleanup_fault"), "{categories:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_gate_opens_only_after_a_recorded_identity() {
+    // Recorded: opened exactly once, then the attempt runs.
+    let (launcher, record) = FakeLauncher::new(Behavior::default());
+    let r = run_with(&dispatch(None), launcher, record, limits(), None).await;
+    assert_eq!(Record::count(&r.record.gate_opens), 1);
+    assert_eq!(Record::count(&r.record.gate_abandons), 0);
+    assert_eq!(Record::count(&r.record.executes), 1);
+    // Unrecorded or still pending at the bound: abandoned, never opened.
+    for mode in [LedgerMode::Reject, LedgerMode::Stall] {
+        let mut short = limits();
+        short.launch = Duration::from_millis(500);
+        let (launcher, record) = FakeLauncher::new(Behavior::default());
+        let ledger = TestLedger::observing(mode, Some(Arc::clone(&record)));
+        let r = run_with_ledger(&dispatch(None), launcher, record, ledger, short, None).await;
+        assert_eq!(Record::count(&r.record.gate_opens), 0, "{mode:?}");
+        assert_eq!(Record::count(&r.record.gate_abandons), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_gate_write_ends_the_launch_with_normal_cleanup_and_no_command() {
+    // Injected fault (the OS behavior is covered by the platform tests).
+    for cleanup in [Ok(()), Err(CleanupFault::OwnershipLost)] {
+        let (mut launcher, record) = FakeLauncher::new(Behavior::default());
+        launcher.gate = Err(StartGateFailed);
+        launcher.cleanup = cleanup;
+        let r = run_with(&dispatch(None), launcher, record, limits(), None).await;
+        let (end, attempt_cleanup) = ended(&r.exit);
+        assert_eq!(end, AttemptEnd::LaunchFailed);
+        // The identity was recorded, so confirmed termination releases; a
+        // native fault keeps its own code.
+        match cleanup {
+            Ok(()) => assert!(
+                matches!(attempt_cleanup, AttemptCleanup::Confirmed(_)),
+                "{attempt_cleanup:?}"
+            ),
+            Err(_) => assert!(
+                matches!(
+                    attempt_cleanup,
+                    AttemptCleanup::Fault("cleanup_ownership_lost")
+                ),
+                "{attempt_cleanup:?}"
+            ),
+        }
+        assert_eq!(r.ledger.identities().len(), 1);
+        assert_eq!(Record::count(&r.record.terminations), 1);
+        assert_eq!(Record::count(&r.record.executes), 0);
+        assert_eq!(Record::count(&r.record.shutdowns), 0);
+        let categories = categories(&r.exit);
+        assert!(
+            categories.contains(&"worker_launch_failed"),
+            "{categories:?}"
+        );
+        assert_eq!(
+            categories.contains(&"cleanup_fault"),
+            cleanup.is_err(),
+            "{categories:?}"
+        );
     }
 }
 

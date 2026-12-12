@@ -41,10 +41,25 @@ pub const WORKER_INPUTS_ENV: &str = "DISSECT3D_WORKER_INPUTS";
 /// worker's environment; a caller-supplied value is rejected.
 pub const GUARDIAN_VERDICT_ENV: &str = "DISSECT3D_GUARDIAN_VERDICT";
 
+/// Names the worker's inherited single-use start gate (FEAT-07b T-02) as one
+/// native handle or descriptor value. The platform sets it only for a gated
+/// launch; a caller-supplied value is rejected.
+pub const WORKER_GATE_ENV: &str = "DISSECT3D_WORKER_GATE";
+
+/// The only message the start gate carries, optionally followed by
+/// ` device=<expected device>`, then a newline and end-of-file. It is not a
+/// `d3d-worker/1` frame. End-of-file without it means "never start".
+pub const START_GATE_OPEN: &str = "d3d-gate/1 open";
+
+/// Bytes of the opaque expected-device token; the whole message stays far
+/// below any pipe buffer, so opening the gate never blocks.
+const START_GATE_DEVICE_MAX: usize = 96;
+const START_GATE_BYTES_MAX: usize = 128;
+
 /// Inherited read-only handles per worker, counting every engine document
 /// (resolution, effective parameters) and every captured input. More are
 /// refused before any process exists.
-pub const MAX_WORKER_INPUTS: usize = 16;
+pub const MAX_WORKER_INPUTS: usize = 18;
 
 /// Engine ends of one worker's private pipes. Control frames use only the two
 /// control pipes; the worker's stdout and stderr share the separate
@@ -73,6 +88,25 @@ pub struct WorkerCommand {
     /// through [`WorkerCommand::guardian_verdict_directory`].
     #[cfg(target_os = "macos")]
     verdict_directory: Option<File>,
+    /// The start gate's private message; only through
+    /// [`WorkerCommand::start_gate`].
+    gate: Option<Vec<u8>>,
+    /// The gate's read end during launch; the native launcher passes it as
+    /// the last inherited value and names it in [`WORKER_GATE_ENV`].
+    gate_reader: Option<File>,
+    #[cfg(windows)]
+    adapter_source: Option<File>,
+}
+
+impl std::fmt::Debug for WorkerCommand {
+    /// Never shows the environment or the expected device.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerCommand")
+            .field("executable", &self.executable)
+            .field("inputs", &self.inputs.len())
+            .field("gated", &self.gate.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkerCommand {
@@ -85,7 +119,46 @@ impl WorkerCommand {
             inputs: Vec::new(),
             #[cfg(target_os = "macos")]
             verdict_directory: None,
+            gate: None,
+            gate_reader: None,
+            #[cfg(windows)]
+            adapter_source: None,
         }
+    }
+
+    /// Pass the verified entrypoint independently of the protocol input list.
+    #[cfg(windows)]
+    pub fn inherit_windows_adapter_source(&mut self, file: &File) -> Result<u64, PlatformError> {
+        if self.adapter_source.is_some() {
+            return Err(PlatformError::InvalidPath);
+        }
+        let (view, value) = native::read_only_view(file, 0)?;
+        self.adapter_source = Some(view);
+        Ok(value)
+    }
+
+    /// Hold the worker at a single-use start gate (FEAT-07b T-02): it waits
+    /// before any driver, adapter or child work until
+    /// [`WorkerProcess::open_start_gate`]. `expected_device` is an opaque
+    /// private token (ASCII letters, digits and `-`) delivered only through
+    /// the gate, never in the environment, arguments or `Debug`.
+    pub fn start_gate(&mut self, expected_device: Option<&str>) -> Result<(), PlatformError> {
+        let mut message = START_GATE_OPEN.as_bytes().to_vec();
+        if let Some(device) = expected_device {
+            if device.is_empty()
+                || device.len() > START_GATE_DEVICE_MAX
+                || !device
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(PlatformError::InvalidPath);
+            }
+            message.extend_from_slice(b" device=");
+            message.extend_from_slice(device.as_bytes());
+        }
+        message.push(b'\n');
+        self.gate = Some(message);
+        Ok(())
     }
 
     /// Hold the existing owner-private `directory` beneath `root` for the
@@ -161,6 +234,7 @@ impl WorkerCommand {
                 || upper == WORKER_CONTROL_ENV
                 || upper == WORKER_INPUTS_ENV
                 || upper == GUARDIAN_VERDICT_ENV
+                || upper == WORKER_GATE_ENV
                 || !keys.insert(upper)
             {
                 return Err(PlatformError::InvalidPath);
@@ -259,19 +333,47 @@ pub fn reconcile_survivors(
     })
 }
 
+/// The engine end of a launch's start gate.
+enum Gate {
+    /// Not gated: the worker starts at once.
+    None,
+    /// Waiting for [`WorkerProcess::open_start_gate`].
+    Closed(std::io::PipeWriter, Vec<u8>),
+    /// Opened or abandoned; never reopened.
+    Spent,
+}
+
 pub struct WorkerProcess {
     identity: WorkerIdentity,
     confirmed: bool,
     channels: Option<WorkerChannels>,
+    gate: Gate,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     native: native::Worker,
 }
 
 impl WorkerProcess {
-    pub fn launch(command: WorkerCommand, session_nonce: [u8; 16]) -> Result<Self, PlatformError> {
+    pub fn launch(
+        mut command: WorkerCommand,
+        session_nonce: [u8; 16],
+    ) -> Result<Self, PlatformError> {
         command.validate()?;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
+            // Both ends start non-inheritable; only the read end is passed,
+            // through the launch's explicit inheritance list.
+            let gate = match command.gate.take() {
+                Some(message) => {
+                    let (reader, writer) = std::io::pipe().map_err(|_| PlatformError::Io)?;
+                    #[cfg(unix)]
+                    let reader = File::from(std::os::fd::OwnedFd::from(reader));
+                    #[cfg(windows)]
+                    let reader = File::from(std::os::windows::io::OwnedHandle::from(reader));
+                    command.gate_reader = Some(reader);
+                    Gate::Closed(writer, message)
+                }
+                None => Gate::None,
+            };
             // The Darwin guardian binds its verdict to the session nonce.
             #[cfg(target_os = "macos")]
             let launched = native::Worker::launch(command, &session_nonce);
@@ -287,6 +389,7 @@ impl WorkerProcess {
                 },
                 confirmed: false,
                 channels: Some(channels),
+                gate,
             })
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -306,7 +409,43 @@ impl WorkerProcess {
         self.channels.take()
     }
 
+    /// Open the start gate exactly once, after the launch identity is durably
+    /// recorded. An ungated launch has nothing to open. Failure (the worker
+    /// is gone, or the gate was already spent) leaves the gate closed for
+    /// good: the worker sees end-of-file and never starts work, and the
+    /// caller contains and cleans up as for any launch failure.
+    pub fn open_start_gate(&mut self) -> Result<(), PlatformError> {
+        use std::io::Write;
+        match std::mem::replace(&mut self.gate, Gate::Spent) {
+            Gate::None => {
+                self.gate = Gate::None;
+                Ok(())
+            }
+            Gate::Closed(mut writer, message) => {
+                writer.write_all(&message).map_err(|_| PlatformError::Io)
+                // Dropping the writer is the end-of-file that completes it.
+            }
+            Gate::Spent => Err(PlatformError::Busy),
+        }
+    }
+
+    /// Close a still-closed start gate without opening it: the worker sees
+    /// end-of-file and exits without work. Idempotent; never opens it.
+    pub fn abandon_start_gate(&mut self) {
+        if let Gate::Closed(..) = self.gate {
+            self.gate = Gate::Spent;
+        }
+    }
+
     pub fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupConfirmed, CleanupFault> {
+        self.terminate_tree_until(|| deadline)
+    }
+
+    /// The owner's shutdown deadline may shorten the stop already in progress.
+    pub fn terminate_tree_until(
+        &mut self,
+        deadline: impl Fn() -> Instant,
+    ) -> Result<CleanupConfirmed, CleanupFault> {
         if !self.confirmed {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
@@ -322,6 +461,27 @@ impl WorkerProcess {
         Ok(CleanupConfirmed {
             identity: self.identity.clone(),
         })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_guardian_cleanup(
+    reports: &std::sync::mpsc::Receiver<String>,
+    deadline: impl Fn() -> Instant,
+) -> Result<(), CleanupFault> {
+    loop {
+        let remaining = deadline().saturating_duration_since(Instant::now());
+        match reports.recv_timeout(remaining.min(std::time::Duration::from_millis(20))) {
+            Ok(line) if line == "CLEAN" && Instant::now() < deadline() => return Ok(()),
+            Ok(line) if line == "CLEAN" => return Err(CleanupFault::Deadline),
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(CleanupFault::OwnershipLost);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline() => {
+                return Err(CleanupFault::Deadline);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
@@ -473,6 +633,82 @@ pub fn worker_control_channels() -> Result<(File, File), PlatformError> {
     Ok((adopt(commands)?, adopt(reports)?))
 }
 
+static GATE_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// What the opened start gate delivered.
+#[derive(PartialEq, Eq)]
+pub struct StartGateOpened {
+    expected_device: Option<String>,
+}
+impl StartGateOpened {
+    /// The private expected device, if the launch named one.
+    pub fn expected_device(&self) -> Option<&str> {
+        self.expected_device.as_deref()
+    }
+}
+impl std::fmt::Debug for StartGateOpened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartGateOpened")
+            .field(
+                "expected_device",
+                &self.expected_device.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Worker side: wait at the inherited start gate named by
+/// [`WORKER_GATE_ENV`] until the engine opens it. Callable once per process;
+/// the gate is made non-inheritable first. `Ok(None)` means the launch was
+/// not gated. End-of-file without the open message, an oversized or
+/// malformed message is `InvalidFile`: the worker must exit without work.
+pub fn worker_wait_start_gate() -> Result<Option<StartGateOpened>, PlatformError> {
+    use std::io::Read;
+    let Ok(value) = std::env::var(WORKER_GATE_ENV) else {
+        return Ok(None);
+    };
+    if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PlatformError::InvalidFile);
+    }
+    let value = value
+        .parse::<u64>()
+        .map_err(|_| PlatformError::InvalidFile)?;
+    if GATE_TAKEN.swap(true, Ordering::SeqCst) {
+        return Err(PlatformError::Busy);
+    }
+    let mut message = Vec::new();
+    adopt(value)?
+        .take(START_GATE_BYTES_MAX as u64 + 1)
+        .read_to_end(&mut message)
+        .map_err(|_| PlatformError::Io)?;
+    parse_start_gate(&message).map(Some)
+}
+
+fn parse_start_gate(message: &[u8]) -> Result<StartGateOpened, PlatformError> {
+    let line = message
+        .strip_suffix(b"\n")
+        .filter(|_| message.len() <= START_GATE_BYTES_MAX)
+        .and_then(|line| line.strip_prefix(START_GATE_OPEN.as_bytes()))
+        .ok_or(PlatformError::InvalidFile)?;
+    let expected_device = match line {
+        [] => None,
+        _ => {
+            let device = line
+                .strip_prefix(b" device=")
+                .filter(|device| {
+                    !device.is_empty()
+                        && device.len() <= START_GATE_DEVICE_MAX
+                        && device
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                })
+                .ok_or(PlatformError::InvalidFile)?;
+            Some(String::from_utf8(device.to_vec()).map_err(|_| PlatformError::InvalidFile)?)
+        }
+    };
+    Ok(StartGateOpened { expected_device })
+}
+
 /// Own one inherited pipe end and stop further inheritance.
 #[cfg(unix)]
 fn adopt(value: u64) -> Result<File, PlatformError> {
@@ -526,4 +762,61 @@ fn adopt(value: u64) -> Result<File, PlatformError> {
 #[cfg(not(any(unix, windows)))]
 fn adopt(_value: u64) -> Result<File, PlatformError> {
     Err(PlatformError::UnsupportedRoot)
+}
+
+#[cfg(test)]
+mod start_gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_gate_message_carries_only_a_bounded_private_device() {
+        let mut command = WorkerCommand::new(PathBuf::from("/bin/true"));
+        command
+            .start_gate(Some("GPU-0a1b2c3d-0000-1111-2222-333344445555"))
+            .unwrap();
+        let message = command.gate.clone().unwrap();
+        assert_eq!(
+            parse_start_gate(&message).unwrap().expected_device(),
+            Some("GPU-0a1b2c3d-0000-1111-2222-333344445555")
+        );
+        let debug = format!("{command:?} {:?}", parse_start_gate(&message).unwrap());
+        assert!(!debug.contains("0a1b2c3d"), "{debug}");
+        command.start_gate(None).unwrap();
+        let opened = parse_start_gate(command.gate.as_ref().unwrap()).unwrap();
+        assert_eq!(opened.expected_device(), None);
+        for bad in ["", "GPU 1", "GPU-1\n", "GPU=1", &"a".repeat(97)] {
+            assert_eq!(
+                command.start_gate(Some(bad)),
+                Err(PlatformError::InvalidPath)
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_complete_open_message_opens_the_gate() {
+        for bad in [
+            &b""[..],
+            b"d3d-gate/1 open",
+            b"d3d-gate/1 opened\n",
+            b"d3d-gate/2 open\n",
+            b"d3d-gate/1 open device=\n",
+            b"d3d-gate/1 open device=GPU 1\n",
+            b"d3d-gate/1 open\nextra",
+        ] {
+            assert_eq!(parse_start_gate(bad), Err(PlatformError::InvalidFile));
+        }
+        let mut long = b"d3d-gate/1 open device=".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 110));
+        long.push(b'\n');
+        assert_eq!(parse_start_gate(&long), Err(PlatformError::InvalidFile));
+    }
+
+    #[test]
+    fn the_reserved_gate_name_cannot_be_supplied() {
+        let mut command = WorkerCommand::new(std::env::current_exe().unwrap());
+        command
+            .environment
+            .push(("dissect3d_worker_gate".into(), "7".into()));
+        assert_eq!(command.validate(), Err(PlatformError::InvalidPath));
+    }
 }

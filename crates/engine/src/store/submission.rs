@@ -370,7 +370,13 @@ pub(super) fn finish(
     {
         return Err(ErrorCode::CapacityExceeded.into());
     }
-    if candidate.obj_summaries.len() != candidate.original_inputs.len() {
+    if let Some(revision) = &candidate.installed_catalog_revision
+        && !super::preparation::matches_installed_job(&transaction, &candidate.resolved, revision)
+            .map_err(|_| invalid_store())?
+    {
+        return Err(ErrorCode::NotPrepared.into());
+    }
+    if !candidate.has_complete_input_validation() {
         return Err(ErrorCode::InvalidInput.into());
     }
     let now = observe_wall_time_at(&transaction, now_ms()?)?;

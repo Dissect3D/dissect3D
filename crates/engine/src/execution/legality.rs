@@ -63,6 +63,7 @@ pub(crate) enum Observation {
     ExecutionFailed(WorkerFailureCode),
     CancelAcknowledged,
     Released,
+    ReleaseFailed,
     ShutdownAcknowledged,
     /// Control-loop responsiveness only: never progress, never a renewal.
     Pong,
@@ -84,6 +85,7 @@ pub(crate) struct Session {
     loaded: bool,
     /// The accelerator granted to this attempt, sent on `load`/`execute`.
     device_grant: Option<DeviceGrant>,
+    publication_mode: crate::domain::publication_policy::PublicationLimitsMode,
 }
 
 impl Session {
@@ -99,6 +101,7 @@ impl Session {
             reported: false,
             loaded: false,
             device_grant: None,
+            publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         }
     }
 
@@ -108,8 +111,22 @@ impl Session {
         self
     }
 
+    pub(crate) fn requires_release_outcome(&self) -> bool {
+        self.expectation
+            .required_features
+            .iter()
+            .any(|f| f == "release_outcome")
+    }
+
     pub(crate) fn phase(&self) -> Phase {
         self.phase
+    }
+    pub(crate) fn with_publication_mode(
+        mut self,
+        mode: crate::domain::publication_policy::PublicationLimitsMode,
+    ) -> Self {
+        self.publication_mode = mode;
+        self
     }
     /// Explicit `loaded` evidence for this grant; process existence is not.
     pub(crate) fn loaded(&self) -> bool {
@@ -178,6 +195,9 @@ impl Session {
             return Err(ProtocolViolation::RepeatedExecute);
         }
         self.expect(Phase::Loaded)?;
+        if !(1..=super::types::attempt_inputs_max(self.publication_mode)).contains(&inputs.len()) {
+            return Err(ProtocolViolation::InvalidRecord);
+        }
         let grant_id = self.identity.grant_id.clone();
         let frame = self.send(
             &EngineCommand::Execute {
@@ -314,7 +334,10 @@ impl Session {
             WorkerReport::Progress { stage, fraction } if executing_or_racing_cancel => {
                 Ok(Observation::Progress { stage, fraction })
             }
-            WorkerReport::Candidate(report) if executing_or_racing_cancel => {
+            WorkerReport::Candidate(report)
+                if executing_or_racing_cancel
+                    && report.files.len() <= self.publication_mode.limits().artifact_files =>
+            {
                 self.finish_execution();
                 Ok(Observation::Candidate(report))
             }
@@ -334,6 +357,19 @@ impl Session {
                 if grant_id != self.identity.grant_id {
                     return Err(ProtocolViolation::WrongGrant);
                 }
+                if self.requires_release_outcome()
+                    && self.reported
+                    && self.phase != Phase::Canceling
+                {
+                    if self.phase != Phase::ShuttingDown
+                        || reply.is_none()
+                        || reply != self.outstanding.as_ref()
+                    {
+                        return Err(ProtocolViolation::StaleAcknowledgement);
+                    }
+                } else if reply.is_some() {
+                    return Err(ProtocolViolation::InvalidRecord);
+                }
                 if !self.loaded
                     || !matches!(
                         self.phase,
@@ -343,6 +379,13 @@ impl Session {
                     return Err(ProtocolViolation::IllegalSequence);
                 }
                 Ok(Observation::Released)
+            }
+            WorkerReport::ReleaseFailed => {
+                if !self.requires_release_outcome() || !self.reported {
+                    return Err(ProtocolViolation::IllegalSequence);
+                }
+                self.acknowledge(reply, Phase::ShuttingDown)?;
+                Ok(Observation::ReleaseFailed)
             }
             WorkerReport::ShutdownAck => {
                 self.acknowledge(reply, Phase::ShuttingDown)?;

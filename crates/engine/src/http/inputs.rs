@@ -107,8 +107,14 @@ fn upload_headers(headers: &HeaderMap) -> Result<(u64, String), (StatusCode, Err
         .iter()
         .next()
         .and_then(|value| value.to_str().ok())
-        .ok_or((StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest))?;
-    if !media_type.eq_ignore_ascii_case("application/octet-stream") {
+        .ok_or((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ErrorCode::UnsupportedMediaType,
+        ))?;
+    if !crate::submission::media::ACCEPTED_INPUT_MEDIA_TYPES
+        .iter()
+        .any(|allowed| media_type.eq_ignore_ascii_case(allowed))
+    {
         return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorCode::UnsupportedMediaType,
@@ -174,6 +180,37 @@ mod tests {
             error.error.details,
             Some(serde_json::json!({"limit": "storage_free_reserve_bytes"}))
         );
+    }
+
+    #[test]
+    fn accepts_the_closed_typed_media_set() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, "1".parse().unwrap());
+        for media in [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/x-exr",
+            "model/obj",
+            "model/gltf-binary",
+        ] {
+            headers.insert(CONTENT_TYPE, media.parse().unwrap());
+            assert_eq!(upload_headers(&headers), Ok((1, media.to_owned())));
+        }
+        for media in [
+            "text/plain",
+            "image/png; charset=utf-8",
+            "image/png, image/jpeg",
+        ] {
+            headers.insert(CONTENT_TYPE, media.parse().unwrap());
+            assert_eq!(
+                upload_headers(&headers),
+                Err((
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    ErrorCode::UnsupportedMediaType
+                ))
+            );
+        }
     }
 
     #[test]

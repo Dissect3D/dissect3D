@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "id": "ref.mesh-complete.output",
+  "version": "1.0",
+  "required_features": [],
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": [
+      "part_set"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "part_set": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 16,
+        "x-output-policy": {
+          "mandatory": true,
+          "partial_allowed": false,
+          "formats": [
+            "obj"
+          ],
+          "part_count": {
+            "kind": "exact",
+            "count": 2
+          },
+          "segmentation_face_refs": "forbidden",
+          "require_unassigned_faces_list": false,
+          "require_non_degenerate_geometry": true,
+          "max_parts": 16
+        }
+      }
+    }
+  }
+}

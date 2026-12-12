@@ -1,5 +1,4 @@
-//! Durable `models.unload` operations (FEAT-07a C-03, Behaviour rule 6) and
-//! the v8 -> v9 schema step that admits them.
+//! Durable `models.unload` operations (FEAT-07a C-03, Behaviour rule 6).
 //!
 //! An unload shares `core_operations` with `engine.shutdown`: the same
 //! creator-private idempotency `(client_id, kind, idempotency_key)`, the same
@@ -15,53 +14,8 @@ use std::sync::mpsc::SyncSender;
 const UNLOAD_KIND: &str = dissect3d_api::MODELS_UNLOAD_KIND;
 const TARGET_JSON_MAX: usize = 4_096;
 
-/// v8 -> v9 (and the fresh v9 schema): `core_operations` admits
-/// `models.unload` with its `target_json`; `client_authorizations` admits
-/// `resource-management-v1`. Rows are copied with explicit column lists.
-pub(super) fn migrate_v8_to_v9(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE core_operations_v9 (
-                operation_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload')),
-                instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
-                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                error_code TEXT,
-                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
-                CHECK((kind='models.unload')=(target_json IS NOT NULL)),
-                UNIQUE(client_id,kind,idempotency_key)
-             );
-             INSERT INTO core_operations_v9(operation_id,client_id,idempotency_key,kind,
-                instance_id,fingerprint,state,phase,created_at_ms,updated_at_ms,error_code)
-             SELECT operation_id,client_id,idempotency_key,kind,instance_id,fingerprint,state,
-                phase,created_at_ms,updated_at_ms,error_code FROM core_operations;
-             DROP TABLE core_operations;
-             ALTER TABLE core_operations_v9 RENAME TO core_operations;
-             CREATE TABLE client_authorizations_v9 (
-                authorization_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                grant_policy TEXT NOT NULL
-                    CHECK(grant_policy IN ('execution-v1','resource-management-v1')),
-                created_at_ms INTEGER NOT NULL
-             );
-             INSERT INTO client_authorizations_v9(authorization_id,client_id,grant_policy,
-                created_at_ms)
-             SELECT authorization_id,client_id,grant_policy,created_at_ms
-                FROM client_authorizations;
-             DROP TABLE client_authorizations;
-             ALTER TABLE client_authorizations_v9 RENAME TO client_authorizations;
-             CREATE INDEX client_authorizations_client ON client_authorizations(client_id);",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)
-}
-
 /// The result of creating an unload operation.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnloadCreateOutcome {
     Created(MaintenanceOperationRecord),
@@ -71,48 +25,50 @@ pub(crate) enum UnloadCreateOutcome {
 
 /// Store commands for `models.unload` operations.
 pub(super) enum OperationCommand {
-    Create {
-        context: AuthContext,
-        key: IdempotencyKey,
-        target: UnloadTargetRecord,
-        state: OperationState,
-        phase: UnloadPhase,
-        reply: SyncSender<Result<UnloadCreateOutcome, CoreError>>,
-    },
+    /// FEAT-07a exact find: live acceptance (`Accept`) replaced the
+    /// single-step commands; the tests keep the shared rules pinned.
+    #[cfg(all(test, feature = "test-support"))]
     Find {
         context: AuthContext,
         key: IdempotencyKey,
         target: UnloadTargetRecord,
         reply: SyncSender<Result<Option<MaintenanceOperationRecord>, CoreError>>,
     },
-    Transition {
-        operation_id: OperationId,
-        state: OperationState,
-        phase: UnloadPhase,
-        error_code: Option<String>,
-        reply: SyncSender<Result<(), CoreError>>,
-    },
     Show {
         context: AuthContext,
         operation_id: OperationId,
         reply: SyncSender<Result<StoredOperation, CoreError>>,
     },
+    /// FEAT-07b T-06: accept a live unload with its original members.
+    Accept {
+        context: AuthContext,
+        key: IdempotencyKey,
+        target: UnloadTargetRecord,
+        matching: super::unload_release::UnloadMatch,
+        reply: SyncSender<Result<super::unload_release::UnloadAcceptance, CoreError>>,
+    },
+    /// The receipt bound to `(client, key)`, whatever its target.
+    Binding {
+        context: AuthContext,
+        key: IdempotencyKey,
+        reply: SyncSender<Result<Option<MaintenanceOperationRecord>, CoreError>>,
+    },
+    /// Advance every unfinished receipt naming an allocation.
+    ReleasePhase {
+        allocation: super::allocations::AllocationId,
+        phase: UnloadPhase,
+        reply: SyncSender<Result<(), CoreError>>,
+    },
 }
 
-pub(super) fn handle(connection: &mut Connection, command: OperationCommand, stopping: bool) {
+pub(super) fn handle(
+    connection: &mut Connection,
+    command: OperationCommand,
+    stopping: bool,
+    deadline: Option<&WriteDeadline>,
+) {
     match command {
-        OperationCommand::Create {
-            context,
-            key,
-            target,
-            state,
-            phase,
-            reply,
-        } => {
-            let _ = reply.send(create(
-                connection, &context, &key, &target, state, phase, stopping,
-            ));
-        }
+        #[cfg(all(test, feature = "test-support"))]
         OperationCommand::Find {
             context,
             key,
@@ -121,21 +77,6 @@ pub(super) fn handle(connection: &mut Connection, command: OperationCommand, sto
         } => {
             let _ = reply.send(find(connection, &context, &key, &target));
         }
-        OperationCommand::Transition {
-            operation_id,
-            state,
-            phase,
-            error_code,
-            reply,
-        } => {
-            let _ = reply.send(transition(
-                connection,
-                &operation_id,
-                state,
-                phase,
-                error_code.as_deref(),
-            ));
-        }
         OperationCommand::Show {
             context,
             operation_id,
@@ -143,11 +84,45 @@ pub(super) fn handle(connection: &mut Connection, command: OperationCommand, sto
         } => {
             let _ = reply.send(show_maintenance(connection, context, operation_id));
         }
+        OperationCommand::Accept {
+            context,
+            key,
+            target,
+            matching,
+            reply,
+        } => {
+            let _ = reply.send(super::unload_release::accept(
+                connection, &context, &key, &target, &matching, stopping, deadline,
+            ));
+        }
+        OperationCommand::Binding {
+            context,
+            key,
+            reply,
+        } => {
+            let _ = reply.send(super::unload_release::binding(connection, &context, &key));
+        }
+        OperationCommand::ReleasePhase {
+            allocation,
+            phase,
+            reply,
+        } => {
+            let _ = reply.send(super::unload_release::release_phase(
+                connection,
+                &allocation,
+                phase,
+                deadline,
+            ));
+        }
     }
 }
 
 /// The caller's credential is current, of this installation, and holds `grant`.
-fn authorize(tx: &Connection, context: &AuthContext, grant: &str) -> Result<(), CoreError> {
+pub(super) fn authorize(
+    tx: &Connection,
+    context: &AuthContext,
+    grant: &str,
+) -> Result<(), CoreError> {
     if read_identity(tx)?.installation_id != context.installation_id {
         return Err(CoreError::Unauthorized);
     }
@@ -199,7 +174,7 @@ fn parse_target(json: &str) -> Result<UnloadTargetRecord, CoreError> {
     }
 }
 
-fn state_text(state: OperationState) -> &'static str {
+pub(super) fn state_text(state: OperationState) -> &'static str {
     match state {
         OperationState::Queued => "queued",
         OperationState::Running => "running",
@@ -209,7 +184,7 @@ fn state_text(state: OperationState) -> &'static str {
     }
 }
 
-fn parse_state(value: &str) -> Result<OperationState, CoreError> {
+pub(super) fn parse_state(value: &str) -> Result<OperationState, CoreError> {
     [
         OperationState::Queued,
         OperationState::Running,
@@ -222,11 +197,12 @@ fn parse_state(value: &str) -> Result<OperationState, CoreError> {
     .ok_or(CoreError::InvalidStore)
 }
 
+#[cfg(test)]
 fn is_terminal(state: OperationState) -> bool {
     !matches!(state, OperationState::Queued | OperationState::Running)
 }
 
-fn read_record(
+pub(super) fn read_record(
     tx: &Connection,
     operation_id: &str,
 ) -> Result<MaintenanceOperationRecord, CoreError> {
@@ -286,7 +262,7 @@ fn read_record(
 
 /// The row already accepted under `(client, key)`: `None` if absent,
 /// `Conflict` if it was accepted for another target.
-fn existing(
+pub(super) fn existing(
     tx: &Connection,
     context: &AuthContext,
     key: &IdempotencyKey,
@@ -315,6 +291,7 @@ fn existing(
 }
 
 /// An exact replay of `(client, key, target)` without writing anything.
+#[cfg(all(test, feature = "test-support"))]
 fn find(
     connection: &Connection,
     context: &AuthContext,
@@ -328,6 +305,7 @@ fn find(
     existing(&tx, context, key, &unload_fingerprint(target))
 }
 
+#[cfg(test)]
 fn create(
     connection: &mut Connection,
     context: &AuthContext,
@@ -350,6 +328,27 @@ fn create(
         tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
         return Ok(UnloadCreateOutcome::Replayed(record));
     }
+    let operation_id = insert_unload(&tx, context, key, target, state, phase, stopping)?;
+    let record = read_record(&tx, operation_id.as_str())?;
+    tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
+    Ok(UnloadCreateOutcome::Created(record))
+}
+
+/// Insert a new receipt in the caller's transaction, after its replay check.
+pub(super) fn insert_unload(
+    tx: &Connection,
+    context: &AuthContext,
+    key: &IdempotencyKey,
+    target: &UnloadTargetRecord,
+    state: OperationState,
+    phase: UnloadPhase,
+    stopping: bool,
+) -> Result<OperationId, CoreError> {
+    let json = target_json(target);
+    if json.len() > TARGET_JSON_MAX {
+        return Err(CoreError::CapacityExceeded("target_bytes"));
+    }
+    let fingerprint = unload_fingerprint(target);
     let total: i64 = tx
         .query_row("SELECT count(*) FROM core_operations", [], |row| row.get(0))
         .map_err(|_| CoreError::StoreUnavailable)?;
@@ -359,7 +358,7 @@ fn create(
     if stopping {
         return Err(CoreError::Busy);
     }
-    let identity = read_identity(&tx)?;
+    let identity = read_identity(tx)?;
     let operation_id =
         OperationId::parse(random_id("op_")?).map_err(|_| CoreError::StoreUnavailable)?;
     let now = now_ms()?;
@@ -381,11 +380,10 @@ fn create(
         ],
     )
     .map_err(|_| CoreError::StoreUnavailable)?;
-    let record = read_record(&tx, operation_id.as_str())?;
-    tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
-    Ok(UnloadCreateOutcome::Created(record))
+    Ok(operation_id)
 }
 
+#[cfg(test)]
 fn transition(
     connection: &mut Connection,
     operation_id: &OperationId,
@@ -459,7 +457,7 @@ fn snapshot(record: MaintenanceOperationRecord) -> dissect3d_api::MaintenanceOpe
 }
 
 /// Dispatch by the stored kind; another client's operation is `NotFound`.
-fn show_maintenance(
+pub(super) fn show_maintenance(
     connection: &Connection,
     context: AuthContext,
     operation_id: OperationId,
@@ -478,36 +476,17 @@ fn show_maintenance(
         Some(UNLOAD_KIND) => {
             show(connection, &context, &operation_id).map(|r| StoredOperation::Unload(snapshot(r)))
         }
-        Some(_) => super::shutdown::show_operation(connection, context, operation_id)
-            .map(StoredOperation::Shutdown),
-        None => Err(CoreError::NotFound),
+        Some("engine.shutdown") => {
+            super::shutdown::show_operation(connection, context, operation_id)
+                .map(StoredOperation::Shutdown)
+        }
+        _ => Err(CoreError::NotFound),
     }
 }
 
 impl Store {
-    /// Durably accept a `models.unload` operation, or replay the original.
-    pub(crate) fn create_unload_operation(
-        &self,
-        context: &AuthContext,
-        key: IdempotencyKey,
-        target: UnloadTargetRecord,
-        state: OperationState,
-        phase: UnloadPhase,
-    ) -> Result<UnloadCreateOutcome, CoreError> {
-        let context = context.clone();
-        self.request(|reply| {
-            Command::Operations(OperationCommand::Create {
-                context,
-                key,
-                target,
-                state,
-                phase,
-                reply,
-            })
-        })
-    }
-
     /// The unload already accepted under `(client, key)` for `target`.
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn find_unload_operation(
         &self,
         context: &AuthContext,
@@ -525,22 +504,53 @@ impl Store {
         })
     }
 
-    /// Advance a non-terminal unload operation.
-    pub(crate) fn transition_unload_operation(
+    /// Accept a live unload atomically with its original members (T-06).
+    pub(crate) fn accept_unload_operation(
         &self,
-        operation_id: &OperationId,
-        state: OperationState,
+        context: &AuthContext,
+        key: IdempotencyKey,
+        target: UnloadTargetRecord,
+        matching: super::unload_release::UnloadMatch,
+    ) -> Result<super::unload_release::UnloadAcceptance, CoreError> {
+        let context = context.clone();
+        self.request_before(Instant::now() + CONTROL_WRITE_WINDOW, |reply| {
+            Command::Operations(OperationCommand::Accept {
+                context,
+                key,
+                target,
+                matching,
+                reply,
+            })
+        })
+    }
+
+    /// The receipt bound to `(client, key)` for any target.
+    pub(crate) fn unload_binding(
+        &self,
+        context: &AuthContext,
+        key: IdempotencyKey,
+    ) -> Result<Option<MaintenanceOperationRecord>, CoreError> {
+        let context = context.clone();
+        self.request_before(Instant::now() + CONTROL_WRITE_WINDOW, |reply| {
+            Command::Operations(OperationCommand::Binding {
+                context,
+                key,
+                reply,
+            })
+        })
+    }
+
+    /// Mark the unfinished receipts naming `allocation` as `running/phase`.
+    pub(crate) fn unload_release_phase(
+        &self,
+        allocation: super::allocations::AllocationId,
         phase: UnloadPhase,
-        error_code: Option<&str>,
+        deadline: Instant,
     ) -> Result<(), CoreError> {
-        let operation_id = operation_id.clone();
-        let error_code = error_code.map(str::to_owned);
-        self.request(|reply| {
-            Command::Operations(OperationCommand::Transition {
-                operation_id,
-                state,
+        self.request_before(deadline, |reply| {
+            Command::Operations(OperationCommand::ReleasePhase {
+                allocation,
                 phase,
-                error_code,
                 reply,
             })
         })

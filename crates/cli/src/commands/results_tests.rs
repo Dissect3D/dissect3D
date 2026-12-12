@@ -3,7 +3,9 @@
 //! staging/verification/no-replace behavior (`RP-P05`, `RP-S13`–`RP-S15`).
 
 use super::*;
-use dissect3d_api::{StorageMeasurement, StorageUsage, decode_result_manifest};
+use dissect3d_api::{
+    RP01_ARTIFACT_BYTES_MAX, StorageMeasurement, StorageUsage, decode_result_manifest,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use tempfile::TempDir;
@@ -37,7 +39,7 @@ impl DownloadStream for FakeStream {
 }
 
 struct FakeSource {
-    manifest: VerifiedManifest,
+    manifest: VerifiedAnyManifest,
     stream_len: u64,
     stream_sha: ContentDigest,
     chunks: Vec<Result<Vec<u8>, ClientError>>,
@@ -69,8 +71,8 @@ impl FakeSource {
             .map(|chunk| Ok(chunk.to_vec()))
             .collect();
         Self {
-            manifest: VerifiedManifest {
-                manifest,
+            manifest: VerifiedAnyManifest {
+                manifest: ParsedResultManifest::Rp01(Box::new(manifest)),
                 raw_bytes,
                 sha256: manifest_sha,
             },
@@ -84,7 +86,7 @@ impl FakeSource {
 impl DownloadSource for FakeSource {
     type Stream = FakeStream;
 
-    async fn result_manifest(&self, _result_id: &str) -> Result<VerifiedManifest, ClientError> {
+    async fn result_manifest(&self, _result_id: &str) -> Result<VerifiedAnyManifest, ClientError> {
         Ok(self.manifest.clone())
     }
 
@@ -109,6 +111,30 @@ fn valid_result_id_enforces_exact_prefix_and_lowercase_hex() {
     assert!(!valid_result_id("res_0123456789ABCDEF0123456789abcdef"));
     assert!(!valid_result_id("res_short"));
     assert!(!valid_result_id("../res_0123456789abcdef0123456789abcdef"));
+}
+
+#[test]
+fn unknown_manifest_feature_maps_to_incompatible_for_show_and_download() {
+    let show = read_error(ClientError::Incompatible);
+    assert_eq!((show.category, show.exit_code), ("incompatible", 5));
+    let download = manifest_fetch_error(RESULT_ID, ClientError::Incompatible);
+    assert_eq!((download.category, download.exit_code), ("incompatible", 5));
+}
+
+#[tokio::test]
+async fn legacy_manifest_rejects_an_oversized_artifact_before_opening_destination() {
+    let mut source = FakeSource::for_bytes(b"obj");
+    let ParsedResultManifest::Rp01(manifest) = &mut source.manifest.manifest else {
+        panic!("expected legacy fixture");
+    };
+    manifest.files[0].byte_length = RP01_ARTIFACT_BYTES_MAX + 1;
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("result");
+    let error = download_result_with(&source, RESULT_ID, &destination)
+        .await
+        .unwrap_err();
+    assert_eq!((error.category, error.exit_code), ("transfer_limit", 16));
+    assert!(!destination.exists());
 }
 
 #[test]

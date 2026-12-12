@@ -3,9 +3,11 @@
 pub(crate) mod admission;
 #[cfg(all(test, feature = "test-support"))]
 mod cli_fault_tests;
+mod constraints;
 #[cfg(all(test, feature = "test-support"))]
 mod crash_tests;
 pub(crate) mod equivalence;
+pub(crate) mod media;
 pub(crate) mod obj;
 #[cfg(all(test, feature = "test-support"))]
 mod process_harness;

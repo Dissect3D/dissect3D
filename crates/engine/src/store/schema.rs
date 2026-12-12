@@ -1,5 +1,4 @@
-//! Database open, connection pragmas, schema initialization, migrations and
-//! verified recovery backups.
+//! Open the database after preflight and initialize or reopen preparation format v2.
 
 use super::*;
 
@@ -16,35 +15,62 @@ pub(super) fn open_internal_database(path: &Path) -> Result<Connection, CoreErro
         .map_err(|_| CoreError::StoreUnavailable)
 }
 
+const INIT_STAGING_NAME: &str = "metadata.sqlite3.init";
+const INIT_STAGING_SIDECARS: [&str; 4] = [
+    INIT_STAGING_NAME,
+    "metadata.sqlite3.init-wal",
+    "metadata.sqlite3.init-shm",
+    "metadata.sqlite3.init-journal",
+];
+const MAX_FRESH_INIT_DB_BYTES: usize = 4 * 1024 * 1024;
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
 pub(super) fn open_database(
     root: &OwnedRoot,
     policy: &CorePolicy,
 ) -> Result<Connection, CoreError> {
-    open_database_with_migrations(root, policy, &CORE_MIGRATIONS)
+    open_database_inner(root, policy, || Ok(()))
 }
 
-pub(super) fn open_database_with_migrations(
+#[cfg(test)]
+pub(super) fn open_database_with_init_hook(
     root: &OwnedRoot,
     policy: &CorePolicy,
-    migrations: &[MigrationStep],
+    after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<Connection, CoreError> {
+    open_database_inner(root, policy, after_wal_before_commit)
+}
+
+fn open_database_inner(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<Connection, CoreError> {
+    use super::preflight::{PreflightStatus, verify_store_format};
+
+    let status = verify_store_format(root, APPLICATION_ID, SCHEMA_VERSION)?;
     let database = RelativePath::parse(DATABASE_NAME).map_err(CoreError::Platform)?;
-    let existing = match root.file_metadata(&database) {
-        Ok(metadata) => Some(metadata.length),
-        Err(PlatformError::NotFound) => None,
-        Err(error) => return Err(CoreError::Platform(error)),
-    };
-    if existing.is_none() {
-        root.write_atomic(&database, &[])
-            .map_err(CoreError::Platform)?;
+    if status == PreflightStatus::Compatible {
+        remove_init_staging(root)?;
+        // The fixed path is inside the private root held under the authority lease.
+        // SQLite's standard VFS also rejects a final-component symlink.
+        let path = root.path_for_native_vfs(&database);
+        let mut connection = open_configured_connection(&path, policy)?;
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(CoreError::StoreIncompatible);
+        }
+        initialize_schema(&mut connection)?;
+        verify_pragmas(&connection)?;
+        return Ok(connection);
     }
-    let path: PathBuf = root.path_for_native_vfs(&database);
-    // The platform layer creates and validates this fixed file first. Keep
-    // SQLite's standard VFS, disable URI interpretation, and ask SQLite to
-    // reject a final-component symlink if the pathname changes before open.
-    // This is defense in depth inside a protected per-user root, not a claim
-    // that every SQLite operation is bound to the validated directory handle.
-    let mut connection = open_internal_database(&path)?;
+    initialize_fresh_database(root, policy, &database, after_wal_before_commit)
+}
+
+fn open_configured_connection(path: &Path, policy: &CorePolicy) -> Result<Connection, CoreError> {
+    let connection = open_internal_database(path)?;
     connection
         .set_limit(
             limits::Limit::SQLITE_LIMIT_LENGTH,
@@ -56,36 +82,100 @@ pub(super) fn open_database_with_migrations(
             policy.busy_timeout_ms.into(),
         ))
         .map_err(|_| CoreError::StoreUnavailable)?;
-    let app_id: i64 = connection
-        .query_row("PRAGMA application_id", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let schema_version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    // Inspect existing markers and journal mode before writable initialization
-    // PRAGMAs. A future/foreign database must be rejected without mutating it.
-    if existing.is_some_and(|length| length != 0) {
-        if app_id != APPLICATION_ID || schema_version > SCHEMA_VERSION {
-            return Err(CoreError::StoreIncompatible);
-        }
-        let current_mode: String = connection
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .map_err(|_| CoreError::StoreUnavailable)?;
-        if !current_mode.eq_ignore_ascii_case("wal") {
-            return Err(CoreError::StoreIncompatible);
+    configure_connection(&connection)?;
+    Ok(connection)
+}
+
+fn remove_init_staging(root: &OwnedRoot) -> Result<(), CoreError> {
+    for name in INIT_STAGING_SIDECARS {
+        let path = RelativePath::parse(name).map_err(CoreError::Platform)?;
+        match root.remove_file(&path) {
+            Ok(()) | Err(PlatformError::NotFound) => {}
+            Err(error) => return Err(CoreError::Platform(error)),
         }
     }
-    configure_connection(&connection)?;
+    Ok(())
+}
+
+fn verify_staged_header(bytes: &[u8]) -> Result<(), CoreError> {
+    if bytes.len() < 100 || &bytes[..16] != SQLITE_MAGIC || bytes[18..20] != [2, 2] {
+        return Err(CoreError::StoreUnavailable);
+    }
+    let version = i64::from(i32::from_be_bytes([
+        bytes[60], bytes[61], bytes[62], bytes[63],
+    ]));
+    let app_id = i64::from(i32::from_be_bytes([
+        bytes[68], bytes[69], bytes[70], bytes[71],
+    ]));
+    if app_id != APPLICATION_ID || version != SCHEMA_VERSION {
+        return Err(CoreError::StoreUnavailable);
+    }
+    Ok(())
+}
+
+/// Stage, initialize, checkpoint, close, and verify a fresh database before
+/// publishing it atomically into `metadata.sqlite3`.
+///
+/// An interruption after `PRAGMA journal_mode=WAL` and before the schema
+/// markers commit leaves `metadata.sqlite3` absent or empty so restart
+/// recovers cleanly, while preflight continues to refuse unidentified
+/// non-empty `0/0` stores read-only.
+fn initialize_fresh_database(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    database: &RelativePath,
+    after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<Connection, CoreError> {
+    remove_init_staging(root)?;
+    let staged = RelativePath::parse(INIT_STAGING_NAME).map_err(CoreError::Platform)?;
+    root.write_atomic(&staged, &[])
+        .map_err(CoreError::Platform)?;
+    let staged_path = root.path_for_native_vfs(&staged);
+    {
+        let mut staged_conn = open_configured_connection(&staged_path, policy)?;
+        let journal_mode: String = staged_conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(CoreError::StoreIncompatible);
+        }
+        after_wal_before_commit()?;
+        initialize_schema(&mut staged_conn)?;
+        verify_pragmas(&staged_conn)?;
+        let (busy, _log, _checkpointed): (i64, i64, i64) = staged_conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        if busy != 0 {
+            return Err(CoreError::StoreUnavailable);
+        }
+    }
+    let bytes = root
+        .read_file(&staged, MAX_FRESH_INIT_DB_BYTES)
+        .map_err(CoreError::Platform)?;
+    verify_staged_header(&bytes)?;
+    root.write_atomic(database, &bytes)
+        .map_err(CoreError::Platform)?;
+    remove_init_staging(root)?;
+
+    let path = root.path_for_native_vfs(database);
+    let connection = open_configured_connection(&path, policy)?;
     let journal_mode: String = connection
-        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .map_err(|_| CoreError::StoreUnavailable)?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(CoreError::StoreIncompatible);
     }
-    if existing.is_some_and(|length| length != 0) {
-        run_migrations(&mut connection, root, migrations)?;
+    let app_id: i64 = connection
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    if app_id != APPLICATION_ID || version != SCHEMA_VERSION {
+        return Err(CoreError::StoreIncompatible);
     }
-    initialize_schema(&mut connection)?;
     verify_pragmas(&connection)?;
     Ok(connection)
 }
@@ -139,10 +229,12 @@ pub(super) fn initialize_schema_with_hook(
         transaction
             .execute(
                 "UPDATE core_operations SET state='interrupted', updated_at_ms=?1,
-                 phase='interrupted' WHERE state IN ('queued','running')",
+                 phase='interrupted' WHERE state IN ('queued','running')
+                 AND kind IN ('engine.shutdown','models.unload')",
                 [now_ms()?],
             )
             .map_err(|_| CoreError::StoreUnavailable)?;
+        super::preparation::interrupt_unfinished(&transaction)?;
         transaction
             .execute(
                 "UPDATE internal_shutdowns SET state='interrupted', phase='interrupted', updated_at_ms=?1
@@ -206,7 +298,7 @@ pub(super) fn initialize_schema_with_hook(
                 operation_id TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL REFERENCES credentials(client_id),
                 idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind='engine.shutdown'),
+                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload','models.prepare','models.verify','runtimes.prepare','runtimes.verify')),
                 instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
                 fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
                 state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
@@ -214,6 +306,8 @@ pub(super) fn initialize_schema_with_hook(
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 error_code TEXT,
+                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
+                CHECK((kind='engine.shutdown')=(target_json IS NULL)),
                 UNIQUE(client_id,kind,idempotency_key)
              );
              CREATE TABLE internal_shutdowns (
@@ -257,9 +351,8 @@ pub(super) fn initialize_schema_with_hook(
     add_job_tables(&transaction)?;
     add_execution_tables(&transaction)?;
     add_result_tables(&transaction)?;
-    // The live v9 `core_operations` and `client_authorizations` CHECKs come
-    // from this step, so fresh and upgraded stores share one definition.
-    super::operations::migrate_v8_to_v9(&transaction)?;
+    super::preparation::add_tables(&transaction)?;
+    super::allocations::add_allocation_tables(&transaction)?;
     transaction
         .execute(
             "INSERT INTO engine_clock(singleton,last_observed_ms) VALUES(1,?1)",
@@ -334,70 +427,6 @@ pub(super) fn verify_pragmas(connection: &Connection) -> Result<(), CoreError> {
     }
 }
 
-pub(super) struct MigrationStep {
-    pub(super) from: i64,
-    pub(super) to: i64,
-    pub(super) apply: fn(&Transaction<'_>) -> Result<(), CoreError>,
-}
-
-pub(super) const CORE_MIGRATIONS: [MigrationStep; 8] = [
-    MigrationStep {
-        from: 1,
-        to: 2,
-        apply: add_internal_shutdown_table,
-    },
-    MigrationStep {
-        from: 2,
-        to: 3,
-        apply: add_credential_grant_policy,
-    },
-    MigrationStep {
-        from: 3,
-        to: 4,
-        apply: add_input_capture_tables,
-    },
-    MigrationStep {
-        from: 4,
-        to: 5,
-        apply: add_input_cleanup_state,
-    },
-    MigrationStep {
-        from: 5,
-        to: 6,
-        apply: add_job_tables,
-    },
-    MigrationStep {
-        from: 6,
-        to: 7,
-        apply: add_execution_tables,
-    },
-    MigrationStep {
-        from: 7,
-        to: 8,
-        apply: add_result_tables,
-    },
-    MigrationStep {
-        from: 8,
-        to: 9,
-        apply: super::operations::migrate_v8_to_v9,
-    },
-];
-
-pub(super) fn add_internal_shutdown_table(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE internal_shutdowns (
-                operation_id TEXT PRIMARY KEY,
-                instance_id TEXT NOT NULL UNIQUE REFERENCES service_sessions(instance_id),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-             );",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)
-}
-
 pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreError> {
     transaction.execute_batch(
         "CREATE TABLE jobs (
@@ -414,7 +443,7 @@ pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreEr
             operation TEXT NOT NULL CHECK(operation='jobs.submit'),
             idempotency_key TEXT NOT NULL,
             job_id TEXT NOT NULL REFERENCES jobs(job_id),
-            canonicalization_version INTEGER NOT NULL CHECK(canonicalization_version=1),
+            canonicalization_version INTEGER NOT NULL CHECK(canonicalization_version IN (1,2)),
             fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
             original_inputs_json TEXT NOT NULL,
             PRIMARY KEY(client_id,operation,idempotency_key)
@@ -436,241 +465,6 @@ pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreEr
          );
          INSERT INTO job_sequence(singleton,value) VALUES(1,0);"
     ).map_err(|_| CoreError::StoreUnavailable)
-}
-
-pub(super) fn add_credential_grant_policy(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch(
-            "ALTER TABLE credentials ADD COLUMN grant_policy TEXT NOT NULL DEFAULT 'core-v1'
-             CHECK(grant_policy IN ('core-v1','submission-v1'));",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)
-}
-
-pub(super) fn add_input_capture_tables(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE input_upload_reservations (
-                reservation_id TEXT PRIMARY KEY,
-                input_id TEXT NOT NULL UNIQUE,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                declared_length INTEGER NOT NULL CHECK(declared_length BETWEEN 1 AND 268435456),
-                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-                created_at_ms INTEGER NOT NULL
-             );
-             CREATE INDEX input_upload_reservations_owner
-                ON input_upload_reservations(client_id,created_at_ms);
-             CREATE TABLE captured_inputs (
-                input_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-                byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 268435456),
-                sha256 BLOB NOT NULL CHECK(length(sha256)=32),
-                completed_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>completed_at_ms)
-             );
-             CREATE INDEX captured_inputs_owner_expiry
-                ON captured_inputs(client_id,expires_at_ms);",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)
-}
-
-pub(super) fn add_input_cleanup_state(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch(
-            "ALTER TABLE captured_inputs ADD COLUMN cleanup_state TEXT NOT NULL DEFAULT 'complete'
-                CHECK(cleanup_state IN ('complete','deleting'));
-             CREATE TABLE IF NOT EXISTS engine_clock (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                last_observed_ms INTEGER NOT NULL CHECK(last_observed_ms>=0)
-             );",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let now = now_ms()?;
-    let last_completion: i64 = transaction
-        .query_row(
-            "SELECT coalesce(max(completed_at_ms),0) FROM captured_inputs",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    transaction
-        .execute(
-            "INSERT OR IGNORE INTO engine_clock(singleton,last_observed_ms) VALUES(1,?1)",
-            [now.max(last_completion)],
-        )
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    Ok(())
-}
-
-/// Apply only a private, contiguous migration registry after retaining a
-/// verified online backup. Every step runs with verified durability settings.
-pub(super) fn run_migrations(
-    connection: &mut Connection,
-    root: &OwnedRoot,
-    migrations: &[MigrationStep],
-) -> Result<(), CoreError> {
-    run_migrations_with_backup_at(connection, root, migrations, retain_verified_backup_at)
-}
-
-pub(super) fn run_migrations_with_backup_at(
-    connection: &mut Connection,
-    root: &OwnedRoot,
-    migrations: &[MigrationStep],
-    retain_backup: impl FnOnce(&Connection, &OwnedRoot, &RelativePath) -> Result<(), CoreError>,
-) -> Result<(), CoreError> {
-    let mut version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let mut pending = Vec::new();
-    let mut next_version = version;
-    // Build and validate the complete contiguous chain before taking a backup
-    // or running any migration, so a gap cannot leave a partially upgraded DB.
-    while let Some(step) = migrations.iter().find(|step| step.from == next_version) {
-        if step.to != next_version + 1 {
-            return Err(CoreError::StoreIncompatible);
-        }
-        pending.push(step);
-        next_version = step.to;
-    }
-    if pending.is_empty() {
-        return if version == SCHEMA_VERSION {
-            Ok(())
-        } else {
-            Err(CoreError::StoreIncompatible)
-        };
-    }
-    // Retain a verified pre-upgrade copy before the single transaction changes
-    // schema and user_version together.
-    let backup_path = recovery_backup_for_version(next_version)?;
-    retain_backup(connection, root, &backup_path)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    for step in pending {
-        if step.from != version || step.to != version + 1 {
-            return Err(CoreError::StoreIncompatible);
-        }
-        (step.apply)(&transaction)?;
-        transaction
-            .pragma_update(None, "user_version", step.to)
-            .map_err(|_| CoreError::StoreUnavailable)?;
-        version = step.to;
-    }
-    transaction
-        .commit()
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    Ok(())
-}
-
-pub(super) fn recovery_backup_for_version(version: i64) -> Result<RelativePath, CoreError> {
-    let path = match version {
-        3 => RECOVERY_BACKUP.to_owned(),
-        4 => RECOVERY_BACKUP_V4.to_owned(),
-        5 => RECOVERY_BACKUP_V5.to_owned(),
-        8 => RECOVERY_BACKUP_V8.to_owned(),
-        _ => format!("recovery/metadata-v{version}-upgrade.sqlite3"),
-    };
-    RelativePath::parse(path).map_err(CoreError::Platform)
-}
-
-fn retain_verified_backup_at(
-    connection: &Connection,
-    root: &OwnedRoot,
-    backup_relative: &RelativePath,
-) -> Result<(), CoreError> {
-    retain_verified_backup_at_with_sync(connection, root, backup_relative, |backup_path| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(backup_path)
-            .and_then(|file| file.sync_all())
-            .map_err(|_| CoreError::StoreUnavailable)
-    })
-}
-
-pub(super) fn retain_verified_backup_at_with_sync(
-    connection: &Connection,
-    root: &OwnedRoot,
-    backup_relative: &RelativePath,
-    sync_backup: impl FnOnce(&Path) -> Result<(), CoreError>,
-) -> Result<(), CoreError> {
-    let existing = root.file_metadata(backup_relative);
-    match existing {
-        Ok(_) => return Err(CoreError::StoreIncompatible),
-        Err(PlatformError::NotFound) => {}
-        Err(error) => return Err(CoreError::Platform(error)),
-    }
-    let page_count: i64 = connection
-        .query_row("PRAGMA page_count", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let page_size: i64 = connection
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    // Refuse an unexpectedly large source rather than consuming unbounded disk
-    // during recovery. An existing backup is preserved, never overwritten.
-    if page_count < 0
-        || page_size < 0
-        || page_count.saturating_mul(page_size) > RECOVERY_BACKUP_LIMIT_BYTES
-    {
-        return Err(CoreError::StoreIncompatible);
-    }
-    let backup_bytes = page_count.saturating_mul(page_size) as u64;
-    let available_bytes = root.available_space_bytes().map_err(CoreError::Platform)?;
-    require_recovery_backup_space(available_bytes, backup_bytes)?;
-    root.write_atomic(backup_relative, &[])
-        .map_err(CoreError::Platform)?;
-    let backup_path = root.path_for_native_vfs(backup_relative);
-    // The fixed backup file was created through OwnedRoot above; do not let
-    // SQLite choose a different URI target or create a missing path itself.
-    let mut backup_connection = open_internal_database(&backup_path)?;
-    configure_connection(&backup_connection)?;
-    let backup = rusqlite::backup::Backup::new(connection, &mut backup_connection)
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    // SQLite backup can report transient contention between pages; retry only
-    // within a fixed budget so startup cannot wait forever on another writer.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        match backup.step(64).map_err(|_| CoreError::StoreUnavailable)? {
-            rusqlite::backup::StepResult::Done => break,
-            rusqlite::backup::StepResult::More => {}
-            rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(CoreError::Busy);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            _ => return Err(CoreError::StoreUnavailable),
-        }
-    }
-    drop(backup);
-    let integrity: String = backup_connection
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    if integrity != "ok" {
-        return Err(CoreError::InvalidStore);
-    }
-    backup_connection
-        .execute_batch("PRAGMA journal_mode=DELETE;")
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    backup_connection
-        .close()
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    // Windows FlushFileBuffers requires a writable handle; never truncate it.
-    sync_backup(&backup_path)?;
-    Ok(())
-}
-
-pub(super) fn require_recovery_backup_space(
-    available_bytes: u64,
-    backup_bytes: u64,
-) -> Result<(), CoreError> {
-    let required = backup_bytes.saturating_add(RECOVERY_BACKUP_FREE_SPACE_FLOOR_BYTES);
-    if available_bytes < required {
-        Err(CoreError::StoreUnavailable)
-    } else {
-        Ok(())
-    }
 }
 
 pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, CoreError> {

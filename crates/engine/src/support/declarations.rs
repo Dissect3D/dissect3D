@@ -1,10 +1,14 @@
 //! Strict package decoding, identity construction, declaration validation and resolution.
 
 use super::{
-    Catalog, CatalogError, ControlledPackage, DiscoveryLimits, ModelRecord, RuntimeRecord,
-    SchemaRecord, TaskBindingRecord,
+    Catalog, CatalogError, ControlledPackage, DiscoveryLimits, ModelRecord,
+    PART_SET_OUTPUT_VALIDATOR_ID, PART_SET_OUTPUT_VALIDATOR_REVISION, RuntimeRecord, SchemaRecord,
+    TaskBindingRecord,
 };
 use super::{ObservationFacts, for_model_binding, for_runtime, observe};
+use crate::domain::adapter_platform::{
+    AdapterEntrypoint, PartCountRule, PartSetOutputPolicy, SegmentationFaceRefs, TaskShape,
+};
 use dissect3d_api::DeclarationValue as Value;
 use dissect3d_api::{
     ModelDetail, ModelSummary, RuntimeDetail, RuntimeSummary, SchemaAttachment, TaskBindingDetail,
@@ -16,16 +20,39 @@ type Map<K, V> = BTreeMap<K, V>;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod preparation_validation;
 mod runtime_validation;
 mod schema_validation;
 mod section_validation;
 mod support_validation;
 mod values;
+pub(crate) use preparation_validation::{
+    AccessPrerequisite, AssetClosure, DeclaredAccelerator, DeclaredArch, DeclaredOs,
+    HybridComponentRole, PythonArchitecture, RealizationDescriptor, RealizationKind, ReleaseStage,
+    VerifyProbe, validate_manifest_relative_path,
+};
+#[cfg(test)]
+pub(crate) use preparation_validation::{AssetFileSpec, RealizationComponent};
+use preparation_validation::{
+    CLOSURE_KEYS, release_stage, validate_asset_closure, validate_realization,
+    validate_support_closures,
+};
 use runtime_validation::*;
 use schema_validation::*;
 use section_validation::*;
 use support_validation::*;
 use values::*;
+
+#[cfg(test)]
+pub(crate) fn check_fixture_realization(document: &[u8]) -> Result<(), CatalogError> {
+    let value = decode_json(document).map_err(|_| CatalogError::InvalidPackage)?;
+    validate_realization(&value, ReleaseStage::Released).map(drop)
+}
+
+fn part_set_validator(validator: &Value) -> bool {
+    validator["id"] == PART_SET_OUTPUT_VALIDATOR_ID
+        && validator["revision"] == PART_SET_OUTPUT_VALIDATOR_REVISION
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

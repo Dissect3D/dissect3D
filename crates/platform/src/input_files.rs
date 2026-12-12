@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 
-const MAX_INPUT_BYTES: u64 = 268_435_456;
+pub(crate) const MAX_INPUT_BYTES: u64 = 268_435_456;
 const MAX_CHUNK_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,9 @@ pub struct PrivateInputWriter {
     staged: RelativePath,
     file: File,
     length: u64,
+    /// Bytes this writer may accept: [`MAX_INPUT_BYTES`] for inputs, the
+    /// declared length for a FEAT-08a blob.
+    limit: u64,
     failed: bool,
 }
 
@@ -196,6 +199,26 @@ impl OwnedRoot {
         staged: &RelativePath,
         published: &RelativePath,
     ) -> Result<(), PlatformError> {
+        if self.retire_publication_alias(staged, published)? {
+            return Err(PlatformError::InvalidFile);
+        }
+        for path in [staged, published] {
+            match self.remove_durable(path) {
+                Ok(()) | Err(PlatformError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire the exact private two-name alias left by Unix publication.
+    /// Returns true if both names instead exist as distinct files and were left intact.
+    #[cfg(unix)]
+    pub(crate) fn retire_publication_alias(
+        &self,
+        staged: &RelativePath,
+        published: &RelativePath,
+    ) -> Result<bool, PlatformError> {
         use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
         use std::os::unix::fs::MetadataExt;
         if staged == published {
@@ -229,7 +252,10 @@ impl OwnedRoot {
                     && m.mode() & 0o077 == 0
                     && m.nlink() == 2
             };
-            if !private(&a) || !private(&b) || a.dev() != b.dev() || a.ino() != b.ino() {
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                return Ok(true);
+            }
+            if !private(&a) || !private(&b) {
                 return Err(PlatformError::InvalidFile);
             }
             let (parent, name) = self.open_parent(staged, false)?;
@@ -237,13 +263,33 @@ impl OwnedRoot {
             sync_directory(&parent)?;
             crate::files::validate_private_file(second)?;
         }
-        for path in [staged, published] {
-            match self.remove_durable(path) {
-                Ok(()) | Err(PlatformError::NotFound) => {}
-                Err(error) => return Err(error),
-            }
+        Ok(false)
+    }
+
+    /// Re-establish the native barriers for a visible file recovered after interruption.
+    pub(crate) fn sync_recovered_file(
+        &self,
+        relative: &RelativePath,
+        file: &File,
+    ) -> Result<(), PlatformError> {
+        #[cfg(unix)]
+        {
+            crate::files::validate_private_file(file)?;
+            file.sync_all().map_err(map_barrier_error)?;
+            sync_ancestors(self, relative)?;
+            sync_root_ancestors(self)?;
+            full_sync(file)
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            let _ = file;
+            crate::windows::complete_recovery_record(self, relative)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (relative, file);
+            Err(PlatformError::UnsupportedRoot)
+        }
     }
 
     /// Remove an abandoned publication on Windows. Windows `finish_input` moves
@@ -286,6 +332,14 @@ impl OwnedRoot {
         &self,
         relative: &RelativePath,
     ) -> Result<PrivateInputWriter, PlatformError> {
+        self.begin_bounded_input(relative, MAX_INPUT_BYTES)
+    }
+
+    pub(crate) fn begin_bounded_input(
+        &self,
+        relative: &RelativePath,
+        limit: u64,
+    ) -> Result<PrivateInputWriter, PlatformError> {
         let root = OwnedRoot::open(self.path(), RootPurpose::EngineData)?;
         #[cfg(unix)]
         sync_root_ancestors(&root)?;
@@ -322,6 +376,7 @@ impl OwnedRoot {
             staged: relative.clone(),
             file,
             length: 0,
+            limit,
             failed: false,
         })
     }
@@ -357,6 +412,40 @@ impl OwnedRoot {
             Ok(PrivateInputReader {
                 file: file.take(MAX_INPUT_BYTES + 1),
             })
+        }
+    }
+
+    /// Repeat the publication durability barriers for an existing owned file:
+    /// its bytes, then every directory from the root down to it. Used when an
+    /// earlier publication's outcome is ambiguous, so its name and bytes may
+    /// not yet be durable.
+    pub fn sync_published(&self, relative: &RelativePath) -> Result<(), PlatformError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            let (parent, name) = self.open_parent(relative, false)?;
+            let descriptor = openat(
+                &parent,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(crate::root::map_errno)?;
+            let file = File::from(descriptor);
+            crate::files::validate_private_file(&file)?;
+            file.sync_all().map_err(|_| PlatformError::Io)?;
+            full_sync(&file)?;
+            sync_ancestors(self, relative)?;
+            sync_root_ancestors(self)
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::sync_published(self, relative)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = relative;
+            Err(PlatformError::UnsupportedRoot)
         }
     }
 
@@ -485,7 +574,7 @@ impl PrivateInputWriter {
             .length
             .checked_add(bytes.len() as u64)
             .ok_or(PlatformError::InvalidFile)?;
-        if self.failed || bytes.len() > MAX_CHUNK_BYTES || next > MAX_INPUT_BYTES {
+        if self.failed || bytes.len() > MAX_CHUNK_BYTES || next > self.limit {
             return Err(PlatformError::InvalidFile);
         }
         if write(&mut self.file, bytes).is_err() {
@@ -496,6 +585,114 @@ impl PrivateInputWriter {
         }
         self.length = next;
         Ok(())
+    }
+
+    /// Publish like [`PrivateInputWriter::finish`], but close the handle
+    /// before the name is published (`DS-G04`). On Unix the closed file is
+    /// linked without replacing an existing name and the published name is
+    /// reopened without following links and matched to the closed file's
+    /// identity. Windows publication already closes before its no-replace
+    /// move.
+    pub(crate) fn finish_closed(
+        self,
+        final_name: &RelativePath,
+        checkpoint: impl FnMut(PublicationStep) -> Result<(), PlatformError>,
+    ) -> Result<DurableFile, PlatformError> {
+        if self.length == 0 {
+            return Err(PlatformError::InvalidFile);
+        }
+        self.finish_closed_entry(final_name, checkpoint)
+    }
+
+    pub(crate) fn finish_closed_entry(
+        self,
+        final_name: &RelativePath,
+        mut checkpoint: impl FnMut(PublicationStep) -> Result<(), PlatformError>,
+    ) -> Result<DurableFile, PlatformError> {
+        if self.failed || self.staged == *final_name {
+            return Err(PlatformError::InvalidFile);
+        }
+        if self.file.metadata().map_err(|_| PlatformError::Io)?.len() != self.length {
+            return Err(PlatformError::InvalidFile);
+        }
+        let Self {
+            root,
+            staged,
+            file,
+            length,
+            ..
+        } = self;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+            use std::os::unix::fs::MetadataExt;
+            crate::files::validate_private_file(&file)?;
+            checkpoint(PublicationStep::DataSync)?;
+            file.sync_all().map_err(map_barrier_error)?;
+            full_sync(&file)?;
+            let metadata = file.metadata().map_err(|_| PlatformError::Io)?;
+            let identity = (metadata.dev(), metadata.ino());
+            drop(file);
+            checkpoint(PublicationStep::Publish)?;
+            let (from, staged_name) = root.open_parent(&staged, false)?;
+            let (to, name) = root.open_parent(final_name, true)?;
+            linkat(
+                &from,
+                staged_name.as_str(),
+                &to,
+                name.as_str(),
+                AtFlags::empty(),
+            )
+            .map_err(|error| {
+                if error == rustix::io::Errno::EXIST {
+                    PlatformError::Busy
+                } else {
+                    crate::root::map_errno(error)
+                }
+            })?;
+            checkpoint(PublicationStep::NamespaceSync)?;
+            sync_directory(&to)?;
+            unlinkat(&from, staged_name.as_str(), AtFlags::empty())
+                .map_err(crate::root::map_errno)?;
+            sync_directory(&from)?;
+            let published = File::from(
+                openat(
+                    &to,
+                    name.as_str(),
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(crate::root::map_errno)?,
+            );
+            crate::files::validate_private_file(&published)?;
+            let metadata = published.metadata().map_err(|_| PlatformError::Io)?;
+            if (metadata.dev(), metadata.ino()) != identity || metadata.len() != length {
+                return Err(PlatformError::InvalidFile);
+            }
+            sync_ancestors(&root, final_name)?;
+            sync_ancestors(&root, &staged)?;
+            sync_root_ancestors(&root)?;
+            checkpoint(PublicationStep::FinalSync)?;
+            full_sync(&published)?;
+        }
+        #[cfg(windows)]
+        crate::windows::finish_input_with_collision(
+            &root,
+            file,
+            &staged,
+            final_name,
+            &mut checkpoint,
+        )?;
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (root, staged, file);
+            return Err(PlatformError::UnsupportedRoot);
+        }
+        #[cfg(any(unix, windows))]
+        Ok(DurableFile {
+            relative: final_name.clone(),
+            length,
+        })
     }
 
     pub fn finish(self, final_name: &RelativePath) -> Result<DurableFile, PlatformError> {
@@ -582,7 +779,7 @@ pub(crate) fn sync_root_ancestors(root: &OwnedRoot) -> Result<(), PlatformError>
         } else {
             crate::root::open_directory_chain(path, false)?
         };
-        directory.sync_all().map_err(|_| PlatformError::Io)
+        directory.sync_all().map_err(map_barrier_error)
     })
 }
 
@@ -600,12 +797,27 @@ fn sync_root_ancestors_with(
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &File) -> Result<(), PlatformError> {
-    directory.sync_all().map_err(|_| PlatformError::Io)
+pub(crate) fn map_barrier_error(error: std::io::Error) -> PlatformError {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ) {
+        PlatformError::StorageFull
+    } else {
+        PlatformError::Io
+    }
 }
 
 #[cfg(unix)]
-fn sync_ancestors(root: &OwnedRoot, relative: &RelativePath) -> Result<(), PlatformError> {
+pub(crate) fn sync_directory(directory: &File) -> Result<(), PlatformError> {
+    directory.sync_all().map_err(map_barrier_error)
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_ancestors(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+) -> Result<(), PlatformError> {
     let mut parent = root
         .directory()
         .try_clone()
@@ -620,18 +832,18 @@ fn sync_ancestors(root: &OwnedRoot, relative: &RelativePath) -> Result<(), Platf
 }
 
 #[cfg(target_os = "macos")]
-fn full_sync(file: &File) -> Result<(), PlatformError> {
+pub(crate) fn full_sync(file: &File) -> Result<(), PlatformError> {
     use std::os::fd::AsRawFd;
     // SAFETY: the live owned descriptor accepts the argument-free F_FULLFSYNC.
     // No fallback: an unsupported drive-cache barrier must not issue a witness.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
-        return Err(PlatformError::Io);
+        return Err(map_barrier_error(std::io::Error::last_os_error()));
     }
     Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn full_sync(_: &File) -> Result<(), PlatformError> {
+pub(crate) fn full_sync(_: &File) -> Result<(), PlatformError> {
     Ok(())
 }
 
@@ -973,4 +1185,42 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         std::fs::remove_dir(&junction_path).unwrap();
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn blob_writer_descriptor_is_closed_before_publication() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let parent = tempfile::tempdir().unwrap();
+    let root =
+        OwnedRoot::create_private(&parent.path().join("root"), RootPurpose::EngineData).unwrap();
+    let staged = RelativePath::parse("blobs/sha256/staged").unwrap();
+    let published = RelativePath::parse("blobs/sha256/published").unwrap();
+    let mut writer = root.begin_bounded_input(&staged, 4).unwrap();
+    writer.write_chunk(b"blob").unwrap();
+    let descriptor = writer.file.as_raw_fd();
+    let original = writer.file.metadata().unwrap();
+    let mut reached = false;
+    writer
+        .finish_closed(&published, |step| {
+            if step == PublicationStep::Publish {
+                reached = true;
+                let mut observed = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: fstat accepts any descriptor number without borrowing
+                // it and writes a stat structure only when the call succeeds.
+                if unsafe { libc::fstat(descriptor, observed.as_mut_ptr()) } == 0 {
+                    // SAFETY: successful fstat initialized the structure.
+                    let observed = unsafe { observed.assume_init() };
+                    assert_ne!(
+                        (observed.st_dev as u128, observed.st_ino as u128),
+                        (u128::from(original.dev()), u128::from(original.ino()))
+                    );
+                }
+                assert!(!root.path().join(published.as_path()).exists());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(reached);
 }

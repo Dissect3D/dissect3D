@@ -1,4 +1,4 @@
-//! Closed schema semantics implemented by the controlled fixture validator.
+//! Schema attachment lookup and the legacy fixture's exact contract checks.
 
 use super::admission::AdmissionError;
 use dissect3d_api::DeclarationValue as Value;
@@ -9,6 +9,23 @@ pub(super) fn schema_for_binding<'a>(
     binding: &'a crate::support::TaskBindingRecord,
     field: &str,
 ) -> Result<&'a Value, AdmissionError> {
+    let schema_ref = &binding.binding[field];
+    binding
+        .schemas
+        .iter()
+        .find(|schema| {
+            schema.document["id"] == schema_ref["id"]
+                && schema.document["version"] == schema_ref["version"]
+                && schema_ref["sha256"] == schema.sha256
+        })
+        .map(|schema| &schema.document["schema"])
+        .ok_or(AdmissionError::UnsupportedSelection)
+}
+
+pub(super) fn fixture_schema_for_binding<'a>(
+    binding: &'a crate::support::TaskBindingRecord,
+    field: &str,
+) -> Result<&'a Value, AdmissionError> {
     let expected_id = match field {
         "input_schema" => "test.mesh",
         "parameter_schema" => "test.parameters",
@@ -16,18 +33,10 @@ pub(super) fn schema_for_binding<'a>(
         _ => return Err(AdmissionError::UnsupportedSelection),
     };
     let schema_ref = &binding.binding[field];
-    binding
-        .schemas
-        .iter()
-        .find(|schema| {
-            schema.document["id"] == expected_id
-                && schema.document["version"] == "1.0"
-                && schema.document["id"] == schema_ref["id"]
-                && schema.document["version"] == schema_ref["version"]
-                && schema_ref["sha256"] == schema.sha256
-        })
-        .map(|schema| &schema.document["schema"])
-        .ok_or(AdmissionError::UnsupportedSelection)
+    if schema_ref["id"] != expected_id || schema_ref["version"] != "1.0" {
+        return Err(AdmissionError::UnsupportedSelection);
+    }
+    schema_for_binding(binding, field)
 }
 
 pub(super) fn validate_known_schemas(

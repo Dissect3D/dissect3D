@@ -257,3 +257,36 @@ fn resource_authorization_receipts_validate_the_exact_grant() {
     policy.grant_policy = "execution-v1".into();
     assert!(policy.validate().is_err());
 }
+
+#[test]
+fn a_private_physical_identity_is_optional_cuda_only_and_omitted_when_absent() {
+    let legacy = decode_report(&cuda_report()).unwrap();
+    assert_eq!(legacy.devices[0].physical_device_id, None);
+    let text = serde_json::to_string(&legacy).unwrap();
+    assert!(!text.contains("physical_device_id"), "{text}");
+
+    let mut value = cuda_report();
+    value["devices"][0]["physical_device_id"] = json!("GPU-8c7a1d2e-0b4f-4c3a-9e21-5f6a7b8c9d0e");
+    let report = decode_report(&value).unwrap();
+    assert_eq!(report.validate(), Ok(()));
+    assert_eq!(
+        report.devices[0].physical_device_id.as_deref(),
+        Some("GPU-8c7a1d2e-0b4f-4c3a-9e21-5f6a7b8c9d0e")
+    );
+
+    for bad in [json!(""), json!("GPU 1"), json!("G".repeat(65))] {
+        let mut value = cuda_report();
+        value["devices"][0]["physical_device_id"] = bad;
+        assert!(decode_report(&value).unwrap().validate().is_err());
+    }
+    let mut mps = cuda_report();
+    mps["devices"][0] = json!({
+        "device_id": "mps:0", "accelerator_kind": "mps", "name": "Apple M3 Max",
+        "driver_or_os_version": "macOS 15.7.9", "memory_model": "unified_memory",
+        "memory": {"total_bytes": null, "driver_free_bytes": null,
+            "total_unified_bytes": 1u64, "recommended_working_set_bytes": 1u64,
+            "current_allocated_bytes": 0u64},
+        "physical_device_id": "GPU-8c7a1d2e-0b4f-4c3a-9e21-5f6a7b8c9d0e"
+    });
+    assert!(decode_report(&mps).unwrap().validate().is_err());
+}

@@ -119,6 +119,39 @@ fn is_windows_device_name(component: &str) -> bool {
 }
 
 impl OwnedRoot {
+    /// Report the filesystem allocation unit for bounded staging estimates.
+    pub fn allocation_unit_bytes(&self) -> Result<u64, PlatformError> {
+        #[cfg(unix)]
+        {
+            let size = u64::try_from(u128::from(self.disk_statistics()?.f_frsize))
+                .map_err(|_| PlatformError::Io)?;
+            if size == 0 {
+                return Err(PlatformError::Io);
+            }
+            Ok(size)
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::allocation_unit_bytes(self)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(PlatformError::UnsupportedRoot)
+        }
+    }
+
+    #[cfg(unix)]
+    fn disk_statistics(&self) -> Result<libc::statvfs, PlatformError> {
+        let mut statistics = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: fstatvfs writes the platform-defined structure to this
+        // correctly aligned buffer for the retained root handle.
+        if unsafe { libc::fstatvfs(self.directory().as_raw_fd(), statistics.as_mut_ptr()) } != 0 {
+            return Err(PlatformError::Io);
+        }
+        // SAFETY: the successful call initialized the output structure.
+        Ok(unsafe { statistics.assume_init() })
+    }
+
     /// Report free bytes available to this user on the root's filesystem.
     ///
     /// A failed or unsupported query is an error; callers that reserve durable
@@ -126,15 +159,7 @@ impl OwnedRoot {
     pub fn available_space_bytes(&self) -> Result<u64, PlatformError> {
         #[cfg(unix)]
         {
-            let mut statistics = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-            // SAFETY: `fstatvfs` writes the platform-defined statvfs structure
-            // to this correctly aligned output buffer for a live root handle.
-            if unsafe { libc::fstatvfs(self.directory().as_raw_fd(), statistics.as_mut_ptr()) } != 0
-            {
-                return Err(PlatformError::Io);
-            }
-            // SAFETY: success means the complete statvfs structure was written.
-            let statistics = unsafe { statistics.assume_init() };
+            let statistics = self.disk_statistics()?;
             // Native field widths vary by Unix target. Widen before multiplying
             // and check the resulting byte count at the public u64 boundary.
             let blocks = u128::from(statistics.f_bavail);
@@ -253,6 +278,43 @@ impl OwnedRoot {
         }
     }
 
+    /// Open a private regular file for reading only, without following links.
+    ///
+    /// The file is validated like [`OwnedRoot::read_file`] but is neither
+    /// buffered nor bounded here: the caller streams what it needs. Nothing is
+    /// created, written or truncated; a missing file is `NotFound`.
+    pub fn open_read_only(&self, path: &RelativePath) -> Result<std::fs::File, PlatformError> {
+        if crate::preparation_files::is_installation_file(path) {
+            return crate::preparation_files::open_installation_file(self, path);
+        }
+        #[cfg(unix)]
+        {
+            let (parent, final_name) = self.open_parent(path, false)?;
+            let descriptor = openat(
+                &parent,
+                final_name.as_str(),
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(crate::root::map_errno)?;
+            let file = File::from(descriptor);
+            validate_private_file(&file)?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                crate::windows::open_read_only(self, path)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (self, path);
+                Err(PlatformError::UnsupportedRoot)
+            }
+        }
+    }
+
     /// Read a bounded owned file through the held root.
     pub fn read_file(
         &self,
@@ -364,12 +426,21 @@ pub(crate) fn open_subdirectory(
     name: &str,
     create: bool,
 ) -> Result<File, PlatformError> {
-    let descriptor = match openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
+    let open = || {
+        openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    let map_open_error = |error| match error {
+        // A no-follow directory open can report either error for a link.
+        // A nondirectory in this position is also unsafe.
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => PlatformError::UnsafeRoot,
+        _ => crate::root::map_errno(error),
+    };
+    let descriptor = match open() {
         Ok(descriptor) => descriptor,
         Err(error) if create && error == rustix::io::Errno::NOENT => {
             match rustix::fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
@@ -378,15 +449,9 @@ pub(crate) fn open_subdirectory(
                 Err(error) => return Err(crate::root::map_errno(error)),
             }
             rustix::fs::fsync(parent).map_err(crate::root::map_errno)?;
-            openat(
-                parent,
-                name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(crate::root::map_errno)?
+            open().map_err(map_open_error)?
         }
-        Err(error) => return Err(crate::root::map_errno(error)),
+        Err(error) => return Err(map_open_error(error)),
     };
     let directory = File::from(descriptor);
     let metadata = directory.metadata().map_err(|_| PlatformError::Io)?;
@@ -488,3 +553,7 @@ pub(crate) fn write_atomic_at(
     }
     result
 }
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod tests;

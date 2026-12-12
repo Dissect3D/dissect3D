@@ -408,6 +408,10 @@ fn declared_failure_codes_keep_only_the_typed_accelerator_facts() {
     for (code, expected) in [
         ("out_of_memory", WorkerFailureCode::OutOfMemory),
         ("device_lost", WorkerFailureCode::DeviceLost),
+        (
+            "undeclared_cpu_fallback",
+            WorkerFailureCode::UndeclaredCpuFallback,
+        ),
         ("custom_err", WorkerFailureCode::Other),
         ("OUT_OF_MEMORY", WorkerFailureCode::Other),
     ] {
@@ -439,4 +443,91 @@ fn declared_failure_codes_keep_only_the_typed_accelerator_facts() {
         &scoped,
     );
     assert!(decode_inbound(&long).is_err());
+}
+
+#[test]
+fn candidate_lengths_decode_independently_of_publication_limits() {
+    for (byte_length, valid) in [(0, false), (1, true), (268_435_457, true), (u64::MAX, true)] {
+        let line = frame(
+            "candidate",
+            json!({
+                "description_handle": "parts.json",
+                "files": [{
+                    "relative_name": "part.obj",
+                    "byte_length": byte_length,
+                    "sha256": "a".repeat(64),
+                }],
+            }),
+            &scoped(),
+        );
+        assert_eq!(decode_inbound(&line).is_ok(), valid, "{byte_length}");
+    }
+}
+
+#[test]
+fn part_set_candidate_bound_and_fallback_decode_before_supervision() {
+    for count in [16, 17, 64, 65] {
+        let files = (0..count)
+            .map(|i| {
+                json!({
+                    "relative_name": format!("part_{i}.obj"),
+                    "byte_length": 268_435_456,
+                    "sha256": "a".repeat(64),
+                })
+            })
+            .collect::<Vec<_>>();
+        let line = frame(
+            "candidate",
+            json!({"description_handle":"parts.json", "files":files}),
+            &scoped(),
+        );
+        assert_eq!(decode_inbound(&line).is_ok(), count <= 64, "{count}");
+    }
+    let failed = frame(
+        "execution_failed",
+        json!({"code":"undeclared_cpu_fallback"}),
+        &scoped(),
+    );
+    let WorkerReport::ExecutionFailed(code) = decode_inbound(&failed).unwrap().report else {
+        panic!("typed execution failure");
+    };
+    assert_eq!(
+        crate::execution::types::AttemptEnd::declared(code),
+        crate::execution::types::AttemptEnd::UndeclaredCpuFallback
+    );
+}
+
+/// `CR-WK-06`: both offline failures are typed on load and on execution, and
+/// only for their exact codes.
+#[test]
+fn offline_failures_are_typed_on_load_and_execution() {
+    use crate::execution::types::AttemptEnd;
+    let scoped = [
+        ("job_id", Value::from(JOB)),
+        ("attempt_id", Value::from(ATT)),
+    ];
+    for (code, expected) in [
+        ("network_denied", AttemptEnd::NetworkDenied),
+        (
+            "offline_dependency_missing",
+            AttemptEnd::OfflineDependencyMissing,
+        ),
+        ("NETWORK_DENIED", AttemptEnd::WorkerFailed),
+        ("offline_dependency_missing ", AttemptEnd::WorkerFailed),
+    ] {
+        let failed = frame("execution_failed", json!({"code": code}), &scoped);
+        let WorkerReport::ExecutionFailed(execution) = decode_inbound(&failed).unwrap().report
+        else {
+            panic!("typed execution failure");
+        };
+        let mut reply = scoped.to_vec();
+        reply.push(("in_reply_to", random_id("cmd_").into()));
+        let failed = frame("load_failed", json!({"code": code}), &reply);
+        let WorkerReport::LoadFailed(load) = decode_inbound(&failed).unwrap().report else {
+            panic!("typed load failure");
+        };
+        assert_eq!(AttemptEnd::declared(execution), expected, "{code}");
+        assert_eq!(AttemptEnd::declared(load), expected, "{code}");
+        assert_eq!(expected.device_fault(), None);
+    }
 }

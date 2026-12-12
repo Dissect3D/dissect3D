@@ -1,4 +1,97 @@
 use super::*;
+
+#[test]
+fn engine_reads_show_a_human_summary_and_preserve_machine_data() {
+    let identity = serde_json::json!({
+        "instance_id": "eng_0123456789abcdef0123456789abcdef",
+        "installation_id": "ins_0123456789abcdef0123456789abcdef"
+    });
+    let mut status = identity.clone();
+    status["ready"] = false.into();
+    let mut info = identity;
+    info["phase"] = "ready".into();
+    info["engine_version"] = "0.1.0-dev".into();
+    info["api_version"] = "1.0".into();
+    info["platform"] = serde_json::json!({"os": "windows", "architecture": "x86_64"});
+    info["submission"] = serde_json::json!({
+        "version": "1.0",
+        "dispatch_enabled": false,
+        "limits": {"input_bytes_max": 268_435_456, "queued_jobs_max": 128}
+    });
+    info["supported_operations"] = serde_json::json!(["engine.info", "jobs.submit"]);
+    info["granted_operations"] = serde_json::json!(["engine.info"]);
+    assert!(
+        engine_summary(&info)
+            .unwrap()
+            .contains("GPU probe:       unavailable")
+    );
+    info["resources"] = serde_json::json!({
+        "probe_status": "ok",
+        "provenance": "test_support_fixture",
+        "devices": [{
+            "device_id": "cuda:0",
+            "name": "Fixture CUDA GPU",
+            "driver_or_os_version": "1.0",
+            "memory": {"total_bytes": 8_589_934_592_u64, "driver_free_bytes": null}
+        }, {
+            "device_id": "mps:0",
+            "name": "Fixture MPS GPU",
+            "memory": {"total_unified_bytes": 17_179_869_184_u64}
+        }]
+    });
+    let rendered_info = engine_summary(&info).unwrap();
+    assert!(rendered_info.contains("ok [test fixture]"));
+    assert!(rendered_info.contains("GPU cuda:0: Fixture CUDA GPU"));
+    assert!(rendered_info.contains("VRAM total: 8.00 GiB"));
+    assert!(rendered_info.contains("Unified memory total: 16.00 GiB"));
+    assert!(!rendered_info.contains("VRAM free"));
+    assert!(rendered_info.contains("Queued submissions: 1.0"));
+    assert!(rendered_info.contains("Job execution: not advertised"));
+    assert!(rendered_info.contains("Max input file: 256.00 MiB"));
+    assert!(rendered_info.contains("Engine operations\n  engine.info, jobs.submit"));
+    assert!(rendered_info.ends_with("Operations granted to this profile\n  engine.info"));
+    for (data, heading, detail) in [
+        (status, "Dissect3D engine status", "not ready"),
+        (info, "Dissect3D engine info", "Worker dispatch: disabled"),
+    ] {
+        let raw = serde_json::value::to_raw_value(&data).unwrap();
+        let outcome =
+            CommandOutcome::success_raw("engine", raw).with_human_summary(engine_summary(&data));
+        let rendered = human_success(&outcome);
+        assert!(rendered.starts_with(heading));
+        assert!(rendered.contains(detail));
+        assert!(rendered.contains("eng_0123456789abcdef0123456789abcdef"));
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(json["command"], "engine");
+        assert_eq!(json["data"], data);
+    }
+}
+
+#[test]
+fn model_and_task_show_render_task_shape_and_keep_raw_json() {
+    let binding = serde_json::json!({
+        "task": {"id": "fixture.parts", "version": "1.0"},
+        "task_shape": "image_part_count",
+        "input_schema": {"id": "fixture.input"}
+    });
+    for (command, data) in [
+        (
+            "models show",
+            serde_json::json!({"item":{"declaration":{"tasks":[binding]}}}),
+        ),
+        (
+            "tasks show",
+            serde_json::json!({"item":{"bindings":[{"binding":binding}]}}),
+        ),
+    ] {
+        let raw = serde_json::value::to_raw_value(&data).unwrap();
+        let report = CommandOutcome::success_raw(command, raw);
+        let rendered = human_success(&report);
+        assert!(rendered.starts_with("fixture.parts@1.0  task_shape: image_part_count\n"));
+        assert!(rendered.contains("fixture.input"));
+        assert_eq!(serde_json::to_value(&report).unwrap()["data"], data);
+    }
+}
 #[test]
 fn inspection_output_preserves_exact_decimal_tokens() {
     let raw = serde_json::value::RawValue::from_string(

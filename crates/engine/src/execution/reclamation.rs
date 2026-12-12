@@ -9,43 +9,280 @@
 //! fault: the reservation and tracked memory stay held and the device is
 //! marked unhealthy. Unified memory needs only confirmed termination; its
 //! observation is refreshed.
-use super::loaded::{LoadedWorkers, Reservation};
+use super::loaded::Reservation;
+use super::progress::{AttemptPhase, ObservationUpdate};
+use super::shutdown::ShutdownClock;
 use super::types::{AttemptCleanup, AttemptEnd, AttemptExit};
-use crate::resources::ResourceMonitor;
-use dissect3d_api::{MemoryModel, ProbeStatus};
+use crate::domain::resources::{DeviceSample, SampledMemory, memory_has_reclaimed};
+use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
+use crate::store::allocations::AllocationGrant;
+use crate::store::cleanup::CleanupEvidence;
+use dissect3d_api::MemoryModel;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
-/// Observe the reserved device just before launch, so a stale-low cached
-/// baseline is raised to a fresh one. The job is already visible as running
-/// here, so the reading may only raise the baseline (see
-/// [`LoadedWorkers::observe_baseline`]); a failed probe keeps the
-/// dispatch-time observation.
-pub(crate) async fn observe_baseline(
+/// Observe only while the acknowledged worker's original root is still alive.
+/// The supervisor drops this future before issuing stop, even with a probe parked.
+pub(crate) async fn observe_occupied(
     resources: &Arc<ResourceMonitor>,
-    loaded: &LoadedWorkers,
-    attempt_id: &str,
-) {
-    let Some(device_id) = loaded
-        .reservation(attempt_id)
-        .and_then(|reservation| reservation.device_id)
+    grant: &AllocationGrant,
+    root: dissect3d_platform::ProcessWatcher,
+    mut updates: watch::Receiver<Option<ObservationUpdate>>,
+    anchor: &mut Option<DeviceSample>,
+) -> Option<Instant> {
+    let (Some(physical_id), Some((total, _)), Some(1..)) =
+        (&grant.physical_id, grant.baseline, grant.tracked_bytes)
     else {
-        return;
+        return None;
     };
-    let inventory = resources.refresh().await;
-    if inventory.probe_status != ProbeStatus::Ok {
-        return;
-    }
-    if let Some(device) = inventory
-        .devices
-        .iter()
-        .find(|device| device.device_id == device_id)
+    if updates
+        .wait_for(|update| {
+            update
+                .as_ref()
+                .is_some_and(|update| update.phase == AttemptPhase::Executing)
+        })
+        .await
+        .is_err()
     {
-        loaded.observe_baseline(
-            attempt_id,
-            device.memory.driver_free_bytes,
-            device.memory_model,
+        return None;
+    }
+    let selector = DeviceSelector::Physical(physical_id.clone());
+    let policy = resources.policy();
+    let window = Duration::from_millis(policy.reclamation_timeout_ms.min(policy.probe_timeout_ms));
+    let cooldown = Duration::from_millis(policy.recovery_probe_cooldown_ms);
+    while matches!(root.wait(Duration::ZERO), Ok(false)) {
+        let sample = resources
+            .fresh_sample(&selector, Instant::now() + window)
+            .await;
+        if !matches!(root.wait(Duration::ZERO), Ok(false)) {
+            break;
+        }
+        if let Ok(sample) = sample
+            && matches!(sample.memory, SampledMemory::Discrete { total_bytes, .. } if total_bytes == total)
+        {
+            *anchor = Some(sample);
+        }
+        tokio::time::sleep(cooldown).await;
+    }
+    Some(Instant::now())
+}
+
+pub(crate) fn freeze_occupied(
+    anchor: &mut Option<DeviceSample>,
+    boundary: Instant,
+    window: Duration,
+) {
+    if anchor.as_ref().is_some_and(|sample| {
+        boundary
+            .checked_duration_since(sample.observed)
+            .is_none_or(|age| age > window)
+    }) {
+        *anchor = None;
+    }
+}
+
+/// The latest observation of a retained idle tree. The stop owner can take
+/// this evidence without joining the sampler or waiting for its probe slot.
+#[cfg(feature = "test-support")]
+pub(crate) struct IdleOccupancy {
+    latest: watch::Receiver<IdleObservation>,
+    task: tokio::task::JoinHandle<()>,
+    shutdown_snapshot: Option<IdleObservation>,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default, Clone)]
+struct IdleObservation {
+    eligible: Option<DeviceSample>,
+    exited: Option<Instant>,
+}
+
+#[cfg(feature = "test-support")]
+impl IdleOccupancy {
+    pub(crate) fn start(
+        resources: Arc<ResourceMonitor>,
+        grant: &AllocationGrant,
+        witnesses: [dissect3d_platform::ProcessWatcher; 2],
+    ) -> Option<Self> {
+        let (Some(1..), Some(physical), Some((total, _))) =
+            (grant.tracked_bytes, &grant.physical_id, grant.baseline)
+        else {
+            return None;
+        };
+        let selector = DeviceSelector::Physical(physical.clone());
+        let policy = resources.policy();
+        let window =
+            Duration::from_millis(policy.reclamation_timeout_ms.min(policy.probe_timeout_ms));
+        let cooldown = Duration::from_millis(policy.recovery_probe_cooldown_ms);
+        let (observed, latest) = watch::channel(IdleObservation::default());
+        let task = tokio::spawn(async move {
+            let live = || {
+                witnesses
+                    .iter()
+                    .all(|member| matches!(member.wait(Duration::ZERO), Ok(false)))
+            };
+            loop {
+                if !live() {
+                    break;
+                }
+                let sampled = resources
+                    .fresh_sample(&selector, Instant::now() + window)
+                    .await;
+                if !live() {
+                    break;
+                }
+                if let Ok(sample) = sampled
+                    && matches!(sample.memory, SampledMemory::Discrete { total_bytes, .. } if total_bytes == total)
+                {
+                    observed.send_modify(|latest| latest.eligible = Some(sample));
+                }
+                tokio::time::sleep(cooldown).await;
+            }
+            let exited = Instant::now();
+            observed.send_modify(|latest| latest.exited = Some(exited));
+        });
+        Some(Self {
+            latest,
+            task,
+            shutdown_snapshot: None,
+        })
+    }
+
+    pub(crate) fn stop_sampling(&mut self) {
+        if self.shutdown_snapshot.is_none() {
+            self.shutdown_snapshot = Some(self.latest.borrow().clone());
+            self.task.abort();
+        }
+    }
+
+    pub(crate) fn freeze(mut self, window: Duration) -> Option<DeviceSample> {
+        // Capture the boundary and the last eligible sample under the same
+        // read guard so a completing probe cannot replace the snapshot.
+        let (stopping, latest) = if let Some(snapshot) = self.shutdown_snapshot.take() {
+            // An accepted unload can reach the tree after shutdown begins.
+            // It can still use the last completed sample if it is fresh.
+            (Instant::now(), snapshot)
+        } else {
+            let latest = self.latest.borrow();
+            (Instant::now(), latest.clone())
+        };
+        self.task.abort();
+        let mut sample = latest.eligible;
+        freeze_occupied(
+            &mut sample,
+            latest.exited.map_or(stopping, |exit| exit.min(stopping)),
+            window,
         );
+        sample
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for IdleOccupancy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Gate a confirmed exit of an evidence-backed grant on convergence of its
+/// own GPU. On a reclamation fault the exit keeps every hold, and the
+/// established native verdict is returned with it so engine-owned recovery
+/// (FEAT-07b T-05) can later attach a qualifying sample to it.
+pub(crate) async fn gate_evidenced_cleanup(
+    resources: &Arc<ResourceMonitor>,
+    grant: &AllocationGrant,
+    occupied: Option<&DeviceSample>,
+    clock: &ShutdownClock,
+    timing: &crate::store::execution::AttemptTiming,
+    mut exit: AttemptExit,
+) -> (AttemptExit, Option<CleanupEvidence>) {
+    let native = match &mut exit {
+        AttemptExit::Candidate { cleanup, .. } => cleanup,
+        AttemptExit::Ended {
+            cleanup: AttemptCleanup::Confirmed(cleanup),
+            ..
+        } => cleanup,
+        _ => return (exit, None),
+    };
+    let deadline =
+        native.confirmed_at() + Duration::from_millis(resources.policy().reclamation_timeout_ms);
+    let occupied_free = occupied.and_then(|sample| match sample.memory {
+        SampledMemory::Discrete { free_bytes, .. } => Some(free_bytes),
+        SampledMemory::Unified => None,
+    });
+    let verdict = clock
+        .within(
+            deadline,
+            reclaim_grant(resources, grant, occupied_free, deadline),
+        )
+        .await
+        .unwrap_or(Err("reclamation_timeout"));
+    match verdict {
+        Ok(sample) => {
+            *native = native.clone().with_reclamation(sample);
+            (exit, None)
+        }
+        Err(reason) => {
+            let established = native.clone();
+            if let Some(physical_id) = &grant.physical_id {
+                resources.mark_physical_unhealthy(physical_id, reason);
+            } else {
+                resources.mark_unhealthy(&grant.device_id, reason);
+            }
+            let deadline_elapsed = timing.expired();
+            let was_candidate = matches!(exit, AttemptExit::Candidate { .. });
+            let mut held = hold(exit, reason);
+            if was_candidate
+                && deadline_elapsed
+                && let AttemptExit::Ended { end, .. } = &mut held
+            {
+                *end = AttemptEnd::DeadlineExceeded;
+            }
+            (held, Some(established))
+        }
+    }
+}
+
+async fn reclaim_grant(
+    resources: &Arc<ResourceMonitor>,
+    grant: &AllocationGrant,
+    occupied_free: Option<u64>,
+    deadline: Instant,
+) -> Result<DeviceSample, &'static str> {
+    let selector = grant.physical_id.clone().map_or_else(
+        || DeviceSelector::Ordinal(grant.device_id.clone()),
+        DeviceSelector::Physical,
+    );
+    let occupied = occupied_free.zip(grant.tracked_bytes);
+    loop {
+        let sample =
+            resources
+                .fresh_sample(&selector, deadline)
+                .await
+                .map_err(|error| match error {
+                    SampleError::Timeout => "reclamation_timeout",
+                    _ => "reclamation_probe_failed",
+                })?;
+        match (&sample.memory, grant.baseline) {
+            (SampledMemory::Unified, None) if sample.device_id == grant.device_id => {
+                return Ok(sample);
+            }
+            (
+                SampledMemory::Discrete {
+                    total_bytes,
+                    free_bytes,
+                    ..
+                },
+                Some((total, baseline)),
+            ) if *total_bytes == total => {
+                if memory_has_reclaimed(total, baseline, *free_bytes, occupied) {
+                    return Ok(sample);
+                }
+            }
+            _ => return Err("reclamation_probe_failed"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -151,6 +388,40 @@ fn hold(exit: AttemptExit, reason: &'static str) -> AttemptExit {
     }
 }
 
+/// Reclamation of a standalone idle grant after its native whole-tree
+/// evidence (FEAT-07b T-06): the same rule and bound as an attempt, from
+/// `native`'s confirmation, capped by shutdown. On success the qualifying
+/// sample is attached to the evidence; on a fault the device is marked
+/// unhealthy and the safe reason returned with the evidence unchanged.
+pub(crate) async fn reclaim_standalone(
+    resources: &Arc<ResourceMonitor>,
+    grant: &AllocationGrant,
+    occupied_free: Option<u64>,
+    native: CleanupEvidence,
+    clock: &ShutdownClock,
+) -> Result<CleanupEvidence, (Box<CleanupEvidence>, &'static str)> {
+    let deadline =
+        native.confirmed_at() + Duration::from_millis(resources.policy().reclamation_timeout_ms);
+    let verdict = clock
+        .within(
+            deadline,
+            reclaim_grant(resources, grant, occupied_free, deadline),
+        )
+        .await
+        .unwrap_or(Err("reclamation_timeout"));
+    match verdict {
+        Ok(sample) => Ok(native.with_reclamation(sample)),
+        Err(reason) => {
+            if let Some(physical_id) = &grant.physical_id {
+                resources.mark_physical_unhealthy(physical_id, reason);
+            } else {
+                resources.mark_unhealthy(&grant.device_id, reason);
+            }
+            Err((Box::new(native), reason))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +437,32 @@ mod tests {
 
     const BASELINE: u64 = 15_000_000_000;
     const WAIT: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn occupied_age_is_inclusive_at_stop_and_never_accepts_a_late_sample() {
+        let boundary = Instant::now();
+        for (observed, qualifying) in [
+            (boundary - WAIT, true),
+            (boundary - WAIT - Duration::from_millis(1), false),
+            (boundary + Duration::from_millis(1), false),
+        ] {
+            let mut anchor = Some(DeviceSample {
+                device_id: "cuda:0".into(),
+                memory: SampledMemory::Discrete {
+                    physical_id: crate::domain::resources::PhysicalDeviceId::parse(
+                        "GPU-0123abcd-0000-4000-8000-00000000000a",
+                    )
+                    .unwrap(),
+                    total_bytes: BASELINE + 1,
+                    free_bytes: BASELINE,
+                },
+                started: observed,
+                observed,
+            });
+            freeze_occupied(&mut anchor, boundary, WAIT);
+            assert_eq!(anchor.is_some(), qualifying);
+        }
+    }
 
     fn cuda(free: u64) -> Vec<u8> {
         format!(
@@ -211,6 +508,7 @@ mod tests {
 
     fn gpu(baseline: Option<u64>) -> Reservation {
         Reservation {
+            allocation: None,
             device_id: Some("cuda:0".into()),
             memory_bytes: 4_000_000_000,
             baseline_free_bytes: baseline,
@@ -261,6 +559,91 @@ mod tests {
         assert_eq!(health(&monitor), DeviceHealth::Healthy);
         let exit = gate_cleanup(&monitor, &gpu(Some(BASELINE)), WAIT, candidate()).await;
         assert!(matches!(exit, AttemptExit::Candidate { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_caps_reclaim_waiting_for_a_slot_or_a_child() {
+        use crate::domain::resources::PhysicalDeviceId;
+        use crate::execution::shutdown::COMPLETION_RESERVE;
+        use crate::store::allocations::AllocationId;
+        use crate::store::execution::AttemptTiming;
+        use std::sync::{Mutex, mpsc};
+
+        const GPU: &str = "GPU-0123abcd-0000-4000-8000-00000000000a";
+        for slot_held in [false, true] {
+            let (started, mut signal) = tokio::sync::oneshot::channel();
+            let started = Mutex::new(Some(started));
+            let (release, parked) = mpsc::channel();
+            let parked = Mutex::new(parked);
+            let report = String::from_utf8(cuda(BASELINE)).unwrap().replace(
+                "\"device_id\":\"cuda:0\"",
+                &format!("\"device_id\":\"cuda:0\",\"physical_device_id\":\"{GPU}\""),
+            );
+            let resources = Arc::new(ResourceMonitor::new(
+                ProbeConfig::Scripted(Arc::new(move || {
+                    if let Some(started) = started.lock().unwrap().take() {
+                        let _ = started.send(());
+                        let _ = parked.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                    }
+                    Ok(ProbeOutput {
+                        status: ProbeExitStatus::Exited(0),
+                        stdout: report.as_bytes().to_vec(),
+                        stdout_truncated: false,
+                        stderr: Vec::new(),
+                        stderr_truncated: false,
+                        cleanup_confirmed: true,
+                    })
+                })),
+                ResourcePolicy::default(),
+            ));
+            let monitor = Arc::clone(&resources);
+            let competing = slot_held.then(|| tokio::spawn(async move { monitor.refresh().await }));
+            if slot_held {
+                tokio::time::timeout(Duration::from_secs(2), &mut signal)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let clock = Arc::new(ShutdownClock::default());
+            let grant = AllocationGrant {
+                allocation_id: AllocationId::parse(&format!("alc_{}", "1".repeat(32))).unwrap(),
+                device_id: "cuda:0".into(),
+                memory_model: MemoryModel::DiscreteVram,
+                baseline: Some((17_179_869_184, BASELINE)),
+                physical_id: PhysicalDeviceId::parse(GPU),
+                tracked_bytes: None,
+            };
+            let stop = Arc::clone(&clock);
+            let reclaim = tokio::spawn(async move {
+                let timing = AttemptTiming::for_supervision_test(None);
+                gate_evidenced_cleanup(&resources, &grant, None, &stop, &timing, canceled())
+                    .await
+                    .0
+            });
+            if !slot_held {
+                tokio::time::timeout(Duration::from_secs(2), signal)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            clock.begin(Instant::now() + COMPLETION_RESERVE + Duration::from_millis(35));
+            let verdict = tokio::time::timeout(Duration::from_secs(1), reclaim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                verdict,
+                AttemptExit::Ended {
+                    end: AttemptEnd::Stopped(StopIntent::UserCancel),
+                    cleanup: AttemptCleanup::Fault("reclamation_timeout"),
+                    ..
+                }
+            ));
+            release.send(()).unwrap();
+            if let Some(competing) = competing {
+                competing.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -331,6 +714,7 @@ mod tests {
         assert_eq!(health(&monitor), DeviceHealth::Unhealthy);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "only the setup probe ran");
         let cpu = Reservation {
+            allocation: None,
             device_id: None,
             ..unobserved
         };
@@ -367,6 +751,7 @@ mod tests {
             }
         ));
         let cpu = Reservation {
+            allocation: None,
             device_id: None,
             memory_bytes: 0,
             baseline_free_bytes: None,

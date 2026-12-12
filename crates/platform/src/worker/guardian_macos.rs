@@ -145,8 +145,16 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     {
         return Err(());
     }
-    let mut channels = Vec::with_capacity(3 + names.len());
-    for fd in 3..6 + names.len() as i32 {
+    // The start gate, if any, is the worker descriptor right after the
+    // inputs and is forwarded with them.
+    let gate = match std::env::var_os(dissect3d_platform::WORKER_GATE_ENV) {
+        None => 0,
+        Some(value) if value.to_str() == Some(&(5 + names.len()).to_string()) => 1,
+        Some(_) => return Err(()),
+    };
+    let forwarded = names.len() + gate;
+    let mut channels = Vec::with_capacity(3 + forwarded);
+    for fd in 3..6 + forwarded as i32 {
         channels.push(spawn_macos::relocate(fd).map_err(|_| ())?);
         // SAFETY: closes only the inherited original descriptor after relocating a
         // CLOEXEC duplicate into `channels`.
@@ -159,7 +167,7 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     if let Some(value) = std::env::var_os(GUARDIAN_VERDICT_ENV) {
         let value = value.into_string().map_err(|_| ())?;
         let (fd, nonce) = parse_guardian_verdict_env(&value).ok_or(())?;
-        if fd != 6 + names.len() as i32 {
+        if fd != 6 + forwarded as i32 {
             return Err(());
         }
         // SAFETY: an all-zero `stat` is a valid plain C struct; fstat writes

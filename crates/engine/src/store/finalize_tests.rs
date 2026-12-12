@@ -11,7 +11,12 @@ use super::finalize::{AttemptFinalization, AttemptObservation, FinalizationPath}
 use super::launch_identity_tests::{evidence, launched};
 use super::retry_tests::{accept, authorize, db, dispatch};
 use super::*;
-use crate::execution::progress::{AttemptPhase, KnownProgress, ObservationUpdate};
+use crate::domain::adapter_platform::ValidationFindings;
+use crate::domain::attempt_observation::{AttemptPhase, KnownProgress, ObservationUpdate};
+use crate::domain::preparation::{
+    ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord, ReadinessStatus,
+    ResolvedPreparationTarget,
+};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
 /// (state, phase, outcome, job cleanup, reason, attempt cleanup, revision)
@@ -72,6 +77,7 @@ fn finalization(
         attempt: attempt.clone(),
         end,
         cleanup,
+        validation_findings: ValidationFindings::default(),
     }
 }
 fn confirmed(attempt: &AttemptRef) -> AttemptCleanup {
@@ -81,6 +87,432 @@ fn running(f: &Fixture, key: &str) -> (JobId, AttemptRef) {
     let job = accept(f, key).job_id;
     let attempt = AttemptRef::from(&launched(f, &job));
     (job, attempt)
+}
+
+fn ready_installation(f: &Fixture, runtime: &str, revision: &str) -> ReadinessRecord {
+    let target = ResolvedPreparationTarget::Runtime {
+        runtime_id: runtime.to_owned(),
+    };
+    let realization_id = format!("realization_{runtime}");
+    let fingerprint = dissect3d_api::ContentDigest::parse("1".repeat(64)).unwrap();
+    let db = db(f);
+    db.execute(
+        "INSERT INTO prepared_realizations VALUES (?1, 'runtime', ?2, ?3, ?4)",
+        rusqlite::params![
+            realization_id,
+            runtime,
+            serde_json::to_string(&target).unwrap(),
+            fingerprint.as_str()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO active_installations VALUES ('runtime', ?1, ?2, 1)",
+        rusqlite::params![runtime, realization_id],
+    )
+    .unwrap();
+    let record = ReadinessRecord {
+        configuration_id: target.readiness_configuration(&realization_id, revision),
+        check_id: format!("check_{runtime}"),
+        realization_id,
+        fingerprint,
+        scope: None,
+        checked_at_ms: 1,
+        status: ReadinessStatus::Ready,
+        freshness: ReadinessFreshness::Fresh,
+        findings: Vec::new(),
+        invalidation_reasons: Vec::new(),
+    };
+    f.store
+        .record_preparation_readiness(record.clone())
+        .unwrap();
+    record
+}
+
+fn bind_readiness(f: &Fixture, job: &JobId, record: &ReadinessRecord) {
+    let db = db(f);
+    db.execute(
+        "INSERT INTO job_preparation_refs VALUES (?1, ?2)",
+        rusqlite::params![job.as_str(), record.realization_id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET resolved_json=json_set(resolved_json, '$.readiness.check_id', ?2,
+               '$.readiness.fingerprint', ?3, '$.readiness.runtime_realization', ?4) WHERE job_id=?1",
+        rusqlite::params![job.as_str(), record.check_id, record.fingerprint.as_str(), record.realization_id],
+    ).unwrap();
+}
+
+fn readiness_history(f: &Fixture, record: &ReadinessRecord) -> Vec<String> {
+    let db = db(f);
+    let mut statement = db
+        .prepare(
+            "SELECT record_json FROM readiness_records WHERE configuration_id=?1 ORDER BY sequence",
+        )
+        .unwrap();
+    statement
+        .query_map([&record.configuration_id], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn install_model_check(
+    f: &Fixture,
+    selection: &dissect3d_api::SelectionSnapshot,
+    admitted: &dissect3d_api::PreparedReadiness,
+    revision: &str,
+) -> (ResolvedPreparationTarget, ReadinessRecord) {
+    let db = db(f);
+    let model = selection.support_id.clone();
+    let target = ResolvedPreparationTarget::Model {
+        model_id: model.clone(),
+        runtime_id: selection.runtime_id.clone(),
+        variant: Some(selection.variant.clone()),
+    };
+    let record = ReadinessRecord {
+        configuration_id: target.readiness_configuration(&admitted.runtime_realization, revision),
+        check_id: admitted.check_id.clone(),
+        realization_id: admitted.runtime_realization.clone(),
+        fingerprint: admitted.fingerprint.clone(),
+        scope: None,
+        checked_at_ms: 1,
+        status: ReadinessStatus::Ready,
+        freshness: ReadinessFreshness::Fresh,
+        findings: vec![],
+        invalidation_reasons: vec![],
+    };
+    db.execute(
+        "INSERT INTO prepared_realizations VALUES (?1,'model',?2,?3,?4)",
+        rusqlite::params![
+            admitted.runtime_realization,
+            model,
+            serde_json::to_string(&target).unwrap(),
+            admitted.integrity_sha256.as_str()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO active_installations VALUES ('model',?1,?2,1)",
+        rusqlite::params![model, admitted.runtime_realization],
+    )
+    .unwrap();
+    f.store
+        .record_preparation_readiness(record.clone())
+        .unwrap();
+    (target, record)
+}
+
+#[test]
+fn final_admission_rechecks_installation_after_input_validation_and_preserves_exact_replay() {
+    let f = Fixture::new();
+    let request = f.request(&f.capture());
+    let key = dissect3d_api::IdempotencyKey::parse("admission-race").unwrap();
+    let revision = &f.prepared.catalog.revision;
+    let candidate = |check: &str| {
+        let mut result = f.candidate(&request);
+        result.resolved.readiness.check_id = check.to_owned();
+        result.installed_catalog_revision = Some(revision.clone());
+        result
+    };
+    let before = candidate("admitted_check");
+    let (_, ready) = install_model_check(
+        &f,
+        &before.resolved.selection,
+        &before.resolved.readiness,
+        revision,
+    );
+    let mut invalid = ready.clone();
+    invalid.check_id = "concurrent_invalid".into();
+    invalid.status = ReadinessStatus::Invalid;
+    invalid.freshness = ReadinessFreshness::Invalidated;
+    f.store.record_preparation_readiness(invalid).unwrap();
+    let submit = |proof| {
+        f.store
+            .accept_execution_job(f.auth.clone(), key.clone(), request.clone(), proof)
+    };
+    assert_eq!(
+        submit(before).unwrap_err().code,
+        dissect3d_api::ErrorCode::NotPrepared
+    );
+    assert_eq!(
+        db(&f)
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let restored = ReadinessRecord {
+        check_id: "restored_check".into(),
+        ..ready
+    };
+    f.store.record_preparation_readiness(restored).unwrap();
+    let accepted = submit(candidate("restored_check")).unwrap();
+    assert!(!accepted.replayed);
+    let replayed = submit(candidate("admitted_check")).unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(accepted.job_id, replayed.job_id);
+}
+
+#[test]
+fn preparation_ref_binds_only_the_running_attempt_and_its_current_admitted_check() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "prepared_ref");
+    let db = db(&f);
+    let json: String = db
+        .query_row(
+            "SELECT resolved_json FROM jobs WHERE job_id=?1",
+            [job.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let resolved: dissect3d_api::ResolvedJob = serde_json::from_str(&json).unwrap();
+    // The legacy CPU fixture uses a display-style check ID; Store preparation
+    // accepts the bounded code emitted by the production coordinator.
+    let mut admitted = resolved.readiness;
+    admitted.check_id = "prepared_bind_check".into();
+    db.execute("UPDATE jobs SET resolved_json=json_set(resolved_json,'$.readiness.check_id',?2) WHERE job_id=?1",
+        rusqlite::params![job.as_str(), admitted.check_id]).unwrap();
+    let revision = "catalog-for-preparation-bind";
+    let (target, record) = install_model_check(&f, &resolved.selection, &admitted, revision);
+    let bind = |attempt_id: &str, rev: &str, snapshot: &dissect3d_api::PreparedReadiness| {
+        f.store.bind_job_preparation_refs(
+            job.clone(),
+            attempt_id.into(),
+            target.clone(),
+            rev.into(),
+            snapshot.clone(),
+        )
+    };
+    let count = || {
+        db.query_row(
+            "SELECT count(*) FROM job_preparation_refs WHERE job_id=?1",
+            [job.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let mut spoofed = admitted.clone();
+    spoofed.check_id = "other_check".into();
+    assert!(bind(&attempt.attempt_id, revision, &spoofed).is_err());
+    assert!(bind("other_attempt", revision, &admitted).is_err());
+    assert!(bind(&attempt.attempt_id, "other_catalog", &admitted).is_err());
+    assert_eq!(count(), 0);
+    bind(&attempt.attempt_id, revision, &admitted).unwrap();
+    bind(&attempt.attempt_id, revision, &admitted).unwrap();
+    assert_eq!(count(), 1);
+    f.store
+        .record_preparation_readiness(ReadinessRecord {
+            check_id: "newer_admission_check".into(),
+            checked_at_ms: 2,
+            ..record
+        })
+        .unwrap();
+    assert!(bind(&attempt.attempt_id, revision, &admitted).is_err());
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn offline_dependency_missing_finalization_and_readiness_invalidation_are_atomic() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "offline-invalidation");
+    let attached = ready_installation(&f, "attached", "catalog-a");
+    let unrelated = ready_installation(&f, "unrelated", "catalog-a");
+    bind_readiness(&f, &job, &attached);
+    let target = ResolvedPreparationTarget::Runtime {
+        runtime_id: "attached".into(),
+    };
+    let other_configuration = ReadinessRecord {
+        configuration_id: target.readiness_configuration(&attached.realization_id, "catalog-b"),
+        check_id: "check_attached_new_catalog".into(),
+        ..attached.clone()
+    };
+    f.store
+        .record_preparation_readiness(other_configuration.clone())
+        .unwrap();
+    for (revision, expected) in [
+        ("catalog-a", &attached),
+        ("catalog-b", &other_configuration),
+    ] {
+        let selected = f
+            .store
+            .query_active_readiness(target.clone(), revision.to_owned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.installation.target, target);
+        assert_eq!(selected.readiness.unwrap().check_id, expected.check_id);
+    }
+    assert!(
+        f.store
+            .query_active_readiness(target, "unverified-catalog".into())
+            .unwrap()
+            .unwrap()
+            .readiness
+            .is_none()
+    );
+    let old_history = readiness_history(&f, &attached);
+    let unrelated_history = readiness_history(&f, &unrelated);
+    let other_configuration_history = readiness_history(&f, &other_configuration);
+    let old_facts = facts(&f, &job);
+    let old_events = event_count(&f, &job);
+    let old_holds = held(&f, &attempt);
+    let finish = || {
+        f.store.finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::OfflineDependencyMissing,
+            confirmed(&attempt),
+        ))
+    };
+
+    db(&f)
+        .execute_batch(
+            "CREATE TRIGGER fail_invalidation BEFORE INSERT ON readiness_records
+         BEGIN SELECT RAISE(ABORT, 'injected readiness write failure'); END;",
+        )
+        .unwrap();
+    assert!(finish().is_err());
+    assert_eq!(facts(&f, &job), old_facts);
+    assert_eq!(event_count(&f, &job), old_events);
+    assert_eq!(held(&f, &attempt), old_holds);
+    assert_eq!(readiness_history(&f, &attached), old_history);
+    db(&f)
+        .execute_batch("DROP TRIGGER fail_invalidation;")
+        .unwrap();
+
+    assert!(finish().unwrap().receipt.changed);
+    let terminal = facts(&f, &job);
+    assert_eq!(terminal.0, "failed");
+    assert_eq!(terminal.2.as_deref(), Some("offline_dependency_missing"));
+    assert_eq!(terminal.3, "confirmed");
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    assert!(!snapshot.summary.outcome.unwrap().retryable);
+    assert!(snapshot.summary.result_ids.is_empty());
+    assert_eq!(event_count(&f, &job), old_events + 1);
+    assert_eq!(held(&f, &attempt), 0);
+    let history = readiness_history(&f, &attached);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[..1], old_history);
+    let invalid: ReadinessRecord = serde_json::from_str(&history[1]).unwrap();
+    assert_eq!(invalid.status, ReadinessStatus::Invalid);
+    assert_eq!(invalid.freshness, ReadinessFreshness::Invalidated);
+    assert_eq!(
+        invalid.invalidation_reasons,
+        [ReadinessInvalidationReason::OfflineDependencyMissing]
+    );
+    assert_eq!(invalid.findings[0].code, "offline_dependency_missing");
+    assert_eq!(invalid.fingerprint, attached.fingerprint);
+    let operation: Option<String> = db(&f)
+        .query_row(
+            "SELECT operation_id FROM readiness_records WHERE check_id=?1",
+            [&invalid.check_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(operation.is_none());
+    assert!(!finish().unwrap().receipt.changed);
+    assert_eq!(readiness_history(&f, &attached), history);
+    assert_eq!(readiness_history(&f, &unrelated), unrelated_history);
+    assert_eq!(
+        readiness_history(&f, &other_configuration),
+        other_configuration_history
+    );
+}
+
+#[test]
+fn canceled_or_unbound_jobs_preserve_readiness() {
+    let f = Fixture::new();
+    let ready = ready_installation(&f, "attached", "catalog-a");
+    let old = readiness_history(&f, &ready);
+    let (unbound, unbound_attempt) = running(&f, "offline-unbound");
+    f.store
+        .finalize_attempt(finalization(
+            &unbound_attempt,
+            AttemptEnd::OfflineDependencyMissing,
+            confirmed(&unbound_attempt),
+        ))
+        .unwrap();
+    assert_eq!(
+        facts(&f, &unbound).2.as_deref(),
+        Some("offline_dependency_missing")
+    );
+    let (canceled, canceled_attempt) = running(&f, "offline-canceled");
+    bind_readiness(&f, &canceled, &ready);
+    let auth = authorize(&f);
+    f.store
+        .cancel_execution_job(auth, canceled.clone())
+        .unwrap();
+    assert_eq!(
+        f.store
+            .finalize_attempt(finalization(
+                &canceled_attempt,
+                AttemptEnd::OfflineDependencyMissing,
+                confirmed(&canceled_attempt),
+            ))
+            .unwrap()
+            .path,
+        FinalizationPath::Cancellation
+    );
+    assert_eq!(facts(&f, &canceled).0, "canceled");
+    assert_eq!(readiness_history(&f, &ready), old);
+}
+
+#[test]
+fn engine_fault_does_not_invalidate_changed_scope_or_other_outcomes() {
+    let f = Fixture::new();
+    let ready = ready_installation(&f, "changed", "catalog-a");
+    for (key, end) in [
+        ("network-denied", AttemptEnd::NetworkDenied),
+        ("release-denied", AttemptEnd::ReleaseNetworkDenied),
+        ("prehello", AttemptEnd::WorkerFailed),
+    ] {
+        let (job, attempt) = running(&f, key);
+        bind_readiness(&f, &job, &ready);
+        f.store
+            .finalize_attempt(finalization(&attempt, end, confirmed(&attempt)))
+            .unwrap();
+    }
+    assert_eq!(readiness_history(&f, &ready).len(), 1);
+
+    let (job, attempt) = running(&f, "old-host-scope");
+    bind_readiness(&f, &job, &ready);
+    let later = ReadinessRecord {
+        check_id: "check_changed_new_scope".into(),
+        fingerprint: dissect3d_api::ContentDigest::parse("2".repeat(64)).unwrap(),
+        checked_at_ms: 2,
+        ..ready.clone()
+    };
+    f.store.record_preparation_readiness(later).unwrap();
+    let old = readiness_history(&f, &ready);
+    f.store
+        .finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::OfflineDependencyMissing,
+            confirmed(&attempt),
+        ))
+        .unwrap();
+    assert_eq!(readiness_history(&f, &ready), old);
+}
+
+#[test]
+fn committed_shutdown_precedes_post_candidate_release_denial() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "release-after-shutdown");
+    let mut connection = db(&f);
+    let tx = connection.transaction().unwrap();
+    super::execution::mark_shutdown_intent(&tx).unwrap();
+    tx.commit().unwrap();
+    f.store
+        .finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::ReleaseNetworkDenied,
+            confirmed(&attempt),
+        ))
+        .unwrap();
+    let row = facts(&f, &job);
+    assert_eq!(row.0, "interrupted");
+    assert_eq!(row.2.as_deref(), Some("engine_shutdown"));
 }
 
 #[test]
@@ -288,7 +720,10 @@ fn coalesced_observations_persist_phase_and_known_progress_for_running_work_only
             attempt: attempt.clone(),
             update: ObservationUpdate {
                 phase,
-                progress: progress.map(|(stage, fraction)| KnownProgress { stage, fraction }),
+                progress: progress.map(|(stage, fraction)| KnownProgress {
+                    stage: std::borrow::Cow::Borrowed(stage),
+                    fraction,
+                }),
             },
         })
     };
@@ -385,4 +820,183 @@ fn ad05_restart_never_recreates_a_live_timer_or_accepts_a_late_outcome() {
     ));
     assert_eq!(facts(&f, &job), interrupted);
     assert_eq!(held(&f, &attempt), 1);
+}
+
+fn stored_findings(f: &Fixture, job: &JobId) -> (Option<String>, Option<String>) {
+    db(f)
+        .query_row(
+            "SELECT e.validation_findings_json,a.validation_findings_json
+             FROM job_execution e JOIN job_attempts a USING(job_id) WHERE e.job_id=?1",
+            [job.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn validation_findings_persist_and_surface_only_when_present() {
+    let f = Fixture::new();
+    let findings = vec![
+        dissect3d_api::ValidationFinding {
+            severity: "error".into(),
+            code: "degenerate_geometry".into(),
+            component_id: Some("part_1".into()),
+            part_index: Some(1),
+        },
+        dissect3d_api::ValidationFinding {
+            severity: "warning".into(),
+            code: "thin_part".into(),
+            component_id: None,
+            part_index: None,
+        },
+    ];
+    let (job, attempt) = running(&f, "findings");
+    let mut report = finalization(
+        &attempt,
+        AttemptEnd::ResultValidationFailed,
+        confirmed(&attempt),
+    );
+    report.validation_findings = ValidationFindings::new(findings.clone()).unwrap();
+    f.store.finalize_attempt(report).unwrap();
+    let (job_json, attempt_json) = stored_findings(&f, &job);
+    assert!(job_json.is_some());
+    assert_eq!(job_json, attempt_json);
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    assert_eq!(snapshot.validation_findings, findings);
+    let outcome = snapshot.summary.outcome.clone().unwrap();
+    assert_eq!(
+        (outcome.code.as_str(), outcome.retryable),
+        ("result_validation_failed", true)
+    );
+    assert!(
+        serde_json::to_value(&snapshot)
+            .unwrap()
+            .get("validation_findings")
+            .is_some()
+    );
+
+    // No findings: both columns stay NULL and the key is omitted.
+    let (job, attempt) = running(&f, "no-findings");
+    f.store
+        .finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::ResultValidationFailed,
+            confirmed(&attempt),
+        ))
+        .unwrap();
+    assert_eq!(stored_findings(&f, &job), (None, None));
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    assert!(snapshot.validation_findings.is_empty());
+    assert!(
+        serde_json::to_value(&snapshot)
+            .unwrap()
+            .get("validation_findings")
+            .is_none()
+    );
+}
+
+#[test]
+fn invalid_validation_findings_leave_attempt_and_store_untouched() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "invalid-findings");
+    let before = facts(&f, &job);
+    let before_holds = held(&f, &attempt);
+    let before_events = event_count(&f, &job);
+    let mut report = finalization(
+        &attempt,
+        AttemptEnd::ResultValidationFailed,
+        confirmed(&attempt),
+    );
+    report.validation_findings =
+        ValidationFindings::from_invalid_test_input(vec![dissect3d_api::ValidationFinding {
+            severity: "error".into(),
+            code: "x".repeat(129),
+            component_id: None,
+            part_index: None,
+        }]);
+    assert!(matches!(
+        f.store.finalize_attempt(report),
+        Err(CoreError::Conflict)
+    ));
+    assert_eq!(facts(&f, &job), before);
+    assert_eq!(held(&f, &attempt), before_holds);
+    assert_eq!(stored_findings(&f, &job), (None, None));
+    assert_eq!(event_count(&f, &job), before_events);
+}
+
+/// `CR-JL-04`: both offline outcomes are terminal, not retryable and publish
+/// nothing.
+#[test]
+fn offline_failures_fail_without_retry_or_publication() {
+    let f = Fixture::new();
+    for (key, end, code) in [
+        ("denied", AttemptEnd::NetworkDenied, "network_denied"),
+        (
+            "missing",
+            AttemptEnd::OfflineDependencyMissing,
+            "offline_dependency_missing",
+        ),
+    ] {
+        let (job, attempt) = running(&f, key);
+        f.store
+            .finalize_attempt(finalization(&attempt, end, confirmed(&attempt)))
+            .unwrap();
+        let (state, attempt_state, outcome, ..) = facts(&f, &job);
+        assert_eq!(
+            (state.as_str(), attempt_state.as_str(), outcome.as_deref()),
+            ("failed", "failed", Some(code))
+        );
+        let summary = f
+            .store
+            .execution_job_snapshot(f.auth.clone(), job)
+            .unwrap()
+            .summary;
+        assert!(summary.result_ids.is_empty());
+        let outcome = summary.outcome.unwrap();
+        assert_eq!((outcome.code.as_str(), outcome.retryable), (code, false));
+    }
+}
+
+#[test]
+fn an_undeclared_cpu_fallback_fails_without_retry() {
+    let f = Fixture::new();
+    let (job, attempt) = running(&f, "fallback");
+    f.store
+        .finalize_attempt(finalization(
+            &attempt,
+            AttemptEnd::UndeclaredCpuFallback,
+            confirmed(&attempt),
+        ))
+        .unwrap();
+    assert_eq!(
+        facts(&f, &job),
+        (
+            "failed".into(),
+            "failed".into(),
+            Some("undeclared_cpu_fallback".into()),
+            "confirmed".into(),
+            None,
+            "confirmed".into(),
+            3
+        )
+    );
+    let snapshot = f
+        .store
+        .execution_job_snapshot(f.auth.clone(), job.clone())
+        .unwrap();
+    let outcome = snapshot.summary.outcome.unwrap();
+    assert_eq!(
+        (outcome.code.as_str(), outcome.retryable),
+        ("undeclared_cpu_fallback", false)
+    );
+    // `AttemptEnd` stays `Copy` with the new variant.
+    let end = AttemptEnd::UndeclaredCpuFallback;
+    let copied = end;
+    assert_eq!(end, copied);
 }

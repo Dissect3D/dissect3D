@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "documents": [
+    {
+      "kind": "schema",
+      "ref": "ref.image-part-count.input@1.0",
+      "sha256": "586acd142265f3a27eaaa16c8f3eb79637398b83afbdc3fbbfb522ec425963c4",
+      "byte_length": 634
+    },
+    {
+      "kind": "schema",
+      "ref": "ref.image-part-count.params@1.0",
+      "sha256": "3bf395c482bda6af19051a64ffb763418a5ffdbc987d3d7040f5565f3a227bea",
+      "byte_length": 584
+    },
+    {
+      "kind": "schema",
+      "ref": "ref.image-part-count.output@1.0",
+      "sha256": "ac69278c7e7f93bbdcf970a4e681a6cbde9ca6fc0c0b5194a66605b6ace01844",
+      "byte_length": 927
+    },
+    {
+      "kind": "runtime",
+      "ref": "test.python-cpu@1.0",
+      "sha256": "bb8f05d08520ff99ff5afde9d0f097e5c4ed993aaa2100bfa4f2de6384e49563",
+      "byte_length": 1470
+    },
+    {
+      "kind": "support",
+      "ref": "ref.image-part-count@1.0",
+      "sha256": "71b6532e4f2ba70109640fa36958965466d8d76466616a9d2a0671d4211a5732",
+      "byte_length": 3742
+    }
+  ],
+  "aliases": []
+}

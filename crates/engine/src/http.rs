@@ -18,6 +18,10 @@ use crate::resources::ResourceMonitor;
 use crate::submission_fixture::PreparedReadiness;
 use crate::{AuthContext, CorePolicy, Store, StoreIdentity, support::Catalog, tls::TlsMaterial};
 use axum::Router;
+#[cfg(feature = "test-support")]
+pub(crate) mod polling_conflict_fixture;
+#[cfg(feature = "test-support")]
+pub(crate) mod polling_fixture;
 use dissect3d_api::{DiscoveryCapability, EngineInfo, EnginePhase, PlatformInfo};
 use dissect3d_platform::{OwnedRoot, PlatformError};
 use hyper::server::conn::http1;
@@ -26,6 +30,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
@@ -34,6 +39,8 @@ use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 const MAX_CONNECTIONS: usize = 32;
+const MAX_RESULT_READS: usize = 2;
+const RESULT_ERROR_WRITE_GRACE: Duration = Duration::from_millis(100);
 const MAX_HEADER_BYTES: usize = 16_384;
 const MAX_HEADERS: usize = 32;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,6 +58,9 @@ pub struct HttpServer {
     request_timeout: Duration,
     recovery_state: Arc<crate::inputs::InputService>,
     job_recovery_state: Arc<crate::jobs::JobsService>,
+    preparation: Arc<crate::preparation::PreparationService>,
+    #[cfg(test)]
+    result_read_slots: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -62,6 +72,7 @@ struct ServiceState {
     policy: CorePolicy,
     diagnostic_root: Arc<OwnedRoot>,
     diagnostic_permit: Arc<Semaphore>,
+    result_read_slots: Arc<Semaphore>,
     inputs: Arc<crate::inputs::InputService>,
     catalog: Arc<Catalog>,
     /// The facts discovery observations explain: Phase 2 values, or the
@@ -75,11 +86,26 @@ struct ServiceState {
     /// Accelerator inventory served on `GET /v1/info` (FEAT-07a C-02).
     resources: Arc<ResourceMonitor>,
     /// `models.unload`, present only where resource management is active.
-    unload: Option<Arc<crate::resources::unload::UnloadService>>,
+    unload: Option<Arc<crate::execution::unload::UnloadService>>,
+    /// FEAT-08a preparation admission and durable operation records.
+    preparation: Arc<crate::preparation::PreparationService>,
+    discovery_reads: Arc<Semaphore>,
 }
 
+/// Builds the preparation service from the composed store, catalog and
+/// accelerator inventory.
+pub(crate) type PreparationFactory = Box<
+    dyn FnOnce(
+            Arc<Store>,
+            Arc<Catalog>,
+            Arc<ResourceMonitor>,
+        ) -> crate::preparation::PreparationService
+        + Send,
+>;
+
+/// The host's first prepared profile and any further FEAT-15 profiles.
 #[cfg(feature = "test-support")]
-type PreparedReadinessOption = Option<PreparedReadiness>;
+type PreparedReadinessOption = Option<(PreparedReadiness, Vec<PreparedReadiness>)>;
 /// A fixture profile's required device and optional required memory bytes.
 #[cfg(feature = "test-support")]
 pub(crate) type FixtureDevice = (String, Option<u64>);
@@ -142,10 +168,69 @@ impl HttpServer {
         catalog: Arc<Catalog>,
         resources: Arc<ResourceMonitor>,
     ) -> Result<Self, HttpError> {
+        Self::bind_composed(
+            root,
+            store,
+            policy,
+            catalog,
+            resources,
+            Box::new(crate::preparation::PreparationService::live),
+        )
+        .await
+    }
+
+    /// The core host with an explicit preparation composition.
+    pub(crate) async fn bind_composed(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        resources: Arc<ResourceMonitor>,
+        preparation: PreparationFactory,
+    ) -> Result<Self, HttpError> {
+        let preparation = Arc::new(preparation(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
+        Self::bind_catalog_execution(root, store, policy, catalog, resources, preparation, None)
+            .await
+    }
+
+    pub(crate) async fn bind_catalog_execution(
+        root: &OwnedRoot,
+        store: Arc<Store>,
+        policy: CorePolicy,
+        catalog: Arc<Catalog>,
+        resources: Arc<ResourceMonitor>,
+        preparation: Arc<crate::preparation::PreparationService>,
+        execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
+    ) -> Result<Self, HttpError> {
         #[cfg(feature = "test-support")]
-        return Self::bind_inner(root, store, policy, catalog, None, None, resources, None).await;
+        return Self::bind_inner(
+            root,
+            store,
+            policy,
+            catalog,
+            None,
+            execution,
+            resources,
+            None,
+            preparation,
+        )
+        .await;
         #[cfg(not(feature = "test-support"))]
-        Self::bind_inner(root, store, policy, catalog, (), None, resources).await
+        Self::bind_inner(
+            root,
+            store,
+            policy,
+            catalog,
+            (),
+            execution,
+            resources,
+            preparation,
+        )
+        .await
     }
 
     #[cfg(feature = "test-support")]
@@ -156,15 +241,22 @@ impl HttpServer {
         catalog: Arc<Catalog>,
         readiness: PreparedReadiness,
     ) -> Result<Self, HttpError> {
+        let resources = ResourceMonitor::disabled();
+        let preparation = Arc::new(crate::preparation::PreparationService::live(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
         Self::bind_inner(
             root,
             store,
             policy,
             catalog,
-            Some(readiness),
+            Some((readiness, Vec::new())),
             None,
-            ResourceMonitor::disabled(),
+            resources,
             None,
+            preparation,
         )
         .await
     }
@@ -186,6 +278,7 @@ impl HttpServer {
             policy,
             catalog,
             readiness,
+            Vec::new(),
             execution,
             ResourceMonitor::disabled(),
             None,
@@ -207,29 +300,33 @@ impl HttpServer {
         policy: CorePolicy,
         catalog: Arc<Catalog>,
         readiness: PreparedReadiness,
+        python: Vec<PreparedReadiness>,
         execution: Arc<crate::execution::controller::ExecutionHandle>,
         resources: Arc<ResourceMonitor>,
         device: Option<FixtureDevice>,
     ) -> Result<Self, HttpError> {
+        let preparation = Arc::new(crate::preparation::PreparationService::live(
+            store.clone(),
+            catalog.clone(),
+            resources.clone(),
+        ));
         Self::bind_inner(
             root,
             store,
             policy,
             catalog,
-            Some(readiness),
+            Some((readiness, python)),
             Some(execution),
             resources,
             device,
+            preparation,
         )
         .await
     }
 
-    #[cfg_attr(
-        feature = "test-support",
-        expect(
-            clippy::too_many_arguments,
-            reason = "the single composition point of every host variant"
-        )
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the single composition point of every host variant"
     )]
     async fn bind_inner(
         root: &OwnedRoot,
@@ -241,6 +338,7 @@ impl HttpServer {
         execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
         resources: Arc<ResourceMonitor>,
         #[cfg(feature = "test-support")] device: Option<FixtureDevice>,
+        preparation: Arc<crate::preparation::PreparationService>,
     ) -> Result<Self, HttpError> {
         let tls = TlsMaterial::load_or_create(root).map_err(|_| HttpError::Tls)?;
         let request_timeout = Duration::from_millis(u64::from(policy.request_timeout_ms));
@@ -258,57 +356,78 @@ impl HttpServer {
             diagnostic_root.clone(),
         ));
         #[cfg(feature = "test-support")]
-        let prepared = prepared_readiness
-            .as_ref()
-            .map(crate::submission::admission::PreparedAdmission::from_verified_fixture);
+        let prepared: crate::submission::admission::PreparedAdmissionSet = prepared_readiness
+            .iter()
+            .flat_map(|(first, more)| std::iter::once(first).chain(more))
+            .map(crate::submission::admission::PreparedAdmission::from_verified_fixture)
+            .collect();
         #[cfg(not(feature = "test-support"))]
-        let prepared = None;
+        let prepared = Default::default();
         let observations: Arc<dyn crate::support::ObservationSource> = match &execution {
             #[cfg(feature = "test-support")]
             Some(handle) => match &prepared_readiness {
-                Some(readiness) => Arc::new(crate::execution_fixture::observations::host_facts(
-                    readiness,
-                    handle.loaded(),
-                    device.map(|(device_id, required_vram_bytes)| {
-                        crate::support::live_facts::DeviceRequirement {
-                            resources: resources.clone(),
-                            device_id,
-                            required_vram_bytes,
-                        }
-                    }),
-                )),
-                None => Arc::new(crate::support::PhaseTwoFacts),
+                Some((readiness, python)) => {
+                    Arc::new(crate::execution_fixture::observations::host_facts(
+                        readiness,
+                        python,
+                        handle.loaded(),
+                        device.map(|(device_id, required_vram_bytes)| {
+                            crate::support::live_facts::DeviceRequirement {
+                                resources: resources.clone(),
+                                device_id,
+                                required_vram_bytes,
+                            }
+                        }),
+                    ))
+                }
+                None => Arc::new(crate::execution::production_source::ProductionFacts),
             },
+            #[cfg(not(feature = "test-support"))]
+            Some(_) => Arc::new(crate::execution::production_source::ProductionFacts),
             _ => Arc::new(crate::support::PhaseTwoFacts),
         };
         let jobs = Arc::new(crate::jobs::JobsService::new(
             store.clone(),
             diagnostic_root.clone(),
         ));
-        let submissions = Arc::new(crate::submission::service::SubmissionService::new(
-            store.clone(),
-            diagnostic_root.clone(),
-            catalog.clone(),
-            prepared,
-            inputs.clone(),
-            jobs.clone(),
-        ));
+        let observations = preparation.observations(observations);
+        let submissions = Arc::new(
+            crate::submission::service::SubmissionService::with_prepared_set(
+                store.clone(),
+                diagnostic_root.clone(),
+                catalog.clone(),
+                prepared,
+                inputs.clone(),
+                jobs.clone(),
+            )
+            .with_preparation_gate(preparation.clone()),
+        );
         // Resource management is active only on the explicit execution host.
         #[cfg(feature = "test-support")]
-        let unload = execution.as_ref().map(|handle| {
-            Arc::new(crate::resources::unload::UnloadService::new(
-                store.clone(),
-                catalog.clone(),
-                handle.loaded(),
-                resources.clone(),
-                {
-                    let wake = handle.wake.clone();
-                    Box::new(move || {
-                        let _ = wake.try_send(());
-                    })
-                },
-            ))
-        });
+        let unload = execution
+            .as_ref()
+            .filter(|_| prepared_readiness.is_some())
+            .map(|handle| {
+                Arc::new(
+                    crate::execution::unload::UnloadService::new(
+                        store.clone(),
+                        catalog.clone(),
+                        handle.loaded(),
+                        resources.clone(),
+                        {
+                            let wake = handle.wake.clone();
+                            Box::new(move || {
+                                let _ = wake.try_send(());
+                            })
+                        },
+                    )
+                    .with_recovery(
+                        handle.hold_queue(),
+                        handle.shutdown_clock(),
+                        diagnostic_root.clone(),
+                    ),
+                )
+            });
         #[cfg(not(feature = "test-support"))]
         let unload = None;
         let state = Arc::new(ServiceState {
@@ -319,6 +438,7 @@ impl HttpServer {
             policy,
             diagnostic_root,
             diagnostic_permit: Arc::new(Semaphore::new(1)),
+            result_read_slots: Arc::new(Semaphore::new(MAX_RESULT_READS)),
             inputs,
             catalog,
             observations,
@@ -327,9 +447,14 @@ impl HttpServer {
             execution,
             resources,
             unload,
+            preparation,
+            discovery_reads: Arc::new(Semaphore::new(8)),
         });
         let recovery_state = state.inputs.clone();
         let job_recovery_state = state.jobs.clone();
+        #[cfg(test)]
+        let result_read_slots = state.result_read_slots.clone();
+        let preparation = state.preparation.clone();
         let router = access::router(state);
         Ok(Self {
             listener,
@@ -341,11 +466,49 @@ impl HttpServer {
             request_timeout,
             recovery_state,
             job_recovery_state,
+            preparation,
+            #[cfg(test)]
+            result_read_slots,
         })
     }
 
     pub fn endpoint(&self) -> SocketAddr {
         self.endpoint
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_polling_fixture(
+        mut self,
+        fixture: Option<Arc<polling_fixture::PollingFixture>>,
+    ) -> Self {
+        if let Some(fixture) = fixture {
+            self.router = self.router.layer(axum::Extension(fixture));
+        }
+        self
+    }
+
+    /// Attach the separate FEAT-06a S-16 comparison-control fixture.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_polling_conflict_fixture(
+        mut self,
+        fixture: Option<Arc<polling_conflict_fixture::PollingConflictFixture>>,
+    ) -> Self {
+        if let Some(fixture) = fixture {
+            self.router = self.router.layer(axum::Extension(fixture));
+        }
+        self
+    }
+
+    /// Attach the FEAT-06a S-17 receipt gate for successful submissions.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_receipt_gate(
+        mut self,
+        gate: Option<Arc<crate::execution::polling_receipt_fixture::ReceiptGate>>,
+    ) -> Self {
+        if let Some(gate) = gate {
+            self.router = self.router.layer(axum::Extension(gate));
+        }
+        self
     }
 
     pub fn base_url(&self) -> String {
@@ -417,11 +580,23 @@ impl HttpServer {
                 let _permit = permit;
                 let (upload_signal_tx, mut upload_signal_rx) = oneshot::channel();
                 let signal = UploadDeadlineSignal(Arc::new(Mutex::new(Some(upload_signal_tx))));
-                let router = router.layer(axum::Extension(signal));
+                let deadline = RequestDeadline {
+                    at: request_deadline,
+                    result_read: Arc::new(AtomicBool::new(false)),
+                };
+                let router = router
+                    .layer(axum::Extension(signal))
+                    .layer(axum::Extension(deadline.clone()));
                 let serving = serve_connection(stream, acceptor, router);
                 tokio::pin!(serving);
                 tokio::select! {
-                    _ = tokio::time::sleep_until(request_deadline.into()) => {}
+                    _ = tokio::time::sleep_until(request_deadline.into()) => {
+                        if deadline.result_read.load(Ordering::Acquire) {
+                            // Let the handler write its unavailable response. The
+                            // original deadline still ends every result read.
+                            let _ = tokio::time::timeout(RESULT_ERROR_WRITE_GRACE, serving).await;
+                        }
+                    }
                     _ = &mut serving => {}
                     signal = &mut upload_signal_rx => {
                         if signal.is_ok() {
@@ -431,6 +606,7 @@ impl HttpServer {
                 }
             });
         };
+        self.preparation.begin_shutdown(drain_deadline);
         // Accepted requests share the intent deadline; no new stage receives
         // a fresh grace period after slow headers or bodies consume the budget.
         // Idle
@@ -450,6 +626,9 @@ impl HttpServer {
         let _ = job_recovery_stop.send(());
         job_recovery_task.await.map_err(|_| HttpError::Store)?;
         recovery_task.await.map_err(|_| HttpError::Store)?;
+        if !self.preparation.drain(drain_deadline).await {
+            return Err(HttpError::Store);
+        }
         Ok(())
     }
 }
@@ -465,6 +644,19 @@ pub enum HttpError {
 
 /// Per-connection signal for the one authorized route allowed to exceed the
 /// short core request deadline.
+#[derive(Clone)]
+struct RequestDeadline {
+    at: Instant,
+    result_read: Arc<AtomicBool>,
+}
+
+impl RequestDeadline {
+    fn for_result_read(&self) -> Instant {
+        self.result_read.store(true, Ordering::Release);
+        self.at
+    }
+}
+
 #[derive(Clone)]
 struct UploadDeadlineSignal(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
@@ -612,6 +804,8 @@ async fn engine_info(
         result_publication: None,
         resources: None,
         resource_management: None,
+        adapter_platform: None,
+        preparation: None,
     }
 }
 

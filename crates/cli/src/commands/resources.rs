@@ -293,7 +293,7 @@ fn unload_error(error: ClientError) -> CommandError {
             "The engine could not record the unload; retry after its storage recovers",
             19,
         ),
-        // Job, input and artifact codes no unload route returns.
+        // Codes no unload route returns.
         C::InventoryCursorExpired
         | C::JobCursorExpired
         | C::InputUnavailable
@@ -305,7 +305,12 @@ fn unload_error(error: ClientError) -> CommandError {
         | C::WorkerFailed
         | C::JobNotTerminal
         | C::RetryPrerequisiteUnavailable
-        | C::ArtifactUnavailable => {
+        | C::ArtifactUnavailable
+        | C::OperationCursorExpired
+        | C::EvaluationConsentRequired
+        | C::AcquisitionPrerequisiteMissing
+        | C::AlreadyPrepared
+        | C::IntegrityCheckFailed => {
             failure("unload_failed", "The engine could not unload the model", 19)
         }
     }

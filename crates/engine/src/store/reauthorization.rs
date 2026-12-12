@@ -1,5 +1,7 @@
 //! Explicit native-authorized grants layered over unchanged legacy credentials.
 use super::*;
+use crate::credentials::ScopeBundle;
+use dissect3d_api::AuthorizeScopesReceipt;
 use dissect3d_platform::OwnerIdentity;
 use subtle::ConstantTimeEq;
 
@@ -53,22 +55,36 @@ fn insert_policy(
 
 /// Which native authorizations a client holds; an unknown stored policy is
 /// store corruption.
-fn policies(db: &Connection, client: &ClientId) -> Result<(bool, bool), CoreError> {
-    let (execution, resources, invalid): (bool, bool, bool) = db
+fn policies(db: &Connection, client: &ClientId) -> Result<(bool, bool, bool, bool), CoreError> {
+    let (execution, resources, preparation, qualification, invalid): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = db
         .query_row(
             "SELECT
                EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?2),
                EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?3),
+               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?4),
+               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?5),
                EXISTS(SELECT 1 FROM client_authorizations
-                      WHERE client_id=?1 AND grant_policy NOT IN (?2,?3))",
-            rusqlite::params![client.as_str(), EXECUTION_POLICY, RESOURCE_POLICY],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                      WHERE client_id=?1 AND grant_policy NOT IN (?2,?3,?4,?5))",
+            rusqlite::params![
+                client.as_str(),
+                EXECUTION_POLICY,
+                RESOURCE_POLICY,
+                ScopeBundle::Preparation.policy(),
+                ScopeBundle::Qualification.policy()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(|_| CoreError::StoreUnavailable)?;
     if invalid {
         return Err(CoreError::InvalidStore);
     }
-    Ok((execution, resources))
+    Ok((execution, resources, preparation, qualification))
 }
 
 /// The enrollment-policy grants after `execution-v1` authorization only:
@@ -94,11 +110,26 @@ pub(super) fn effective_grants(
     client: &ClientId,
     base: Vec<String>,
 ) -> Result<Vec<String>, CoreError> {
-    let resources = policies(db, client)?.1;
-    let mut grants = execution_grants(db, client, base)?;
+    let (execution, resources, preparation, qualification) = policies(db, client)?;
+    let mut grants = if execution {
+        crate::credentials::EXECUTION_GRANTS
+            .iter()
+            .map(|g| (*g).to_owned())
+            .collect()
+    } else {
+        base
+    };
     let unload = dissect3d_api::RESOURCE_MANAGEMENT_GRANT;
     if resources && !grants.iter().any(|grant| grant == unload) {
         grants.push(unload.to_owned());
+    }
+    for (enabled, scope) in [
+        (preparation, ScopeBundle::Preparation),
+        (qualification, ScopeBundle::Qualification),
+    ] {
+        if enabled {
+            grants.extend(scope.grants().iter().map(|grant| (*grant).to_owned()));
+        }
     }
     Ok(grants)
 }
@@ -107,7 +138,7 @@ pub(super) fn authorize(
     db: &mut Connection,
     request: VerifiedAuthorization,
 ) -> Result<AuthorizationReceipt, CoreError> {
-    let (installation_id, replayed) = authorize_policy(db, &request, EXECUTION_POLICY)?;
+    let (installation_id, replayed) = authorize_policy(db, &request, &[EXECUTION_POLICY])?;
     Ok(AuthorizationReceipt {
         bootstrap_version: "1.0".into(),
         contract_version: dissect3d_api::EXECUTION_AUTHORIZATION_CONTRACT.into(),
@@ -130,7 +161,7 @@ pub(super) fn authorize_resource_management(
     db: &mut Connection,
     request: VerifiedAuthorization,
 ) -> Result<ResourceManagementAuthorizationReceipt, CoreError> {
-    let (installation_id, replayed) = authorize_policy(db, &request, RESOURCE_POLICY)?;
+    let (installation_id, replayed) = authorize_policy(db, &request, &[RESOURCE_POLICY])?;
     Ok(ResourceManagementAuthorizationReceipt {
         bootstrap_version: "1.0".into(),
         contract_version: dissect3d_api::RESOURCE_MANAGEMENT_CONTRACT.into(),
@@ -143,10 +174,32 @@ pub(super) fn authorize_resource_management(
     })
 }
 
+pub(super) fn authorize_scopes(
+    db: &mut Connection,
+    request: VerifiedAuthorization,
+    scopes: &[ScopeBundle],
+) -> Result<AuthorizeScopesReceipt, CoreError> {
+    let scopes = ScopeBundle::canonical(scopes).ok_or(CoreError::Conflict)?;
+    let policies = scopes
+        .iter()
+        .map(|scope| scope.policy())
+        .collect::<Vec<_>>();
+    authorize_policy(db, &request, &policies)?;
+    Ok(AuthorizeScopesReceipt {
+        authorization_id: request.authorization_id,
+        scopes: policies.into_iter().map(str::to_owned).collect(),
+        granted_operations: scopes
+            .iter()
+            .flat_map(|scope| scope.grants())
+            .map(|grant| (*grant).to_owned())
+            .collect(),
+    })
+}
+
 fn authorize_policy(
     db: &mut Connection,
     request: &VerifiedAuthorization,
-    policy: &str,
+    requested: &[&str],
 ) -> Result<(InstallationId, bool), CoreError> {
     let suffix = request
         .authorization_id
@@ -190,35 +243,56 @@ fn authorize_policy(
     }
     // Validate the underlying closed legacy policy before allowing an upgrade.
     let _ = read_validated_grants(&tx, &request.client_id)?;
-    let previous: Option<(String, String)> = tx
-        .query_row(
+    let previous = {
+        let mut query = tx.prepare(
             "SELECT client_id,grant_policy FROM client_authorizations WHERE authorization_id=?1",
-            [&request.authorization_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let replayed = previous.is_some();
-    // A replay must name the same client under the same policy.
-    if previous
-        .is_some_and(|(client, stored)| client != request.client_id.as_str() || stored != policy)
-    {
-        return Err(CoreError::Conflict);
-    }
-    if !replayed {
-        insert_policy(
-            &tx,
-            &request.authorization_id,
-            &request.client_id,
-            policy,
-            now_ms()?,
-        )?;
+        ).map_err(|_| CoreError::StoreUnavailable)?;
+        let rows = query
+            .query_map([&request.authorization_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoreError::StoreUnavailable)?
+    };
+    let replayed = !previous.is_empty();
+    if replayed {
+        if previous.len() != requested.len()
+            || previous.iter().any(|(client, scope)| {
+                client != request.client_id.as_str() || !requested.contains(&scope.as_str())
+            })
+        {
+            return Err(CoreError::Conflict);
+        }
+    } else {
+        let now = now_ms()?;
+        for policy in requested {
+            insert_policy(
+                &tx,
+                &request.authorization_id,
+                &request.client_id,
+                policy,
+                now,
+            )?;
+        }
     }
     tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
     Ok((identity.installation_id, replayed))
 }
 
 impl Store {
+    pub(crate) fn authorize_scopes(
+        &self,
+        request: VerifiedAuthorization,
+        scopes: &[ScopeBundle],
+    ) -> Result<AuthorizeScopesReceipt, CoreError> {
+        let scopes = ScopeBundle::canonical(scopes).ok_or(CoreError::Conflict)?;
+        if request.authorization_id.len() != 36 {
+            return Err(CoreError::Conflict);
+        }
+        self.request(|reply| Command::AuthorizeScopes(request, scopes, reply))
+    }
+
     pub(crate) fn authorize_execution(
         &self,
         request: VerifiedAuthorization,

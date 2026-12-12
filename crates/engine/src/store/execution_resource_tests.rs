@@ -91,7 +91,7 @@ pub(super) fn controller(
                     .unwrap(),
             ),
             source: Arc::clone(source),
-            limits: ExecutionLimits { max_active: 1 },
+            limits: ExecutionLimits::CONTROLLED,
         },
         ExecutionTestHolds {
             pre_receipt_hold: None,

@@ -38,6 +38,7 @@ struct TestHost {
     ca_sha256: [u8; 32],
     shutdown: Option<oneshot::Sender<()>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
+    result_read_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl TestHost {
@@ -59,6 +60,7 @@ impl TestHost {
         let (ca_der, ca_sha256) = server.trust_anchor();
         let ca_der = ca_der.to_vec();
         let ca_sha256 = *ca_sha256;
+        let result_read_slots = server.result_read_slots.clone();
         let (tx, rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
             let _ = server.run(rx).await;
@@ -73,6 +75,7 @@ impl TestHost {
             ca_sha256,
             shutdown: Some(tx),
             server_task: Some(server_task),
+            result_read_slots,
         }
     }
 
@@ -326,7 +329,8 @@ fn seed_committed_result(db_path: &Path, root: &OwnedRoot, spec: SeedSpec<'_>) -
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO job_attempts
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+         dispatched_at_ms,native_identity_json,cleanup_status)
          VALUES(?1,?2,?3,?4,?5,150,200,'confirmed')",
         rusqlite::params![
             attempt_id,
@@ -442,7 +446,8 @@ fn seed_uncommitted_prepared(
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO job_attempts
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+         dispatched_at_ms,native_identity_json,cleanup_status)
          VALUES(?1,?2,?3,?4,?5,150,NULL,'pending')",
         rusqlite::params![
             attempt_id,
@@ -836,6 +841,77 @@ async fn offline_missing_and_corrupt_content_returns_410_and_503_without_regener
 }
 
 #[tokio::test]
+async fn oversized_legacy_artifact_is_a_fault_in_listing_and_download() {
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let seeded = seed_committed_result(
+        &host.path,
+        host.root(),
+        SeedSpec {
+            client_id: CLIENT_A,
+            acceptance_seq: 1,
+            pub_seq: 1,
+            n: 1,
+            artifact_bytes: vec![b'a'; 1_048_577],
+            override_features: None,
+            override_version: None,
+        },
+    );
+    let client = host.client(CLIENT_A, SECRET_A);
+    let page = client.results(ResultsQuery::default()).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].availability,
+        ResultAvailability::IntegrityFault
+    );
+    assert_eq!(
+        client.artifact(&seeded.artifact_id, 1_048_577).await.err(),
+        Some(ClientError::Rejected(ErrorCode::StorageIntegrityFault))
+    );
+}
+
+#[tokio::test]
+async fn small_legacy_artifact_remains_available_without_the_manifest() {
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let bytes = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let seeded = seed_committed_result(
+        &host.path,
+        host.root(),
+        SeedSpec {
+            client_id: CLIENT_A,
+            acceptance_seq: 1,
+            pub_seq: 1,
+            n: 1,
+            artifact_bytes: bytes.to_vec(),
+            override_features: None,
+            override_version: None,
+        },
+    );
+    std::fs::remove_file(
+        host.path
+            .join("results/objects")
+            .join(&seeded.publication_id),
+    )
+    .unwrap();
+    let client = host.client(CLIENT_A, SECRET_A);
+    let page = client.results(ResultsQuery::default()).await.unwrap();
+    assert_eq!(page.items[0].availability, ResultAvailability::Unavailable);
+    let response = host
+        .raw_http()
+        .get(format!(
+            "{}/v1/artifacts/{}",
+            host.base_url, seeded.artifact_id
+        ))
+        .header("Authorization", TestHost::bearer(CLIENT_A, SECRET_A))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+}
+
+#[tokio::test]
 async fn historical_manifest_bytes_are_served_verbatim_and_unknown_features_fail_closed() {
     let host = TestHost::start().await;
     host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
@@ -910,9 +986,12 @@ async fn revocation_blocks_subsequent_requests_and_aborts_active_stream() {
     // Deterministic mid-stream revocation: pull chunk 1 (64 KiB), revoke
     // credential through HTTP, then pull chunk 2 -> must abort with PermissionDenied.
     let mut stream = Box::pin(super::artifact_body_stream(
-        large_obj,
+        std::io::Cursor::new(large_obj.clone()),
+        large_obj.len() as u64,
+        None,
         host.store().clone(),
         auth,
+        read_budget(),
     ));
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.len(), 65_536);
@@ -944,6 +1023,80 @@ async fn revocation_blocks_subsequent_requests_and_aborts_active_stream() {
         client.storage().await.err(),
         Some(ClientError::Rejected(ErrorCode::Unauthorized))
     );
+}
+
+#[tokio::test]
+async fn changing_a_verified_file_chunk_aborts_delivery_before_emitting_it() {
+    use futures_util::StreamExt;
+    use std::io::{Seek, Write};
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let auth = host
+        .store()
+        .authenticate(
+            ClientId::parse(CLIENT_A).unwrap(),
+            dissect3d_api::TokenDigest::new(Sha256::digest(SECRET_A).into()),
+        )
+        .unwrap();
+    let original = vec![b'a'; 1_048_577];
+    #[cfg(unix)]
+    let (mut file, reader) = {
+        let seeded = seed_committed_result(
+            &host.path,
+            host.root(),
+            SeedSpec {
+                client_id: CLIENT_A,
+                acceptance_seq: 1,
+                pub_seq: 1,
+                n: 1,
+                artifact_bytes: original.clone(),
+                override_features: None,
+                override_version: None,
+            },
+        );
+        let relative = format!("results/objects/{}", seeded.artifact_id);
+        let path = RelativePath::parse(&relative).unwrap();
+        let reader = host.root().open_immutable_input(&path).unwrap();
+        (
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(host.path.join(&relative))
+                .unwrap(),
+            reader.snapshot_file().try_clone().unwrap(),
+        )
+    };
+    // Windows denies concurrent writers on the production handle. Use a
+    // shared fixture handle there to exercise the same delivery guard.
+    #[cfg(windows)]
+    let mut temporary = tempfile::NamedTempFile::new().unwrap();
+    #[cfg(windows)]
+    let (mut file, reader) = {
+        temporary.write_all(&original).unwrap();
+        (
+            temporary.reopen().unwrap(),
+            std::fs::File::open(temporary.path()).unwrap(),
+        )
+    };
+    let chunk_digests = original
+        .chunks(super::ARTIFACT_STREAM_CHUNK_BYTES)
+        .map(|chunk| Sha256::digest(chunk).into())
+        .collect();
+    let mut stream = Box::pin(super::artifact_body_stream(
+        reader,
+        original.len() as u64,
+        Some(chunk_digests),
+        host.store().clone(),
+        auth,
+        read_budget(),
+    ));
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(&first[..], &original[..65_536]);
+    file.seek(std::io::SeekFrom::Start(65_536)).unwrap();
+    file.write_all(b"changed after verification").unwrap();
+    assert!(
+        matches!(stream.next().await, Some(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]
@@ -990,7 +1143,8 @@ async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair
     )
     .unwrap();
     db.execute(
-        "INSERT INTO job_attempts
+        "INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,
+         dispatched_at_ms,native_identity_json,cleanup_status)
          VALUES(?1,?2,?3,'ses_a0000000000000000000000000000001',1,150,200,'confirmed')",
         rusqlite::params![att_id, job_id, instance_id],
     )
@@ -1092,4 +1246,81 @@ async fn reclaim_block_surfaces_stale_storage_and_diagnostic_without_auto_repair
         StorageMeasurementStatus::Current
     );
     assert_eq!(recovered.usage.private_staging_bytes, Some(0));
+}
+
+fn read_budget() -> super::ReadBudget {
+    super::ReadBudget {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        permit: Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn saturated_result_page_is_unavailable_and_capacity_recovers() {
+    let host = TestHost::start().await;
+    host.enroll_execution(CLIENT_A, "enr_11111111111111111111111111111111", SECRET_A);
+    let client = host.client(CLIENT_A, SECRET_A);
+    let slots = host.result_read_slots.clone();
+    let all = slots.available_permits() as u32;
+    let held = slots.try_acquire_many_owned(all).unwrap();
+    assert_eq!(
+        client.results(ResultsQuery::default()).await.err(),
+        Some(ClientError::Rejected(ErrorCode::StorageUnavailable))
+    );
+    drop(held);
+    let (left, right) = tokio::join!(
+        client.results(ResultsQuery::default()),
+        client.results(ResultsQuery::default())
+    );
+    assert!(left.is_ok());
+    assert!(right.is_ok());
+}
+
+#[tokio::test]
+async fn expired_verification_refuses_work_and_disconnected_work_retains_its_slot() {
+    use super::{ArtifactFault, ReadBudget};
+    use std::time::{Duration, Instant};
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let expired = ReadBudget {
+        deadline: Instant::now(),
+        permit: Arc::new(slots.clone().try_acquire_owned().unwrap()),
+    };
+    assert_eq!(
+        expired
+            .blocking(|_| panic!("expired verification ran"))
+            .await,
+        Err::<(), _>(ArtifactFault::VerificationUnavailable)
+    );
+    drop(expired);
+
+    let ready = ReadBudget {
+        deadline: Instant::now() + Duration::from_secs(5),
+        permit: Arc::new(slots.clone().try_acquire_owned().unwrap()),
+    };
+    let (started, observed) = oneshot::channel();
+    let (resume, release) = std::sync::mpsc::sync_channel(1);
+    let reader = tokio::spawn(async move {
+        ready
+            .blocking(move |_| {
+                let _ = started.send(());
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), 0);
+    resume.send(()).unwrap();
+    let _permit = tokio::time::timeout(Duration::from_secs(3), slots.acquire_owned())
+        .await
+        .unwrap()
+        .unwrap();
 }

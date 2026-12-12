@@ -18,7 +18,7 @@ fn fresh_execution_metadata_is_present_without_widening_credentials() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        SCHEMA_VERSION
     );
     for name in [
         "job_execution",
@@ -88,73 +88,23 @@ fn seed_queued(db: &Connection, job: &str, sequence: i64) {
 }
 
 #[test]
-fn v6_feature_ddl_preserves_captured_rows_and_rolls_back_as_one_transaction() {
-    let mut db = memory_store();
-    db.execute_batch("DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations; DROP TABLE publication_sequence; DROP TABLE job_events; DROP TABLE resource_reservations; DROP TABLE job_attempts; DROP TABLE retry_bindings; DROP TABLE job_execution; DROP TABLE client_authorizations; PRAGMA user_version=6;").unwrap();
-    seed_queued(&db, "job_11111111111111111111111111111111", 7);
-    let before: String = db
-        .query_row("SELECT resolved_json FROM jobs", [], |r| r.get(0))
-        .unwrap();
-    {
-        let tx = db.transaction().unwrap();
-        add_execution_tables(&tx).unwrap();
-        tx.pragma_update(None, "user_version", 7).unwrap();
-        // Simulate failure after all DDL but before COMMIT.
-    }
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        6
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='job_execution'",
-            [],
-            |r| r.get::<_, i64>(0)
+fn submission_bindings_accept_both_canonicalizations_with_one_key_space() {
+    let db = memory_store();
+    let job = "job_11111111111111111111111111111111";
+    seed_queued(&db, job, 7);
+    let insert = |key: &str, version: i64| {
+        db.execute(
+            "INSERT INTO submission_bindings VALUES('cli_11111111111111111111111111111111',
+             'jobs.submit',?1,?2,?3,zeroblob(32),'{}')",
+            rusqlite::params![key, job, version],
         )
-        .unwrap(),
-        0
-    );
-    let tx = db.transaction().unwrap();
-    add_execution_tables(&tx).unwrap();
-    tx.pragma_update(None, "user_version", 7).unwrap();
-    tx.commit().unwrap();
-    assert_eq!(
-        db.query_row("SELECT resolved_json FROM jobs", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        before
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT snapshot_revision,state,cleanup_status FROM job_execution",
-            [],
-            |r| Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?
-            ))
-        )
-        .unwrap(),
-        (1, "queued".into(), "confirmed".into())
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT acceptance_sequence,snapshot_revision FROM job_acceptance_events",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        )
-        .unwrap(),
-        (7, 1)
-    );
-    assert_eq!(db.query_row("SELECT canonicalization_version,hex(fingerprint),original_inputs_json FROM submission_bindings", [], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).unwrap(),(1,"00".repeat(32),"{}".into()));
-    assert!(db.execute("INSERT INTO submission_bindings VALUES('cli_11111111111111111111111111111111','jobs.submit','job_11111111111111111111111111111111','job_11111111111111111111111111111111',2,zeroblob(32),'{}')", []).is_err(),"v2 cannot claim an existing v1 key");
+    };
     assert!(
-        db.query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
-            .optional()
-            .unwrap()
-            .is_none()
+        insert(job, 2).is_err(),
+        "v2 cannot claim an existing v1 key"
     );
+    assert!(insert("new-key", 3).is_err(), "unknown canonicalization");
+    assert_eq!(insert("new-key", 2).unwrap(), 1);
 }
 
 #[test]
@@ -570,77 +520,38 @@ fn malformed_dispatch_revision_cannot_panic_or_modify_a_live_attempt() {
 }
 
 #[test]
-fn actual_v6_upgrade_keeps_old_backup_and_exact_rows_with_external_input_references() {
+fn v1_reopen_preserves_accepted_job_and_input_references() {
     let parent = tempfile::tempdir().unwrap();
-    let path = parent.path().join("v6");
+    let path = parent.path().join("engine");
     let root =
         OwnedRoot::create_private(&path, dissect3d_platform::RootPurpose::EngineData).unwrap();
-    let mut db = open_database(&root, &CorePolicy::default()).unwrap();
-    db.execute_batch("DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations; DROP TABLE publication_sequence; DROP TABLE job_events; DROP TABLE resource_reservations; DROP TABLE job_attempts; DROP TABLE retry_bindings; DROP TABLE job_execution; DROP TABLE client_authorizations;
-      ALTER TABLE submission_bindings RENAME TO bindings_v7;
-      CREATE TABLE submission_bindings(client_id TEXT NOT NULL REFERENCES credentials(client_id),operation TEXT NOT NULL CHECK(operation='jobs.submit'),idempotency_key TEXT NOT NULL,job_id TEXT NOT NULL REFERENCES jobs(job_id),canonicalization_version INTEGER NOT NULL CHECK(canonicalization_version=1),fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),original_inputs_json TEXT NOT NULL,PRIMARY KEY(client_id,operation,idempotency_key));
-      DROP TABLE bindings_v7; PRAGMA user_version=6;").unwrap();
+    let db = open_database(&root, &CorePolicy::default()).unwrap();
     let job = "job_11111111111111111111111111111111";
     seed_queued(&db, job, 7);
     db.execute_batch("INSERT INTO captured_inputs VALUES('inp_11111111111111111111111111111111','cli_11111111111111111111111111111111','application/octet-stream',64,zeroblob(32),1,999999,'complete');
        INSERT INTO job_inputs VALUES('job_11111111111111111111111111111111','inp_11111111111111111111111111111111'); UPDATE job_sequence SET value=7;").unwrap();
     let installation = read_identity(&db).unwrap().installation_id;
-    let prior = RelativePath::parse("recovery/metadata-v6-upgrade.sqlite3").unwrap();
-    root.write_atomic(&prior, b"preserved earlier image")
-        .unwrap();
-    run_migrations(&mut db, &root, &CORE_MIGRATIONS).unwrap();
+    drop(db);
+    let db = open_database(&root, &CorePolicy::default()).unwrap();
     assert_eq!(read_identity(&db).unwrap().installation_id, installation);
-    assert_eq!(
-        std::fs::read(path.join(prior.as_str())).unwrap(),
-        b"preserved earlier image"
-    );
     assert_eq!(
         db.query_row("SELECT value FROM job_sequence", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         7
     );
+    let retained: (String, String) = db.query_row(
+        "SELECT jobs.resolved_json,captured_inputs.input_id FROM jobs JOIN job_inputs USING(job_id)
+         JOIN captured_inputs USING(input_id) WHERE job_id=?1", [job],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
     assert_eq!(
-        db.query_row("SELECT count(*) FROM job_inputs", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        1
+        retained,
+        (
+            "{exact captured resolution}".into(),
+            "inp_11111111111111111111111111111111".into()
+        )
     );
-    assert_eq!(
-        db.query_row("SELECT resolved_json FROM jobs", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        "{exact captured resolution}"
-    );
-    let backup = Connection::open_with_flags(
-        path.join("recovery/metadata-v9-upgrade.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    assert_eq!(
-        backup
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        6
-    );
-    assert_eq!(
-        backup
-            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    assert_eq!(
-        backup
-            .query_row("SELECT count(*) FROM job_inputs", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert!(
-        db.query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
-            .optional()
-            .unwrap()
-            .is_none()
-    );
+    assert!(!path.join("recovery").exists());
 }
 
 #[test]

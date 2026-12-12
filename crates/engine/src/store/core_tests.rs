@@ -7,79 +7,12 @@ use super::*;
 use dissect3d_platform::{AuthorityLease, RootPurpose};
 use std::time::Duration;
 
-fn injected_migration_failure(_: &Transaction<'_>) -> Result<(), CoreError> {
-    Err(CoreError::StoreUnavailable)
-}
-
-fn add_temporary_migration_table(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-    transaction
-        .execute_batch("CREATE TABLE temporary_migration_probe(value INTEGER);")
-        .map_err(|_| CoreError::StoreUnavailable)
-}
-
 #[test]
-fn migrations_execute_under_required_connection_safety_policy() {
-    fn checked_migration(transaction: &Transaction<'_>) -> Result<(), CoreError> {
-        verify_pragmas(transaction)?;
-        add_internal_shutdown_table(transaction)
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let root =
-        OwnedRoot::create_private(&temp.path().join("engine"), RootPurpose::EngineData).unwrap();
-    let lease = AuthorityLease::acquire(&root).unwrap();
-    let store = Store::open(root, lease, &CorePolicy::default()).unwrap();
-    drop(store);
-    let root = OwnedRoot::open(&temp.path().join("engine"), RootPurpose::EngineData).unwrap();
-    let path = root.path_for_native_vfs(&RelativePath::parse(DATABASE_NAME).unwrap());
-    let connection = Connection::open(path).unwrap();
-    connection
-        .execute_batch("DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations; DROP TABLE publication_sequence; DROP TABLE job_events; DROP TABLE resource_reservations; DROP TABLE job_attempts; DROP TABLE retry_bindings; DROP TABLE job_execution; DROP TABLE client_authorizations; DROP TABLE job_inputs; DROP TABLE submission_bindings; DROP TABLE job_acceptance_events; DROP TABLE jobs; DROP TABLE job_sequence; DROP TABLE engine_clock; DROP TABLE captured_inputs; DROP TABLE input_upload_reservations; DROP TABLE internal_shutdowns; ALTER TABLE credentials DROP COLUMN grant_policy; PRAGMA user_version=1;")
-        .unwrap();
-    drop(connection);
-    let _lease = AuthorityLease::acquire(&root).unwrap();
-    let registry = [
-        MigrationStep {
-            from: 1,
-            to: 2,
-            apply: checked_migration,
-        },
-        MigrationStep {
-            from: 2,
-            to: 3,
-            apply: add_credential_grant_policy,
-        },
-        MigrationStep {
-            from: 3,
-            to: 4,
-            apply: add_input_capture_tables,
-        },
-        MigrationStep {
-            from: 4,
-            to: 5,
-            apply: add_input_cleanup_state,
-        },
-        MigrationStep {
-            from: 5,
-            to: 6,
-            apply: add_job_tables,
-        },
-        MigrationStep {
-            from: 6,
-            to: 7,
-            apply: add_execution_tables,
-        },
-        MigrationStep {
-            from: 7,
-            to: 8,
-            apply: add_result_tables,
-        },
-        MigrationStep {
-            from: 8,
-            to: 9,
-            apply: super::operations::migrate_v8_to_v9,
-        },
-    ];
-    assert!(open_database_with_migrations(&root, &CorePolicy::default(), &registry).is_ok());
+fn schema_initializes_under_required_connection_safety_policy() {
+    let mut db = Connection::open_in_memory().unwrap();
+    configure_connection(&db).unwrap();
+    initialize_schema_with_hook(&mut db, || Ok(())).unwrap();
+    verify_pragmas(&db).unwrap();
 }
 
 #[cfg(unix)]
@@ -134,6 +67,99 @@ fn failed_initialization_rolls_back_file_backed_schema_and_markers() {
     assert_eq!(application_id, 0);
     assert_eq!(version, 0);
     assert_eq!(table_count, 0);
+}
+
+#[test]
+fn interrupted_first_init_after_wal_transition_recovers_cleanly_on_restart() {
+    for precreate_empty in [false, true] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root_path = directory.path().join("engine");
+        let root =
+            OwnedRoot::create_private(&root_path, RootPurpose::EngineData).expect("private root");
+        if precreate_empty {
+            root.write_atomic(&RelativePath::parse(DATABASE_NAME).unwrap(), &[])
+                .expect("zero-byte database");
+        }
+
+        assert!(matches!(
+            open_database_with_init_hook(&root, &CorePolicy::default(), || Err(
+                CoreError::StoreUnavailable
+            )),
+            Err(CoreError::StoreUnavailable)
+        ));
+
+        // Canonical metadata.sqlite3 must remain absent/empty and without sidecars
+        // after an interruption between PRAGMA journal_mode=WAL and schema commit.
+        if precreate_empty {
+            assert_eq!(
+                std::fs::metadata(root_path.join(DATABASE_NAME))
+                    .expect("zero-byte canonical db")
+                    .len(),
+                0
+            );
+        } else {
+            assert!(!root_path.join(DATABASE_NAME).exists());
+        }
+        assert!(!root_path.join(format!("{DATABASE_NAME}-wal")).exists());
+        assert!(!root_path.join(format!("{DATABASE_NAME}-shm")).exists());
+        assert!(root_path.join("metadata.sqlite3.init").exists());
+
+        // Normal restart recovers cleanly without stranding the root.
+        let connection = open_database(&root, &CorePolicy::default()).expect("restart recovery");
+        let app_id: i64 = connection
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .expect("application_id");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        let active_sessions: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM service_sessions WHERE termination='active'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("active sessions");
+        let total_sessions: i64 = connection
+            .query_row("SELECT count(*) FROM service_sessions", [], |row| {
+                row.get(0)
+            })
+            .expect("total sessions");
+        assert_eq!(app_id, APPLICATION_ID);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(active_sessions, 1);
+        assert_eq!(total_sessions, 1);
+        assert!(!root_path.join("metadata.sqlite3.init").exists());
+        assert!(!root_path.join("metadata.sqlite3.init-wal").exists());
+        assert!(!root_path.join("metadata.sqlite3.init-shm").exists());
+    }
+}
+
+#[test]
+fn compatible_reopen_cleans_up_leftover_init_staging_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root_path = directory.path().join("engine");
+    let root =
+        OwnedRoot::create_private(&root_path, RootPurpose::EngineData).expect("private root");
+    drop(open_database(&root, &CorePolicy::default()).expect("initial open"));
+
+    for name in [
+        "metadata.sqlite3.init",
+        "metadata.sqlite3.init-wal",
+        "metadata.sqlite3.init-shm",
+    ] {
+        root.write_atomic(&RelativePath::parse(name).unwrap(), b"stale staging bytes")
+            .expect("plant stale staging file");
+    }
+
+    let reopened = open_database(&root, &CorePolicy::default()).expect("reopen cleans staging");
+    drop(reopened);
+    assert!(!root_path.join("metadata.sqlite3.init").exists());
+    assert!(!root_path.join("metadata.sqlite3.init-wal").exists());
+    assert!(!root_path.join("metadata.sqlite3.init-shm").exists());
 }
 
 #[test]
@@ -240,133 +266,6 @@ fn native_signal_reuses_an_already_accepted_api_shutdown_coordinator() {
         })
         .expect("internal signal operations");
     assert_eq!(internal_rows, 0, "the race must not create a second intent");
-}
-
-#[test]
-fn failed_migration_keeps_consistent_backup_and_original_store() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("migration-root");
-    let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).expect("private root");
-    let lease = AuthorityLease::acquire(&root).expect("authority");
-    let store = Store::open(root, lease, &CorePolicy::default()).expect("create v1 store");
-    drop(store);
-
-    let root = OwnedRoot::open(&path, RootPurpose::EngineData).expect("reopen root");
-    let _lease = AuthorityLease::acquire(&root).expect("reacquire authority");
-    let mut connection = Connection::open(path.join(DATABASE_NAME)).expect("open v1");
-    let migrations = [
-        MigrationStep {
-            from: SCHEMA_VERSION,
-            to: SCHEMA_VERSION + 1,
-            apply: add_temporary_migration_table,
-        },
-        MigrationStep {
-            from: SCHEMA_VERSION + 1,
-            to: SCHEMA_VERSION + 2,
-            apply: injected_migration_failure,
-        },
-    ];
-    assert_eq!(
-        run_migrations(&mut connection, &root, &migrations),
-        Err(CoreError::StoreUnavailable)
-    );
-    let original_version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("original version");
-    assert_eq!(original_version, SCHEMA_VERSION);
-    let temporary_table_count: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='temporary_migration_probe'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("migration table count");
-    assert_eq!(temporary_table_count, 0);
-
-    let backup_name = recovery_backup_for_version(SCHEMA_VERSION + 2).unwrap();
-    let backup_path = root.path_for_native_vfs(&backup_name);
-    assert!(
-        root.file_metadata(&backup_name)
-            .expect("protected backup")
-            .length
-            > 0
-    );
-    let backup = Connection::open(backup_path).expect("retained backup");
-    let integrity: String = backup
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .expect("backup integrity");
-    assert_eq!(integrity, "ok");
-    let backup_version: i64 = backup
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("backup version");
-    assert_eq!(backup_version, SCHEMA_VERSION);
-}
-
-#[test]
-fn schema_v1_store_migrates_additively_before_shutdown_recovery() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let root_path = directory.path().join("legacy-root");
-    let root =
-        OwnedRoot::create_private(&root_path, RootPurpose::EngineData).expect("protected root");
-    let lease = AuthorityLease::acquire(&root).expect("initial authority");
-    let store = Store::open(root, lease, &CorePolicy::default()).expect("initial store");
-    let identity = store.identity().expect("initial identity");
-    drop(store);
-
-    let root = OwnedRoot::create_private(&root_path, RootPurpose::EngineData).expect("reopen root");
-    let database_path =
-        root.path_for_native_vfs(&RelativePath::parse(DATABASE_NAME).expect("database path"));
-    let connection = Connection::open(&database_path).expect("legacy database");
-    assert_eq!(
-        read_identity(&connection).expect("legacy identity"),
-        identity
-    );
-    connection
-        .execute_batch(
-            "DROP TABLE results; DROP TABLE result_files; DROP TABLE publication_allocations; DROP TABLE publication_sequence; DROP TABLE job_events; DROP TABLE resource_reservations; DROP TABLE job_attempts; DROP TABLE retry_bindings; DROP TABLE job_execution; DROP TABLE client_authorizations; DROP TABLE job_inputs; DROP TABLE submission_bindings; DROP TABLE job_acceptance_events; DROP TABLE jobs; DROP TABLE job_sequence; DROP TABLE engine_clock; DROP TABLE captured_inputs;
-                 DROP TABLE input_upload_reservations;
-                 DROP TABLE internal_shutdowns;
-                 ALTER TABLE credentials DROP COLUMN grant_policy;
-                 PRAGMA user_version=1;",
-        )
-        .expect("shape schema-v1 fixture");
-    drop(connection);
-
-    let lease = AuthorityLease::acquire(&root).expect("legacy authority");
-    let store = Store::open(root, lease, &CorePolicy::default())
-        .expect("production startup migrates before recovery");
-    let migrated_identity = store.identity().expect("migrated identity");
-    drop(store);
-
-    let connection = Connection::open(&database_path).expect("migrated database");
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("migrated version");
-    assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(migrated_identity.installation_id, identity.installation_id);
-    assert_ne!(migrated_identity.instance_id, identity.instance_id);
-    assert_eq!(
-        read_identity(&connection).expect("recovered identity"),
-        migrated_identity
-    );
-    let table_count: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='internal_shutdowns'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("internal shutdown table");
-    assert_eq!(table_count, 1);
-    let backup = root_path.join(
-        recovery_backup_for_version(SCHEMA_VERSION)
-            .unwrap()
-            .as_str(),
-    );
-    let backup = Connection::open(backup).expect("retained v1 recovery backup");
-    let backup_version: i64 = backup
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("backup version");
-    assert_eq!(backup_version, 1);
 }
 
 #[test]

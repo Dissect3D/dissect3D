@@ -14,17 +14,17 @@ auth setup/status/revoke, and read-only model/runtime/task support discovery.
 submission grants; it does not upgrade an existing profile. Bounded durable
 queued submission, exact-request recovery and creator-private list/show are
 implemented. The normal production catalog is empty, so it supplies no prepared
-support for new jobs. Explicitly prepared CPU test support exercises those paths
-in a separate maintainer host.
-Discovery describes declared support, not installed or validated inference.
-Production model preparation, inference, production worker execution and result publication,
-graphical clients, plugins, and installers remain unimplemented.
+support for new jobs. Controlled tests prepare a declared profile, launch its
+managed Python worker, and download verified results through the local API.
+A separate maintainer host provides CPU fixture workers.
+The engine serves managed preparation and verification operations. For a catalog
+with a compatible, declared profile it stages digest-pinned components, verifies
+the installed files, and records readiness in the Store. The shipped catalog
+contains no models or runtime packages. Graphical clients, plugins, installers,
+and model inference qualification remain open.
 
-Worker execution and result publication exist as engine code that only an
-explicit maintainer test host runs. The maintainers' feature records hold exact
-contents, recorded evidence and open gates; they are not needed to build or
-verify the code. Recorded tests and explicit test support do not establish
-accepted platform or model support.
+The maintainers' feature records identify the tested code, host, and fixture
+for each acceptance result.
 
 - **Normal engine.** Dispatch is inactive: no worker runs and nothing is
   published. On both Unix and Windows it serves read-only committed-result
@@ -36,12 +36,25 @@ accepted platform or model support.
   Object, macOS conservative supervision), supervise it through a bounded
   private protocol, confirm cleanup, then validate and publish its output.
   Cancellation, linked retry, shutdown and restart reconciliation are
-  implemented there. The store uses feature schema v8.
+  implemented there, alongside the three CPU reference adapter packages
+  (`--python-bin` / `--catalog-package`). Both normal and `test-support` builds
+  use preparation format v2 (`0x44334442`, schema version 2, `CR-SM-05`).
+  They refuse consolidated v1 and other incompatible stores before opening
+  them for writing. The FEAT-07b `C-01` closure applies to the earlier v1 baseline.
 - **Windows.** Native Windows 10 Pro 22H2 (`10.0.19045.6466`, x86-64)
-  controlled-spine parity is implemented and verified across the workspace test
-  graphs and live `test.mesh-copy@fixture-r2` CLI/provider/matrix suites. Real
-  model preparation, NVIDIA CUDA inference, installers, and physical power-loss
-  durability remain open.
+  controlled-spine parity (`PH-2-PRE`) and the scoped native Windows adapter
+  foundation (`FEAT-15` Group A, conformance kit 1.1) are verified across the
+  workspace test graphs and live `test.mesh-copy@fixture-r2` / reference-adapter
+  suites. Offline execution uses Dissect3D's application-level offline
+  execution boundary (explicit preparation-only downloads, engine-set offline
+  env vars including `HF_HUB_OFFLINE=1`, adapter `local_files_only=True`,
+  Python adapter-host network guard, and atomic Job containment; OS-enforced
+  WFP network blocking was deleted on 2026-12-10). Conformance kit 1.2 checks
+  this boundary with the CPU reference adapters. The guard covers Python socket
+  connects and is not an OS firewall. Exact-profile production
+  qualification (`FEAT-08a` / `FEAT-12`), ordinary model support, NVIDIA CUDA
+  inference, installers, and physical power-loss durability remain separate
+  open gates.
 - **macOS.** Worker trees that never fork reach confirmed cleanup in native
   tests; a tree that forks is reported as unconfirmed until forked-descendant
   closure is implemented.
@@ -49,7 +62,10 @@ accepted platform or model support.
 - **CLI execution and controlled-spine proof (`CJ-G1`).** The CLI implements
   `auth setup --execution-access`, `auth authorize --execution-access`,
   foreground `run` (with `--output DIR`, `--execution-timeout-ms`,
-  `--observe-timeout-ms`, two-stage Ctrl+C, and inert Esc),
+  `--observe-timeout-ms`, two-stage Ctrl+C, and conditional interactive `Esc`
+  detachment on supported interactive terminals — inert before acceptance,
+  during cancel-wait, and on unsupported/noninteractive terminals; native
+  Windows and WSL2 verified, native macOS and bare-metal Ubuntu gates open),
   `jobs watch|wait|cancel|retry`, and execution/retry `jobs recover`. Against
   the explicit `test-support` host (`execution_test_host` provisioned via
   `execution_fixture_tool enroll-and-export`), the complete controlled

@@ -55,7 +55,8 @@ impl PublicationCommit {
             && generated_name(&self.publication_id, "pub_")
             && (1..=16).contains(&self.manifest_version.len())
             && i64::try_from(self.published_at_ms).is_ok()
-            && (2..=17).contains(&self.files.len())
+            && (2..=crate::domain::publication_policy::PART_SET_COMMIT_FILES_MAX)
+                .contains(&self.files.len())
             && self.files.iter().all(|file| {
                 (generated_name(&file.object_name, "art_")
                     || generated_name(&file.object_name, "pub_"))

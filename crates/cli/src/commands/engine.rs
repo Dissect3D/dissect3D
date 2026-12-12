@@ -389,6 +389,7 @@ fn with_known_shutdown_receipt(
             "process_exit_confirmed": false,
             "pending_record_saved": true
         })),
+        ..Default::default()
     }));
     error
 }

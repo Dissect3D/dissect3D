@@ -1,0 +1,1176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dissect3d:worker-execution:we-0.1:worker",
+  "title": "Private closed frame variants; sequencing and authority require supervisor tests",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "hello"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "worker_build_sha256",
+            "adapter_id",
+            "adapter_revision",
+            "features"
+          ],
+          "properties": {
+            "worker_build_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "adapter_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "adapter_revision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "features": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "command_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "configure"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resolution_handle",
+            "features",
+            "limits"
+          ],
+          "properties": {
+            "resolution_handle": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "features": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "frame_bytes",
+                "buffered_frames"
+              ],
+              "properties": {
+                "frame_bytes": {
+                  "type": "integer",
+                  "minimum": 256,
+                  "maximum": 65536
+                },
+                "buffered_frames": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 32
+                }
+              }
+            }
+          }
+        },
+        "command_id": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "configured"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "accepted"
+          ],
+          "properties": {
+            "accepted": {
+              "const": true
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "command_id",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "load"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resolution_handle",
+            "grant_id"
+          ],
+          "properties": {
+            "resolution_handle": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "grant_id": {
+              "type": "string",
+              "pattern": "^grt_[0-9a-f]{32}$"
+            },
+            "device_grant": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "device_id",
+                "accelerator_kind",
+                "memory_budget_bytes"
+              ],
+              "properties": {
+                "device_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "accelerator_kind": {
+                  "enum": [
+                    "cuda",
+                    "mps"
+                  ]
+                },
+                "memory_budget_bytes": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "command_id": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "loaded"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "grant_id",
+            "resolution_sha256"
+          ],
+          "properties": {
+            "grant_id": {
+              "type": "string",
+              "pattern": "^grt_[0-9a-f]{32}$"
+            },
+            "resolution_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "load_failed"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "command_id",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "execute"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "grant_id",
+            "inputs",
+            "output_staging_handle",
+            "effective_parameters_handle"
+          ],
+          "properties": {
+            "grant_id": {
+              "type": "string",
+              "pattern": "^grt_[0-9a-f]{32}$"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "role",
+                  "handle",
+                  "sha256",
+                  "byte_length"
+                ],
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "byte_length": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "output_staging_handle": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "effective_parameters_handle": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "device_grant": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "device_id",
+                "accelerator_kind",
+                "memory_budget_bytes"
+              ],
+              "properties": {
+                "device_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "accelerator_kind": {
+                  "enum": [
+                    "cuda",
+                    "mps"
+                  ]
+                },
+                "memory_budget_bytes": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "command_id": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "progress"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stage",
+            "fraction"
+          ],
+          "properties": {
+            "stage": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "fraction": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "candidate"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "description_handle",
+            "files"
+          ],
+          "properties": {
+            "description_handle": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "relative_name",
+                  "byte_length",
+                  "sha256"
+                ],
+                "properties": {
+                  "relative_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "byte_length": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                }
+              },
+              "minItems": 1,
+              "maxItems": 64
+            }
+          }
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "rejected"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "execution_failed"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "command_id",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "cancel"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "enum": [
+                "user_cancel",
+                "deadline",
+                "engine_shutdown"
+              ]
+            }
+          }
+        },
+        "command_id": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "cancel_ack"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "observed"
+          ],
+          "properties": {
+            "observed": {
+              "const": true
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "command_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "shutdown"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "command_id": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "released"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "grant_id"
+          ],
+          "properties": {
+            "grant_id": {
+              "type": "string",
+              "pattern": "^grt_[0-9a-f]{32}$"
+            }
+          }
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "shutdown_ack"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "observed"
+          ],
+          "properties": {
+            "observed": {
+              "const": true
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "command_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "ping"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {}
+        },
+        "command_id": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "pong"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {}
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "kind",
+        "session_id",
+        "message_id",
+        "payload",
+        "in_reply_to",
+        "job_id",
+        "attempt_id"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": "d3d-worker/1"
+        },
+        "kind": {
+          "const": "release_failed"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{32}$"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^msg_[0-9a-f]{32}$"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "const": "network_denied"
+            }
+          }
+        },
+        "in_reply_to": {
+          "type": "string",
+          "pattern": "^cmd_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        }
+      }
+    }
+  ],
+  "$comment": "ping is supervisor-to-worker in this revision. Protocol channels carry LF-terminated UTF-8 only, at most 65536 bytes including LF. Strict duplicate keys/finite numbers/stateful correlations are additional."
+}

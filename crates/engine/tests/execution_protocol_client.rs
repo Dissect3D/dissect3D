@@ -26,6 +26,12 @@ use tokio_rustls::{
     },
 };
 
+#[path = "execution_protocol_client/cli_results.rs"]
+mod cli_results;
+
+#[path = "execution_protocol_client/cli_handoff.rs"]
+mod cli_handoff;
+
 fn test_tls_acceptor() -> (Vec<u8>, TlsAcceptor) {
     let ca_key = KeyPair::generate().expect("test CA key");
     let mut ca_parameters = CertificateParams::default();
@@ -137,6 +143,57 @@ fn info() -> Exchange {
 fn legacy() -> Vec<u8> {
     br#"{ "api_version":"1.0","support_ref":"old","task":{"id":"copy","version":"1.0"},"inputs":{"mesh":[{"input_id":"inp_11111111111111111111111111111111"}]},"parameters":{"n":1e0},"required_features":[],"evaluation_consent":false }
 "#.to_vec()
+}
+
+#[tokio::test]
+async fn manifest_dispatch_preserves_legacy_bytes_and_rejects_unknown_required_features() {
+    const ID: &str = "res_11111111111111111111111111111111";
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../api/tests/fixtures/result_publication.json"
+    ))
+    .unwrap();
+    let manifest = fixture["complete_mesh_copy"].clone();
+    let legacy = serde_json::to_vec_pretty(&manifest).unwrap();
+    let mut unknown = manifest;
+    unknown["required_features"] = serde_json::json!(["result_publication.future-9.0"]);
+    let mut capabilities: serde_json::Value =
+        serde_json::from_slice(info().response.as_ref().unwrap()).unwrap();
+    capabilities["granted_operations"] = serde_json::json!(["engine.info", "results.show"]);
+    capabilities["result_publication"] = serde_json::json!({
+        "contract_version": "rp-0.1",
+        "operations": ["results.show"],
+        "limits": {"manifest_bytes_max": 262144},
+        "required_features": ["result_publication.rp-0.1"]
+    });
+    let manifest_reply = |body| Exchange {
+        path: "get /v1/results/res_11111111111111111111111111111111/manifest ",
+        negotiated: false,
+        body: vec![],
+        response: Some(body),
+        status: 200,
+    };
+    for (bytes, supported) in [
+        (legacy, true),
+        (serde_json::to_vec(&unknown).unwrap(), false),
+    ] {
+        let (client, server) = peer(vec![
+            Exchange {
+                response: Some(serde_json::to_vec(&capabilities).unwrap()),
+                ..info()
+            },
+            manifest_reply(bytes.clone()),
+        ])
+        .await;
+        let decoded = client.result_manifest_any(ID).await;
+        server.await.unwrap();
+        if supported {
+            let verified = decoded.unwrap();
+            assert!(matches!(verified.manifest, ParsedResultManifest::Rp01(_)));
+            assert_eq!(verified.raw_bytes, bytes);
+        } else {
+            assert!(matches!(decoded, Err(ClientError::Incompatible)));
+        }
+    }
 }
 
 #[tokio::test]

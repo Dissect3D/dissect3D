@@ -9,6 +9,7 @@ use super::results::{FileRole, generated_name};
 use super::results_commit::CommittedFile;
 use super::*;
 use crate::domain::SubmissionError;
+use crate::domain::publication_policy::ARTIFACT_BYTES_PER_ATTEMPT_MAX;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dissect3d_api::{
     ErrorCode, JobId, ResultAvailability, ResultPage, ResultSummary, ResultsQuery,
@@ -131,11 +132,12 @@ impl ResultCursor {
 #[derive(Clone, Debug)]
 pub(crate) struct RawResultRow {
     pub(crate) result_id: String,
+    pub(crate) publication_id: String,
     pub(crate) job_id: JobId,
     pub(crate) attempt_id: String,
     pub(crate) published_at_ms: u64,
     pub(crate) acceptance_sequence: i64,
-    pub(crate) files: Vec<CommittedFile>,
+    pub(crate) files: Vec<StoredResultFile>,
 }
 
 /// Captured creator-scoped result page before off-actor file availability checks.
@@ -211,6 +213,7 @@ pub(crate) struct StoredResultFile {
     pub(crate) file: CommittedFile,
     pub(crate) filename: String,
     pub(crate) media_type: String,
+    pub(crate) extended_artifact_profile: Option<(String, CommittedFile)>,
 }
 
 /// Creator-scoped storage usage snapshot from the Store actor.
@@ -331,9 +334,11 @@ fn list_results(
     let cursor = ResultCursor::open(&tx, auth, query.cursor, limit)?;
     let mut base_rows = {
         let mut statement = sql(tx.prepare(
-            "SELECT r.result_id,r.job_id,r.attempt_id,r.published_at_ms,j.acceptance_sequence
+            "SELECT r.result_id,r.job_id,r.attempt_id,r.published_at_ms,j.acceptance_sequence,
+                    a.publication_id
              FROM results r
              JOIN jobs j USING(job_id)
+             JOIN publication_allocations a USING(result_id)
              WHERE j.client_id=?1
                AND r.publication_sequence<=?2
                AND j.acceptance_sequence>?3
@@ -354,6 +359,7 @@ fn list_results(
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         ))?;
@@ -363,10 +369,12 @@ fn list_results(
     base_rows.truncate(usize::from(limit));
     let mut rows = Vec::with_capacity(base_rows.len());
     let mut files_stmt = sql(tx.prepare(
-        "SELECT object_name,role,byte_length,sha256 FROM result_files
+        "SELECT object_name,role,byte_length,sha256,filename,media_type FROM result_files
          WHERE result_id=?1 ORDER BY object_name",
     ))?;
-    for (result_id, raw_job_id, attempt_id, published_at_ms, acceptance_sequence) in base_rows {
+    for (result_id, raw_job_id, attempt_id, published_at_ms, acceptance_sequence, publication_id) in
+        base_rows
+    {
         let job_id = JobId::parse(raw_job_id).map_err(|_| CoreError::InvalidStore)?;
         let published_at_ms =
             u64::try_from(published_at_ms).map_err(|_| CoreError::InvalidStore)?;
@@ -376,24 +384,32 @@ fn list_results(
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
             ))
         }))?;
         let mut files = Vec::new();
         for file_row in file_rows {
-            let (object_name, role, byte_length, sha256) = sql(file_row)?;
-            files.push(CommittedFile {
-                object_name,
-                role: match role.as_str() {
-                    "artifact" => FileRole::Artifact,
-                    "manifest" => FileRole::Manifest,
-                    _ => return Err(CoreError::InvalidStore.into()),
+            let (object_name, role, byte_length, sha256, filename, media_type) = sql(file_row)?;
+            files.push(StoredResultFile {
+                file: CommittedFile {
+                    object_name,
+                    role: match role.as_str() {
+                        "artifact" => FileRole::Artifact,
+                        "manifest" => FileRole::Manifest,
+                        _ => return Err(CoreError::InvalidStore.into()),
+                    },
+                    byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+                    sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
                 },
-                byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
-                sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
+                filename,
+                media_type,
+                extended_artifact_profile: None,
             });
         }
         rows.push(RawResultRow {
             result_id,
+            publication_id,
             job_id,
             attempt_id,
             published_at_ms,
@@ -449,6 +465,7 @@ fn read_manifest_file(
         },
         filename,
         media_type,
+        extended_artifact_profile: None,
     })
 }
 
@@ -466,7 +483,7 @@ fn read_artifact_file(
     // exposed through public artifact reads.
     let row: Option<(String, String, String, i64, Vec<u8>)> = sql(tx
         .query_row(
-            "SELECT f.object_name,f.filename,f.media_type,f.byte_length,f.sha256
+            "SELECT f.result_id,f.filename,f.media_type,f.byte_length,f.sha256
              FROM result_files f
              JOIN results r USING(result_id)
              JOIN jobs j USING(job_id)
@@ -483,17 +500,44 @@ fn read_artifact_file(
             },
         )
         .optional())?;
-    let (object_name, filename, media_type, byte_length, sha256) =
-        row.ok_or(CoreError::NotFound)?;
+    let (result_id, filename, media_type, byte_length, sha256) = row.ok_or(CoreError::NotFound)?;
+    let byte_length = u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?;
+    let extended_artifact_profile = if byte_length > ARTIFACT_BYTES_PER_ATTEMPT_MAX {
+        let manifest: Option<(String, i64, Vec<u8>)> = sql(tx
+            .query_row(
+                "SELECT f.object_name,f.byte_length,f.sha256
+                 FROM result_files f
+                 JOIN publication_allocations a USING(result_id)
+                 WHERE f.result_id=?1 AND f.role='manifest' AND f.object_name=a.publication_id",
+                [&result_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional())?;
+        match manifest {
+            Some((object_name, byte_length, sha256)) => Some((
+                result_id,
+                CommittedFile {
+                    object_name,
+                    role: FileRole::Manifest,
+                    byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+                    sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
+                },
+            )),
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(StoredResultFile {
         file: CommittedFile {
-            object_name,
+            object_name: artifact_id.to_owned(),
             role: FileRole::Artifact,
-            byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+            byte_length,
             sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
         },
         filename,
         media_type,
+        extended_artifact_profile,
     })
 }
 

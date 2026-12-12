@@ -8,6 +8,22 @@ pub(super) fn exact_keys(value: &Value, keys: &[&str]) -> bool {
     };
     map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key))
 }
+pub(super) fn require_keys_with_optional(
+    value: &Value,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), CatalogError> {
+    let map = value.as_object().ok_or(CatalogError::InvalidPackage)?;
+    if required.iter().all(|key| map.contains_key(*key))
+        && map
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+    {
+        Ok(())
+    } else {
+        Err(CatalogError::InvalidPackage)
+    }
+}
 pub(super) fn require_keys(value: &Value, keys: &[&str]) -> Result<(), CatalogError> {
     if exact_keys(value, keys) {
         Ok(())

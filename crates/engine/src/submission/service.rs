@@ -1,7 +1,7 @@
 //! Engine-owned submission orchestration; files never cross into the actor.
 
 use super::SubmissionError;
-use super::admission::{AdmissionError, PreparedAdmission, build_candidate};
+use super::admission::{AdmissionError, PreparedAdmission, PreparedAdmissionSet, build_candidate};
 use super::equivalence::SubmittedJobRequest;
 use crate::{AuthContext, Store, support::Catalog};
 use dissect3d_api::{AcceptanceReceipt, ErrorCode, IdempotencyKey, JobRequest};
@@ -21,19 +21,40 @@ pub(crate) struct SubmissionService {
     store: Arc<Store>,
     root: Arc<OwnedRoot>,
     catalog: Arc<Catalog>,
-    prepared: Option<PreparedAdmission>,
+    prepared: PreparedAdmissionSet,
     inputs: Arc<crate::inputs::InputService>,
     jobs: Arc<crate::jobs::JobsService>,
     validation: Arc<Semaphore>,
     keys: Mutex<KeyGates>,
+    /// C-07 admission for production (non-test-only) selections.
+    preparation: Option<Arc<crate::preparation::PreparationService>>,
 }
 
 impl SubmissionService {
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn new(
         store: Arc<Store>,
         root: Arc<OwnedRoot>,
         catalog: Arc<Catalog>,
-        prepared: Option<PreparedAdmission>,
+        prepared: Option<super::admission::PreparedAdmission>,
+        inputs: Arc<crate::inputs::InputService>,
+        jobs: Arc<crate::jobs::JobsService>,
+    ) -> Self {
+        Self::with_prepared_set(
+            store,
+            root,
+            catalog,
+            prepared.into_iter().collect(),
+            inputs,
+            jobs,
+        )
+    }
+
+    pub(crate) fn with_prepared_set(
+        store: Arc<Store>,
+        root: Arc<OwnedRoot>,
+        catalog: Arc<Catalog>,
+        prepared: PreparedAdmissionSet,
         inputs: Arc<crate::inputs::InputService>,
         jobs: Arc<crate::jobs::JobsService>,
     ) -> Self {
@@ -48,7 +69,17 @@ impl SubmissionService {
             jobs,
             validation: Arc::new(Semaphore::new(2)),
             keys: Mutex::new(BTreeMap::new()),
+            preparation: None,
         }
+    }
+
+    /// Run the C-07 gate before durable acceptance of production selections.
+    pub(crate) fn with_preparation_gate(
+        mut self,
+        preparation: Arc<crate::preparation::PreparationService>,
+    ) -> Self {
+        self.preparation = Some(preparation);
+        self
     }
 
     async fn probe(
@@ -92,8 +123,17 @@ impl SubmissionService {
         key: IdempotencyKey,
         source: dissect3d_api::JobId,
     ) -> Result<dissect3d_api::ExecutionAcceptance, SubmissionError> {
+        let live_readiness = self.preparation.clone().map(|preparation| {
+            let catalog = self.catalog.clone();
+            let check: crate::store::retry::LiveReadinessCheck = Arc::new(move |retained| {
+                catalog.matches_snapshot(&retained.selection)
+                    && preparation.prepared_execution(retained).is_ok()
+            });
+            check
+        });
         let prerequisites = crate::store::retry::RetryPrerequisites {
-            prepared: self.prepared.clone(),
+            live_readiness,
+            prepared: self.prepared.retry_selections(),
             reconciled: self.inputs.is_reconciled() && self.jobs.is_reconciled(),
         };
         let store = self.store.clone();
@@ -208,17 +248,43 @@ impl SubmissionService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionError::from(ErrorCode::CapacityExceeded))?;
-        let prepared = self
-            .prepared
-            .clone()
-            .ok_or_else(|| SubmissionError::from(ErrorCode::NotPrepared))?;
+        let prepared = self.prepared.clone();
         let store = self.store.clone();
         let root = self.root.clone();
         let catalog = self.catalog.clone();
+        let preparation = self.preparation.clone();
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let production;
+            let prepared = match prepared.for_request(&catalog, request.base()) {
+                Ok(prepared) => prepared,
+                // C-07: an unprepared production selection reports its gate
+                // tier (for example `incompatible_profile`) before
+                // `not_prepared`. Prepared admissions were admitted by their
+                // preparation owner.
+                Err(
+                    error @ (AdmissionError::NotPrepared | AdmissionError::UnsupportedSelection),
+                ) => {
+                    let Some(preparation) = &preparation else {
+                        return Err(admission_error(error));
+                    };
+                    let Some((selection, readiness)) = preparation
+                        .admit_job(&auth, request.base())
+                        .map_err(SubmissionError::from)?
+                    else {
+                        return Err(admission_error(error));
+                    };
+                    production = PreparedAdmission::from_verified_profile(
+                        selection,
+                        readiness,
+                        &catalog.revision,
+                    );
+                    &production
+                }
+                Err(error) => return Err(admission_error(error)),
+            };
             let ids = request
                 .base()
                 .inputs
@@ -242,10 +308,10 @@ impl SubmissionService {
                 .map_err(|_| SubmissionError::from(ErrorCode::InvalidRequest))?;
             let candidate = match &request {
                 SubmittedJobRequest::Legacy(r) => {
-                    build_candidate(&catalog, &prepared, r, size, pins, readers)
+                    build_candidate(&catalog, prepared, r, size, pins, readers)
                 }
                 SubmittedJobRequest::Execution(r) => super::admission::build_execution_candidate(
-                    &catalog, &prepared, r, size, pins, readers,
+                    &catalog, prepared, r, size, pins, readers,
                 ),
             }
             .map_err(admission_error)?;

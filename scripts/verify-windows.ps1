@@ -2,9 +2,11 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows.ps1
 #
-# Non-interactive. Runs the protected-input check, formatting, the build, the
-# three strict Clippy graphs and the three test graphs (default workspace,
-# engine test-support, platform native-test-hooks). Every step runs even after
+# Non-interactive. Runs the protected-input check, formatting, the build
+# (including the console interrupt probe example that the platform
+# `windows_console_interrupt` test launches), the three strict Clippy graphs
+# and the three test graphs (default workspace, engine test-support, platform
+# native-test-hooks). Every step runs even after
 # a failure; a short summary follows and the exit status is non-zero if any
 # step failed. Prerequisites are the README's: the pinned Rust toolchain, MSVC
 # Build Tools with the Windows SDK, and Python 3.
@@ -114,6 +116,7 @@ Step 'protected inputs' { & $Python -B scripts/verify_protected_inputs.py }
 Step 'fmt' { & cargo fmt --all -- --check }
 Step 'build workspace' { & cargo build --workspace --locked }
 Step 'build test-support examples' { & cargo build -p dissect3d-engine --features test-support --examples --locked }
+Step 'build console interrupt probe' { & cargo build -p dissect3d-platform --example console_interrupt_probe --locked }
 Step 'clippy default' { & cargo clippy --workspace --all-targets --locked -- -D warnings }
 Step 'clippy engine test-support' { & cargo clippy -p dissect3d-engine --all-targets --features test-support --locked -- -D warnings }
 Step 'clippy platform native-test-hooks' { & cargo clippy -p dissect3d-platform --all-targets --features native-test-hooks --locked -- -D warnings }

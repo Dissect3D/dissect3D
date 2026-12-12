@@ -138,12 +138,15 @@ mod nvml {
     type GetName = unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int;
     type GetDriverVersion = unsafe extern "C" fn(*mut c_char, c_uint) -> c_int;
     type GetMemory = unsafe extern "C" fn(Device, *mut Memory) -> c_int;
+    type GetUuid = unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int;
 
     const SUCCESS: c_int = 0;
     /// `NVML_DEVICE_NAME_V2_BUFFER_SIZE`.
     const NAME_BUFFER: usize = 96;
     /// `NVML_SYSTEM_DRIVER_VERSION_BUFFER_SIZE`.
     const DRIVER_BUFFER: usize = 80;
+    /// `NVML_DEVICE_UUID_V2_BUFFER_SIZE`.
+    const UUID_BUFFER: usize = 96;
     const MAX_DEVICES: c_uint = 64;
 
     /// Resolved NVML entry points. Constructed only by [`Api::load`], which
@@ -156,6 +159,8 @@ mod nvml {
         name: GetName,
         driver_version: GetDriverVersion,
         memory: GetMemory,
+        /// Optional: a driver without it reports no physical identity.
+        uuid: Option<GetUuid>,
         _library: &'library Library,
     }
 
@@ -171,6 +176,7 @@ mod nvml {
                 symbol(c"nvmlSystemGetDriverVersion")?,
                 symbol(c"nvmlDeviceGetMemoryInfo")?,
             );
+            let uuid = symbol(c"nvmlDeviceGetUUID");
             // SAFETY: each address is the non-null export of that name, and
             // each type matches the documented NVML C prototype of that
             // function; C and the platform's C convention coincide here.
@@ -185,6 +191,7 @@ mod nvml {
                         driver_version,
                     ),
                     memory: std::mem::transmute::<*const c_void, GetMemory>(memory),
+                    uuid: uuid.map(|uuid| std::mem::transmute::<*const c_void, GetUuid>(uuid)),
                     _library: library,
                 })
             }
@@ -252,6 +259,7 @@ mod nvml {
                 return failed;
             }
             devices.push(NativeDeviceSnapshot {
+                physical_id: uuid(api, device),
                 device_id: format!("cuda:{index}"),
                 accelerator_kind: "cuda",
                 name: buffer_text(&name),
@@ -265,6 +273,21 @@ mod nvml {
             });
         }
         NativeProbeSnapshot::Ok(devices)
+    }
+
+    /// The device's raw NVML UUID text, read from the same `device` handle as
+    /// its memory counters, or `None` when the driver cannot report one. The
+    /// engine normalizes and validates it.
+    fn uuid(api: &Api<'_>, device: Device) -> Option<String> {
+        let read = api.uuid?;
+        let mut text = [0 as c_char; UUID_BUFFER];
+        // SAFETY: `device` is a live handle from nvmlDeviceGetHandleByIndex_v2
+        // under the caller's successful init, and `text` is a writable buffer
+        // of exactly the passed length.
+        if unsafe { read(device, text.as_mut_ptr(), UUID_BUFFER as c_uint) } != SUCCESS {
+            return None;
+        }
+        Some(buffer_text(&text)).filter(|text| !text.is_empty())
     }
 }
 
@@ -394,6 +417,7 @@ mod metal {
             pop(pool);
         }
         NativeProbeSnapshot::Ok(vec![NativeDeviceSnapshot {
+            physical_id: None,
             device_id: "mps:0".into(),
             accelerator_kind: "mps",
             name,

@@ -270,5 +270,7 @@ impl ResultManifest {
     }
 }
 
+mod part_set;
+pub use part_set::*;
 mod read;
 pub use read::*;

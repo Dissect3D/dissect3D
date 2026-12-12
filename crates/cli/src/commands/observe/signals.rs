@@ -60,6 +60,67 @@ fn signal_setup_error() -> CommandError {
     }
 }
 
+/// Retains a native Ctrl+C subscription across successive awaits.
+pub(crate) struct CtrlCListener {
+    #[cfg(unix)]
+    signal: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    signal: tokio::signal::windows::CtrlC,
+}
+
+impl CtrlCListener {
+    pub(crate) fn install() -> Result<Self, CommandError> {
+        #[cfg(unix)]
+        {
+            let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|_| CommandError {
+                    category: "internal_error",
+                    message: "Failed to install interrupt signal handler",
+                    exit_code: 19,
+                    context: None,
+                })?;
+            Ok(Self { signal })
+        }
+        #[cfg(windows)]
+        {
+            let signal = tokio::signal::windows::ctrl_c().map_err(|_| CommandError {
+                category: "internal_error",
+                message: "Failed to install console interrupt handler",
+                exit_code: 19,
+                context: None,
+            })?;
+            Ok(Self { signal })
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) {
+        let _ = self.signal.recv().await;
+    }
+}
+
+/// A single native subscription can follow a command across observation phases.
+pub(crate) struct ObservationSignals {
+    pub(crate) ctrl_c: CtrlCListener,
+    pub(crate) terminate: TerminationSignals,
+}
+
+impl ObservationSignals {
+    pub(crate) fn install() -> Result<Self, CommandError> {
+        let _ = dissect3d_platform::enable_console_ctrl_c();
+        Ok(Self {
+            ctrl_c: CtrlCListener::install()?,
+            terminate: TerminationSignals::install()?,
+        })
+    }
+
+    pub(crate) async fn interrupted(&mut self) {
+        tokio::select! {
+            () = self.ctrl_c.recv() => {}
+            () = self.terminate.recv() => {}
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "signals_tests.rs"]
 mod tests;

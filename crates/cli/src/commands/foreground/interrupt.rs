@@ -38,6 +38,10 @@ impl InterruptStateMachine {
         };
     }
 
+    pub(crate) fn can_esc_detach(&self) -> bool {
+        matches!(self.phase, ForegroundPhase::Accepted(_))
+    }
+
     pub(crate) fn on_accepted(&mut self, job_id: JobId) -> Option<InterruptAction> {
         match &self.phase {
             ForegroundPhase::InFlight {

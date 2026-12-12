@@ -1,7 +1,9 @@
 //! Test-only scripted worker over in-memory streams. It exercises the codec,
 //! legality and supervisor; it is not a provider, a process or cleanup proof.
 use super::legality::SessionIdentity;
-use super::supervisor::{LaunchFailure, LaunchLedger, Launched, SupervisedProcess, WorkerLauncher};
+use super::supervisor::{
+    LaunchFailure, LaunchLedger, Launched, StartGateFailed, SupervisedProcess, WorkerLauncher,
+};
 use crate::store::CoreError;
 use crate::store::cleanup::{CleanupEvidence, test_identity};
 use crate::store::launch_identity::LaunchRecord;
@@ -41,6 +43,24 @@ pub(crate) enum LaunchMode {
     Uncertain,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseBehavior {
+    Legacy,
+    Complete,
+    Early,
+    Duplicate,
+    LateGarbage,
+    AckWithoutRelease,
+    WrongGrant,
+    WrongSuccessReply,
+    OpenAfterAck,
+    Denied,
+    WrongReply,
+    Missing,
+    Malformed,
+    Hang,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Behavior {
     pub(crate) session_override: Option<&'static str>,
@@ -49,9 +69,12 @@ pub(crate) struct Behavior {
     pub(crate) on_execute: OnExecute,
     pub(crate) pong: bool,
     pub(crate) cancel_ack: bool,
+    pub(crate) release: ReleaseBehavior,
     pub(crate) candidate_after_cancel: bool,
     /// Bytes written to diagnostics before the execution report.
     pub(crate) diagnostics: usize,
+    /// Exact diagnostic text written before the execution report.
+    pub(crate) diagnostic_text: &'static str,
     /// Candidate payload to report instead of the built-in one.
     pub(crate) candidate: Option<Value>,
 }
@@ -64,8 +87,10 @@ impl Default for Behavior {
             on_execute: OnExecute::Candidate,
             pong: true,
             cancel_ack: true,
+            release: ReleaseBehavior::Legacy,
             candidate_after_cancel: false,
             diagnostics: 0,
+            diagnostic_text: "",
             candidate: None,
         }
     }
@@ -78,7 +103,10 @@ pub(crate) struct Record {
     pub(crate) executes: AtomicU32,
     pub(crate) pings: AtomicU32,
     pub(crate) shutdowns: AtomicU32,
+    pub(crate) early_release_sent: AtomicU32,
     pub(crate) terminations: AtomicU32,
+    pub(crate) gate_opens: AtomicU32,
+    pub(crate) gate_abandons: AtomicU32,
     pub(crate) cancels: Mutex<Vec<String>>,
 }
 impl Record {
@@ -95,6 +123,8 @@ pub(crate) struct FakeLauncher {
     pub(crate) record: Arc<Record>,
     pub(crate) mode: LaunchMode,
     pub(crate) cleanup: Result<(), CleanupFault>,
+    /// Injected start-gate write failure (not an OS observation).
+    pub(crate) gate: Result<(), StartGateFailed>,
 }
 impl FakeLauncher {
     pub(crate) fn new(behavior: Behavior) -> (Self, Arc<Record>) {
@@ -105,6 +135,7 @@ impl FakeLauncher {
                 record: Arc::clone(&record),
                 mode: LaunchMode::Ok,
                 cleanup: Ok(()),
+                gate: Ok(()),
             },
             record,
         )
@@ -116,8 +147,16 @@ pub(crate) struct FakeProcess {
     worker: tokio::task::AbortHandle,
     cleanup: Result<(), CleanupFault>,
     identity: WorkerIdentity,
+    gate: Result<(), StartGateFailed>,
 }
 impl SupervisedProcess for FakeProcess {
+    fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
+        self.record.gate_opens.fetch_add(1, Ordering::SeqCst);
+        self.gate
+    }
+    fn abandon_start_gate(&mut self) {
+        self.record.gate_abandons.fetch_add(1, Ordering::SeqCst);
+    }
     fn identity(&self) -> WorkerIdentity {
         self.identity.clone()
     }
@@ -214,6 +253,7 @@ impl WorkerLauncher for FakeLauncher {
                 worker: task.abort_handle(),
                 cleanup: self.cleanup,
                 identity: test_identity(&session.session_id, "fake"),
+                gate: self.gate,
             },
             control_from_worker: engine_read,
             control_to_worker: engine_write,
@@ -269,11 +309,15 @@ async fn run(
         &scoped(None),
     );
     let (reader, mut writer) = tokio::io::split(control);
+    let mut features = vec!["cooperative_cancel"];
+    if behavior.release != ReleaseBehavior::Legacy {
+        features.push("release_outcome");
+    }
     let hello = json!({
         "worker_build_sha256": "a".repeat(64),
         "adapter_id": "test.mesh-copy",
         "adapter_revision": "fixture-r2",
-        "features": ["cooperative_cancel"],
+        "features": features,
     });
     if writer
         .write_all(&line(&session, "hello", hello, &[]))
@@ -332,8 +376,21 @@ async fn run(
                         .write_all(&vec![b'x'; behavior.diagnostics])
                         .await;
                 }
+                let _ = diagnostics
+                    .write_all(behavior.diagnostic_text.as_bytes())
+                    .await;
                 match behavior.on_execute {
-                    OnExecute::Candidate => out.push(candidate.clone()),
+                    OnExecute::Candidate => {
+                        out.push(candidate.clone());
+                        if behavior.release == ReleaseBehavior::Early {
+                            out.push(line(
+                                &session,
+                                "released",
+                                json!({"grant_id":identity.grant_id}),
+                                &scoped(None),
+                            ));
+                        }
+                    }
                     OnExecute::Fail => out.push(line(
                         &session,
                         "execution_failed",
@@ -392,6 +449,77 @@ async fn run(
             }
             "shutdown" => {
                 record.shutdowns.fetch_add(1, Ordering::SeqCst);
+                match behavior.release {
+                    ReleaseBehavior::Denied | ReleaseBehavior::WrongReply => {
+                        let correlation = if behavior.release == ReleaseBehavior::WrongReply {
+                            random_id("cmd_")
+                        } else {
+                            id.clone()
+                        };
+                        let report = line(
+                            &session,
+                            "release_failed",
+                            json!({"code":"network_denied"}),
+                            &scoped(Some(&correlation)),
+                        );
+                        let _ = writer.write_all(&report).await;
+                        return;
+                    }
+                    ReleaseBehavior::Complete
+                    | ReleaseBehavior::Duplicate
+                    | ReleaseBehavior::WrongSuccessReply
+                    | ReleaseBehavior::OpenAfterAck
+                    | ReleaseBehavior::WrongGrant
+                    | ReleaseBehavior::LateGarbage
+                    | ReleaseBehavior::AckWithoutRelease
+                    | ReleaseBehavior::Early => {
+                        let grant = if behavior.release == ReleaseBehavior::WrongGrant {
+                            random_id("grt_")
+                        } else {
+                            identity.grant_id.clone()
+                        };
+                        let reply = if behavior.release == ReleaseBehavior::WrongSuccessReply {
+                            random_id("cmd_")
+                        } else {
+                            id.clone()
+                        };
+                        let release = line(
+                            &session,
+                            "released",
+                            json!({"grant_id":grant}),
+                            &scoped(Some(&reply)),
+                        );
+                        if !matches!(
+                            behavior.release,
+                            ReleaseBehavior::Early | ReleaseBehavior::AckWithoutRelease
+                        ) {
+                            let _ = writer.write_all(&release).await;
+                        }
+                        let ack = line(
+                            &session,
+                            "shutdown_ack",
+                            json!({"observed":true}),
+                            &[("in_reply_to", id.into())],
+                        );
+                        let _ = writer.write_all(&ack).await;
+                        if behavior.release == ReleaseBehavior::OpenAfterAck {
+                            std::future::pending::<()>().await;
+                        }
+                        if behavior.release == ReleaseBehavior::Duplicate {
+                            let _ = writer.write_all(&release).await;
+                        } else if behavior.release == ReleaseBehavior::LateGarbage {
+                            let _ = writer.write_all(b"{partial").await;
+                        }
+                        return;
+                    }
+                    ReleaseBehavior::Missing => return,
+                    ReleaseBehavior::Malformed => {
+                        let _ = writer.write_all(b"{incomplete").await;
+                        return;
+                    }
+                    ReleaseBehavior::Hang => continue,
+                    ReleaseBehavior::Legacy => {}
+                }
                 out.push(line(
                     &session,
                     "shutdown_ack",
@@ -401,10 +529,14 @@ async fn run(
             }
             _ => {}
         }
+        let early = behavior.release == ReleaseBehavior::Early && command["kind"] == "execute";
         for bytes in out {
             if writer.write_all(&bytes).await.is_err() {
                 return;
             }
+        }
+        if early {
+            record.early_release_sent.fetch_add(1, Ordering::SeqCst);
         }
     }
 }

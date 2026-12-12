@@ -180,7 +180,7 @@ fn unsafe_colliding_or_unreported_names_refuse_the_candidate() {
 
 #[test]
 fn oversized_candidate_and_description_are_refused() {
-    let big = vec![b' '; MAX_BYTES + 1];
+    let big = vec![b' '; ARTIFACT_BYTES_PER_ATTEMPT_MAX as usize + 1];
     let a = attempt();
     a.write("mesh.obj", &big);
     a.write("output.json", DESCRIPTION);

@@ -1,6 +1,7 @@
 //! Private execution snapshots. SQL captures rows; bounded callers decode them.
 use super::*;
 use crate::domain::SubmissionError;
+use crate::domain::adapter_platform::ValidationFindings;
 use dissect3d_api::{
     CleanupStatus, ExecutionCancellation, ExecutionCleanup, ExecutionJobPage, ExecutionJobSnapshot,
     ExecutionJobState, ExecutionJobSummary, ExecutionOutcome, ExecutionPolicy, ExecutionRecord,
@@ -88,6 +89,8 @@ impl RawSummary {
 pub(super) struct RawSnapshot {
     summary: RawSummary,
     resolved: String,
+    /// `job_execution.validation_findings_json`; `NULL` when there are none.
+    findings: Option<String>,
     response_limit: usize,
 }
 impl ReadCommand {
@@ -136,7 +139,7 @@ fn read(
     sql(db
         .query_row(
             &format!(
-                "SELECT {SUMMARY_COLUMNS},j.resolved_json {SUMMARY_FROM}
+                "SELECT {SUMMARY_COLUMNS},j.resolved_json,e.validation_findings_json {SUMMARY_FROM}
                  WHERE j.job_id=?1 AND j.client_id=?2"
             ),
             rusqlite::params![id.as_str(), auth.client_id.as_str()],
@@ -144,6 +147,7 @@ fn read(
                 Ok(RawSnapshot {
                     summary: RawSummary::from_row(r)?,
                     resolved: r.get(16)?,
+                    findings: r.get(17)?,
                     response_limit,
                 })
             },
@@ -252,12 +256,19 @@ fn decode_summary(
             .transpose()?,
         outcome: row.outcome.as_ref().map(|code| ExecutionOutcome {
             code: code.clone(),
+            // These failures repeat on any retry of the same prepared
+            // selection (`MI-012`, `MI-007`, `CR-JL-02`, `CR-JL-04`).
             retryable: matches!(
                 state,
                 ExecutionJobState::Failed
                     | ExecutionJobState::Canceled
                     | ExecutionJobState::Interrupted
-            ),
+            ) && ![
+                dissect3d_api::UNDECLARED_CPU_FALLBACK_CODE,
+                dissect3d_api::NETWORK_DENIED_CODE,
+                dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE,
+            ]
+            .contains(&code.as_str()),
         }),
         storage_status: storage,
     };
@@ -272,6 +283,9 @@ fn decode(
         summary: decode_summary(&row.summary, blocker)?,
         resolved: dissect3d_api::decode_submission_json(row.resolved.as_bytes(), 262_144)
             .map_err(|_| CoreError::InvalidStore)?,
+        validation_findings: ValidationFindings::from_json_opt(row.findings.as_deref())
+            .map_err(|_| CoreError::InvalidStore)?
+            .into_vec(),
     };
     snapshot.validate().map_err(|_| CoreError::InvalidStore)?;
     if serde_json::to_vec(&snapshot)

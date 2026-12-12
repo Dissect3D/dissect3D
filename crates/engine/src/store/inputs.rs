@@ -357,6 +357,35 @@ pub(super) fn observe_wall_time_at(
     Ok(observed)
 }
 
+pub(super) fn check_preparation_space(
+    connection: &Connection,
+    available: u64,
+    already_reserved: u64,
+    requested: u64,
+) -> Result<(), CoreError> {
+    let (uploads, bytes): (i64, i64) = connection
+        .query_row(
+            "SELECT count(*), coalesce(sum(declared_length),0) FROM input_upload_reservations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    let uploads = u64::try_from(uploads).map_err(|_| CoreError::InvalidStore)?;
+    let bytes = u64::try_from(bytes).map_err(|_| CoreError::InvalidStore)?;
+    let fits = uploads
+        .checked_mul(UPLOAD_METADATA_RESERVE_BYTES)
+        .and_then(|size| size.checked_add(bytes))
+        .and_then(|size| size.checked_add(STORAGE_FREE_RESERVE_BYTES))
+        .and_then(|size| size.checked_add(already_reserved))
+        .and_then(|size| size.checked_add(requested))
+        .is_some_and(|size| available >= size);
+    if fits {
+        Ok(())
+    } else {
+        Err(CoreError::CapacityExceeded("storage_free_reserve_bytes"))
+    }
+}
+
 pub(super) fn reserve_upload(
     connection: &mut Connection,
     context: AuthContext,
@@ -364,7 +393,8 @@ pub(super) fn reserve_upload(
     media_type: &str,
     available_space_bytes: u64,
 ) -> Result<UploadReservation, CoreError> {
-    if !(1..=MAX_INPUT_BYTES).contains(&declared_length) || media_type != "application/octet-stream"
+    if !(1..=MAX_INPUT_BYTES).contains(&declared_length)
+        || !crate::domain::input_policy::ACCEPTED_INPUT_MEDIA_TYPES.contains(&media_type)
     {
         return Err(CoreError::Conflict);
     }

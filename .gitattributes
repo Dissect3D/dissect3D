@@ -8,6 +8,11 @@
 # Test fixtures are hashed or embedded byte for byte (include_bytes!, digests,
 # support-discovery vectors), so they stay LF even under Windows autocrlf.
 /crates/*/tests/fixtures/** text eol=lf
+# FEAT-15 reference adapter packages pin each document and adapter module by
+# SHA-256 (index.json, adapter.sha256), so their bytes stay LF everywhere.
+/adapters/reference/** text eol=lf
+# Conformance validates these schema copies against byte-exact SHA-256 pins.
+/dissect3d_conformance/schemas/** text eol=lf
 # These fixtures were recorded with CRLF (the worker-execution inventory hashes
 # illustrative-acceptance.json); keep their exact bytes.
 /crates/api/tests/fixtures/execution-info.json text eol=crlf

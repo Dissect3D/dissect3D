@@ -212,12 +212,65 @@ async fn authorize(
     // connection deadline closes the transport; never fabricate a rejection
     // while the engine-owned blocking handoff can still commit.
     if commit_capable(request.method(), request.uri().path()) {
-        return next.run(request).await;
+        return serve_authorized(request, next).await;
     }
-    match tokio::time::timeout(request_timeout, next.run(request)).await {
+    match tokio::time::timeout(request_timeout, serve_authorized(request, next)).await {
         Ok(response) => response,
         Err(_) => error_response(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true),
     }
+}
+
+async fn serve_authorized(request: Request<Body>, next: Next) -> Response {
+    #[cfg(feature = "test-support")]
+    let receipt_gate = {
+        let gates = request
+            .extensions()
+            .get::<Arc<crate::execution::polling_receipt_fixture::ReceiptGate>>()
+            .cloned();
+        if let Some(gate) = &gates
+            && *request.method() != Method::GET
+            && !gate
+                .clone()
+                .trace_mutation(request.method().as_str(), request.uri().path())
+                .await
+        {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::PersistenceUnavailable,
+                false,
+            );
+        }
+        // Hold only the committed submission's reply until released.
+        gates.filter(|_| request.method() == Method::POST && request.uri().path() == "/v1/jobs")
+    };
+    let response = serve_fixture_or_route(request, next).await;
+    #[cfg(feature = "test-support")]
+    if let Some(gate) = receipt_gate
+        && response.status().is_success()
+    {
+        gate.wait().await;
+    }
+    response
+}
+
+async fn serve_fixture_or_route(request: Request<Body>, next: Next) -> Response {
+    #[cfg(feature = "test-support")]
+    if let Some(fixture) = request
+        .extensions()
+        .get::<Arc<super::polling_fixture::PollingFixture>>()
+        .cloned()
+    {
+        return fixture.serve(request, next).await;
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(fixture) = request
+        .extensions()
+        .get::<Arc<super::polling_conflict_fixture::PollingConflictFixture>>()
+        .cloned()
+    {
+        return fixture.serve(request, next).await;
+    }
+    next.run(request).await
 }
 
 fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
@@ -270,7 +323,7 @@ fn commit_capable(method: &Method, path: &str) -> bool {
 
 /// The bounded diagnostic label of a request path; the method is recorded
 /// separately, so `jobs` covers both submission and listing.
-fn route_label(path: &str) -> &'static str {
+pub(super) fn route_label(path: &str) -> &'static str {
     match path {
         "/v1/info" => "info",
         "/v1/auth/status" => "auth_status",
@@ -425,6 +478,13 @@ async fn info(
     );
     info.submission = Some(capability);
     info.result_publication = Some(crate::publication::capability());
+    info.adapter_platform = Some(dissect3d_api::AdapterPlatformCapability::current());
+    info.preparation = Some(state.preparation.capability());
+    info.supported_operations.extend(
+        crate::preparation::SUPPORTED_KINDS
+            .iter()
+            .map(|kind| kind.as_str().to_owned()),
+    );
     // Engine-tracked device memory comes from the controller's workers.
     let tracked = state
         .execution
@@ -439,10 +499,11 @@ async fn info(
         }
         info.supported_operations
             .extend(["jobs.cancel", "jobs.retry"].map(str::to_owned));
-        // Resource management is active only on the execution host (C-02).
-        info.supported_operations
-            .push(dissect3d_api::RESOURCE_MANAGEMENT_GRANT.to_owned());
-        info.resource_management = Some(state.resources.capability());
+        if state.unload.is_some() {
+            info.supported_operations
+                .push(dissect3d_api::RESOURCE_MANAGEMENT_GRANT.to_owned());
+            info.resource_management = Some(state.resources.capability());
+        }
         return Json(ExecutionInfo {
             core: info,
             job_execution: crate::execution::control::capability(),
@@ -645,6 +706,13 @@ fn error_message(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotTerminal => "The source job is not terminal",
         ErrorCode::RetryPrerequisiteUnavailable => "A retry prerequisite is unavailable",
         ErrorCode::ArtifactUnavailable => "Published artifact is unavailable",
+        ErrorCode::OperationCursorExpired => "Operation cursor expired",
+        ErrorCode::EvaluationConsentRequired => "Evaluation consent is required",
+        ErrorCode::AcquisitionPrerequisiteMissing => "An acquisition prerequisite is missing",
+        ErrorCode::AlreadyPrepared => {
+            "An active realization already exists. Verify its readiness before preparing again"
+        }
+        ErrorCode::IntegrityCheckFailed => "Preparation integrity check failed",
         ErrorCode::ActiveExecutionProtected => {
             "Cannot unload model while an active job attempt is executing; cancel the job first."
         }
@@ -678,6 +746,43 @@ fn hex_digit(value: u8) -> u8 {
         0..=9 => b'0' + value,
         _ => b'a' + value - 10,
     }
+}
+
+/// Parse `Dissect3D-Acquisition-Auth` (`{"provider_id","secret"}`, at most
+/// 4,096 bytes) directly into redacted memory. A malformed, repeated or
+/// oversized header is refused; the value is never logged or persisted.
+pub(super) fn extract_acquisition_auth(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<crate::preparation::AcquisitionAuth>, ()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire {
+        provider_id: String,
+        secret: String,
+    }
+    let mut values = headers
+        .get_all(dissect3d_api::ACQUISITION_AUTH_HEADER)
+        .iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() || value.len() > 4096 {
+        return Err(());
+    }
+    let wire: Wire = decode_json(value.as_bytes()).map_err(|_| ())?;
+    let provider_ok = (1..=64).contains(&wire.provider_id.len())
+        && wire
+            .provider_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    let secret_ok = !wire.secret.is_empty() && !wire.secret.chars().any(char::is_control);
+    if !provider_ok || !secret_ok {
+        return Err(());
+    }
+    Ok(Some(crate::preparation::AcquisitionAuth {
+        provider_id: wire.provider_id,
+        secret: wire.secret.into(),
+    }))
 }
 
 #[cfg(test)]

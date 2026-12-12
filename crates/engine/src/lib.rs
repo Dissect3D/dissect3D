@@ -23,6 +23,7 @@ mod http;
 mod inputs;
 mod jobs;
 mod policy;
+mod preparation;
 #[expect(
     dead_code,
     reason = "RP-P02/03 integrate private candidate capture and publication"
@@ -47,6 +48,10 @@ pub use credentials::{AuthContext, VerifiedEnrollment};
 #[cfg(feature = "test-support")]
 pub use execution::controller::ExecutionTestHolds;
 #[cfg(feature = "test-support")]
+pub use execution::polling_refresh::{
+    POLLING_REFRESH_ACK, POLLING_REFRESH_NONCE_BYTES, POLLING_REFRESH_REQUEST,
+};
+#[cfg(feature = "test-support")]
 pub use execution_fixture::preparation::prepare_execution_fixture;
 #[cfg(feature = "test-support")]
 pub use execution_fixture::provider_export::{
@@ -65,8 +70,11 @@ pub use startup::run_selection_test_engine;
 pub use startup::run_submission_test_engine;
 #[cfg(feature = "test-support")]
 pub use startup::{
-    ExecutionResourceConfig, run_execution_test_engine, run_execution_test_engine_with_config,
-    run_execution_test_engine_with_holds,
+    ExecutionResourceConfig, TestAdapterHostConfig, run_execution_test_engine,
+    run_execution_test_engine_with_adapters, run_execution_test_engine_with_config,
+    run_execution_test_engine_with_holds, run_execution_test_engine_with_native_witness_gates,
+    run_execution_test_engine_with_polling_conflict_fixture,
+    run_execution_test_engine_with_polling_fixture,
 };
 pub use startup::{StartupError, run_engine, run_engine_with_native_probe};
 pub use store::{CoreError, Store, StoreIdentity};
@@ -74,4 +82,8 @@ pub use store::{CoreError, Store, StoreIdentity};
 pub use submission_fixture::{
     FixtureError, prepare_submission_fixture, probe_submission_fixture,
     write_submission_provider_manifest,
+};
+pub use support::{
+    CatalogCheck, CatalogCheckError, ClosureCheck, ModelCheck, RuntimeCheck,
+    check_controlled_packages,
 };

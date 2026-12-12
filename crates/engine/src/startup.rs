@@ -127,6 +127,9 @@ pub struct ExecutionResourceConfig {
     pub probe_cmd: Option<PathBuf>,
     pub probe_args: Vec<OsString>,
     pub probe_timeout_ms: Option<u64>,
+    /// Use the probe fixture's physical identities verbatim, as native
+    /// probes do, instead of giving legacy CUDA reports fixed test ones.
+    pub strict_probe_identity: bool,
     pub reclamation_timeout_ms: Option<u64>,
     /// The device the fixture profile requires, such as `cuda:0`.
     pub require_device: Option<String>,
@@ -134,6 +137,10 @@ pub struct ExecutionResourceConfig {
     /// A worker failure code the fixture reports once (`out_of_memory`, ...).
     pub fail_worker_code_once: Option<String>,
     pub hold_idle_loaded: bool,
+    /// Launch a separate controlled CPU tree on the selected synthetic device.
+    pub live_idle: bool,
+    /// Optional second synthetic device for the overlapping-unload fixture.
+    pub idle_peer_device: Option<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -151,6 +158,11 @@ impl ExecutionResourceConfig {
             Some(executable) => ProbeConfig::FixtureCommand {
                 executable: executable.clone(),
                 args: self.probe_args.clone(),
+                identity: if self.strict_probe_identity {
+                    crate::resources::FixtureIdentity::Strict
+                } else {
+                    crate::resources::FixtureIdentity::Legacy
+                },
             },
             None => ProbeConfig::NativeSelfExec,
         };
@@ -162,6 +174,79 @@ impl ExecutionResourceConfig {
         self.require_device
             .clone()
             .map(|device_id| (device_id, self.required_vram_bytes))
+    }
+}
+
+/// FEAT-15 `test-support` adapter host options (`C-06`). The normal engine
+/// has none of them and keeps an empty catalog.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Default)]
+pub struct TestAdapterHostConfig {
+    /// Explicit Python 3 interpreter for `dissect3d_adapter_host`; never
+    /// discovered.
+    pub python_bin: Option<PathBuf>,
+    /// Absolute controlled package directories added to the catalog.
+    pub catalog_packages: Vec<PathBuf>,
+    pub disallow_undeclared_cpu_fallback: bool,
+    pub network_denied: bool,
+    /// Emit private observations on the explicit test host's stdout.
+    pub conformance_evidence: bool,
+    /// A deterministic reference-adapter fault name.
+    pub inject_adapter_fault: Option<String>,
+    /// An extra manifest required feature for fail-closed client checks.
+    pub inject_manifest_required_feature: Option<String>,
+    /// Drive the managed Python start gate with a synthetic mismatched UUID.
+    pub fixture_cuda_mismatch: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl TestAdapterHostConfig {
+    /// Load the packages into the fixture's catalog and prepare every Python
+    /// profile. `None` when no package was given.
+    fn compose(
+        &self,
+        fixture: &mut crate::execution_fixture::preparation::PreparedExecutionFixture,
+    ) -> Result<Option<crate::execution_fixture::attempts::PythonHost>, StartupError> {
+        use crate::execution_fixture::packages;
+        if self.catalog_packages.is_empty() {
+            return Ok(None);
+        }
+        let python_bin = self.python_bin.clone().ok_or(StartupError::Fixture(
+            crate::submission_fixture::FixtureError::Package,
+        ))?;
+        let loaded = self
+            .catalog_packages
+            .iter()
+            .map(|dir| packages::load_package(dir))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StartupError::Fixture)?;
+        let mut all = vec![fixture.package.clone()];
+        all.extend(loaded.iter().map(|package| package.package.clone()));
+        fixture.catalog =
+            crate::support::Catalog::from_packages(all, crate::support::DiscoveryLimits::default())
+                .map_err(|_| StartupError::Discovery)?;
+        let repo_root = packages::repo_root();
+        let host_sha256 =
+            packages::compute_adapter_host_sha256(&repo_root).map_err(StartupError::Fixture)?;
+        let launch = packages::HostLaunch {
+            python_bin,
+            disallow_undeclared_cpu_fallback: self.disallow_undeclared_cpu_fallback,
+            network_denied: self.network_denied,
+            inject_adapter_fault: self.inject_adapter_fault.clone(),
+            inject_manifest_required_feature: self.inject_manifest_required_feature.clone(),
+            fixture_cuda_mismatch: self.fixture_cuda_mismatch,
+        };
+        let profiles = packages::python_profiles(&fixture.catalog, &loaded, &launch, &host_sha256)
+            .map_err(StartupError::Fixture)?;
+        Ok(Some(crate::execution_fixture::attempts::PythonHost {
+            profiles,
+            launch,
+            host_sha256,
+            repo_root,
+            evidence: self
+                .conformance_evidence
+                .then(crate::execution_fixture::conformance_stdout::observe_one_attempt),
+        }))
     }
 }
 
@@ -235,6 +320,118 @@ pub async fn run_execution_test_engine_with_config(
     holds: crate::execution::controller::ExecutionTestHolds,
     resources: ExecutionResourceConfig,
 ) -> Result<(), StartupError> {
+    run_execution_test_engine_with_adapters(
+        data_root,
+        holds,
+        resources,
+        TestAdapterHostConfig::default(),
+    )
+    .await
+}
+
+/// Isolated execution host with the FEAT-15 adapter options (`C-06`): the
+/// r2 fixture plus explicitly loaded catalog packages and Python profiles.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_adapters(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
+    adapters: TestAdapterHostConfig,
+) -> Result<(), StartupError> {
+    run_execution_test_engine_with_polling_fixture(data_root, holds, resources, adapters, false)
+        .await
+}
+
+/// Explicit example-only polling contract script loaded from the private test root.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_polling_fixture(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
+    adapters: TestAdapterHostConfig,
+    polling_contract: bool,
+) -> Result<(), StartupError> {
+    let kind = if polling_contract {
+        PollingFixtureKind::Contract
+    } else {
+        PollingFixtureKind::None
+    };
+    run_execution_test_engine_with_http_fixture(data_root, holds, resources, adapters, kind).await
+}
+
+/// The FEAT-06a S-17 native witness host: the accepted polling-contract
+/// trace plus a receipt gate on committed submissions and a worker gate
+/// before every attempt, both released by files in the private root.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_native_witness_gates(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+) -> Result<(), StartupError> {
+    run_execution_test_engine_with_http_fixture(
+        data_root,
+        holds,
+        ExecutionResourceConfig::default(),
+        TestAdapterHostConfig::default(),
+        PollingFixtureKind::Witness,
+    )
+    .await
+}
+
+/// The separate FEAT-06a S-16 comparison-control host: the default execution
+/// fixture with the `polling_conflict_fixture` script from the private root.
+#[cfg(feature = "test-support")]
+pub async fn run_execution_test_engine_with_polling_conflict_fixture(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+) -> Result<(), StartupError> {
+    run_execution_test_engine_with_http_fixture(
+        data_root,
+        holds,
+        ExecutionResourceConfig::default(),
+        TestAdapterHostConfig::default(),
+        PollingFixtureKind::Conflict,
+    )
+    .await
+}
+
+/// Which explicit HTTP polling fixture the execution test host composes.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy)]
+enum PollingFixtureKind {
+    None,
+    Contract,
+    Conflict,
+    Witness,
+}
+
+/// A loaded explicit HTTP polling fixture.
+#[cfg(feature = "test-support")]
+enum PollingHttpFixture {
+    None,
+    Contract(Arc<crate::http::polling_fixture::PollingFixture>),
+    Conflict(Arc<crate::http::polling_conflict_fixture::PollingConflictFixture>),
+    Witness(Arc<crate::http::polling_fixture::PollingFixture>),
+}
+
+#[cfg(feature = "test-support")]
+async fn run_execution_test_engine_with_http_fixture(
+    data_root: &Path,
+    holds: crate::execution::controller::ExecutionTestHolds,
+    resources: ExecutionResourceConfig,
+    adapters: TestAdapterHostConfig,
+    kind: PollingFixtureKind,
+) -> Result<(), StartupError> {
+    if adapters.fixture_cuda_mismatch
+        && (resources.probe_cmd.is_none()
+            || !resources.strict_probe_identity
+            || adapters.catalog_packages.is_empty()
+            || !resources
+                .require_device
+                .as_deref()
+                .is_some_and(|id| id.starts_with("cuda:")))
+    {
+        return Err(StartupError::Runtime);
+    }
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
     if !data_root.is_absolute() {
         return Err(StartupError::Root);
@@ -244,13 +441,34 @@ pub async fn run_execution_test_engine_with_config(
     let diagnostic_path = data_root.to_path_buf();
     let result = async {
         let lease = AuthorityLease::acquire(&root).map_err(|_| StartupError::Authority)?;
-        let fixture =
+        let mut fixture =
             crate::execution_fixture::preparation::load(&root).map_err(StartupError::Fixture)?;
+        let python = adapters.compose(&mut fixture)?;
+        let invalid = || StartupError::Fixture(crate::submission_fixture::FixtureError::Package);
+        let polling = match kind {
+            PollingFixtureKind::None => PollingHttpFixture::None,
+            PollingFixtureKind::Contract => PollingHttpFixture::Contract(
+                crate::http::polling_fixture::PollingFixture::load(&root).ok_or_else(invalid)?,
+            ),
+            PollingFixtureKind::Conflict => PollingHttpFixture::Conflict(
+                crate::http::polling_conflict_fixture::PollingConflictFixture::load(&root)
+                    .ok_or_else(invalid)?,
+            ),
+            PollingFixtureKind::Witness => PollingHttpFixture::Witness(
+                crate::http::polling_fixture::PollingFixture::load(&root).ok_or_else(invalid)?,
+            ),
+        };
         run_engine_inner(
             data_root,
             root,
             lease,
-            Composition::Execution(Box::new(fixture), holds, Box::new(resources.clone())),
+            Composition::Execution(
+                Box::new(fixture),
+                holds,
+                Box::new(resources.clone()),
+                python.map(Box::new),
+                polling,
+            ),
             resources.monitor(),
         )
         .await
@@ -319,6 +537,8 @@ enum Composition {
         Box<crate::execution_fixture::preparation::PreparedExecutionFixture>,
         crate::execution::controller::ExecutionTestHolds,
         Box<ExecutionResourceConfig>,
+        Option<Box<crate::execution_fixture::attempts::PythonHost>>,
+        PollingHttpFixture,
     ),
 }
 
@@ -368,6 +588,11 @@ async fn run_engine_inner(
         Store::open_with_shutdown(root, lease, &CorePolicy::default(), Some(shutdown_intent))
             .map_err(|_| StartupError::Store)?,
     );
+    // Store start interrupted old preparation rows in its session transaction.
+    // Sweep their private trees while this instance has no preparation writers.
+    crate::preparation::recovery::sweep_before_readiness(store.preparation_root())
+        .await
+        .map_err(|_| StartupError::Root)?;
     let identity = store.identity().map_err(|_| StartupError::Store)?;
     // The first observation exists before readiness; a failed or hung probe
     // is recorded as `probe_failed` and never stops startup (C-01).
@@ -380,7 +605,7 @@ async fn run_engine_inner(
     // Only an explicit execution test host may withhold acknowledgements (WE-P11.1).
     #[cfg(feature = "test-support")]
     let ack = match &composition {
-        Composition::Execution(_, holds, _) if holds.drop_authorization_acks > 0 => {
+        Composition::Execution(_, holds, ..) if holds.drop_authorization_acks > 0 => {
             crate::bootstrap::AckPolicy::DropAuthorization(Arc::new(
                 std::sync::atomic::AtomicU32::new(holds.drop_authorization_acks),
             ))
@@ -396,16 +621,41 @@ async fn run_engine_inner(
     #[cfg(not(feature = "test-support"))]
     let resource_management = false;
     // The execution controller, when this host composes one (WE-P07/3).
-    #[cfg(feature = "test-support")]
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
     let server = match composition {
         Composition::Catalog(catalog) => {
-            HttpServer::bind_with_catalog_and_resources(
+            let preparation = Arc::new(crate::preparation::PreparationService::live(
+                store.clone(),
+                catalog.clone(),
+                resources.clone(),
+            ));
+            if catalog
+                .models
+                .values()
+                .any(|model| !model.test_only && model.adapter_entrypoint.is_some())
+                && catalog
+                    .runtimes
+                    .values()
+                    .any(|runtime| !runtime.test_only && runtime.realization.is_some())
+            {
+                execution = Some(
+                    start_catalog_execution(
+                        store.clone(),
+                        catalog.clone(),
+                        preparation.clone(),
+                        resources.clone(),
+                    )
+                    .await?,
+                );
+            }
+            HttpServer::bind_catalog_execution(
                 &service_root,
                 store.clone(),
                 CorePolicy::default(),
                 catalog,
                 resources,
+                preparation,
+                execution.clone(),
             )
             .await
         }
@@ -421,13 +671,21 @@ async fn run_engine_inner(
             .await
         }
         #[cfg(feature = "test-support")]
-        Composition::Execution(mut fixture, holds, config) => {
+        Composition::Execution(mut fixture, holds, config, python, polling) => {
             let device = config.device();
             let catalog = Arc::new(std::mem::replace(
                 &mut fixture.catalog,
                 crate::support::Catalog::empty(),
             ));
             let readiness = fixture.readiness.clone();
+            let python_readiness: Vec<_> = python
+                .iter()
+                .flat_map(|host| {
+                    host.profiles
+                        .iter()
+                        .map(|profile| profile.readiness.clone())
+                })
+                .collect();
             let attempts_root = Arc::new(
                 OwnedRoot::open(data_root, RootPurpose::EngineData)
                     .map_err(|_| StartupError::Root)?,
@@ -435,8 +693,8 @@ async fn run_engine_inner(
             // WE-P07/4: earlier workers are reconciled before any dispatch.
             let recovery_store = store.clone();
             let recovery_root = Arc::clone(&attempts_root);
-            tokio::task::spawn_blocking(move || {
-                crate::execution::recovery::reconcile(&recovery_store, &recovery_root)
+            let recovered = tokio::task::spawn_blocking(move || {
+                crate::execution::recovery::reconcile_all(&recovery_store, &recovery_root)
             })
             .await
             .map_err(|_| StartupError::Runtime)?
@@ -447,6 +705,64 @@ async fn run_engine_inner(
             } else {
                 crate::execution::loaded::LoadedWorkers::default()
             });
+            // FEAT-07b T-05: unresolved discrete holds stay tracked, at the
+            // current ordinal of their own GPU, and blocked until released.
+            restore_holds(&recovered.holds, &loaded, &resources);
+            let idle_profile = crate::execution_fixture::idle_tree::profile(&fixture);
+            for row in &recovered.standalone {
+                let grant = &row.grant;
+                restore_device_fault(grant, row.reason.as_deref(), &resources);
+                let profile = row
+                    .profile_ref
+                    .as_deref()
+                    .filter(|name| {
+                        *name == idle_profile.support_ref || name.starts_with("accounting:")
+                    })
+                    .map(|_| idle_profile.clone());
+                if let Some(profile) = profile {
+                    restore_hold(
+                        row.allocation_id.as_str(),
+                        profile,
+                        grant,
+                        &loaded,
+                        &resources,
+                    );
+                }
+            }
+            if config.live_idle {
+                let idle_device = device.clone().ok_or(StartupError::Runtime)?;
+                if config.probe_cmd.is_none() || !config.strict_probe_identity {
+                    return Err(StartupError::Runtime);
+                }
+                crate::execution_fixture::idle_tree::install(
+                    &fixture,
+                    store.clone(),
+                    attempts_root.clone(),
+                    loaded.clone(),
+                    &resources,
+                    idle_device,
+                    false,
+                )
+                .await
+                .map_err(|_| StartupError::Store)?;
+                if let Some(peer) = config.idle_peer_device.clone() {
+                    crate::execution_fixture::idle_tree::install(
+                        &fixture,
+                        store.clone(),
+                        attempts_root.clone(),
+                        loaded.clone(),
+                        &resources,
+                        (peer, None),
+                        true,
+                    )
+                    .await
+                    .map_err(|_| StartupError::Store)?;
+                }
+            }
+            let refresh_root = Arc::clone(&attempts_root);
+            // FEAT-06a S-17: only the native witness host gates attempts.
+            let gates = matches!(polling, PollingHttpFixture::Witness(_))
+                .then(|| Arc::clone(&attempts_root));
             let gate = device.clone().map(|(device_id, required_vram_bytes)| {
                 crate::execution_fixture::attempts::DeviceGate {
                     resources: Arc::clone(&resources),
@@ -459,33 +775,60 @@ async fn run_engine_inner(
                 crate::execution::controller::ExecutionDependencies {
                     store: store.clone(),
                     root: Arc::clone(&attempts_root),
-                    source: Arc::new(
+                    source: Arc::new(crate::execution::polling_receipt_fixture::WorkerGated::new(
                         crate::execution_fixture::attempts::FixtureAttempts::new(
                             *fixture,
                             attempts_root,
                         )
                         .with_device(gate)
-                        .with_fail_code_once(config.fail_worker_code_once.clone()),
-                    ),
+                        .with_fail_code_once(config.fail_worker_code_once.clone())
+                        .with_python(python.map(|host| *host)),
+                        gates.clone(),
+                    )),
                     limits: crate::execution::controller::ExecutionLimits::CONTROLLED,
                 },
                 holds,
                 loaded,
                 Some(Arc::clone(&resources)),
             );
+            handle.adopt_holds(recovered.holds);
             let handle = Arc::new(handle);
             execution = Some(Arc::clone(&handle));
+            // FEAT-06a S-16: only a polling-contract host with a probe serves
+            // the one-shot refresh request.
+            if matches!(polling, PollingHttpFixture::Contract(_)) && config.probe_cmd.is_some() {
+                let _ = crate::execution::polling_refresh::spawn(
+                    refresh_root,
+                    Arc::clone(&resources),
+                    Arc::downgrade(&handle),
+                );
+            }
             HttpServer::bind_with_execution_and_resources(
                 &service_root,
                 store.clone(),
                 CorePolicy::default(),
                 catalog,
                 readiness,
+                python_readiness,
                 handle,
                 resources,
                 device,
             )
             .await
+            .map(|server| match polling {
+                PollingHttpFixture::None => server,
+                PollingHttpFixture::Contract(fixture) => server.with_polling_fixture(Some(fixture)),
+                PollingHttpFixture::Conflict(fixture) => {
+                    server.with_polling_conflict_fixture(Some(fixture))
+                }
+                PollingHttpFixture::Witness(fixture) => server
+                    .with_polling_fixture(Some(fixture))
+                    .with_receipt_gate(gates.map(|root| {
+                        Arc::new(crate::execution::polling_receipt_fixture::ReceiptGate::new(
+                            root,
+                        ))
+                    })),
+            })
         }
     }
     .map_err(|_| StartupError::Https)?;
@@ -584,7 +927,6 @@ async fn run_engine_inner(
     // WE-005: running attempts stop within the same core deadline, before
     // the final store/session completion. An early end (HTTP failure) still
     // stops them, with a fresh bounded deadline; its result is an error anyway.
-    #[cfg(feature = "test-support")]
     let execution_stop = match &execution {
         Some(handle) => {
             let deadline = match &end {
@@ -624,7 +966,6 @@ async fn run_engine_inner(
         }
     });
     // Uncertain worker cleanup is never a clean shutdown (WE-005).
-    #[cfg(feature = "test-support")]
     let result = result.and(
         if execution_stop == crate::execution::controller::ShutdownOutcome::Clean {
             Ok(())
@@ -647,9 +988,118 @@ async fn run_engine_inner(
     result
 }
 
+async fn start_catalog_execution(
+    store: Arc<Store>,
+    catalog: Arc<crate::support::Catalog>,
+    preparation: Arc<crate::preparation::PreparationService>,
+    resources: Arc<ResourceMonitor>,
+) -> Result<Arc<crate::execution::controller::ExecutionHandle>, StartupError> {
+    use crate::execution::{
+        controller, loaded::LoadedWorkers, production_source::ProductionAttemptSource,
+    };
+    let root = store.preparation_root();
+    let recover_from = Arc::clone(&root);
+    let recovery_store = Arc::clone(&store);
+    let recovered = tokio::task::spawn_blocking(move || {
+        crate::execution::recovery::reconcile_all(&recovery_store, &recover_from)
+    })
+    .await
+    .map_err(|_| StartupError::Runtime)?
+    .map_err(|_| StartupError::Store)?;
+    let loaded = Arc::new(LoadedWorkers::default());
+    restore_holds(&recovered.holds, &loaded, &resources);
+    let source = Arc::new(ProductionAttemptSource::new(
+        store.clone(),
+        catalog,
+        preparation,
+        resources.clone(),
+        loaded.clone(),
+    ));
+    let handle = controller::start_prepared(
+        controller::ExecutionDependencies {
+            store,
+            root,
+            source,
+            limits: controller::ExecutionLimits::CONTROLLED,
+        },
+        loaded,
+        resources,
+    );
+    handle.adopt_holds(recovered.holds);
+    Ok(Arc::new(handle))
+}
+
 enum LifetimeEnd {
     Shutdown(Result<Instant, StartupError>),
     HttpEnded,
+}
+
+/// Reconstruct the projection of holds restart reconciliation left
+/// unresolved (FEAT-07b T-05): tracked memory at the GPU's current ordinal,
+/// unconfirmed cleanup (unattributed if the GPU is absent), and a recorded reclamation fault on the GPU. The
+/// Store excludes their devices independently of this view.
+fn restore_holds(
+    holds: &[crate::execution::recovery::UnresolvedHold],
+    loaded: &crate::execution::loaded::LoadedWorkers,
+    resources: &ResourceMonitor,
+) {
+    use crate::execution::recovery::HoldTarget;
+    for hold in holds {
+        let (HoldTarget::Job(attempt), Some(profile)) = (&hold.target, &hold.profile) else {
+            continue;
+        };
+        restore_hold(
+            &attempt.attempt_id,
+            profile.clone(),
+            &hold.grant,
+            loaded,
+            resources,
+        );
+        restore_device_fault(&hold.grant, hold.reason.as_deref(), resources);
+    }
+}
+
+fn restore_device_fault(
+    grant: &crate::store::allocations::AllocationGrant,
+    reason: Option<&str>,
+    resources: &ResourceMonitor,
+) {
+    let reason = match reason {
+        Some("reclamation_timeout") => "reclamation_timeout",
+        Some("reclamation_probe_failed") => "reclamation_probe_failed",
+        _ => return,
+    };
+    if let Some(physical) = &grant.physical_id {
+        resources.mark_physical_unhealthy(physical, reason);
+    } else {
+        resources.mark_unhealthy(&grant.device_id, reason);
+    }
+}
+
+fn restore_hold(
+    key: &str,
+    profile: crate::execution::loaded::LoadedProfile,
+    grant: &crate::store::allocations::AllocationGrant,
+    loaded: &crate::execution::loaded::LoadedWorkers,
+    resources: &ResourceMonitor,
+) {
+    // An absent physical GPU keeps its hold without charging the device
+    // currently occupying its old ordinal.
+    let device_id = match &grant.physical_id {
+        Some(physical) => resources.ordinal_of(physical),
+        None => Some(grant.device_id.clone()),
+    };
+    loaded.restore_unconfirmed(
+        key,
+        profile,
+        crate::execution::loaded::Reservation {
+            allocation: Some(grant.clone()),
+            device_id,
+            memory_bytes: grant.tracked_bytes.unwrap_or(0),
+            baseline_free_bytes: grant.baseline.map(|(_, free)| free),
+            memory_model: Some(grant.memory_model),
+        },
+    );
 }
 
 async fn supervise_http(
@@ -691,6 +1141,30 @@ fn discovery_bootstrap(endpoint: &BootstrapEndpoint) -> Result<BootstrapAddress,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn sweeps_preparation_staging_before_serving_readiness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root =
+            OwnedRoot::create_private(&tmp.path().join("engine"), RootPurpose::EngineData).unwrap();
+        let stage = RelativePath::parse("staging/prep/op_crash/fragment").unwrap();
+        root.write_atomic(&stage, b"unfinished").unwrap();
+        let untouched = RelativePath::parse("installations/models/fixture/active/asset").unwrap();
+        root.write_atomic(&untouched, b"active").unwrap();
+
+        crate::preparation::recovery::sweep_before_readiness(Arc::new(root))
+            .await
+            .unwrap();
+
+        let root = OwnedRoot::open(&tmp.path().join("engine"), RootPurpose::EngineData).unwrap();
+        assert!(matches!(
+            root.open_read_only(&stage),
+            Err(PlatformError::NotFound)
+        ));
+        assert_eq!(
+            std::fs::read(root.path_for_native_vfs(&untouched)).unwrap(),
+            b"active"
+        );
+    }
     #[tokio::test]
     async fn http_failure_is_observed_without_a_shutdown_request() {
         let mut http = tokio::spawn(async { Err(HttpError::Accept) });

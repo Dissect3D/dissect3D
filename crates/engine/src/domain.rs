@@ -6,8 +6,15 @@
 //! `submission::SubmissionError` and `inputs::policy` re-export their items;
 //! publication callers import `domain::publication_policy` directly.
 
+pub(crate) mod adapter_platform;
+pub(crate) mod attempt_observation;
+pub(crate) mod attempt_outcome;
+#[cfg(feature = "test-support")]
+pub(crate) mod conformance;
 pub(crate) mod input_policy;
+pub(crate) mod media;
 pub(crate) mod operations;
+pub(crate) mod preparation;
 pub(crate) mod publication_policy;
 pub(crate) mod resources;
 mod submission_error;

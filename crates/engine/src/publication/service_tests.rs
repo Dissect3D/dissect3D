@@ -4,7 +4,8 @@
 //! transactions are verified on the real Store in `store/results_commit_tests`
 //! and `store/finalize_tests`.
 use super::*;
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
+use crate::domain::publication_policy::DEFAULT_PART_SET_VALIDATION_BUDGET_MS;
+use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent, VerifiedAttemptInput};
 use crate::publication::service::{
     PublicationStore, PublishOutcome, PublishRequest, publish, publish_blocking,
 };
@@ -26,6 +27,7 @@ struct Scripted {
     lookup: Mutex<Option<Result<Option<PublicationReceipt>, CoreError>>>,
     seen_commits: Mutex<Vec<(Vec<CommittedFile>, dissect3d_platform::WorkerIdentity)>>,
     finalized: Mutex<Vec<AttemptEnd>>,
+    validation_findings: Mutex<Vec<String>>,
     /// Holds a scripted commit until the test releases it.
     commit_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// A job state committed by another writer just before this commit.
@@ -104,6 +106,12 @@ impl PublicationStore for Scripted {
             return Err(CoreError::Conflict);
         }
         self.finalized.lock().unwrap().push(f.end);
+        self.validation_findings.lock().unwrap().extend(
+            f.validation_findings
+                .into_vec()
+                .into_iter()
+                .map(|finding| finding.code),
+        );
         Ok(FinalizationReceipt {
             receipt: CleanupReceipt {
                 snapshot_revision: 3,
@@ -139,6 +147,7 @@ impl Case {
                 lookup: Mutex::default(),
                 seen_commits: Mutex::default(),
                 finalized: Mutex::default(),
+                validation_findings: Mutex::default(),
                 commit_gate: Mutex::default(),
                 state_at_commit: Mutex::default(),
                 hold_reserve: Mutex::default(),
@@ -187,8 +196,15 @@ impl Case {
             },
             cleanup: CleanupEvidence::for_test(test_identity(&self.dispatch.session_id, "publish")),
             staging,
-            input: inputs.identities[0].clone(),
-            input_reader: self.root.open_immutable_input(&input_name).unwrap(),
+            inputs: vec![VerifiedAttemptInput {
+                role: "mesh".into(),
+                identity: inputs.identities[0].clone(),
+                reader: self.root.open_immutable_input(&input_name).unwrap(),
+            }],
+            #[cfg(feature = "test-support")]
+            evidence: None,
+            part_set: None,
+            part_set_validation_budget_ms: DEFAULT_PART_SET_VALIDATION_BUDGET_MS,
         }
     }
     fn run(&self, mesh: &[u8]) -> PublishOutcome {
@@ -323,6 +339,83 @@ fn an_expired_attempt_clock_ends_with_the_deadline_outcome_before_any_work() {
     assert_eq!(case.run(MESH), ended());
     assert_eq!(case.finalized(), vec![AttemptEnd::DeadlineExceeded]);
     assert_eq!(case.usage(), ResultUsage::default());
+}
+
+#[test]
+fn part_set_validation_uses_the_configured_phase_budget() {
+    use crate::domain::adapter_platform::{
+        PartCountRule, PartSetOutputPolicy, PartSetPublishContext, SegmentationFaceRefs, TaskShape,
+    };
+    for (budget_ms, execution_budget, expected_end, expected_findings) in [
+        (
+            15_000,
+            None,
+            AttemptEnd::ResultValidationFailed,
+            &["invalid_part_set_description"][..],
+        ),
+        (0, None, AttemptEnd::ResultValidationFailed, &[][..]),
+        (
+            15_000,
+            Some(Duration::ZERO),
+            AttemptEnd::DeadlineExceeded,
+            &[][..],
+        ),
+    ] {
+        let mut case = Case::new();
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        case.dispatch.timing = Arc::new(AttemptTiming::for_supervision_test(execution_budget));
+        let mut request = case.request(MESH);
+        request.part_set_validation_budget_ms = budget_ms;
+        request.part_set = Some(PartSetPublishContext {
+            task_shape: TaskShape::MeshPartCompletion,
+            output_policy: PartSetOutputPolicy {
+                mandatory: true,
+                partial_allowed: false,
+                formats: vec!["obj".into()],
+                part_count: PartCountRule::Exact(1),
+                segmentation_face_refs: SegmentationFaceRefs::Forbidden,
+                require_unassigned_faces_list: false,
+                require_non_degenerate_geometry: true,
+                max_parts: 1,
+            },
+            declared_cpu_fallbacks: vec![],
+            intentional_modifications: vec![],
+            conformance_kit_version: None,
+            #[cfg(feature = "test-support")]
+            extra_required_features: vec![],
+        });
+        assert_eq!(publish_blocking(&case.store, &case.root, request), ended());
+        assert_eq!(case.finalized(), vec![expected_end]);
+        assert_eq!(
+            *case.store.validation_findings.lock().unwrap(),
+            expected_findings
+        );
+        assert_eq!(case.usage(), ResultUsage::default());
+    }
+}
+
+#[test]
+fn part_set_input_verification_distinguishes_phase_expiry_from_integrity_failure() {
+    use crate::publication::capture::verified_part_set_inputs;
+    use crate::publication::service::{Step, end_for};
+    let case = Case::new();
+    let request = case.request(MESH);
+    let error = verified_part_set_inputs(request.inputs, Instant::now())
+        .err()
+        .expect("input verification should refuse an expired phase deadline");
+    assert!(matches!(error, PublicationError::Deadline));
+    assert_eq!(
+        end_for(error, Step::InputVerification, &case.dispatch),
+        AttemptEnd::ResultValidationFailed,
+    );
+    assert_eq!(
+        end_for(
+            PublicationError::InputIntegrity,
+            Step::InputVerification,
+            &case.dispatch
+        ),
+        AttemptEnd::ResultStorageFailed,
+    );
 }
 
 #[test]

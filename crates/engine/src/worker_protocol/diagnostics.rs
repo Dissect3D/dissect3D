@@ -3,7 +3,8 @@
 //! Worker stdout/stderr bytes are counted and retained locally up to
 //! `DIAGNOSTIC_BYTES_MAX` per attempt, then truncated with a marker. They are
 //! never parsed as protocol and never reach normal diagnostics: those carry only
-//! engine-owned categories and allowlisted stage identifiers.
+//! engine-owned categories and allowlisted stage identifiers. Only the explicit
+//! `test-support` host reads its own offline guard line from the retained bytes.
 use super::DIAGNOSTIC_BYTES_MAX;
 use std::collections::BTreeMap;
 
@@ -70,6 +71,11 @@ impl DiagnosticCapture {
     pub(crate) fn note(&mut self, category: DiagnosticCategory) {
         let count = self.categories.entry(category).or_default();
         *count = count.saturating_add(1);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn retained(&self) -> &[u8] {
+        &self.retained
     }
 
     pub(crate) fn count(&self, category: DiagnosticCategory) -> u32 {

@@ -1,4 +1,7 @@
-use super::{CleanupFault, WORKER_CONTROL_ENV, WORKER_INPUTS_ENV, WorkerChannels, WorkerCommand};
+use super::{
+    CleanupFault, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV, WorkerChannels,
+    WorkerCommand,
+};
 #[cfg(feature = "native-test-hooks")]
 use crate::native_test_hooks::{self as hooks, Action, Stage};
 use crate::{PlatformError, ProcessIdentity};
@@ -126,6 +129,20 @@ impl Worker {
                 .iter()
                 .map(|input| input.as_raw_handle().cast::<std::ffi::c_void>()),
         );
+        // Preserve the protocol input count. The entrypoint and start gate
+        // have their own launch metadata and are omitted from WORKER_INPUTS.
+        let inputs_end = inherited.len();
+        let adapter_source = command.adapter_source;
+        inherited.extend(
+            adapter_source
+                .iter()
+                .map(|source| source.as_raw_handle().cast()),
+        );
+        let gate = command.gate_reader;
+        inherited.extend(
+            gate.iter()
+                .map(|gate| gate.as_raw_handle().cast::<std::ffi::c_void>()),
+        );
 
         let mut size = 0usize;
         // SAFETY: passing null queries the required attribute-list buffer size into `size`.
@@ -222,8 +239,8 @@ impl Worker {
         // the real private job stays owned throughout the native CreateProcess.
         #[cfg(feature = "native-test-hooks")]
         drop(assignment_copy);
-        // Exactly the three pipe ends and the listed read-only inputs are
-        // inherited (WC-001, WE-004).
+        // Inherit only the listed pipes, inputs, optional verified adapter
+        // source and optional start gate (WC-001, WE-004).
         // SAFETY: `attributes.0` is initialized and `inherited` lives past `CreateProcessW`
         // and `DeleteProcThreadAttributeList`.
         if unsafe {
@@ -260,7 +277,13 @@ impl Worker {
             WORKER_CONTROL_ENV.into(),
             format!("{}:{}", inherited[0] as usize, inherited[1] as usize).into(),
         ));
-        let names = inherited[3..]
+        if let Some(gate) = &gate {
+            entries.push((
+                WORKER_GATE_ENV.into(),
+                (gate.as_raw_handle() as usize).to_string().into(),
+            ));
+        }
+        let names = inherited[3..inputs_end]
             .iter()
             .map(|handle| (*handle as usize).to_string())
             .collect::<Vec<_>>()
@@ -321,8 +344,16 @@ impl Worker {
             )
         };
         // The child (if any) holds its copies; ours close now, ending the window.
-        drop((worker_commands, worker_reports, worker_diagnostics, inputs));
+        drop((
+            worker_commands,
+            worker_reports,
+            worker_diagnostics,
+            inputs,
+            gate,
+            adapter_source,
+        ));
         drop(window);
+        drop(attributes);
         if created == 0 {
             #[cfg(feature = "native-test-hooks")]
             // SAFETY: `GetLastError` reads this thread's last Win32 error code.
@@ -335,13 +366,13 @@ impl Worker {
         let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess.cast()) };
         // SAFETY: `CreateProcessW` succeeded and transferred a unique primary thread handle.
         let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.cast()) };
-        let worker = Self {
-            job,
-            process: process_handle,
-        };
         let identity = ProcessIdentity {
             pid: process.dwProcessId,
             start_marker: crate::windows::process_start_marker(process.dwProcessId)?,
+        };
+        let worker = Self {
+            job,
+            process: process_handle,
         };
         #[cfg(feature = "native-test-hooks")]
         hooks::hit(Stage::WindowsCreated, Some(identity.clone()), None)?;
@@ -378,7 +409,7 @@ impl Worker {
     /// confirmation also requires every member handle held here to be
     /// signaled. Members are captured before termination and re-enumerated
     /// while any remain associated.
-    pub(super) fn terminate(&mut self, deadline: Instant) -> Result<(), CleanupFault> {
+    pub(super) fn terminate(&mut self, deadline: impl Fn() -> Instant) -> Result<(), CleanupFault> {
         let job: HANDLE = self.job.as_raw_handle().cast();
         // Freeze membership first: with an active-process limit of 1 no new
         // process can join (existing members are unaffected), so the
@@ -407,7 +438,11 @@ impl Worker {
             return Err(CleanupFault::NativeFailure);
         }
         loop {
-            let active = self.active_processes()?;
+            let current_deadline = deadline();
+            if Instant::now() >= current_deadline {
+                return Err(CleanupFault::Deadline);
+            }
+            let active = self.accounting()?.ActiveProcesses;
             if active > 0 {
                 self.track_members(&mut members)?;
             }
@@ -422,17 +457,14 @@ impl Worker {
             {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(CleanupFault::Deadline);
-            }
             std::thread::sleep(
                 std::time::Duration::from_millis(5)
-                    .min(deadline.saturating_duration_since(Instant::now())),
+                    .min(current_deadline.saturating_duration_since(Instant::now())),
             );
         }
     }
 
-    fn active_processes(&self) -> Result<u32, CleanupFault> {
+    fn accounting(&self) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, CleanupFault> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: `self.job` is a live owned job handle and `&mut info` is a
         // writable buffer of the exact struct size.
@@ -448,7 +480,7 @@ impl Worker {
         {
             return Err(CleanupFault::OwnershipLost);
         }
-        Ok(info.ActiveProcesses)
+        Ok(info)
     }
 
     /// Hold a SYNCHRONIZE handle for every process currently in the job.

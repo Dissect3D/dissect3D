@@ -20,11 +20,20 @@
 //! outcome is `Uncertain` and restart recovery reconciles it; nothing is
 //! guessed. The whole sequence runs on one blocking task that owns its
 //! inputs, so a caller that stops waiting cancels none of it.
-use super::capture::{capture_candidate, verified_input};
-use super::storage::{ResultLedger, prepare_publication};
-use super::{PublicationError, validate_candidate};
+use super::capture::{
+    VerifiedAttemptInput, capture_candidate, capture_part_set_candidate, verified_input,
+    verified_part_set_inputs,
+};
+use super::part_set::validate_part_set;
+use super::storage::{ResultLedger, prepare_validated_publication};
+use super::{PublicationError, ValidatedPublication, validate_candidate};
 use crate::CoreError;
+use crate::domain::adapter_platform::{PartSetPublishContext, ValidationFindings};
+#[cfg(feature = "test-support")]
+use crate::domain::conformance::{AttemptEvidence, AttemptFact, EvidenceObserver};
 use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
+#[cfg(feature = "test-support")]
+use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence};
 use crate::store::execution::DispatchRecord;
 use crate::store::finalize::{AttemptFinalization, FinalizationReceipt};
@@ -32,8 +41,7 @@ use crate::store::results_commit::{
     CommitOutcome, CommitRefusal, PublicationCommit, PublicationReceipt,
 };
 use crate::worker_protocol::CandidateReport;
-use dissect3d_api::InputIdentity;
-use dissect3d_platform::{AttemptRoot, OwnedRoot, PrivateInputReader};
+use dissect3d_platform::{AttemptRoot, OwnedRoot};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,8 +95,11 @@ pub(crate) struct PublishRequest {
     pub(crate) report: CandidateReport,
     pub(crate) cleanup: CleanupEvidence,
     pub(crate) staging: AttemptRoot,
-    pub(crate) input: InputIdentity,
-    pub(crate) input_reader: PrivateInputReader,
+    pub(crate) inputs: Vec<VerifiedAttemptInput>,
+    pub(crate) part_set: Option<PartSetPublishContext>,
+    pub(crate) part_set_validation_budget_ms: u32,
+    #[cfg(feature = "test-support")]
+    pub(crate) evidence: Option<EvidenceObserver>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,12 +119,17 @@ pub(crate) enum PublishOutcome {
 
 /// Which step refused, so a time-bound refusal is classified truthfully.
 #[derive(Clone, Copy)]
-enum Step {
+pub(super) enum Step {
     Candidate,
+    InputVerification,
     Storage,
 }
 
-fn end_for(error: PublicationError, step: Step, dispatch: &DispatchRecord) -> AttemptEnd {
+pub(super) fn end_for(
+    error: PublicationError,
+    step: Step,
+    dispatch: &DispatchRecord,
+) -> AttemptEnd {
     use PublicationError as E;
     match error {
         // Only the Store-owned attempt clock makes a deadline failure.
@@ -124,7 +140,7 @@ fn end_for(error: PublicationError, step: Step, dispatch: &DispatchRecord) -> At
         | E::InvalidManifest
         | E::Limit => AttemptEnd::ResultValidationFailed,
         E::Deadline => match step {
-            Step::Candidate => AttemptEnd::ResultValidationFailed,
+            Step::Candidate | Step::InputVerification => AttemptEnd::ResultValidationFailed,
             Step::Storage => AttemptEnd::ResultStorageFailed,
         },
         // The ledger refused the reservation. Its Conflict covers a committed
@@ -144,10 +160,21 @@ fn finalize_with(
     cleanup: CleanupEvidence,
     end: AttemptEnd,
 ) -> PublishOutcome {
+    finalize_with_findings(store, dispatch, cleanup, end, ValidationFindings::default())
+}
+
+fn finalize_with_findings(
+    store: &impl PublicationStore,
+    dispatch: &DispatchRecord,
+    cleanup: CleanupEvidence,
+    end: AttemptEnd,
+    validation_findings: ValidationFindings,
+) -> PublishOutcome {
     match store.finalize(AttemptFinalization {
         attempt: AttemptRef::from(dispatch),
         end,
         cleanup: AttemptCleanup::Confirmed(cleanup),
+        validation_findings,
     }) {
         Ok(receipt) => PublishOutcome::Ended(receipt),
         // Already terminal with another outcome, or not this attempt.
@@ -162,27 +189,115 @@ pub(crate) fn publish_blocking(
     root: &OwnedRoot,
     request: PublishRequest,
 ) -> PublishOutcome {
+    #[cfg(feature = "test-support")]
+    let end = request.evidence.as_ref().map(|observer| {
+        (
+            observer.clone(),
+            AttemptEvidence {
+                job_id: request.dispatch.job_id.clone(),
+                attempt_id: request.dispatch.attempt_id.clone(),
+                launch_id: conformance_launch_id(request.cleanup.identity()),
+                fact: AttemptFact::End,
+            },
+        )
+    });
+    let outcome = prepare_and_commit(store, root, request);
+    #[cfg(feature = "test-support")]
+    if let Some((observer, end)) = end {
+        observer.observe(end);
+    }
+    outcome
+}
+
+fn prepare_and_commit(
+    store: &impl PublicationStore,
+    root: &OwnedRoot,
+    request: PublishRequest,
+) -> PublishOutcome {
     let PublishRequest {
         dispatch,
         report,
         cleanup,
         staging,
-        input,
-        input_reader,
+        inputs,
+        part_set,
+        part_set_validation_budget_ms,
+        #[cfg(feature = "test-support")]
+        evidence,
     } = request;
     if dispatch.timing.expired() {
         return finalize_with(store, &dispatch, cleanup, AttemptEnd::DeadlineExceeded);
     }
-    let validated = capture_candidate(&dispatch, &report, &cleanup, &staging)
-        .map_err(|e| (e, Step::Candidate))
-        .and_then(|closed| {
-            let inputs = verified_input(input, input_reader).map_err(|e| (e, Step::Storage))?;
-            validate_candidate(&dispatch, &closed, &inputs).map_err(|e| (e, Step::Candidate))
-        });
+    let candidate_error = |error| (error, Step::Candidate, ValidationFindings::default());
+    let storage_error = |error| (error, Step::Storage, ValidationFindings::default());
+    #[cfg(feature = "test-support")]
+    let mut omitted_face = None;
+    let validated = if let Some(context) = part_set {
+        let limit =
+            Instant::now() + Duration::from_millis(u64::from(part_set_validation_budget_ms));
+        let deadline = dispatch
+            .timing
+            .deadline()
+            .map_or(limit, |deadline| limit.min(deadline));
+        capture_part_set_candidate(&dispatch, &report, &cleanup, &staging, deadline)
+            .map_err(candidate_error)
+            .and_then(|closed| {
+                let inputs = verified_part_set_inputs(inputs, deadline).map_err(|error| {
+                    (
+                        error,
+                        Step::InputVerification,
+                        ValidationFindings::default(),
+                    )
+                })?;
+                validate_part_set(&dispatch, closed, inputs, &context, deadline)
+                    .map(|validated| ValidatedPublication::PartSet10(Box::new(validated)))
+                    .map_err(|e| {
+                        #[cfg(feature = "test-support")]
+                        {
+                            omitted_face = e.lowest_omitted_face;
+                        }
+                        (e.cause, Step::Candidate, e.findings)
+                    })
+            })
+    } else {
+        let attempt_inputs: Result<[_; 1], _> = inputs.try_into();
+        let Ok([input]) = attempt_inputs else {
+            return finalize_with(store, &dispatch, cleanup, AttemptEnd::ResultStorageFailed);
+        };
+        capture_candidate(&dispatch, &report, &cleanup, &staging)
+            .map_err(candidate_error)
+            .and_then(|closed| {
+                let VerifiedAttemptInput {
+                    identity, reader, ..
+                } = input;
+                let inputs = verified_input(identity, reader).map_err(storage_error)?;
+                validate_candidate(&dispatch, &closed, &inputs)
+                    .map(|validated| ValidatedPublication::Rp01(Box::new(validated)))
+                    .map_err(candidate_error)
+            })
+    };
     let validated = match validated {
         Ok(validated) => validated,
-        Err((error, step)) => {
+        Err((error, step, findings)) => {
             let end = end_for(error, step, &dispatch);
+            if end == AttemptEnd::ResultValidationFailed {
+                #[cfg(feature = "test-support")]
+                let observation = omitted_face.map(|index| AttemptEvidence {
+                    job_id: dispatch.job_id.clone(),
+                    attempt_id: dispatch.attempt_id.clone(),
+                    launch_id: conformance_launch_id(cleanup.identity()),
+                    fact: AttemptFact::LowestOmittedFace { index },
+                });
+                let receipt = finalize_with_findings(store, &dispatch, cleanup, end, findings);
+                #[cfg(feature = "test-support")]
+                if let (Some(observer), Some(observation), PublishOutcome::Ended(finalized)) =
+                    (evidence, observation, &receipt)
+                    && finalized.path == crate::store::finalize::FinalizationPath::Finalized
+                {
+                    observer.observe(observation);
+                }
+                return receipt;
+            }
             return finalize_with(store, &dispatch, cleanup, end);
         }
     };
@@ -190,7 +305,7 @@ pub(crate) fn publish_blocking(
         .timing
         .deadline()
         .unwrap_or_else(|| Instant::now() + UNTIMED_PREPARATION_BUDGET);
-    let prepared = match prepare_publication(store, root, &validated, deadline) {
+    let prepared = match prepare_validated_publication(store, root, &validated, deadline) {
         Ok(prepared) => prepared,
         Err(error) => {
             let end = end_for(error, Step::Storage, &dispatch);

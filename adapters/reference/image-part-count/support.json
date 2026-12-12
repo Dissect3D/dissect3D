@@ -1,0 +1,140 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "support_ref": "ref.image-part-count@1.0",
+  "family": "reference",
+  "implementation": "ref.image-part-count",
+  "description": "CPU reference adapter for image plus part-count generation",
+  "limitations": [
+    "Not production support"
+  ],
+  "test_only": true,
+  "code": {
+    "upstream_repository": "repository:adapters",
+    "upstream_revision": "1.0",
+    "executed_repository": "repository:adapters",
+    "executed_revision": "1.0",
+    "patches": [],
+    "build_provenance": "test-support"
+  },
+  "adapter": {
+    "id": "ref.image-part-count.adapter",
+    "revision": "1.0",
+    "sha256": "f9f64e9cac7291180fb599f4a8a249c9acd79ae1559bbf0081755f46ba626549",
+    "interface_version": "1.0",
+    "required_worker_features": [],
+    "entrypoint": {
+      "module": "ref_image_part_count",
+      "class": "Adapter"
+    }
+  },
+  "tasks": [
+    {
+      "task": {
+        "id": "ref.image-to-parts-count",
+        "version": "1.0"
+      },
+      "pipeline": {
+        "id": "ref.image-to-parts-count.pipeline",
+        "revision": "1"
+      },
+      "input_schema": {
+        "id": "ref.image-part-count.input",
+        "version": "1.0",
+        "sha256": "586acd142265f3a27eaaa16c8f3eb79637398b83afbdc3fbbfb522ec425963c4"
+      },
+      "parameter_schema": {
+        "id": "ref.image-part-count.params",
+        "version": "1.0",
+        "sha256": "3bf395c482bda6af19051a64ffb763418a5ffdbc987d3d7040f5565f3a227bea"
+      },
+      "output_schema": {
+        "id": "ref.image-part-count.output",
+        "version": "1.0",
+        "sha256": "ac69278c7e7f93bbdcf970a4e681a6cbde9ca6fc0c0b5194a66605b6ace01844"
+      },
+      "constraints": [
+        {
+          "kind": "alpha_valid",
+          "fields": [
+            "inputs.image",
+            "parameters.image_preparation"
+          ],
+          "validator": {
+            "id": "dissect3d.part_set.validator",
+            "revision": "1"
+          },
+          "description": "alpha_crop requires a valid bimodal foreground alpha"
+        }
+      ],
+      "preprocessing": [],
+      "required_features": [],
+      "validator": {
+        "id": "dissect3d.part_set.validator",
+        "revision": "1"
+      },
+      "task_shape": "image_part_count"
+    }
+  ],
+  "assets": [],
+  "runtime_refs": [
+    "test.python-cpu@1.0"
+  ],
+  "default_runtime_ref": "test.python-cpu@1.0",
+  "variants": [
+    {
+      "id": "cpu-ref",
+      "components": [],
+      "offload": false,
+      "task_keys": [
+        {
+          "id": "ref.image-to-parts-count",
+          "version": "1.0"
+        }
+      ],
+      "runtime_refs": [
+        "test.python-cpu@1.0"
+      ],
+      "constraints": [],
+      "evidence_ids": [
+        "conformance-1-0"
+      ]
+    }
+  ],
+  "default_variant": "cpu-ref",
+  "rights": [],
+  "resources": {
+    "device": "cpu",
+    "ram_bytes": null,
+    "vram_bytes": null,
+    "workload": "reference",
+    "evidence_ids": []
+  },
+  "lifecycle": {
+    "cancellation": "cooperative",
+    "progress": "activity",
+    "reuse": false,
+    "reset": "unsupported",
+    "cleanup": "process_exit"
+  },
+  "tested_profiles": [],
+  "evidence": [
+    {
+      "id": "conformance-1-0",
+      "scope": "test_support_reference",
+      "procedure": "dissect3d_conformance 1.0 against execution_test_host",
+      "observed_result": "recorded for test support; rerun the conformance kit to verify",
+      "observed_at": null,
+      "build": "test-support",
+      "hardware": "CPU",
+      "workload": "reference",
+      "limitations": [
+        "not production support"
+      ],
+      "invalidated_by": [],
+      "conformance_kit_version": "1.0",
+      "runtime_ref": "test.python-cpu@1.0",
+      "conformance_validity_effect": "valid"
+    }
+  ]
+}

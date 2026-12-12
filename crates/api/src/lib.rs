@@ -16,6 +16,10 @@ pub use operations::{
     MODELS_UNLOAD_KIND, MaintenanceOperationReceipt, MaintenanceOperationSnapshot,
     MaintenanceOperationTarget, ModelsUnloadOptions, ModelsUnloadRequest,
 };
+mod preparation;
+pub use preparation::*;
+mod redacted;
+pub use redacted::{RedactedString, SerdeRedactedString};
 mod resources;
 pub use resources::{
     AcceleratorKind, DeviceHealth, DeviceInventoryEntry, DeviceMemoryInventory, MemoryModel,
@@ -32,7 +36,8 @@ mod types;
 #[cfg(feature = "client")]
 pub use client::{
     ArtifactStream, Client, ClientError, ClientLimits, ConnectionMaterial,
-    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS, SubmissionClientError, VerifiedManifest,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS, SubmissionClientError,
+    VerifiedAnyManifest, VerifiedManifest,
 };
 pub use decode::{DecodeError, decode_json};
 mod declaration_json;
@@ -55,6 +60,9 @@ pub use submission::{
     encode_job_request,
 };
 pub use types::SubmissionCapability;
+pub use types::{
+    ADAPTER_PLATFORM_CONTRACT_VERSION, AdapterPlatformCapability, SUPPORTED_TASK_SHAPES,
+};
 pub use types::{
     AuthRevokeRequest, AuthStatus, BootstrapAddress, ClientId, CorrelationId, DiscoveryRecord,
     EngineInfo, EnginePhase, EnrollmentId, EnrollmentReceipt, IdempotencyKey, InstallationId,
