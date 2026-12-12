@@ -10,6 +10,7 @@ use crate::input_files::{PrivateInputWriter, PublicationStep};
 use crate::{OwnedRoot, PlatformError, RelativePath};
 use sha2::{Digest, Sha256};
 use std::io::Read;
+use std::path::PathBuf;
 
 mod directories;
 #[cfg(windows)]
@@ -20,6 +21,25 @@ pub use directories::{
     runtime_short_id, sweep_staging_dir_bounded,
 };
 pub(crate) use directories::{is_installation_file, open_installation_file};
+
+/// Native path for launching the interpreter in a checked preparation tree.
+pub fn preparation_probe_executable(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+) -> Result<PathBuf, PlatformError> {
+    let path = root.path_for_native_vfs(relative);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::MAX_PATH;
+
+        // The legacy runtime layout can put the interpreter beyond MAX_PATH.
+        if path.as_os_str().encode_wide().count() >= MAX_PATH as usize {
+            return crate::windows::verbatim(&path);
+        }
+    }
+    Ok(path)
+}
 
 /// The content-addressed directory beneath the engine data root.
 pub const BLOB_DIRECTORY: &str = "blobs/sha256";

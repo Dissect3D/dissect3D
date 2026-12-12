@@ -3,7 +3,9 @@
 use crate::resources::probe::probe_environment;
 use crate::support::declarations::{RealizationDescriptor, RealizationKind, VerifyProbe};
 use dissect3d_api::ErrorCode;
-use dissect3d_platform::preparation_files::{StagedPreparationFile, VerifiedBlobFile};
+use dissect3d_platform::preparation_files::{
+    StagedPreparationFile, VerifiedBlobFile, preparation_probe_executable,
+};
 use dissect3d_platform::{
     OwnedRoot, ProbeCommand, ProbeError, ProbeExitStatus, RelativePath,
     run_probe_process_cancellable,
@@ -122,7 +124,8 @@ pub(super) fn run_verify_probes(
         args.push(script.into());
         args.extend(argument);
         let command = ProbeCommand {
-            executable: staging.root.path_for_native_vfs(&runtime.interpreter),
+            executable: preparation_probe_executable(staging.root, &runtime.interpreter)
+                .map_err(super::coordinator::platform_error)?,
             args,
             env: [
                 ("PYTORCH_ENABLE_MPS_FALLBACK", "0"),
