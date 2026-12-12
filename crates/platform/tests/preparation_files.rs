@@ -169,6 +169,41 @@ fn a_sealed_installation_is_listed_and_verified_in_place() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn sealed_model_verification_opens_long_nested_paths() {
+    let parent = tempfile::tempdir().unwrap();
+    let root =
+        OwnedRoot::create_private(&parent.path().join("root"), RootPurpose::EngineData).unwrap();
+    let staging = RelativePath::parse("staging/prep/op_long").unwrap();
+    let installed = RelativePath::parse(format!(
+        "installations/models/mdl_{}/rel_op_{}",
+        "a".repeat(64),
+        "b".repeat(32)
+    ))
+    .unwrap();
+    use std::os::windows::ffi::OsStrExt;
+    let installed_units = root
+        .path()
+        .join(installed.as_str())
+        .as_os_str()
+        .encode_wide()
+        .count();
+    // Stage below the legacy limit, then publish with a longer model identity.
+    let nested = "n".repeat(263_usize.saturating_sub(installed_units + 1).max(1));
+    let staged_file = RelativePath::parse(format!("{}/{nested}/member", staging.as_str())).unwrap();
+    let installed_file =
+        RelativePath::parse(format!("{}/{nested}/member", installed.as_str())).unwrap();
+    let bytes = b"sealed runtime member";
+    root.write_recovery_record(&staged_file, bytes).unwrap();
+    publish_immutable_dir(&root, &staging, &installed).unwrap();
+    let expected =
+        StagedPreparationFile::new(installed_file, sha256_hex(bytes), bytes.len() as u64, false);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    verify_installed_preparation_file(&root, &expected, &cancelled).unwrap();
+    verify_installed_preparation_membership(&root, &installed, [&expected], &cancelled).unwrap();
+}
+
 #[test]
 fn shortened_runtime_publication_seals_and_refuses_prefix_collisions() {
     let parent = tempfile::tempdir().unwrap();

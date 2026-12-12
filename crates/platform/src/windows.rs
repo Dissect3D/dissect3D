@@ -1456,8 +1456,9 @@ pub(crate) fn open_installation_directory(
     let depth =
         crate::preparation_files::installation_depth(&parts).ok_or(PlatformError::InvalidPath)?;
     let realization = RelativePath::parse(parts[..depth].join("/"))?;
-    let (mut path, name) = open_relative_parent(root, &realization, false)?;
-    path.push(name);
+    let (parent, name) = open_relative_parent(root, &realization, false)?;
+    // Publishing under the model identity can put sealed descendants beyond MAX_PATH.
+    let mut path = verbatim(&parent.join(name))?;
     let (realization, _) = open_directory(&path, false, true)?;
     validate_owner_acl(&realization, true, OwnerAclAccess::Sealed)?;
     let mut held = vec![realization];
