@@ -108,7 +108,7 @@ pub(crate) fn merge_timeout(
     }
 }
 
-/// Pre-config validation run in `stage3_preflight`. Never opens input files.
+/// Validate the submission definition before loading config or opening input files.
 pub(crate) fn preflight_args(args: &JobDefinitionArgs) -> Result<(), CommandError> {
     if args.model.is_some() && args.input.is_empty() {
         return Err(usage_error("Pass --input with --model"));

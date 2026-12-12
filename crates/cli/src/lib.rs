@@ -20,11 +20,13 @@ use args::{
 };
 use clap::{Parser, error::ErrorKind};
 use config::{ConfigEnvironment, ConfigFile, ConfigProblem, default_config_path, resolve_config};
-use output::{CommandOutcome, ErrorInfo, render};
+use output::{CLI_OUTPUT_VERSION, CommandOutcome, ErrorInfo, render};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Run the offline CLI command subset implemented by the current feature slice.
+/// Parse process arguments, resolve local configuration, and dispatch a local
+/// or engine-connected command. Write the requested output and return the
+/// command's exit status, including usage and operational failures.
 pub fn run() -> i32 {
     let raw_args = std::env::args_os().collect::<Vec<_>>();
     let explicit_json = raw_args.iter().any(|arg| arg == "--json");
@@ -38,7 +40,7 @@ pub fn run() -> i32 {
             return 0;
         }
         Err(error) if error.kind() == ErrorKind::DisplayVersion => {
-            println!("dissect3d {VERSION}");
+            println!("dissect3d {CLI_VERSION}");
             return 0;
         }
         Err(error) => {
@@ -62,14 +64,14 @@ pub fn run() -> i32 {
                 &CommandOutcome::success(
                     "version",
                     serde_json::json!({
-                        "cli_version": VERSION,
-                        "cli_output_version": "1.0"
+                        "cli_version": CLI_VERSION,
+                        "cli_output_version": CLI_OUTPUT_VERSION
                     }),
                 ),
                 true,
             );
         } else {
-            println!("dissect3d {VERSION}");
+            println!("dissect3d {CLI_VERSION}");
         }
         return 0;
     }
@@ -100,7 +102,7 @@ pub fn run() -> i32 {
         }
         return 2;
     }
-    if let Some(exit_code) = stage3_preflight(
+    if let Some(exit_code) = preflight_command(
         cli.command.as_ref(),
         &config_path,
         cli.json || requested_json,
@@ -650,7 +652,7 @@ pub fn run() -> i32 {
     }
 }
 
-fn stage3_preflight(
+fn preflight_command(
     command: Option<&Command>,
     config_path: &std::path::Path,
     json: bool,
@@ -668,8 +670,7 @@ fn stage3_preflight(
         exit_code
     };
     match command {
-        // FEAT-08b lifecycle commands are unavailable whatever the local
-        // configuration holds, so they are refused before it is read.
+        // Return the unavailable-operation error before a configuration error can mask it.
         Some(Command::Models {
             command:
                 command @ (ModelsCommand::Update(_)

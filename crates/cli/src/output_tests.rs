@@ -1,6 +1,117 @@
 use super::*;
 
 #[test]
+fn part_set_result_show_escapes_human_fields_and_keeps_exact_machine_data() {
+    use crate::commands::results::ShowResult;
+    use serde_json::{Value, json};
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../api/tests/fixtures/result_publication.json"
+    ))
+    .unwrap();
+    let mut manifest = fixture["complete_mesh_copy"].clone();
+    manifest["required_features"] = json!(["result_publication.part-set-1.0"]);
+    manifest["files"][0]["role"] = json!("part_mesh");
+    manifest["files"][0]["fidelity"] = json!("generated_part");
+    manifest["components"][0]["part_index"] = json!(0);
+    manifest["components"][0]["failure_reason"] = Value::Null;
+    manifest["assembly"]["normalization_transform"] = Value::Null;
+    manifest["provenance"]["preprocessing_path"] = Value::Null;
+    manifest["provenance"]["declared_cpu_fallbacks"] = json!([]);
+    manifest["provenance"]["intentional_modifications"] = json!([]);
+    manifest["provenance"]["conformance_kit_version"] = Value::Null;
+    manifest["provenance"]["reproducibility_limits"] = json!(["fixture\nlimit\u{202E}"]);
+    manifest["validation"] = json!({
+        "validator_id": "dissect3d.part_set.validator",
+        "validator_revision": "1",
+        "policy": "part-set-declaration-v1",
+        "geometry_valid": true,
+        "part_count_valid": true,
+        "segmentation_valid": null,
+        "partial": false,
+        "missing_components": [],
+        "findings": []
+    });
+    let raw = serde_json::to_string_pretty(&manifest).unwrap();
+    for json in [false, true] {
+        let shown = ShowResult {
+            raw: serde_json::value::RawValue::from_string(raw.clone()).unwrap(),
+            part_set: Some(Box::new(
+                dissect3d_api::decode_part_set_manifest(raw.as_bytes()).unwrap(),
+            )),
+        };
+        let outcome = result_show(shown, json)
+            .with_warnings(vec!["first".to_owned(), "second\nwarning".to_owned()]);
+        let encoded = serde_json::to_string(&outcome).unwrap();
+        assert!(encoded.contains(&format!("\"data\":{raw}")));
+        let envelope: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(envelope["job_id"], "job_22222222222222222222222222222222");
+        assert_eq!(envelope["warnings"], json!(["first", "second\nwarning"]));
+        if json {
+            assert!(outcome.human_summary.is_none());
+        } else {
+            let rendered = human_success(&outcome);
+            assert!(rendered.starts_with(concat!(
+                "Result res_11111111111111111111111111111111\n",
+                "Job job_22222222222222222222222222222222\n",
+                "Artifact mesh.obj (format=obj, role=part_mesh, availability=available)\n"
+            )));
+            assert!(rendered.contains("Part 0 mesh (valid) artifacts=mesh.obj"));
+            assert!(rendered.contains("Reproducibility limit: fixture\\u000Alimit\\u202E"));
+            assert!(rendered.contains("\nNormalization transform: null\n"));
+            assert!(!rendered.contains("Inverse normalization transform"));
+            assert!(rendered.ends_with("\nwarning: first\nwarning: second\\u000Awarning"));
+        }
+    }
+}
+
+#[test]
+fn result_show_without_a_part_set_uses_raw_manifest_as_human_data() {
+    use crate::commands::results::ShowResult;
+
+    let raw = r#"{"accepted":null,"scale":1.000000000000000000000001}"#;
+    let outcome = result_show(
+        ShowResult {
+            raw: serde_json::value::RawValue::from_string(raw.to_owned()).unwrap(),
+            part_set: None,
+        },
+        false,
+    );
+    assert_eq!(human_success(&outcome), raw);
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        format!(
+            r#"{{"cli_output_version":"1.0","command":"results show","ok":true,"accepted":null,"data":{raw},"warnings":[],"error":null}}"#
+        )
+    );
+}
+
+#[test]
+fn result_show_failure_retains_typed_error_nulls_and_warning_order() {
+    let outcome = CommandOutcome::failure(
+        "results show",
+        ErrorInfo::new("artifact_unavailable", "Artifact unavailable\nTry later"),
+    )
+    .with_warnings(vec!["first".to_owned(), "second\nwarning".to_owned()]);
+    assert_eq!(
+        serde_json::to_value(&outcome).unwrap(),
+        serde_json::json!({
+            "cli_output_version": "1.0",
+            "command": "results show",
+            "ok": false,
+            "accepted": null,
+            "data": null,
+            "warnings": ["first", "second\nwarning"],
+            "error": {"category": "artifact_unavailable", "message": "Artifact unavailable\nTry later"}
+        })
+    );
+    assert_eq!(
+        human_failure(&outcome),
+        "artifact_unavailable: Artifact unavailable\\u000ATry later\nwarning: first\nwarning: second\\u000Awarning",
+    );
+}
+
+#[test]
 fn engine_reads_show_a_human_summary_and_preserve_machine_data() {
     let identity = serde_json::json!({
         "instance_id": "eng_0123456789abcdef0123456789abcdef",
@@ -150,7 +261,7 @@ fn observation(end_reason: ObservationEndReason, stale: bool) -> ObservationMeta
 }
 
 #[test]
-fn observation_metadata_serializes_closed_cr_cs_05_values() {
+fn observation_metadata_serializes_the_supported_wire_values() {
     let transports = [
         (ObservationTransport::Polling, "polling"),
         (ObservationTransport::Sse, "sse"),
