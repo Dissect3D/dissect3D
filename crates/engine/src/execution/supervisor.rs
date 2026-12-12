@@ -10,20 +10,20 @@
 //! `LaunchLedger` right after a confirmed spawn and before any command; an
 //! unrecorded worker is terminated without receiving one.
 //! The result is a typed `AttemptExit`; nothing here commits an outcome.
-use super::legality::{Observation, Phase, Session, SessionIdentity};
+use super::cleanup_proof::NeverLaunched;
 use super::progress::{AttemptPhase, ObservationUpdate, ProgressClass, ProgressCoalescer};
-use super::shutdown::ShutdownClock;
-use super::types::{
-    AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
-};
 #[cfg(feature = "test-support")]
 use crate::domain::conformance::{AttemptEvidence, AttemptFact, OfflineGuard};
 use crate::domain::resources::DeviceSample;
+use crate::execution::legality::{Observation, Phase, Session, SessionIdentity};
+use crate::execution::shutdown::ShutdownClock;
+use crate::execution::types::{AttemptEnd, AttemptExit, AttemptPlan, StopIntent};
 use crate::resources::ResourceMonitor;
 #[cfg(feature = "test-support")]
 use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence, fault_code};
 use crate::store::execution::DispatchRecord;
+use crate::store::finalize::AttemptCleanup;
 use crate::store::launch_identity::LaunchRecord;
 use crate::store::{CoreError, Store};
 use crate::worker_protocol::{
@@ -104,7 +104,7 @@ impl LaunchLedger for Store {
 
 /// Safe cleanup code when the launch identity could not be durably recorded:
 /// the Store would refuse a release, so holds stay until recovery (WE-P07).
-pub(super) const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
+const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
 
 /// How long the evidence host waits for an ended worker's diagnostics to close.
 #[cfg(feature = "test-support")]
@@ -566,7 +566,7 @@ impl WorkerSupervisor {
         if intent != StopIntent::Continue {
             return ended(
                 AttemptEnd::Stopped(intent),
-                AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                 &capture,
             );
         }
@@ -575,7 +575,7 @@ impl WorkerSupervisor {
             note(DiagnosticCategory::DeadlineExceeded);
             return ended(
                 AttemptEnd::DeadlineExceeded,
-                AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                 &capture,
             );
         }
@@ -584,7 +584,7 @@ impl WorkerSupervisor {
             note(DiagnosticCategory::LaunchFailed);
             return ended(
                 AttemptEnd::LaunchFailed,
-                AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                 &capture,
             );
         }
@@ -605,7 +605,7 @@ impl WorkerSupervisor {
                 note(DiagnosticCategory::LaunchFailed);
                 return ended(
                     AttemptEnd::LaunchFailed,
-                    AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                    AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                     &capture,
                 );
             }
@@ -734,7 +734,7 @@ impl WorkerSupervisor {
                             _ = stop_observation.wait_for(|intent| *intent != StopIntent::Continue) => {
                                 boundary = Some(Instant::now());
                             }
-                            exit_observed = super::reclamation::observe_occupied(
+                            exit_observed = crate::execution::reclamation::observe_occupied(
                                 resources, grant, root, observations.subscribe(), anchor,
                             ) => boundary = exit_observed,
                         }
@@ -743,7 +743,7 @@ impl WorkerSupervisor {
             };
             let boundary = boundary.unwrap_or_else(Instant::now);
             let window = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-            super::reclamation::freeze_occupied(anchor, boundary, window);
+            crate::execution::reclamation::freeze_occupied(anchor, boundary, window);
             verdict
         } else {
             attempt.drive().await

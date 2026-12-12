@@ -7,12 +7,13 @@
               allowances do not recognize; Rule 6 permits unwrap in tests"
 )]
 use super::cleanup::AttemptRef;
+use super::finalize::AttemptCleanup;
 use super::finalize::AttemptFinalization;
 use super::launch_identity_tests::{evidence, record_launch};
 use super::retry_tests::{accept, authorize, db};
 use super::*;
+use crate::domain::attempt_outcome::AttemptEnd;
 use crate::execution::scheduler::{Eligibility, dispatch_turn};
-use crate::execution::types::{AttemptCleanup, AttemptEnd};
 use execution::QueuedCandidate;
 
 fn on(resources: &[&str]) -> Eligibility {

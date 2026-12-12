@@ -1,6 +1,7 @@
 //! Validation of support declarations into catalog records.
 
 use super::*;
+use crate::support::digest;
 
 fn parse_entrypoint(value: &Value) -> Result<AdapterEntrypoint, CatalogError> {
     require_keys(value, &["module", "class"])?;

@@ -11,7 +11,6 @@
 //! finalization lives in `store::finalize`.
 pub(crate) mod attempt_files;
 pub(crate) mod control;
-pub(crate) mod controller;
 pub(crate) mod holds;
 pub(crate) mod launcher;
 pub(crate) mod legality;
@@ -23,15 +22,13 @@ pub(crate) mod polling_refresh;
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_receipt_fixture;
 pub(crate) mod production_source;
-pub(crate) mod progress;
 pub(crate) mod reclamation;
 pub(crate) mod recovery;
 pub(crate) mod scheduler;
 pub(crate) mod shutdown;
-mod stops;
-pub(crate) mod supervisor;
 pub(crate) mod types;
 pub(crate) mod unload;
+pub(crate) use crate::supervision::{controller, progress, supervisor};
 
 #[cfg(test)]
 #[path = "execution/fake_worker.rs"]

@@ -10,13 +10,13 @@ mod diagnostics;
 mod domain;
 #[expect(
     dead_code,
-    reason = "WE-P06 composes supervision; dispatch and public routes stay inactive"
+    reason = "The shipped empty catalog leaves worker dispatch inactive"
 )]
 mod execution;
 #[cfg(any(test, feature = "test-support"))]
 #[expect(
     dead_code,
-    reason = "WE-P09 composes the explicit r2 test host; dispatch stays inactive"
+    reason = "The explicit test host supplies fixture workers and launch controls"
 )]
 mod execution_fixture;
 mod http;
@@ -26,20 +26,27 @@ mod policy;
 mod preparation;
 #[expect(
     dead_code,
-    reason = "RP-P02/03 integrate private candidate capture and publication"
+    reason = "Candidate capture and publication run through a configured controller"
 )]
 mod publication;
+mod queued_admission;
 mod resources;
 mod startup;
 mod store;
 mod submission;
 #[cfg(feature = "test-support")]
 mod submission_fixture;
+#[expect(
+    dead_code,
+    reason = "The shipped empty catalog leaves worker dispatch inactive"
+)]
+mod supervision;
+use supervision::cleanup_proof;
 pub(crate) mod support;
 mod tls;
 #[expect(
     dead_code,
-    reason = "WE-P04 supervisor consumes the codec; dispatch stays inactive"
+    reason = "Only supervised workers use the private frame codec"
 )]
 mod worker_protocol;
 

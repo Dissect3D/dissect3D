@@ -21,6 +21,7 @@ use crate::execution_fixture::{
     OUTPUT_NAME, STAGES, sha256_hex,
 };
 use crate::store::execution::DispatchRecord;
+use crate::store::finalize::AttemptCleanup;
 use dissect3d_platform::{OwnedRoot, RelativePath, RootPurpose, WorkerCommand};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

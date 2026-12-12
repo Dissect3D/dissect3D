@@ -12,6 +12,7 @@ use super::supervisor::WorkerSupervisor;
 use super::supervisor_tests::{bounded, dispatch, limits, plan, process_limits};
 use super::types::*;
 use crate::store::execution::DispatchRecord;
+use crate::store::finalize::AttemptCleanup;
 use dissect3d_platform::{ProcessIdentity, ProcessWatcher, WorkerCommand};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};

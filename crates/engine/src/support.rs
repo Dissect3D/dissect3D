@@ -339,9 +339,18 @@ fn index_revision(index_bytes: &[u8], documents: &[Vec<u8>]) -> Result<String, (
     .map_err(|_| ())
 }
 
-/// The revision of an empty catalog is the hash of the catalog header.
 fn empty_revision() -> String {
-    digest(b"dissect3d-catalog-v1\n")
+    catalog_revision(std::iter::empty())
+}
+
+/// Hashes the catalog header and canonical declaration rows for discovery cursors.
+/// The declaration loader supplies sorted document rows followed by sorted alias rows.
+fn catalog_revision(rows: impl IntoIterator<Item = String>) -> String {
+    let mut preimage = String::from("dissect3d-catalog-v1\n");
+    for row in rows {
+        preimage.push_str(&row);
+    }
+    digest(preimage.as_bytes())
 }
 
 #[cfg(test)]

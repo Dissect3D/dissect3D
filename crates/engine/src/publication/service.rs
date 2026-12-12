@@ -29,14 +29,14 @@ use super::storage::{ResultLedger, prepare_validated_publication};
 use super::{PublicationError, ValidatedPublication, validate_candidate};
 use crate::CoreError;
 use crate::domain::adapter_platform::{PartSetPublishContext, ValidationFindings};
+use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 #[cfg(feature = "test-support")]
 use crate::domain::conformance::{AttemptEvidence, AttemptFact, EvidenceObserver};
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 #[cfg(feature = "test-support")]
 use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence};
 use crate::store::execution::DispatchRecord;
-use crate::store::finalize::{AttemptFinalization, FinalizationReceipt};
+use crate::store::finalize::{AttemptCleanup, AttemptFinalization, FinalizationReceipt};
 use crate::store::results_commit::{
     CommitOutcome, CommitRefusal, PublicationCommit, PublicationReceipt,
 };

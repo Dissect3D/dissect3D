@@ -334,6 +334,8 @@ fn fresh_prepared_fixture_builds_owned_candidate_and_resolves_only_declared_defa
     let candidate = fixture
         .request_candidate(&input, "{}", "[]")
         .expect("prepared fixture candidate");
+    assert!(candidate.has_complete_input_validation());
+    let candidate = candidate.facts();
     assert_eq!(candidate.canonical.version, CanonicalizationVersion::V1);
     assert_eq!(
         candidate.resolved.selection.support_ref,
@@ -350,9 +352,12 @@ fn fresh_prepared_fixture_builds_owned_candidate_and_resolves_only_declared_defa
         candidate.resolved.effective_parameters["fail_execution"],
         SubmissionValue::Bool(false)
     );
-    let ValidatedInputs::Fixture(summaries) = &candidate.validated else {
-        panic!("legacy fixture validation");
-    };
+    let readers = BTreeMap::from([(
+        input.input_id.as_str().to_owned(),
+        Box::new(Cursor::new(TETRAHEDRON)) as Box<dyn Read + Send>,
+    )]);
+    let summaries = validate_fixture_media(&candidate.original_inputs, readers)
+        .expect("inspect fixture geometry");
     assert_eq!(summaries[input.input_id.as_str()].faces, 4);
     assert!(candidate.binding_bytes <= BINDING_BYTES_MAX);
     assert!(candidate.metadata_bytes <= METADATA_BYTES_MAX);

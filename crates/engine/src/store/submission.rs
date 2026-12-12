@@ -6,15 +6,19 @@ use super::admission::{
 };
 use super::inputs::observe_wall_time_at;
 use super::*;
-use crate::domain::SubmissionError;
-use crate::submission::admission::AdmissionCandidate;
-use crate::submission::equivalence::{SubmittedJobRequest, VerifiedInputMap};
+use crate::domain::{
+    SubmissionError,
+    equivalence::{SubmittedJobRequest, VerifiedInputMap},
+};
+use crate::queued_admission::verified::VerifiedCandidate;
 use dissect3d_api::{AcceptanceReceipt, ErrorCode, JobId, ResolvedJob};
+
+pub(crate) type AdmissionCandidate = VerifiedCandidate<super::inputs::PinnedInputSet>;
 
 // Preparation is synchronous on an already-blocking caller, never the SQL actor.
 // Two permits bound retained snapshots and work, including abandoned async callers.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Binding {
+struct Binding {
     version: i64,
     fingerprint: Vec<u8>,
     originals: String,
@@ -23,6 +27,9 @@ pub(super) struct Binding {
     resolved: String,
 }
 pub(super) struct ReadState {
+    auth: AuthContext,
+    key: IdempotencyKey,
+    submitted: SubmittedJobRequest,
     epoch: AdmissionEpoch,
     binding: Option<Binding>,
     identities: VerifiedInputMap,
@@ -52,21 +59,21 @@ fn binding(db: &Connection, auth: &AuthContext, key: &IdempotencyKey) -> Result<
 }
 pub(super) fn read_state(
     db: &mut Connection,
-    auth: &AuthContext,
-    key: &IdempotencyKey,
-    submitted: &SubmittedJobRequest,
+    auth: AuthContext,
+    key: IdempotencyKey,
+    submitted: SubmittedJobRequest,
     epoch: AdmissionEpoch,
 ) -> Result<ReadState> {
     // A read-only snapshot: the authoritative clock write and expiry recheck
     // happen in `finish`. Reading max(now, last observed) keeps expiry monotonic.
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Deferred))?;
-    require_active_grant(&tx, auth, "jobs.submit")?;
-    let binding = binding(&tx, auth, key)?;
+    require_active_grant(&tx, &auth, "jobs.submit")?;
+    let binding = binding(&tx, &auth, &key)?;
     let now = read_now(&tx)?;
     let mut identities = VerifiedInputMap::new();
     for input in submitted.base().inputs.values().flatten() {
         if !identities.contains_key(input.input_id.as_str()) {
-            match input_identity(&tx, auth, &input.input_id, now) {
+            match input_identity(&tx, &auth, &input.input_id, now) {
                 Ok(identity) => {
                     identities.insert(input.input_id.as_str().to_owned(), identity);
                 }
@@ -77,15 +84,44 @@ pub(super) fn read_state(
     }
     sql(tx.commit())?;
     Ok(ReadState {
+        auth,
+        key,
+        submitted,
         epoch,
         binding,
         identities,
     })
 }
-pub(super) struct Prepared {
+/// The snapshot, canonical comparison and verifier-issued candidate travel together.
+pub(super) struct CommitSubmission {
     state: ReadState,
-    pub(super) observed_at: Instant,
+    candidate: Option<Arc<AdmissionCandidate>>,
+    observed_at: Instant,
     outcome: Result<Outcome>,
+}
+
+#[cfg(all(test, feature = "test-support"))]
+impl CommitSubmission {
+    pub(super) fn age_observation_for_test(&mut self) {
+        self.observed_at = Instant::now() - Duration::from_secs(1);
+    }
+}
+
+pub(super) enum CommitOutcome {
+    Stale,
+    Unbound,
+    Replayed(Box<AcceptanceReceipt>),
+    Accepted(Box<AcceptanceReceipt>),
+}
+
+impl CommitOutcome {
+    pub(super) fn into_settled_receipt(self) -> Option<Option<AcceptanceReceipt>> {
+        match self {
+            Self::Stale => None,
+            Self::Unbound => Some(None),
+            Self::Replayed(receipt) | Self::Accepted(receipt) => Some(Some(*receipt)),
+        }
+    }
 }
 enum Outcome {
     /// A replay receipt (or none), plus replacement-input identities to recheck.
@@ -106,22 +142,25 @@ struct Fresh {
 
 pub(super) fn prepare(
     root: &OwnedRoot,
-    auth: &AuthContext,
-    key: &IdempotencyKey,
-    submitted: &SubmittedJobRequest,
-    candidate: Option<&AdmissionCandidate>,
+    candidate: Option<Arc<AdmissionCandidate>>,
     state: ReadState,
-) -> Prepared {
+) -> CommitSubmission {
     let mut observed_at = Instant::now();
-    let outcome = match (&state.binding, candidate) {
-        (Some(binding), _) => replay_outcome(binding, submitted, &state.identities),
+    let outcome = match (&state.binding, candidate.as_deref()) {
+        (Some(binding), _) => replay_outcome(binding, &state.submitted, &state.identities),
         (None, None) => Ok(Outcome::Probe(None, VerifiedInputMap::new())),
-        (None, Some(candidate)) => {
-            fresh_outcome(root, auth, key, submitted, candidate, &mut observed_at)
-        }
+        (None, Some(candidate)) => fresh_outcome(
+            root,
+            &state.auth,
+            &state.key,
+            &state.submitted,
+            candidate,
+            &mut observed_at,
+        ),
     };
-    Prepared {
+    CommitSubmission {
         state,
+        candidate,
         observed_at,
         outcome,
     }
@@ -191,6 +230,7 @@ fn fresh_outcome(
     candidate: &AdmissionCandidate,
     observed_at: &mut Instant,
 ) -> Result<Outcome> {
+    let candidate = candidate.facts();
     if submitted
         .canonicalize(&candidate.original_inputs)
         .map_err(|_| SubmissionError::from(ErrorCode::InvalidRequest))?
@@ -293,15 +333,6 @@ pub(super) fn lifecycle_bytes(policy: &impl serde::Serialize) -> Result<usize> {
             .len())
 }
 
-/// One final submission transaction, as handed to the actor.
-pub(super) struct Finish<'a> {
-    pub(super) auth: AuthContext,
-    pub(super) key: IdempotencyKey,
-    pub(super) submitted: SubmittedJobRequest,
-    pub(super) candidate: Option<&'a AdmissionCandidate>,
-    pub(super) prepared: Prepared,
-}
-
 /// Actor state the final transaction is judged against.
 pub(super) struct ActorTurn<'a> {
     pub(super) root: &'a OwnedRoot,
@@ -309,34 +340,40 @@ pub(super) struct ActorTurn<'a> {
     pub(super) policy: AcceptancePolicy,
 }
 
-/// None means a stale preparation, not a rejection or an accepted outcome.
 pub(super) fn finish(
     connection: &mut Connection,
     turn: ActorTurn<'_>,
-    request: Finish<'_>,
-) -> Result<Option<Option<AcceptanceReceipt>>> {
-    let Finish {
-        auth: context,
-        key,
-        submitted,
+    commit: CommitSubmission,
+) -> Result<CommitOutcome> {
+    let CommitSubmission {
+        state:
+            ReadState {
+                auth: context,
+                key,
+                submitted,
+                binding: original_binding,
+                epoch,
+                ..
+            },
         candidate,
-        prepared,
-    } = request;
+        observed_at,
+        outcome,
+    } = commit;
     let transaction = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
     require_active_grant(&transaction, &context, "jobs.submit")?;
-    if binding(&transaction, &context, &key)? != prepared.state.binding {
-        return Ok(None);
+    if binding(&transaction, &context, &key)? != original_binding {
+        return Ok(CommitOutcome::Stale);
     }
     let freshness = Freshness {
         root: turn.root,
-        read: prepared.state.epoch,
+        read: epoch,
         current: turn.epoch,
-        observed_at: prepared.observed_at,
+        observed_at,
     };
-    if prepared.state.binding.is_none() && candidate.is_some() && freshness.stale_at_entry() {
-        return Ok(None);
+    if original_binding.is_none() && candidate.is_some() && freshness.stale_at_entry() {
+        return Ok(CommitOutcome::Stale);
     }
-    let prepared = match prepared.outcome? {
+    let prepared = match outcome? {
         Outcome::Probe(receipt, current) => {
             // Nothing to recheck means no clock write and no write commit.
             if !current.is_empty() {
@@ -349,7 +386,7 @@ pub(super) fn finish(
                 }
             }
             sql(transaction.commit())?;
-            return Ok(Some(receipt.map(|r| *r)));
+            return Ok(receipt.map_or(CommitOutcome::Unbound, CommitOutcome::Replayed));
         }
         Outcome::Fresh(prepared) => *prepared,
     };
@@ -363,15 +400,16 @@ pub(super) fn finish(
     if stopping {
         return Err(ErrorCode::EngineStopping.into());
     }
-    if candidate.request_bytes > 65_536
-        || candidate.binding_bytes > 16_384
-        || candidate.metadata_bytes > limits.metadata_bytes
-        || candidate.response_bytes > response_limit.min(262_144)
+    let facts = candidate.facts();
+    if facts.request_bytes > 65_536
+        || facts.binding_bytes > 16_384
+        || facts.metadata_bytes > limits.metadata_bytes
+        || facts.response_bytes > response_limit.min(262_144)
     {
         return Err(ErrorCode::CapacityExceeded.into());
     }
-    if let Some(revision) = &candidate.installed_catalog_revision
-        && !super::preparation::matches_installed_job(&transaction, &candidate.resolved, revision)
+    if let Some(revision) = &facts.installed_catalog_revision
+        && !super::preparation::matches_installed_job(&transaction, &facts.resolved, revision)
             .map_err(|_| invalid_store())?
     {
         return Err(ErrorCode::NotPrepared.into());
@@ -380,17 +418,16 @@ pub(super) fn finish(
         return Err(ErrorCode::InvalidInput.into());
     }
     let now = observe_wall_time_at(&transaction, now_ms()?)?;
-    for identity in candidate.original_inputs.values() {
+    for identity in facts.original_inputs.values() {
         if input_identity(&transaction, &context, &identity.input_id, now)? != *identity {
             return Err(ErrorCode::InputUnavailable.into());
         }
     }
-    let reserved =
-        check_growth_capacity(&transaction, &limits, candidate.original_inputs.values())?;
+    let reserved = check_growth_capacity(&transaction, &limits, facts.original_inputs.values())?;
     let Some(sequence) =
         next_sequence_with_space(&transaction, &freshness, prepared.free, reserved, &limits)?
     else {
-        return Ok(None);
+        return Ok(CommitOutcome::Stale);
     };
     if prepared.binding_bytes > 16_384 {
         return Err(CoreError::CapacityExceeded("job_metadata_bytes_max").into());
@@ -439,17 +476,21 @@ pub(super) fn finish(
             context.client_id.as_str(),
             key.as_str(),
             job_id,
-            candidate.canonical.fingerprint.as_slice(),
+            facts.canonical.fingerprint.as_slice(),
             prepared.originals,
             submitted.version()
         ],
     ))?;
-    for identity in candidate.original_inputs.values() {
+    for identity in facts.original_inputs.values() {
         sql(transaction.execute(
             "INSERT INTO job_inputs VALUES(?1,?2)",
             rusqlite::params![job_id, identity.input_id.as_str()],
         ))?;
     }
     record_acceptance(&transaction, job_id, sequence)?;
-    Ok(commit_fresh(transaction, &freshness, fail_commit)?.map(|()| Some(receipt)))
+    Ok(
+        commit_fresh(transaction, &freshness, fail_commit)?.map_or(CommitOutcome::Stale, |()| {
+            CommitOutcome::Accepted(Box::new(receipt))
+        }),
+    )
 }

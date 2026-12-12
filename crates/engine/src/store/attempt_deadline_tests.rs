@@ -10,13 +10,14 @@
 )]
 use super::cleanup::AttemptRef;
 use super::execution_page_tests::reopen;
+use super::finalize::AttemptCleanup;
 use super::finalize::AttemptFinalization;
 use super::launch_identity_tests::{evidence, launched};
 use super::results_commit::{CommitOutcome, CommitRefusal, PublicationCommit};
 use super::results_commit_tests::{facts, prepared, refused, running};
 use super::retry_tests::{self, db};
 use super::*;
-use crate::execution::types::{AttemptCleanup, AttemptEnd};
+use crate::domain::attempt_outcome::AttemptEnd;
 
 fn timed_job(f: &Fixture, key: &str, timeout_ms: u64) -> (execution::DispatchRequest, JobId) {
     let mut req = f.request(&f.capture());

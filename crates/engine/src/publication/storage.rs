@@ -1,5 +1,4 @@
-//! Durable private preparation, reclamation and reconciliation of result
-//! files (RP-P02/4-/6; ENG-045/046, RP-003, RP-005 accounting).
+//! Durable private preparation, reclamation and reconciliation of result files.
 //!
 //! Order for one validated candidate: allocate result, publication and
 //! artifact identities; build the canonical manifest; record identities, exact
@@ -9,22 +8,21 @@
 //! passes does the Store mark the allocation `prepared` and a sealed
 //! `PreparedPublication` exist. Prepared files sit under engine-generated
 //! names in `results/objects`, never in a worker's staging folder, and stay
-//! private until RP-P03 commits a `results` row.
+//! private until the Store commits a `results` row.
 //!
 //! A failure after the reservation leaves the charge and any written name in
 //! place and, once this call's native work has returned, records the
 //! allocation `failed`. Reclamation removes content only once the Store
 //! records the job as terminal without a result and no preparer can still be
 //! writing (`prepared`/`failed`, or `preparing` from an earlier session), so
-//! neither a timeout nor a lost caller can free space or delete content (adapted from the reference-aware input recovery
-//! here, and from ollama's blob store which keeps digest-named files until no
-//! manifest references them). Durable deletion always precedes charge release.
+//! a timeout or a lost caller cannot free space or delete content. Durable
+//! deletion always precedes charge release.
 //!
 //! Where the root fails its durable mutation check (an unsupported filesystem
 //! or sync root, or a root renamed/replaced since open) every operation
-//! refuses before charging or writing anything. Windows uses the DS-G04
-//! namespace-durability protocol (decision 2026-11-23); physical power-loss
-//! evidence remains a separate open gate on every target.
+//! refuses before charging or writing anything. Windows shares the namespace
+//! durability barriers used for input capture. Physical power-loss durability
+//! remains unverified on every target.
 use super::{
     ManifestBytes, PublicationError, ValidatedCandidate, ValidatedPublication, budget, digest,
     part_set::ValidatedPartSet, stream_digest,
@@ -48,7 +46,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const STAGING_DIR: &str = "results/staging";
 const OBJECTS_DIR: &str = "results/objects";
 const QUARANTINE_DIR: &str = "results/quarantine";
-/// The reserved local name of the canonical manifest (RP-005).
+/// The reserved local name of the canonical manifest.
 const MANIFEST_FILENAME: &str = "manifest.json";
 pub(crate) const ARTIFACT_STREAM_CHUNK_BYTES: usize = 65_536;
 
@@ -159,8 +157,9 @@ impl PreparedFile {
 }
 
 /// Every file of one publication is durable and the Store records the
-/// allocation `prepared`. Only `prepare_publication` constructs it; RP-P03's
-/// commit consumes it. Nothing is public yet.
+/// allocation `prepared`. Only this module constructs the value after
+/// verifying the prepared file bytes. The publication service uses it with the
+/// supervisor's cleanup witness to authorize the Store commit.
 pub(crate) struct PreparedPublication {
     result_id: String,
     publication_id: String,
@@ -231,7 +230,7 @@ fn new_id(prefix: &str) -> Result<String, PublicationError> {
     crate::store::random_id(prefix).map_err(|_| PublicationError::Storage)
 }
 
-/// Points inside preparation where tests inject native faults (RP-P02/7).
+/// Points inside preparation where tests inject native faults.
 /// Production passes a hook that does nothing.
 pub(super) enum PrepareStep<'a> {
     /// Before one file's durable write.
@@ -619,7 +618,7 @@ pub(crate) fn reclaim_turn(
     })
 }
 
-/// Why one committed file cannot be served accurately (RP-004, RP-P03/7).
+/// Why one committed file cannot be served accurately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArtifactFault {
     /// The committed file is gone: `artifact_unavailable`.
@@ -811,8 +810,8 @@ pub(crate) fn open_verified_artifact_until(
 }
 
 /// Verify all committed files of one result for `GET /v1/results` availability
-/// reporting (`RP-003`, `RP-004`, `RP-S09`). Integrity faults take precedence
-/// over missing files; nothing is mutated or regenerated.
+/// reporting. Integrity faults take precedence over missing files. This
+/// check only inspects existing files.
 pub(crate) fn check_result_availability_until(
     root: &OwnedRoot,
     row: &RawResultRow,

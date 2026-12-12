@@ -96,21 +96,12 @@ pub(super) enum Command {
     ReadSubmission(
         AuthContext,
         IdempotencyKey,
-        crate::submission::equivalence::SubmittedJobRequest,
+        SubmittedJobRequest,
         SyncSender<Result<submission::ReadState, crate::domain::SubmissionError>>,
     ),
-    FinishSubmission(
-        AuthContext,
-        IdempotencyKey,
-        crate::submission::equivalence::SubmittedJobRequest,
-        Option<Arc<crate::submission::admission::AdmissionCandidate>>,
-        Box<submission::Prepared>,
-        SyncSender<
-            Result<
-                Option<Option<dissect3d_api::AcceptanceReceipt>>,
-                crate::domain::SubmissionError,
-            >,
-        >,
+    CommitSubmission(
+        Box<submission::CommitSubmission>,
+        SyncSender<Result<submission::CommitOutcome, crate::domain::SubmissionError>>,
     ),
     ReadRetry(
         AuthContext,
@@ -227,7 +218,7 @@ impl Command {
             | Command::ConfirmInputCleanup(..) => Keeps,
             // A committed sibling is charged one growth allowance through
             // `AdmissionEpoch::admissions`; the handler escalates an uncertain commit.
-            Command::FinishSubmission(..) | Command::FinishRetry(..) => Keeps,
+            Command::CommitSubmission(..) | Command::FinishRetry(..) => Keeps,
             // `CompleteUpload` drops the reservation that covered bytes which may
             // have landed after the observation. Everything else, including test
             // commands and future variants, invalidates by default.
@@ -521,13 +512,13 @@ pub(super) fn actor(
             Command::ReadSubmission(auth, key, request, reply) => {
                 let _ = reply.send(submission::read_state(
                     &mut connection,
-                    &auth,
-                    &key,
-                    &request,
+                    auth,
+                    key,
+                    request,
                     preparation_epoch,
                 ));
             }
-            Command::FinishSubmission(auth, key, request, candidate, prepared, reply) => {
+            Command::CommitSubmission(commit, reply) => {
                 #[cfg(all(test, feature = "test-support"))]
                 let fail_commit = fail_next_job_commit;
                 #[cfg(not(all(test, feature = "test-support")))]
@@ -544,23 +535,17 @@ pub(super) fn actor(
                             limits: job_limits,
                         },
                     },
-                    submission::Finish {
-                        auth,
-                        key,
-                        submitted: request,
-                        candidate: candidate.as_deref(),
-                        prepared: *prepared,
-                    },
+                    *commit,
                 );
                 #[cfg(all(test, feature = "test-support"))]
-                if !matches!(result, Ok(None)) {
+                if !matches!(result, Ok(submission::CommitOutcome::Stale)) {
                     fail_next_job_commit = false;
                 }
                 // Stale, probe-only, replay and rejected results roll back or
                 // change no admission fact. A committed fresh acceptance is charged
                 // to later finishes; a store failure may follow an unknown COMMIT.
                 match &result {
-                    Ok(Some(Some(receipt))) if !receipt.replayed => {
+                    Ok(submission::CommitOutcome::Accepted(_)) => {
                         preparation_epoch.admissions = preparation_epoch.admissions.wrapping_add(1);
                     }
                     Err(error) if error.code == dissect3d_api::ErrorCode::StoreUnavailable => {

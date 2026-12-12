@@ -1,5 +1,6 @@
 //! Store-owned execution transactions. No scheduler or public activation lives here.
 use super::*;
+use crate::domain::attempt_outcome::StopIntent;
 use dissect3d_api::JobId;
 use std::collections::{BTreeSet, HashMap};
 
@@ -116,7 +117,7 @@ pub(super) enum ExecutionCommand {
     Timing(String, SyncSender<Result<Arc<AttemptTiming>, CoreError>>),
     StopIntent(
         super::cleanup::AttemptRef,
-        SyncSender<Result<crate::execution::types::StopIntent, CoreError>>,
+        SyncSender<Result<StopIntent, CoreError>>,
     ),
     Cancel(
         AuthContext,
@@ -210,7 +211,7 @@ impl Store {
     pub(crate) fn attempt_stop_intent(
         &self,
         attempt: super::cleanup::AttemptRef,
-    ) -> Result<crate::execution::types::StopIntent, CoreError> {
+    ) -> Result<StopIntent, CoreError> {
         attempt.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::StopIntent(attempt, reply)))
     }
@@ -344,8 +345,7 @@ impl LiveAttempts {
 fn stop_intent(
     connection: &Connection,
     attempt: &super::cleanup::AttemptRef,
-) -> Result<crate::execution::types::StopIntent, CoreError> {
-    use crate::execution::types::StopIntent;
+) -> Result<StopIntent, CoreError> {
     let facts: Option<(String, String)> = sql(connection
         .query_row(
             "SELECT e.state,e.phase FROM job_execution e JOIN job_attempts a USING(job_id)

@@ -2,7 +2,7 @@
 
 use super::SubmissionError;
 use super::admission::{AdmissionError, PreparedAdmission, PreparedAdmissionSet, build_candidate};
-use super::equivalence::SubmittedJobRequest;
+use crate::domain::equivalence::SubmittedJobRequest;
 use crate::{AuthContext, Store, support::Catalog};
 use dissect3d_api::{AcceptanceReceipt, ErrorCode, IdempotencyKey, JobRequest};
 use dissect3d_platform::{OwnedRoot, RelativePath};

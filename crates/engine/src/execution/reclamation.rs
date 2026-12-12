@@ -12,11 +12,12 @@
 use super::loaded::Reservation;
 use super::progress::{AttemptPhase, ObservationUpdate};
 use super::shutdown::ShutdownClock;
-use super::types::{AttemptCleanup, AttemptEnd, AttemptExit};
+use super::types::{AttemptEnd, AttemptExit};
 use crate::domain::resources::{DeviceSample, SampledMemory, memory_has_reclaimed};
 use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::allocations::AllocationGrant;
 use crate::store::cleanup::CleanupEvidence;
+use crate::store::finalize::AttemptCleanup;
 use dissect3d_api::MemoryModel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -425,8 +426,9 @@ pub(crate) async fn reclaim_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleanup_proof::NeverLaunched;
+    use crate::domain::attempt_outcome::StopIntent;
     use crate::domain::resources::ResourcePolicy;
-    use crate::execution::types::{NeverLaunched, StopIntent};
     use crate::resources::ProbeConfig;
     use crate::store::cleanup::{CleanupEvidence, test_identity};
     use crate::worker_protocol::{CandidateReport, DiagnosticCapture};
@@ -726,7 +728,7 @@ mod tests {
         let (monitor, calls) = scripted(vec![Some(1_000_000_000)]);
         let never = AttemptExit::Ended {
             end: AttemptEnd::LaunchFailed,
-            cleanup: AttemptCleanup::NeverLaunched(NeverLaunched::for_test()),
+            cleanup: AttemptCleanup::NeverLaunched(NeverLaunched::for_test("fixture-attempt")),
             diagnostics: DiagnosticCapture::default().summary(),
         };
         let exit = gate_cleanup(&monitor, &gpu(Some(BASELINE)), WAIT, never).await;

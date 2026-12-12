@@ -7,17 +7,18 @@
 )]
 use super::cleanup::{AttemptRef, CleanupOutcome, CleanupReport};
 use super::execution_page_tests::reopen;
+use super::finalize::AttemptCleanup;
 use super::finalize::{AttemptFinalization, AttemptObservation, FinalizationPath};
 use super::launch_identity_tests::{evidence, launched};
 use super::retry_tests::{accept, authorize, db, dispatch};
 use super::*;
 use crate::domain::adapter_platform::ValidationFindings;
 use crate::domain::attempt_observation::{AttemptPhase, KnownProgress, ObservationUpdate};
+use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::preparation::{
     ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord, ReadinessStatus,
     ResolvedPreparationTarget,
 };
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
 /// (state, phase, outcome, job cleanup, reason, attempt cleanup, revision)
 type Facts = (
@@ -210,16 +211,20 @@ fn final_admission_rechecks_installation_after_input_validation_and_preserves_ex
     let key = dissect3d_api::IdempotencyKey::parse("admission-race").unwrap();
     let revision = &f.prepared.catalog.revision;
     let candidate = |check: &str| {
-        let mut result = f.candidate(&request);
-        result.resolved.readiness.check_id = check.to_owned();
-        result.installed_catalog_revision = Some(revision.clone());
-        result
+        let mut readiness = f.prepared.readiness.snapshot.clone();
+        readiness.check_id = check.to_owned();
+        let prepared = crate::submission::admission::PreparedAdmission::from_verified_profile(
+            f.prepared.readiness.resolved.clone(),
+            readiness,
+            revision,
+        );
+        f.candidate_with_prepared(&request, &prepared)
     };
     let before = candidate("admitted_check");
     let (_, ready) = install_model_check(
         &f,
-        &before.resolved.selection,
-        &before.resolved.readiness,
+        &before.facts().resolved.selection,
+        &before.facts().resolved.readiness,
         revision,
     );
     let mut invalid = ready.clone();

@@ -1,6 +1,7 @@
 //! Bounded value accessors, identifier and digest helpers, and identity construction.
 
 use super::*;
+use crate::support::digest;
 
 pub(super) fn exact_keys(value: &Value, keys: &[&str]) -> bool {
     let Some(map) = value.as_object() else {
@@ -124,14 +125,6 @@ pub(super) fn is_digest(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-pub(super) fn digest(bytes: &[u8]) -> String {
-    let mut result = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        use std::fmt::Write;
-        let _ = write!(result, "{byte:02x}");
-    }
-    result
 }
 pub(super) fn public_id(
     kind: &str,

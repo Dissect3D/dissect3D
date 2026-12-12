@@ -6,9 +6,10 @@ use super::fake_worker::{
 };
 use super::legality_tests::expectation;
 use super::progress::{AttemptPhase, ObservationUpdate};
-use super::supervisor::{IDENTITY_UNRECORDED, StartGateFailed, WorkerSupervisor};
+use super::supervisor::{StartGateFailed, WorkerSupervisor};
 use super::types::*;
 use crate::store::execution::{AttemptTiming, DispatchRecord};
+use crate::store::finalize::AttemptCleanup;
 use crate::worker_protocol::{ExecuteInput, random_id};
 use dissect3d_api::JobId;
 use dissect3d_platform::CleanupFault;
@@ -847,7 +848,7 @@ async fn an_unrecorded_launch_identity_terminates_the_worker_without_any_command
         // Confirmed native termination still cannot release: the Store has no
         // durable identity to bind it to, so holds stay.
         assert!(
-            matches!(cleanup, AttemptCleanup::Fault(code) if *code == IDENTITY_UNRECORDED),
+            matches!(cleanup, AttemptCleanup::Fault(code) if *code == "cleanup_identity_unrecorded"),
             "{mode:?}: {cleanup:?}"
         );
         assert_eq!(Record::count(&r.record.terminations), 1, "{mode:?}");

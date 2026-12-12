@@ -3,7 +3,7 @@
 use super::{
     Catalog, CatalogError, ControlledPackage, DiscoveryLimits, ModelRecord,
     PART_SET_OUTPUT_VALIDATOR_ID, PART_SET_OUTPUT_VALIDATOR_REVISION, RuntimeRecord, SchemaRecord,
-    TaskBindingRecord,
+    TaskBindingRecord, catalog_revision,
 };
 use super::{ObservationFacts, for_model_binding, for_runtime, observe};
 use crate::domain::adapter_platform::{
@@ -17,7 +17,6 @@ use dissect3d_api::{
 use serde::Deserialize;
 use serde::Serialize;
 type Map<K, V> = BTreeMap<K, V>;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod preparation_validation;
@@ -94,6 +93,7 @@ enum SchemaUse {
     Output,
 }
 
+/// Validates the complete package set before returning a discoverable catalog.
 pub(super) fn build_catalog(
     packages: Vec<ControlledPackage>,
     limits: DiscoveryLimits,
@@ -131,7 +131,7 @@ pub(super) fn build_catalog(
                 || entry.sha256.len() != 64
                 || !is_digest(&entry.sha256)
                 || usize::try_from(entry.byte_length).ok() != Some(bytes.len())
-                || digest(&bytes) != entry.sha256
+                || super::digest(&bytes) != entry.sha256
             {
                 return Err(CatalogError::InvalidPackage);
             }
@@ -302,12 +302,8 @@ pub(super) fn build_catalog(
             return Err(CatalogError::ConflictingIdentity);
         }
     }
-    let mut preimage = String::from("dissect3d-catalog-v1\n");
-    for row in document_rows.into_iter().chain(alias_rows) {
-        preimage.push_str(&row);
-    }
     let catalog = Catalog {
-        revision: digest(preimage.as_bytes()),
+        revision: catalog_revision(document_rows.into_iter().chain(alias_rows)),
         models,
         runtimes,
         tasks,

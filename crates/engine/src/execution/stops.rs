@@ -1,6 +1,6 @@
 //! Stop handles registered before launching a worker.
 
-use super::types::StopIntent;
+use crate::domain::attempt_outcome::StopIntent;
 use crate::store::execution::DispatchRecord;
 use dissect3d_api::JobId;
 use std::{collections::HashMap, sync::Mutex};

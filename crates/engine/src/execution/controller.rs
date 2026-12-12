@@ -23,29 +23,30 @@
 //! The controller also records which workers it holds loaded (`loaded`) for
 //! discovery: from the supervisor's first `executing` phase until the
 //! attempt's cleanup is confirmed.
-use super::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
-use super::loaded::{LoadedProfile, LoadedWorkers, Reservation};
-use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
-use super::shutdown::ShutdownClock;
+use super::cleanup_proof::NeverLaunched;
 use super::stops::StopRegistry;
 use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher, WorkerSupervisor};
-use super::types::{
-    AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
-    VerifiedAttemptInput,
-};
 use crate::CoreError;
+use crate::domain::attempt_observation::{AttemptPhase, ObservationUpdate};
 use crate::domain::{
     adapter_platform::PartSetPublishContext,
     publication_policy::{DEFAULT_PART_SET_VALIDATION_BUDGET_MS, PublicationLimitsMode},
     resources::DeviceSample,
 };
-use crate::execution::progress::{AttemptPhase, ObservationUpdate};
+use crate::execution::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
+use crate::execution::loaded::{LoadedProfile, LoadedWorkers, Reservation};
+use crate::execution::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
+use crate::execution::shutdown::ShutdownClock;
+use crate::execution::types::{
+    AttemptEnd, AttemptExit, AttemptPlan, StopIntent, VerifiedAttemptInput, attempt_inputs_max,
+};
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
 use crate::store::allocations::AllocationId;
 use crate::store::cleanup::AttemptRef;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
-use crate::store::finalize::{AttemptFinalization, AttemptObservation};
+use crate::store::finalize::{AttemptCleanup, AttemptFinalization, AttemptObservation};
+use crate::worker_protocol::ExecuteInput;
 use dissect3d_api::JobId;
 use dissect3d_platform::{AttemptRoot, OwnedRoot};
 use std::collections::HashMap;
@@ -526,7 +527,7 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     // Engine-owned recovery of unresolved holds; it ends with this loop.
     let (released_tx, mut released) = mpsc::unbounded_channel::<UnresolvedHold>();
     let _recovery = owned.resources.as_ref().map(|resources| {
-        AbortOnDrop(tokio::spawn(super::holds::run(
+        AbortOnDrop(tokio::spawn(crate::execution::holds::run(
             Arc::clone(&owned.unresolved),
             Arc::clone(resources),
             Arc::clone(&deps.store),
@@ -859,6 +860,21 @@ async fn persist_observations<S: ControllerStore>(
     }
 }
 
+fn valid_attempt_inputs(
+    inputs: &[VerifiedAttemptInput],
+    worker: &[ExecuteInput],
+    mode: PublicationLimitsMode,
+) -> bool {
+    let limit = attempt_inputs_max(mode);
+    (1..=limit).contains(&inputs.len())
+        && inputs.len() == worker.len()
+        && inputs.iter().zip(worker).all(|(input, sent)| {
+            input.role == sent.role
+                && input.identity.sha256.as_str() == sent.sha256
+                && input.identity.byte_length == sent.byte_length
+        })
+}
+
 /// One committed attempt from preparation to exactly one routing step.
 async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     store: Arc<S>,
@@ -879,13 +895,13 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     match committed {
         Ok(Ok(StopIntent::Continue)) => {}
         Ok(Ok(intent)) => {
-            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
             loaded.cleaned(&record.attempt_id);
             return finalize(store, &record, AttemptEnd::Stopped(intent), cleanup).await;
         }
         // Ownership cannot be established: never launch on a guess.
         _ => {
-            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
             loaded.cleaned(&record.attempt_id);
             return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
         }
@@ -893,7 +909,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     let prepare_record = record.clone();
     let prepared = tokio::task::spawn_blocking(move || source.prepare(&prepare_record)).await;
     let Ok(Ok(prepared)) = prepared else {
-        let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+        let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
         // No process existed: the dispatch-time reservation held nothing.
         loaded.cleaned(&record.attempt_id);
         return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
@@ -910,15 +926,13 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     } else {
         PublicationLimitsMode::Rp01
     };
-    if plan.publication_mode != mode
-        || !super::types::valid_attempt_inputs(&inputs, &plan.inputs, mode)
-    {
+    if plan.publication_mode != mode || !valid_attempt_inputs(&inputs, &plan.inputs, mode) {
         loaded.cleaned(&record.attempt_id);
         return finalize(
             store,
             &record,
             AttemptEnd::LaunchFailed,
-            AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+            AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id)),
         )
         .await;
     }
@@ -970,7 +984,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                         occupied = None;
                     }
                 }
-                let (exit, established) = super::reclamation::gate_evidenced_cleanup(
+                let (exit, established) = crate::execution::reclamation::gate_evidenced_cleanup(
                     resources,
                     grant,
                     occupied.as_ref(),
@@ -1005,7 +1019,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 exit
             } else {
                 let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-                super::reclamation::gate_cleanup(
+                crate::execution::reclamation::gate_cleanup(
                     resources,
                     &reservation,
                     owned.clock.cap(bound),
@@ -1013,7 +1027,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 )
                 .await
             };
-            super::reclamation::mark_device_fault(resources, &reservation, &exit);
+            crate::execution::reclamation::mark_device_fault(resources, &reservation, &exit);
             exit
         }
         _ => exit,

@@ -8,16 +8,25 @@
 //! takes the cancellation path instead. `observe` persists coalesced phase and
 //! progress for running work only.
 use super::cleanup::{
-    AttemptRef, CleanupReceipt, cleanup_transition, read_attempt, write_cleanup_facts,
+    AttemptRef, CleanupEvidence, CleanupReceipt, cleanup_transition, read_attempt,
+    write_cleanup_facts,
 };
 use super::execution::{ExecutionCommand, LiveAttempts, is_safe_code, record_event};
 use super::launch_identity::CleanupBasis;
 use super::*;
+use crate::cleanup_proof::NeverLaunched;
 use crate::domain::adapter_platform::ValidationFindings;
 use crate::domain::attempt_observation::{ObservationUpdate, safe_stage};
 use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::preparation::ReadinessInvalidationReason;
-use crate::execution::types::AttemptCleanup;
+
+/// Cleanup facts accepted by the finalization transition.
+#[derive(Debug)]
+pub(crate) enum AttemptCleanup {
+    Confirmed(CleanupEvidence),
+    NeverLaunched(NeverLaunched),
+    Fault(&'static str),
+}
 
 /// Typed failure/interruption report for one attempt. Never success.
 #[derive(Debug)]
@@ -90,6 +99,9 @@ impl AttemptFinalization {
         self.findings_json()?;
         match self.cleanup {
             AttemptCleanup::Fault(code) if !is_safe_code(code) => Err(CoreError::Conflict),
+            AttemptCleanup::NeverLaunched(ref proof) if !proof.covers(&self.attempt.attempt_id) => {
+                Err(CoreError::Conflict)
+            }
             _ => Ok(()),
         }
     }

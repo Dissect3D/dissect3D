@@ -4,13 +4,15 @@
 //! transactions are verified on the real Store in `store/results_commit_tests`
 //! and `store/finalize_tests`.
 use super::*;
+use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::publication_policy::DEFAULT_PART_SET_VALIDATION_BUDGET_MS;
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent, VerifiedAttemptInput};
+use crate::publication::capture::VerifiedAttemptInput;
 use crate::publication::service::{
     PublicationStore, PublishOutcome, PublishRequest, publish, publish_blocking,
 };
 use crate::store::cleanup::{CleanupEvidence, CleanupReceipt, test_identity};
 use crate::store::execution::{AttemptTiming, DispatchRecord};
+use crate::store::finalize::AttemptCleanup;
 use crate::store::finalize::{AttemptFinalization, FinalizationPath, FinalizationReceipt};
 use crate::store::results_commit::{
     CommitOutcome, CommitRefusal, CommittedFile, PublicationCommit, PublicationReceipt,

@@ -1,10 +1,9 @@
-//! FEAT-08a verified acquisition (`AC-03`, `AC-08`, `AC-12`).
+//! Verified acquisition of declared assets.
 //!
-//! One engine task fetches each digest; callers share its result and may
-//! leave without cancelling it (Ollama's digest-keyed `LoadOrStore`). Only
-//! engine shutdown cancels a fetch. Bytes stream into the platform's
-//! `DS-G04` blob stager, which publishes nothing unless the declared length
-//! and SHA-256 match. Redirects are followed here, never by the HTTP client,
+//! One engine task fetches each digest. Callers share its result and may
+//! leave without cancelling it. Engine shutdown can cancel a fetch. The
+//! platform stages the streamed bytes and publishes the blob only after its
+//! declared length and SHA-256 match. Redirects are followed here, never by the HTTP client,
 //! so the acquisition credential is attached only to requests whose origin
 //! equals the declared source's origin and never survives a cross-origin or
 //! downgrading redirect. Errors carry no URL, header, path or secret.
@@ -23,7 +22,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 
-/// Fixed acquisition bounds (`AC-03`).
+/// Fixed acquisition bounds.
 #[derive(Clone, Debug)]
 pub(crate) struct AcquisitionConfig {
     /// Longest wait for response headers or the next body chunk.
@@ -393,8 +392,8 @@ impl AcquisitionEngine {
             .is_ok()
     }
 
-    /// Resolve a development `mutable_ref` to one immutable commit before
-    /// any staging (Diffusers pattern), from the provider's revision API.
+    /// Resolve the development declaration's `mutable_ref` through the
+    /// provider's revision API before staging, so every file uses one commit.
     pub(crate) async fn resolve_immutable_revision_once(
         &self,
         endpoint: &Url,
@@ -443,7 +442,7 @@ impl AcquisitionEngine {
 
 /// `{endpoint}/{repo}/resolve/{revision}/{path}`: every repository and path
 /// segment is percent-encoded, so a declared shard path cannot leave the
-/// endpoint's origin or the pinned revision (Diffusers pattern).
+/// endpoint's origin or the pinned revision.
 pub(crate) fn resolve_file_url(
     endpoint: &Url,
     source_repo: &str,

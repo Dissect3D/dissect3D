@@ -1,17 +1,15 @@
-//! FEAT-08a managed-preparation declarations (CT-CATALOG `CR-CAT-04`).
+//! Validation of managed preparation declarations.
 //!
-//! A runtime may carry a closed `realization` descriptor and a support
-//! declaration's `assets[]` entries may carry an acquisition closure. Both are
-//! optional so existing `FEAT-02`/`FEAT-15` declarations stay valid. Released
-//! declarations pin immutable revisions and file digests (`ENG-010`); only a
-//! declaration marked `"release_stage": "development"` may name a mutable
-//! upstream ref for one-shot upfront resolution (`ENG-006`).
+//! A runtime may declare a closed `realization` descriptor and a support
+//! declaration may specify acquisition details on `assets[]` entries.
+//! Both are optional for compatibility with earlier declarations. Released
+//! declarations pin immutable revisions and file digests. Only development
+//! declarations may resolve a mutable upstream ref once before staging.
 //!
-//! Manifest paths follow Diffusers' lexical shard checks (no absolute paths
-//! or parent traversal) and also refuse every Windows alias: drive letters,
+//! Manifest paths stay relative and refuse parent traversal, drive letters,
 //! UNC prefixes, alternate data streams, backslashes, device names and
-//! trailing dots or spaces. Verification probes are a closed declarative
-//! enum and never carry a command (`ENG-049`).
+//! trailing dots or spaces for portable confinement. Verification accepts
+//! only the declared probe types and has no field for arbitrary commands.
 
 use super::*;
 use dissect3d_platform::RelativePath;
@@ -136,8 +134,8 @@ pub(crate) struct RealizationDescriptor {
     pub(crate) python_spec: PythonSpec,
     pub(crate) components: Vec<RealizationComponent>,
     pub(crate) accelerator_target: AcceleratorTarget,
-    /// C-03 places the fallbacks here; the runtime's top-level CT-CATALOG §2
-    /// list must then be absent, empty or identical.
+    /// The runtime's top-level fallback list must be absent, empty or
+    /// identical to this list, so the two declarations cannot conflict.
     #[serde(default)]
     pub(crate) declared_cpu_fallbacks: Vec<String>,
     pub(crate) verify_probes: Vec<VerifyProbe>,
@@ -292,9 +290,9 @@ fn file_name(value: &str) -> bool {
 }
 
 /// Whether a wheel's compatibility tags admit the declared interpreter. A
-/// Linux-only, other-architecture or newer-interpreter wheel is refused here
-/// rather than after a multi-gigabyte download (ENG-S05). Tags say nothing
-/// about whether the native libraries inside load; the probes check that.
+/// Linux-only, other-architecture or newer-interpreter wheel is refused
+/// before download. Verification probes then check whether the native
+/// libraries inside load.
 fn wheel_matches(filename: &str, python: &PythonSpec) -> bool {
     let Some(stem) = filename.strip_suffix(".whl") else {
         return false;
@@ -482,7 +480,7 @@ pub(super) fn validate_asset_closure(
     };
     let pins_ok = match (stage, immutable, mutable) {
         (_, Some(revision), None) => immutable_revision(revision),
-        // ENG-006: only a development declaration may resolve a ref upfront.
+        // Development refs are resolved before any files are acquired.
         (ReleaseStage::Development, None, Some(reference)) => mutable_ref(reference),
         _ => false,
     };

@@ -10,7 +10,6 @@
               the store API cannot express; production opens only via store/schema.rs"
 )]
 use super::*;
-use crate::submission::equivalence::SubmittedJobRequest;
 use dissect3d_api::*;
 use dissect3d_platform::RootPurpose;
 use std::{collections::BTreeMap, io::Read};
@@ -92,6 +91,18 @@ impl Fixture {
         &self,
         req: &ExecutionJobRequest,
     ) -> crate::submission::admission::AdmissionCandidate {
+        self.candidate_with_prepared(
+            req,
+            &crate::submission::admission::PreparedAdmission::from_verified_fixture(
+                &self.prepared.readiness,
+            ),
+        )
+    }
+    fn candidate_with_prepared(
+        &self,
+        req: &ExecutionJobRequest,
+        prepared: &crate::submission::admission::PreparedAdmission,
+    ) -> crate::submission::admission::AdmissionCandidate {
         let ids = req
             .request
             .inputs
@@ -119,9 +130,7 @@ impl Fixture {
             }
             match crate::submission::admission::build_execution_candidate(
                 &self.prepared.catalog,
-                &crate::submission::admission::PreparedAdmission::from_verified_fixture(
-                    &self.prepared.readiness,
-                ),
+                prepared,
                 req,
                 encode_execution_request(req).unwrap().len(),
                 pins,
@@ -150,21 +159,11 @@ fn snapshot(
 }
 fn finish(
     f: &Fixture,
-    key: &IdempotencyKey,
-    request: &SubmittedJobRequest,
-    candidate: Option<Arc<crate::submission::admission::AdmissionCandidate>>,
-    prepared: submission::Prepared,
+    prepared: submission::CommitSubmission,
 ) -> Result<Option<Option<AcceptanceReceipt>>, crate::submission::SubmissionError> {
-    f.store.request(|reply| {
-        Command::FinishSubmission(
-            f.auth.clone(),
-            key.clone(),
-            request.clone(),
-            candidate,
-            Box::new(prepared),
-            reply,
-        )
-    })
+    f.store
+        .request(|reply| Command::CommitSubmission(Box::new(prepared), reply))
+        .map(submission::CommitOutcome::into_settled_receipt)
 }
 #[test]
 fn actor_reads_remain_responsive_and_do_not_invalidate_preparation() {
@@ -175,16 +174,69 @@ fn actor_reads_remain_responsive_and_do_not_invalidate_preparation() {
     let key = IdempotencyKey::parse("responsive").unwrap();
     let state = snapshot(&f, &key, &request);
     // Preparation is caller-owned; the SQL thread answers while it is held.
-    let prepared = submission::prepare(&f.root, &f.auth, &key, &request, Some(&candidate), state);
+    let prepared = submission::prepare(&f.root, Some(candidate), state);
     for _ in 0..8 {
         f.store.identity().unwrap();
     }
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .accepted
+    assert!(finish(&f, prepared).unwrap().unwrap().unwrap().accepted);
+}
+#[test]
+fn admission_cannot_commit_a_candidate_under_a_different_request() {
+    let f = Fixture::new();
+    let original = f.request(&f.capture());
+    let candidate = Arc::new(f.candidate(&original));
+    let mut changed = original.clone();
+    changed.execution.timeout_ms = Some(31_000);
+    let changed = SubmittedJobRequest::Execution(changed);
+    let key = IdempotencyKey::parse("different-canonical-request").unwrap();
+    // The typed command can take one request only, from the actor snapshot.
+    // A candidate validated under an earlier request cannot satisfy this one.
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &changed));
+    assert_eq!(
+        finish(&f, prepared).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    let db = Connection::open(f.root.path().join(DATABASE_NAME)).unwrap();
+    for table in [
+        "jobs",
+        "submission_bindings",
+        "job_inputs",
+        "job_acceptance_events",
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    let accepted = f
+        .store
+        .accept_execution_job(
+            f.auth.clone(),
+            key.clone(),
+            original.clone(),
+            f.candidate(&original),
+        )
+        .unwrap();
+    assert_eq!(accepted.acceptance_sequence, 1);
+    let mut replay = f
+        .store
+        .probe_execution_binding(f.auth.clone(), key.clone(), original)
+        .unwrap()
+        .unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, accepted);
+    let SubmittedJobRequest::Execution(changed) = changed else {
+        unreachable!()
+    };
+    assert_eq!(
+        f.store
+            .probe_execution_binding(f.auth.clone(), key, changed)
+            .unwrap_err()
+            .code,
+        ErrorCode::IdempotencyConflict
     );
 }
 #[test]
@@ -226,19 +278,10 @@ fn revocation_during_preparation_wins_over_both_fresh_work_and_replay() {
                 .unwrap();
         }
         let request = SubmittedJobRequest::Execution(req);
-        let prepared = submission::prepare(
-            &f.root,
-            &f.auth,
-            &key,
-            &request,
-            Some(&candidate),
-            snapshot(&f, &key, &request),
-        );
+        let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
         f.store.revoke_self(f.auth.clone()).unwrap();
         assert_eq!(
-            finish(&f, &key, &request, Some(candidate), prepared)
-                .unwrap_err()
-                .code,
+            finish(&f, prepared).unwrap_err().code,
             ErrorCode::Unauthorized
         );
     }
@@ -250,23 +293,12 @@ fn capacity_mutation_invalidates_preparation_and_is_rechecked() {
     let key = IdempotencyKey::parse("capacity-preparation").unwrap();
     let candidate = Arc::new(f.candidate(&req));
     let request = SubmittedJobRequest::Execution(req.clone());
-    let prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
     f.store.set_test_job_limits(admission::AcceptanceLimits {
         free_reserve: u64::MAX,
         ..Default::default()
     });
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .is_none()
-    );
+    assert!(finish(&f, prepared).unwrap().is_none());
     assert_eq!(
         f.store
             .accept_execution_job(f.auth.clone(), key, req.clone(), f.candidate(&req))
@@ -282,20 +314,9 @@ fn expired_observation_is_explicitly_stale_and_never_commits() {
     let key = IdempotencyKey::parse("aged-preparation").unwrap();
     let candidate = Arc::new(f.candidate(&req));
     let request = SubmittedJobRequest::Execution(req);
-    let mut prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
-    prepared.observed_at = Instant::now() - Duration::from_secs(1);
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .is_none()
-    );
+    let mut prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
+    prepared.age_observation_for_test();
+    assert!(finish(&f, prepared).unwrap().is_none());
     let db = Connection::open(f.root.path().join(DATABASE_NAME)).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
@@ -354,36 +375,11 @@ fn competing_v1_v2_preparations_share_one_binding_in_both_orders() {
         );
         let r1 = SubmittedJobRequest::Legacy(legacy.clone());
         let r2 = SubmittedJobRequest::Execution(req.clone());
-        let p1 = submission::prepare(
-            &f.root,
-            &f.auth,
-            &key,
-            &r1,
-            Some(&v1),
-            snapshot(&f, &key, &r1),
-        );
-        let p2 = submission::prepare(
-            &f.root,
-            &f.auth,
-            &key,
-            &r2,
-            Some(&v2),
-            snapshot(&f, &key, &r2),
-        );
-        let (first, second) = if v2_first {
-            ((&r2, v2, p2), (&r1, v1, p1))
-        } else {
-            ((&r1, v1, p1), (&r2, v2, p2))
-        };
-        let accepted = finish(&f, &key, first.0, Some(first.1), first.2)
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            finish(&f, &key, second.0, Some(second.1), second.2)
-                .unwrap()
-                .is_none()
-        );
+        let p1 = submission::prepare(&f.root, Some(v1), snapshot(&f, &key, &r1));
+        let p2 = submission::prepare(&f.root, Some(v2), snapshot(&f, &key, &r2));
+        let (first, second) = if v2_first { (p2, p1) } else { (p1, p2) };
+        let accepted = finish(&f, first).unwrap().unwrap().unwrap();
+        assert!(finish(&f, second).unwrap().is_none());
         let error = if v2_first {
             f.store
                 .probe_job_binding(f.auth.clone(), key, legacy)
@@ -422,22 +418,13 @@ fn changed_or_expired_input_is_rejected_by_the_final_sql_check() {
         let key = IdempotencyKey::parse("changed-input").unwrap();
         let candidate = Arc::new(f.candidate(&req));
         let request = SubmittedJobRequest::Execution(req);
-        let prepared = submission::prepare(
-            &f.root,
-            &f.auth,
-            &key,
-            &request,
-            Some(&candidate),
-            snapshot(&f, &key, &request),
-        );
+        let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
         // Isolated offline-fault injection, deliberately bypassing the normal
         // actor mutation generation to prove the final SQL validity check itself.
         let db = Connection::open(f.root.path().join(DATABASE_NAME)).unwrap();
         db.execute(mutation, []).unwrap();
         assert_eq!(
-            finish(&f, &key, &request, Some(candidate), prepared)
-                .unwrap_err()
-                .code,
+            finish(&f, prepared).unwrap_err().code,
             ErrorCode::InputUnavailable
         );
         assert_eq!(
@@ -454,26 +441,12 @@ fn dropped_final_reply_preserves_the_committed_v2_binding() {
     let key = IdempotencyKey::parse("dropped-final").unwrap();
     let candidate = Arc::new(f.candidate(&req));
     let request = SubmittedJobRequest::Execution(req.clone());
-    let prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
     let (reply, rx) = mpsc::sync_channel(1);
     drop(rx);
     f.store
         .sender
-        .send(Command::FinishSubmission(
-            f.auth.clone(),
-            key.clone(),
-            request,
-            Some(candidate),
-            Box::new(prepared),
-            reply,
-        ))
+        .send(Command::CommitSubmission(Box::new(prepared), reply))
         .ok()
         .unwrap();
     let a = f
@@ -772,23 +745,13 @@ fn observation_that_ages_inside_the_transaction_rolls_back_before_commit() {
     let key = IdempotencyKey::parse("precommit-freshness").unwrap();
     let candidate = Arc::new(f.candidate(&req));
     let request = SubmittedJobRequest::Execution(req.clone());
-    let prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
     let hooks = Arc::new(crate::submission::test_support::Hooks::default());
     crate::submission::test_support::register(f.root.path(), &hooks);
     let (entered, release) = hooks.pause_transaction(false);
     std::thread::scope(|scope| {
         let f = &f;
-        let key = &key;
-        let request = &request;
-        let candidate = candidate.clone();
-        let worker = scope.spawn(move || finish(f, key, request, Some(candidate), prepared));
+        let worker = scope.spawn(move || finish(f, prepared));
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         std::thread::sleep(Duration::from_millis(120));
         release.send(()).unwrap();
@@ -821,26 +784,13 @@ fn authentication_and_snapshot_polling_do_not_invalidate_fresh_preparation() {
     let candidate = Arc::new(f.candidate(&req));
     let request = SubmittedJobRequest::Execution(req);
     let key = IdempotencyKey::parse("polled-preparation").unwrap();
-    let prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
     let (client, digest) = fixture_credentials();
     f.store
         .authenticate(client.clone(), digest.clone())
         .unwrap();
     f.store.authorize_snapshot(client, digest).unwrap();
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .accepted
-    );
+    assert!(finish(&f, prepared).unwrap().unwrap().unwrap().accepted);
 }
 #[test]
 fn stale_finish_does_not_invalidate_a_competing_fresh_preparation() {
@@ -852,30 +802,13 @@ fn stale_finish_does_not_invalidate_a_competing_fresh_preparation() {
     let fresh_key = IdempotencyKey::parse("fresh-competitor").unwrap();
     let mut stale = submission::prepare(
         &f.root,
-        &f.auth,
-        &stale_key,
-        &request,
-        Some(&candidate),
+        Some(candidate.clone()),
         snapshot(&f, &stale_key, &request),
     );
-    let fresh = submission::prepare(
-        &f.root,
-        &f.auth,
-        &fresh_key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &fresh_key, &request),
-    );
-    stale.observed_at = Instant::now() - Duration::from_secs(1);
-    assert!(
-        finish(&f, &stale_key, &request, Some(candidate.clone()), stale)
-            .unwrap()
-            .is_none()
-    );
-    let accepted = finish(&f, &fresh_key, &request, Some(candidate), fresh)
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let fresh = submission::prepare(&f.root, Some(candidate), snapshot(&f, &fresh_key, &request));
+    stale.age_observation_for_test();
+    assert!(finish(&f, stale).unwrap().is_none());
+    let accepted = finish(&f, fresh).unwrap().unwrap().unwrap();
     assert_eq!(accepted.acceptance_sequence, 1);
 }
 #[test]
@@ -885,21 +818,10 @@ fn input_capture_between_read_and_finish_still_forces_stale_preparation() {
     let candidate = Arc::new(f.candidate(&req));
     let request = SubmittedJobRequest::Execution(req);
     let key = IdempotencyKey::parse("capture-invalidates").unwrap();
-    let prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
     // Reservation and completion change upload accounting and disk usage.
     f.capture();
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .is_none()
-    );
+    assert!(finish(&f, prepared).unwrap().is_none());
 }
 #[test]
 fn bounded_pollers_and_submitters_finish_without_spurious_busy() {
@@ -1009,18 +931,9 @@ fn backward_wall_clock_cannot_revive_an_expired_input() {
         [now + 7_200_000],
     )
     .unwrap();
-    let prepared = submission::prepare(
-        &f.root,
-        &f.auth,
-        &key,
-        &request,
-        Some(&candidate),
-        snapshot(&f, &key, &request),
-    );
+    let prepared = submission::prepare(&f.root, Some(candidate), snapshot(&f, &key, &request));
     assert_eq!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap_err()
-            .code,
+        finish(&f, prepared).unwrap_err().code,
         ErrorCode::InputUnavailable
     );
     assert!(
@@ -1175,35 +1088,12 @@ fn captured_work(f: &Fixture, keys: &[&str]) -> Vec<Work> {
         })
         .collect()
 }
-fn prepare_work(f: &Fixture, (key, request, candidate): &Work) -> submission::Prepared {
-    submission::prepare(
-        &f.root,
-        &f.auth,
-        key,
-        request,
-        Some(candidate),
-        snapshot(f, key, request),
-    )
+fn prepare_work(f: &Fixture, (key, request, candidate): &Work) -> submission::CommitSubmission {
+    submission::prepare(&f.root, Some(candidate.clone()), snapshot(f, key, request))
 }
-fn finish_work(
-    f: &Fixture,
-    (key, request, candidate): &Work,
-    prepared: submission::Prepared,
-) -> Result<Option<Option<AcceptanceReceipt>>, crate::submission::SubmissionError> {
-    finish(f, key, request, Some(candidate.clone()), prepared)
-}
-fn prepared_for(
-    f: &Fixture,
-    key: &str,
-) -> (
-    IdempotencyKey,
-    SubmittedJobRequest,
-    Arc<crate::submission::admission::AdmissionCandidate>,
-    submission::Prepared,
-) {
+fn prepared_for(f: &Fixture, key: &str) -> submission::CommitSubmission {
     let work = captured_work(f, &[key]).pop().unwrap();
-    let prepared = prepare_work(f, &work);
-    (work.0, work.1, work.2, prepared)
+    prepare_work(f, &work)
 }
 #[test]
 fn sibling_commit_between_read_and_finish_keeps_preparation_and_orders_sequences() {
@@ -1211,12 +1101,9 @@ fn sibling_commit_between_read_and_finish_keeps_preparation_and_orders_sequences
     let work = captured_work(&f, &["sibling-a", "sibling-b"]);
     let pa = prepare_work(&f, &work[0]);
     let pb = prepare_work(&f, &work[1]);
-    let a = finish_work(&f, &work[0], pa).unwrap().unwrap().unwrap();
+    let a = finish(&f, pa).unwrap().unwrap().unwrap();
     // The sibling's committed acceptance no longer forces a stale retry.
-    let b = finish_work(&f, &work[1], pb)
-        .unwrap()
-        .expect("not stale")
-        .unwrap();
+    let b = finish(&f, pb).unwrap().expect("not stale").unwrap();
     assert_eq!((a.acceptance_sequence, b.acceptance_sequence), (1, 2));
     let db = Connection::open(f.root.path().join(DATABASE_NAME)).unwrap();
     let stored: Vec<(String, i64)> = db
@@ -1263,10 +1150,10 @@ fn sibling_commits_are_charged_the_growth_allowance_against_an_older_observation
     });
     let pa = prepare_work(&f, &work[0]);
     let pb = prepare_work(&f, &work[1]);
-    finish_work(&f, &work[0], pa).unwrap().unwrap().unwrap();
+    finish(&f, pa).unwrap().unwrap().unwrap();
     // B observed free space before A committed; A's allowance is deducted.
     assert_eq!(
-        finish_work(&f, &work[1], pb).unwrap_err().limit,
+        finish(&f, pb).unwrap_err().limit,
         Some("storage_free_reserve_bytes")
     );
 }
@@ -1297,7 +1184,7 @@ fn pin_reserve_abandon_and_cleanup_no_longer_invalidate_preparation() {
             assert_eq!(claims.len(), 1);
             claims
         });
-        let (key, request, candidate, prepared) = prepared_for(&f, step);
+        let prepared = prepared_for(&f, step);
         match step {
             "pin" => drop(
                 f.store
@@ -1325,7 +1212,7 @@ fn pin_reserve_abandon_and_cleanup_no_longer_invalidate_preparation() {
                 }
             }
         }
-        match finish(&f, &key, &request, Some(candidate), prepared).unwrap() {
+        match finish(&f, prepared).unwrap() {
             Some(accepted) => assert!(accepted.unwrap().accepted, "{step}"),
             None => invalidated.push(step),
         }
@@ -1345,7 +1232,7 @@ fn completing_an_upload_still_invalidates_preparation() {
             f.root.available_space_bytes().unwrap(),
         )
         .unwrap();
-    let (key, request, candidate, prepared) = prepared_for(&f, "complete-invalidates");
+    let prepared = prepared_for(&f, "complete-invalidates");
     let staged =
         RelativePath::parse(format!("inputs/staging/{}.part", r.input_id.as_str())).unwrap();
     let final_path =
@@ -1363,16 +1250,12 @@ fn completing_an_upload_still_invalidates_preparation() {
             },
         )
         .unwrap();
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .is_none()
-    );
+    assert!(finish(&f, prepared).unwrap().is_none());
 }
 #[test]
 fn unclassified_mutating_command_still_invalidates_preparation() {
     let f = Fixture::new();
-    let (key, request, candidate, prepared) = prepared_for(&f, "unclassified");
+    let prepared = prepared_for(&f, "unclassified");
     let identity = f.store.identity().unwrap();
     f.store
         .enroll(VerifiedEnrollment::new(
@@ -1384,11 +1267,7 @@ fn unclassified_mutating_command_still_invalidates_preparation() {
             TokenDigest::new([2; 32]),
         ))
         .unwrap();
-    assert!(
-        finish(&f, &key, &request, Some(candidate), prepared)
-            .unwrap()
-            .is_none()
-    );
+    assert!(finish(&f, prepared).unwrap().is_none());
 }
 #[test]
 fn unbound_probe_does_not_persist_the_engine_clock() {
