@@ -20,6 +20,7 @@ import platform
 import secrets
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 from dissect3d_adapter_host.protocol import decode
@@ -130,6 +131,35 @@ def _request(target, available):
 def _selected_constraints(target):
     variant = next(v for v in target.support["variants"] if v["id"] == target.variant)
     return target.binding.get("constraints", []) + variant.get("constraints", [])
+
+
+def _fallback_list(entries, max_bytes, *, allow_controls):
+    if not isinstance(entries, list) or len(entries) > 64:
+        raise TargetError("invalid declared CPU fallback list")
+    for entry in entries:
+        if not isinstance(entry, str) or not entry:
+            raise TargetError("invalid declared CPU fallback name")
+        try:
+            size = len(entry.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise TargetError("invalid declared CPU fallback name") from None
+        if size > max_bytes or (not allow_controls and any(
+                unicodedata.category(character) == "Cc" for character in entry)):
+            raise TargetError("invalid declared CPU fallback name")
+    return entries
+
+
+def _effective_fallbacks(runtime):
+    """Mirror the catalog's source-specific validation and ordered fallback policy."""
+    realization = runtime.get("realization", {})
+    if not isinstance(realization, dict):
+        raise TargetError("invalid runtime realization")
+    top = _fallback_list(runtime.get("declared_cpu_fallbacks", []), 4096, allow_controls=True)
+    nested = _fallback_list(realization.get("declared_cpu_fallbacks", []), 256,
+                            allow_controls=False)
+    if top and nested and top != nested:
+        raise TargetError("conflicting declared CPU fallback lists")
+    return top or nested
 
 
 def run_checks(run, selected):
@@ -266,7 +296,7 @@ def _direct_session(run, problems, cancel=False, fault=None):
             "task": {"id": target.task_id, "version": target.task_version},
             "task_shape": target.task_shape, "runtime_ref": target.runtime_ref,
             "variant": target.variant,
-            "declared_cpu_fallbacks": target.runtime.get("declared_cpu_fallbacks", []),
+            "declared_cpu_fallbacks": _effective_fallbacks(target.runtime),
         }).encode()
         resolution.write_bytes(resolution_bytes)
         parameters = root / "parameters.json"
@@ -537,6 +567,10 @@ def _check_schema_bodies(target, problems):
 
 def _check_selection(target, problems):
     support, runtime = target.support, target.runtime
+    try:
+        _effective_fallbacks(runtime)
+    except TargetError as error:
+        problems.append(str(error))
     if target.runtime_ref not in support.get("runtime_refs", []):
         problems.append("support does not list the runtime_ref")
     variant = next(v for v in support["variants"] if v["id"] == target.variant)
@@ -774,7 +808,7 @@ def undeclared_fallback_disabled(run):
     if failure:
         return failure
     outcome = _outcome(snapshot)
-    declared = run.target.runtime.get("declared_cpu_fallbacks", [])
+    declared = _effective_fallbacks(run.target.runtime)
     if outcome["outcome"] == "undeclared_cpu_fallback":
         problems = ["adapter attempted an undeclared CPU fallback"]
     elif outcome["state"] != "succeeded" or _manifest(run) is None:
@@ -942,8 +976,7 @@ def provenance_completeness(run):
     if not isinstance(provenance.get("preprocessing_path"), str) or not provenance.get(
             "preprocessing_path"):
         problems.append("preprocessing path is not recorded")
-    if provenance.get("declared_cpu_fallbacks") != target.runtime.get(
-            "declared_cpu_fallbacks", []):
+    if provenance.get("declared_cpu_fallbacks") != _effective_fallbacks(target.runtime):
         problems.append("declared CPU fallbacks are not recorded exactly")
     patches = {f"patch:{p['id']}" for p in target.support.get("code", {}).get("patches", [])}
     modifications = provenance.get("intentional_modifications")
