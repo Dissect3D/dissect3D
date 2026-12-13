@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from threading import Semaphore, Thread
 from typing import Protocol
 
+from . import AdapterDeviceLostError, AdapterOutOfMemoryError
 from .gate import (
     bind_granted_device, cuda_driver_visible_uuid, verify_granted_device, wait_start_gate,
 )
@@ -152,7 +153,7 @@ def _network_was_denied(network_denial):
     return network_denial is not None and network_denial.is_set()
 
 
-def _failure_code(error, network_denial, other):
+def _failure_code(error, network_denial, other, *, hook_context):
     if isinstance(error, UndeclaredFallbackError):
         return "undeclared_cpu_fallback"
     # An intercepted connection is the cause even when a library replaced it
@@ -161,6 +162,14 @@ def _failure_code(error, network_denial, other):
         return "network_denied"
     if isinstance(error, (OfflineDependencyMissingError, ModuleNotFoundError)):
         return "offline_dependency_missing"
+    if hook_context is not None:
+        if hook_context.denied_fallback:
+            return "undeclared_cpu_fallback"
+        error_type = type(error)
+        out_of_memory = issubclass(error_type, AdapterOutOfMemoryError)
+        device_lost = issubclass(error_type, AdapterDeviceLostError)
+        if out_of_memory != device_lost:
+            return "out_of_memory" if out_of_memory else "device_lost"
     return other
 
 
@@ -170,6 +179,7 @@ def _check_fallback(context):
 
 
 def _load(adapter, resolution, raw, resources, context, events, network_denial):
+    hook_context = None
     try:
         _check_network(network_denial)
         findings = adapter.validate(resolution, context)
@@ -177,22 +187,27 @@ def _load(adapter, resolution, raw, resources, context, events, network_denial):
         _check_fallback(context)
         if any(item.get("severity") == "error" for item in findings):
             raise ValueError("adapter rejected configuration")
+        hook_context = context
         loaded = adapter.load(resolution, resources, context)
+        hook_context = None
         _check_network(network_denial)
         _check_fallback(context)
         if loaded.get("loaded") is not True:
             raise ValueError("adapter failed to load")
     except Exception as error:
         events.put(("load_failed", {
-            "code": _failure_code(error, network_denial, "adapter_load_failed")}))
+            "code": _failure_code(error, network_denial, "adapter_load_failed",
+                                  hook_context=hook_context)}))
     else:
         events.put(("loaded", {"grant_id": resources["grant_id"],
                                "resolution_sha256": hashlib.sha256(raw).hexdigest()}))
 
 
 def _execute(adapter, payload, context, events, network_denial):
+    hook_context = context
     try:
         candidate = adapter.execute(payload, context)
+        hook_context = None
         _check_network(network_denial)
         _check_fallback(context)
         if context.is_canceled():
@@ -215,7 +230,8 @@ def _execute(adapter, payload, context, events, network_denial):
         events.put(("candidate", {"description_handle": name, "files": files}))
     except Exception as error:
         events.put(("execution_failed", {
-            "code": _failure_code(error, network_denial, "adapter_execution_failed")}))
+            "code": _failure_code(error, network_denial, "adapter_execution_failed",
+                                  hook_context=hook_context)}))
 
 
 def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_device=False):

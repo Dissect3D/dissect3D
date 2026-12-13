@@ -9,8 +9,12 @@ environment or arguments, and failure messages omit it.
 """
 
 import ctypes
+import ntpath
 import os
 import re
+import stat
+import sys
+from pathlib import PurePosixPath, PureWindowsPath
 
 from .protocol import adopt
 
@@ -19,6 +23,9 @@ GATE_OPEN = b"d3d-gate/1 open"
 GATE_BYTES = 128
 _DEVICE = re.compile(rb"[A-Za-z0-9-]{1,96}")
 _UUID = re.compile(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_CUDA_SONAME = "libcuda.so.1"
+_CUDA_VERSIONED_NAME = re.compile(r"libcuda\.so\.[0-9]+(?:\.[0-9]+)+")
 
 # Settings that select or reorder CUDA devices; a grant replaces them all.
 DEVICE_SELECTION = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES")
@@ -83,20 +90,73 @@ def verify_granted_device(expected, visible_uuid):
         raise DeviceVerificationError("granted device verification failed")
 
 
-def cuda_driver_visible_uuid():
-    """Logical device 0's UUID through the CUDA driver API, or None.
+def _load_windows_cuda_driver():
+    kernel = ctypes.WinDLL("kernel32.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    system_directory = kernel.GetSystemDirectoryW
+    system_directory.argtypes = (ctypes.c_wchar_p, ctypes.c_uint)
+    system_directory.restype = ctypes.c_uint
+    module_path = kernel.GetModuleFileNameW
+    module_path.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint)
+    module_path.restype = ctypes.c_uint
 
-    Only driver queries run here; no context is created. The binding is
-    exercised on the exact managed CUDA profile, not by the generic tests.
-    """
-    names = ("nvcuda.dll",) if os.name == "nt" else ("libcuda.so.1", "libcuda.so")
-    driver = None
-    for name in names:
-        try:
-            driver = ctypes.CDLL(name)
-            break
-        except OSError:
-            continue
+    path_buffer = ctypes.create_unicode_buffer(32768)
+    if not 0 < system_directory(path_buffer, len(path_buffer)) < len(path_buffer):
+        return None
+    directory = PureWindowsPath(path_buffer.value)
+    if not directory.is_absolute():
+        return None
+    expected_path = str(directory / "nvcuda.dll")
+    driver = ctypes.WinDLL(expected_path, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if not 0 < module_path(driver._handle, path_buffer, len(path_buffer)) < len(path_buffer):
+        return None
+    if ntpath.normcase(path_buffer.value) != ntpath.normcase(expected_path):
+        return None
+    return driver
+
+
+def _load_linux_cuda_driver():
+    host = os.uname()
+    release = host.release.lower()
+    if release.endswith("-microsoft-standard-wsl2"):
+        directory = PurePosixPath("/usr/lib/wsl/lib")
+    elif host.machine == "x86_64" and "microsoft" not in release:
+        directory = PurePosixPath("/usr/lib/x86_64-linux-gnu")
+    else:
+        return None
+
+    # Check each parent before following it or inspecting the driver.
+    for parent in (*reversed(directory.parents), directory):
+        info = os.lstat(str(parent))
+        if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
+            return None
+
+    path = directory / _CUDA_SONAME
+    info = os.lstat(str(path))
+    if stat.S_ISLNK(info.st_mode):
+        target = os.readlink(str(path))
+        if info.st_uid != 0 or _CUDA_VERSIONED_NAME.fullmatch(target) is None:
+            return None
+        path = directory / target
+        info = os.lstat(str(path))
+    if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode):
+        return None
+    return ctypes.CDLL(str(path))
+
+
+def _load_cuda_driver():
+    try:
+        if sys.platform == "win32":
+            return _load_windows_cuda_driver()
+        if sys.platform == "linux":
+            return _load_linux_cuda_driver()
+    except OSError:
+        return None
+    return None
+
+
+def cuda_driver_visible_uuid():
+    """Logical device 0's UUID through the native CUDA driver API, or None."""
+    driver = _load_cuda_driver()
     if driver is None or driver.cuInit(0) != 0:
         return None
     device = ctypes.c_int()

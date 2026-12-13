@@ -34,7 +34,7 @@ def cuda_driver(visible_count):
 class CudaGateTests(unittest.TestCase):
     def test_accepts_one_visible_device_matching_the_grant(self):
         driver = cuda_driver(1)
-        with patch.object(gate.ctypes, "CDLL", return_value=driver):
+        with patch.object(gate, "_load_cuda_driver", return_value=driver):
             gate.verify_granted_device(GRANTED_DEVICE, gate.cuda_driver_visible_uuid)
         driver.cuDeviceGetCount.assert_called_once()
         driver.cuDeviceGet.assert_called_once()
@@ -43,7 +43,7 @@ class CudaGateTests(unittest.TestCase):
 
     def test_rejects_extra_visible_device_even_when_device_zero_matches(self):
         driver = cuda_driver(2)
-        with patch.object(gate.ctypes, "CDLL", return_value=driver):
+        with patch.object(gate, "_load_cuda_driver", return_value=driver):
             with self.assertRaisesRegex(gate.DeviceVerificationError,
                                         "^granted device verification failed$"):
                 gate.verify_granted_device(GRANTED_DEVICE, gate.cuda_driver_visible_uuid)
