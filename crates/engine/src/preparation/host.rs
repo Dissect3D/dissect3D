@@ -107,3 +107,7 @@ fn live_snapshot(resources: &ResourceMonitor) -> (HostFacts, ReadinessScope) {
         },
     )
 }
+
+#[cfg(test)]
+#[path = "host_scope_tests.rs"]
+mod scope_tests;

@@ -243,3 +243,7 @@ fn runtime_facts(runtime: &RuntimeRecord, model: Option<&ModelRecord>) -> Profil
 #[cfg(test)]
 #[path = "profile_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "profile_evidence_tests.rs"]
+mod evidence_tests;
