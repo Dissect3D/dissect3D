@@ -47,7 +47,7 @@ dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
 | `dissect3d-platform` | `crates/platform/` | Owns native handles and OS operations for files, authority leases, private bootstrap IPC, process lifetime, worker containment, console input and device probes. The worker launcher holds a single-use start gate until the Store binds the launch. The macOS guardian retains a nonce-bound cleanup verdict for restart reconciliation. This crate builds the `dissect3d-worker-guardian` binary and has no project dependencies. |
 | `dissect3d-connection` | `crates/connection/` | Engine discovery validation, process identity checks and native readiness probes shared by the CLI and engine test hosts. |
 | `dissect3d-engine` | `crates/engine/` | The engine library and `dissect3d-engine` binary own authenticated HTTP routes, discovery, durable state, preparation, submission, worker supervision and result publication. |
-| `dissect3d-cli` | `crates/cli/` | The `dissect3d` client keeps argument parsing and dispatch in `commands.rs`, authorization in `connection/`, pending recovery records in `submissions.rs` and `submissions/`, and request, polling, download and job-control logic in `commands/`. The observation modules share polling, reconnect and signal handling across foreground run, jobs watch and jobs wait. Output code renders human and JSON command results. |
+| `dissect3d-cli` | `crates/cli/` | The `dissect3d` client declares arguments in [`args.rs`](crates/cli/src/args.rs) and parses and dispatches them in [`lib.rs`](crates/cli/src/lib.rs). [`commands.rs`](crates/cli/src/commands.rs) and `commands/` orchestrate connected requests, polling, downloads and job control. Authorization lives in `connection/` and pending recovery records in `submissions.rs` and `submissions/`. The observation modules share polling, reconnect and signal handling across foreground run, jobs watch and jobs wait. Output code renders human and JSON command results. |
 
 ### Feature flags
 
@@ -143,7 +143,7 @@ http ──▶ services (submission, inputs, jobs, execution, publication, prepa
   `dissect3d-api`, `dissect3d-platform` and `rusqlite`.
 - Keep `domain` below the Store and services. Move a shared type there only
   if the move preserves its behavior and construction rules.
-- `worker_protocol` is a codec that uses only `domain` (the `device_grant` type, `domain::resources::DeviceGrant`). `execution` may use it.
+- `worker_protocol` is a codec. Its [message layer](crates/engine/src/worker_protocol/message.rs) uses `domain::resources::DeviceGrant` for worker grants and `domain::publication_policy::PART_SET_FILES_PER_ATTEMPT_MAX` to bound part-set candidates. `execution` may use the codec.
 - `submission_fixture` and `execution_fixture` may use anything. Production
   modules may refer to them only behind `#[cfg(feature = "test-support")]`.
 - Tests (`*_tests.rs`, `*_regressions.rs`, inline `mod tests`) may reach across

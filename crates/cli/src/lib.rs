@@ -59,7 +59,7 @@ pub fn run() -> i32 {
     };
 
     if cli.version {
-        if cli.json {
+        if cli.json || environment.output_is_json() {
             render(
                 &CommandOutcome::success(
                     "version",

@@ -727,3 +727,92 @@ fn recovery_pages_unresolved_grants_by_allocation_id_with_nonce_and_locator() {
         );
     }
 }
+
+#[test]
+fn recovery_limits_full_pages_and_returns_an_empty_terminal_page() {
+    let f = Fixture::new();
+    let mut ids = Vec::new();
+    for index in 0..33 {
+        let device = format!("cuda:{index}");
+        let gpu = format!("GPU-0123abcd-0000-4000-8000-{index:012x}");
+        let record = with_evidence(
+            &f,
+            &format!("page-{index}"),
+            &[&device],
+            discrete(&device, &gpu, GIB, GIB),
+        )
+        .unwrap();
+        ids.push(record.allocation.unwrap().allocation_id);
+    }
+    ids.sort();
+
+    let first = f.store.allocation_recovery_page(None, 32).unwrap();
+    let first_ids: Vec<_> = first.iter().map(|row| row.allocation_id.clone()).collect();
+    assert_eq!(first_ids, ids[..32]);
+
+    let remaining = f
+        .store
+        .allocation_recovery_page(Some(first[31].allocation_id.clone()), 32)
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].allocation_id, ids[32]);
+    assert!(
+        f.store
+            .allocation_recovery_page(Some(remaining[0].allocation_id.clone()), 32)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn exact_recovery_lookup_returns_none_for_a_never_allocated_id() {
+    let f = Fixture::new();
+    idle(&f, unified("mps:0")).unwrap();
+    let missing = AllocationId::parse("alc_00000000000000000000000000000000").unwrap();
+
+    assert_eq!(f.store.unreleased_allocation(missing), Ok(None));
+}
+
+#[test]
+fn recovery_rejects_a_persisted_non_hex_launch_nonce() {
+    let f = Fixture::new();
+    let id = idle(&f, unified("mps:0")).unwrap().grant.allocation_id;
+    assert_eq!(
+        db(&f)
+            .execute(
+                "UPDATE accelerator_allocations SET launch_nonce=?1 WHERE allocation_id=?2",
+                rusqlite::params!["x".repeat(32), id.as_str()],
+            )
+            .unwrap(),
+        1
+    );
+
+    assert_eq!(
+        f.store.allocation_recovery_page(None, 32),
+        Err(CoreError::InvalidStore)
+    );
+    assert_eq!(
+        f.store.unreleased_allocation(id),
+        Err(CoreError::InvalidStore)
+    );
+}
+
+#[test]
+fn recovery_rejects_a_persisted_id_with_a_path_separator() {
+    let f = Fixture::new();
+    let id = idle(&f, unified("mps:0")).unwrap().grant.allocation_id;
+    assert_eq!(
+        db(&f)
+            .execute(
+                "UPDATE accelerator_allocations SET allocation_id=?1 WHERE allocation_id=?2",
+                ["alc_000000000000000/0000000000000000", id.as_str()],
+            )
+            .unwrap(),
+        1
+    );
+
+    assert_eq!(
+        f.store.allocation_recovery_page(None, 32),
+        Err(CoreError::InvalidStore)
+    );
+}

@@ -5,6 +5,7 @@
 use super::usage_error;
 use crate::args::JobDefinitionArgs;
 use crate::commands::CommandError;
+use crate::commands::input_size::{SizeError, checked_total};
 use dissect3d_api::{
     EXECUTION_FEATURE, ExecutionJobRequest, ExecutionPolicy, ExecutionRecord,
     ExecutionSubmissionBody, InputId, InputRef, JobRequest, SubmissionValue, SubmittedTask,
@@ -315,12 +316,10 @@ impl ExecutionRequest {
                     .metadata()
                     .map_err(|_| usage_error("Input file metadata is unavailable"))?
                     .len();
-                total = total
-                    .checked_add(length)
-                    .ok_or_else(|| usage_error("Input size exceeds limit"))?;
-                if !(1..=268_435_456).contains(&length) || total > 1_073_741_824 {
-                    return Err(usage_error("Input size is outside allowed bounds"));
-                }
+                total = checked_total(total, length).map_err(|error| match error {
+                    SizeError::Overflow => usage_error("Input size exceeds limit"),
+                    SizeError::OutOfBounds => usage_error("Input size is outside allowed bounds"),
+                })?;
                 opened.push(OpenExecutionInput {
                     role: role.clone(),
                     file,

@@ -33,7 +33,10 @@ Apple Silicon macOS, covering worker cleanup, validated publication, authenticat
 download without overwriting existing files, and result retention after restart.
 Native Windows and Ubuntu 24.04 under WSL2 have exercised controlled execution
 with prepared profiles. Interactive `Esc` detachment was verified on Windows
-and WSL2. Native macOS and bare-metal Ubuntu detachment remain unverified.
+and WSL2 and on Apple Silicon macOS 15.7.9 (24G830) at `32cccd1`. The macOS
+polling tests verified detachment without cancellation, terminal restoration,
+and handling of bare `Esc` and ANSI escape sequences. Detachment on the current
+candidate remains unverified on native macOS and bare-metal Ubuntu.
 macOS cleanup is confirmed for workers that never fork. Forked worker trees
 remain unconfirmed. Core verification is incomplete. Production model
 inference and physical power-loss durability remain unverified.

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod auth;
 mod authorize;
 mod engine;
+mod input_size;
 pub(crate) mod resources;
 use auth::*;
 use engine::*;

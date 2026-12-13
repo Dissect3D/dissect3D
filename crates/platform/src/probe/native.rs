@@ -53,7 +53,7 @@ impl Library {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
-        (!module.is_null()).then_some(Self(module))
+        (!module.is_null()).then(|| Self(module))
     }
 
     fn symbol(&self, name: &CStr) -> Option<*const c_void> {
@@ -67,6 +67,12 @@ impl Library {
 #[cfg(windows)]
 impl Drop for Library {
     fn drop(&mut self) {
+        // Catch a violated ownership invariant before calling the native API.
+        #[cfg(test)]
+        assert!(
+            !self.0.is_null(),
+            "driver library wrapper owns a null handle"
+        );
         // SAFETY: `self.0` came from a successful LoadLibraryExW and no
         // resolved symbol is used after the library is dropped.
         unsafe {
@@ -84,7 +90,7 @@ impl Library {
     fn open(path: &CStr) -> Option<Self> {
         // SAFETY: `path` is NUL-terminated; dlopen returns a handle or null.
         let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        (!handle.is_null()).then_some(Self(handle))
+        (!handle.is_null()).then(|| Self(handle))
     }
 
     fn symbol(&self, name: &CStr) -> Option<*const c_void> {
@@ -97,6 +103,12 @@ impl Library {
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl Drop for Library {
     fn drop(&mut self) {
+        // Catch a violated ownership invariant before calling the native API.
+        #[cfg(test)]
+        assert!(
+            !self.0.is_null(),
+            "driver library wrapper owns a null handle"
+        );
         // SAFETY: `self.0` came from a successful dlopen and no resolved
         // symbol is used after the library is dropped.
         unsafe {
@@ -431,3 +443,14 @@ mod metal {
         }])
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+#[path = "native_loader_regressions.rs"]
+mod tests;

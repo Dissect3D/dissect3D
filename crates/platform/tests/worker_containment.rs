@@ -77,12 +77,11 @@ fn worker_child() {
     if let Ok(handle) = std::env::var("D3D_FORBIDDEN_HANDLE") {
         let handle = handle.parse::<usize>().unwrap() as *mut std::ffi::c_void;
         let leaked = windows_file_identity(handle) == std::env::var("D3D_FORBIDDEN_FILE_ID").ok();
-        let root = std::env::var_os("D3D_HANDLE_CHECK_ROOT").unwrap();
-        std::fs::write(
-            std::path::Path::new(&root).join("handle-check"),
-            if leaked { b"leaked" } else { b"sealed" },
-        )
-        .unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("D3D_HANDLE_CHECK_ROOT").unwrap());
+        let marker = root.join("handle-check.tmp");
+        std::fs::write(&marker, if leaked { b"leaked" } else { b"sealed" }).unwrap();
+        // Publish only after the write has finished and closed the file.
+        std::fs::rename(marker, root.join("handle-check")).unwrap();
     }
     if let Some(root) = std::env::var_os("D3D_WORKER_TREE") {
         let root = std::path::PathBuf::from(root);

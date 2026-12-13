@@ -101,7 +101,7 @@ def cuda_driver_visible_uuid():
         return None
     device = ctypes.c_int()
     count = ctypes.c_int()
-    if (driver.cuDeviceGetCount(ctypes.byref(count)) != 0 or count.value < 1
+    if (driver.cuDeviceGetCount(ctypes.byref(count)) != 0 or count.value != 1
             or driver.cuDeviceGet(ctypes.byref(device), 0) != 0):
         return None
     raw = (ctypes.c_ubyte * 16)()

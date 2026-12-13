@@ -3,6 +3,7 @@
 mod control;
 use control::SubmissionControl;
 
+use super::input_size::checked_total;
 use crate::args::JobDefinitionArgs;
 use dissect3d_api::{
     InputId, InputRef, JobRequest, SubmissionValue, SubmittedTask, decode_submission_json,
@@ -188,10 +189,7 @@ impl LocalDefinition {
                 let file = dissect3d_platform::open_regular_file(&input.path)
                     .map_err(|_| DefinitionError)?;
                 let length = file.metadata().map_err(|_| DefinitionError)?.len();
-                total = total.checked_add(length).ok_or(DefinitionError)?;
-                if !(1..=268_435_456).contains(&length) || total > 1_073_741_824 {
-                    return Err(DefinitionError);
-                }
+                total = checked_total(total, length).map_err(|_| DefinitionError)?;
                 // Uploads use binary transport. Task validation determines the
                 // format independently of the filename suffix.
                 let media_type = "application/octet-stream";
