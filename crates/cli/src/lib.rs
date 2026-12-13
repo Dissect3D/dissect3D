@@ -11,7 +11,6 @@ mod submissions;
 #[cfg(test)]
 mod output_fault_tests;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use args::{
@@ -19,7 +18,7 @@ use args::{
     RuntimesCommand, StorageCommand, TasksCommand,
 };
 use clap::{Parser, error::ErrorKind};
-use config::{ConfigEnvironment, ConfigFile, ConfigProblem, default_config_path, resolve_config};
+use config::{ConfigEnvironment, ConfigFile, ConfigProblem, resolve_config};
 use output::{CLI_OUTPUT_VERSION, CommandOutcome, ErrorInfo, render};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -59,7 +58,7 @@ pub fn run() -> i32 {
     };
 
     if cli.version {
-        if cli.json || environment.output_is_json() {
+        if environment.version_output_is_json(cli.json) {
             render(
                 &CommandOutcome::success(
                     "version",
@@ -76,7 +75,7 @@ pub fn run() -> i32 {
         return 0;
     }
 
-    let (config_path, explicitly_selected) = config_path(&environment);
+    let (config_path, explicitly_selected) = environment.selected_config_path();
     #[cfg(windows)]
     let config_path = if config_path.is_absolute() {
         std::fs::canonicalize(&config_path).unwrap_or_else(|_| {
@@ -967,13 +966,6 @@ fn run_discovery_command(
             error.exit_code
         }
     }
-}
-
-fn config_path(environment: &ConfigEnvironment) -> (PathBuf, bool) {
-    if let Some(path) = &environment.config_file {
-        return (path.clone(), true);
-    }
-    (default_config_path(environment), false)
 }
 
 fn run_config(

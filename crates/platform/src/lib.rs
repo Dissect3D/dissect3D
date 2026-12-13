@@ -37,7 +37,9 @@ pub use console::{
     EscAvailability, EscUnavailableReason, InteractiveEscGuard, TerminalKey, enable_console_ctrl_c,
 };
 pub use deployment_files::{DeploymentDir, current_executable_dir};
-pub use files::{RelativePath, SafeFileMetadata, open_config_lock, open_regular_file};
+pub use files::{
+    RelativePath, SafeFileMetadata, open_absolute_regular_file, open_config_lock, open_regular_file,
+};
 pub use identity::{OwnerIdentity, current_owner_identity};
 pub use input_files::{
     DurableFile, OwnedFileBatch, OwnedInputScan, PrivateInputReader, PrivateInputWriter,
