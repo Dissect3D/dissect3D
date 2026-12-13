@@ -49,8 +49,8 @@ pub use ipc::{BootstrapEndpoint, BootstrapListener, MAX_BOOTSTRAP_FRAME_BYTES, P
 pub use lease::AuthorityLease;
 pub use probe::{
     DEFAULT_PROBE_MAX_OUTPUT_BYTES, NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand,
-    ProbeError, ProbeExitStatus, ProbeOutput, detect_native_accelerators, run_probe_process,
-    run_probe_process_cancellable,
+    ProbeError, ProbeExitStatus, ProbeOutput, ProbeRunError, detect_native_accelerators,
+    run_probe_process, run_probe_process_cancellable,
 };
 pub use process::{
     ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,

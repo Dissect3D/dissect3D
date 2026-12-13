@@ -2,7 +2,7 @@
 use super::*;
 use crate::domain::attempt_outcome::StopIntent;
 use dissect3d_api::JobId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// This clock is never serialized or reconstructed after restart.
 #[derive(Debug)]
@@ -96,6 +96,12 @@ pub(crate) struct QueuedCandidate {
 pub(crate) const CANDIDATE_PAGE: usize = 32;
 
 #[derive(Default)]
+pub(crate) struct DeviceReservationFacts {
+    pub(crate) held_keys: HashSet<String>,
+    pub(crate) ready_checks: HashSet<String>,
+}
+
+#[derive(Default)]
 pub(super) struct LiveAttempts(
     HashMap<String, DispatchRecord>,
     /// Test-only stand-in for a slow success COMMIT: entered, then release.
@@ -148,6 +154,11 @@ pub(super) enum ExecutionCommand {
         i64,
         usize,
         SyncSender<Result<Vec<QueuedCandidate>, CoreError>>,
+    ),
+    DeviceReservationFacts(
+        HashSet<String>,
+        HashSet<String>,
+        SyncSender<Result<DeviceReservationFacts, CoreError>>,
     ),
     /// Earlier instances' attempts with unconfirmed cleanup.
     Recovery(
@@ -203,6 +214,25 @@ impl Store {
         }
         self.request(|reply| {
             Command::Execution(ExecutionCommand::Candidates(after_sequence, limit, reply))
+        })
+    }
+    /// Verify selected holds and immutable readiness in one read-only actor turn.
+    pub(crate) fn device_reservation_facts(
+        &self,
+        keys: HashSet<String>,
+        checks: HashSet<String>,
+    ) -> Result<DeviceReservationFacts, CoreError> {
+        let max = usize::from(super::jobs::MAX_JOB_PAGE);
+        if keys.len() > max
+            || checks.len() > max
+            || keys.iter().chain(&checks).any(|value| value.len() > 128)
+        {
+            return Err(CoreError::Conflict);
+        }
+        self.request(|reply| {
+            Command::Execution(ExecutionCommand::DeviceReservationFacts(
+                keys, checks, reply,
+            ))
         })
     }
     /// The committed stop intent of this instance's running attempt: a
@@ -320,6 +350,9 @@ impl LiveAttempts {
             ExecutionCommand::Candidates(after, limit, reply) => {
                 let _ = reply.send(queued_candidates(connection, after, limit));
             }
+            ExecutionCommand::DeviceReservationFacts(keys, checks, reply) => {
+                let _ = reply.send(device_reservation_facts(connection, &keys, &checks));
+            }
             ExecutionCommand::Recovery(after, reply) => {
                 let _ = reply.send(super::recovery::candidates(connection, after.as_ref()));
             }
@@ -399,6 +432,47 @@ fn queued_candidates(
         });
     }
     Ok(candidates)
+}
+
+fn device_reservation_facts(
+    db: &Connection,
+    keys: &HashSet<String>,
+    checks: &HashSet<String>,
+) -> Result<DeviceReservationFacts, CoreError> {
+    let keys = serde_json::to_string(keys).map_err(|_| CoreError::Conflict)?;
+    let checks = serde_json::to_string(checks).map_err(|_| CoreError::Conflict)?;
+    // Readiness rows are immutable. The scan validated the exact admitted check;
+    // it is current only while it remains the newest for its active installation.
+    let mut statement = sql(db.prepare(
+        "SELECT 0, requested.value FROM json_each(?1) AS requested
+         WHERE EXISTS(SELECT 1 FROM accelerator_allocations
+                      WHERE device_key=requested.value AND state<>'released')
+            OR EXISTS(SELECT 1 FROM resource_reservations
+                      WHERE resource_id=requested.value AND released=0)
+         UNION ALL
+         SELECT 1, admitted.check_id FROM json_each(?2) AS requested
+         JOIN readiness_records admitted ON admitted.check_id=requested.value
+         JOIN prepared_realizations realization USING (realization_id)
+         JOIN active_installations active USING (target_kind,target_id,realization_id)
+         WHERE admitted.sequence=(
+             SELECT current.sequence FROM readiness_records AS current
+             WHERE current.configuration_id=admitted.configuration_id
+             ORDER BY current.sequence DESC LIMIT 1
+         )",
+    ))?;
+    let rows = sql(statement.query_map([keys, checks], |row| {
+        Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))
+    }))?;
+    let mut facts = DeviceReservationFacts::default();
+    for row in rows {
+        let (readiness, value) = sql(row)?;
+        if readiness {
+            facts.ready_checks.insert(value);
+        } else {
+            facts.held_keys.insert(value);
+        }
+    }
+    Ok(facts)
 }
 pub(super) fn dispatch(
     db: &mut Connection,

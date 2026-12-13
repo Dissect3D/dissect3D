@@ -801,6 +801,7 @@ async fn engine_info(
         submission,
         result_publication: None,
         resources: None,
+        resource_probe_status: None,
         resource_management: None,
         adapter_platform: None,
         preparation: None,

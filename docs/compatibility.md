@@ -33,6 +33,27 @@ a release decision. Build with the [lockfile](../Cargo.lock) and the
 | **CLI recovery records.** The [pending record dispatcher](../crates/cli/src/submissions.rs) selects the queued reader for `record_version` `1.0` and the [execution reader](../crates/cli/src/submissions/execution.rs) for `1.1`. | The CLI rejects unknown record versions. The execution reader also requires `job_contract` `we-0.1`. Supported records preserve the exact pending request and its recovery identity. | Check recovery for both supported versions and refusal of unsupported versions. The reader modules contain focused validation and round-trip tests. Review the affected record version when fields or replay semantics change. |
 | **Results and adapter outputs.** The engine publishes [results](../crates/api/src/results.rs) under `rp-0.1` with manifest `1.0`. The [adapter platform capability](../crates/api/src/types.rs) uses `ap-1.0`. Part-set descriptions and results use `part-set-description/1.0` and `part-set-1.0`. | Publication validates worker descriptions and candidate artifacts. Result clients read the committed manifest and artifacts with their required features and digests. | Check historical manifests, unsupported features, and artifact integrity using the [result protocol tests](../crates/api/tests/result_protocol.rs) and [pinned schemas](../dissect3d_conformance/schemas/PROVENANCE.md). Review the affected version when required features, file roles, or artifact interpretation change. |
 
+## Reading engine and worker state
+
+An authenticated [engine info response](../crates/api/src/types.rs) can carry
+`resource_probe_status: "pending"` while the first device probe runs. The
+engine omits `resources` until it has a result. Older clients can ignore the
+optional indicator. Missing inventory never establishes device availability.
+The [probe report](../crates/api/src/resources.rs) still accepts only completed
+outcomes. Engine readiness and accelerator availability are separate.
+
+For a queued job, `device_reserved` means the engine verified an exclusive
+reservation on the selected device. [Queue observations](../crates/engine/src/execution/scheduler.rs)
+can change when that reservation clears, even at the same job revision. The
+reason reveals no information about the holder.
+
+An adapter can import `AdapterOutOfMemoryError` and `AdapterDeviceLostError`
+from [dissect3d_adapter_host](../dissect3d_adapter_host/__init__.py) to report
+an accelerator failure during `load` or `execute`. These optional exceptions
+use the existing `out_of_memory` and `device_lost` codes. Package adapters
+that import them with a host that exports them. [Pipe tests](../dissect3d_adapter_host/tests/test_adapter_failures.py)
+cover the failure phases and redaction.
+
 ## Local catalog selection
 
 At startup the engine looks for `catalog-pin.json` beside its executable.

@@ -484,12 +484,16 @@ async fn info(
             .map(|kind| kind.as_str().to_owned()),
     );
     // Engine-tracked device memory comes from the controller's workers.
-    let tracked = state
-        .execution
-        .as_ref()
-        .map(|execution| execution.loaded().tracked_by_device())
-        .unwrap_or_default();
-    info.resources = Some(state.resources.snapshot(&tracked));
+    info.resources = state.resources.observed_snapshot(|| {
+        state
+            .execution
+            .as_ref()
+            .map(|execution| execution.loaded().tracked_by_device())
+            .unwrap_or_default()
+    });
+    if info.resources.is_none() {
+        info.resource_probe_status = Some(dissect3d_api::ResourceProbeStatus::Pending);
+    }
     if state.execution.is_some() {
         // Submission-only clients refuse an engine that dispatches jobs.
         if let Some(submission) = info.submission.as_mut() {

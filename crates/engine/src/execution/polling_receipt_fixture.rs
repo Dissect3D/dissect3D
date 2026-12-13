@@ -129,6 +129,17 @@ impl<A: AttemptSource> AttemptSource for WorkerGated<A> {
         self.inner.eligibility(candidate)
     }
 
+    fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
+        self.inner.dispatch_host()
+    }
+
+    fn queued_eligibility(
+        &self,
+        candidate: &QueuedCandidate,
+    ) -> crate::execution::scheduler::QueueEligibility {
+        self.inner.queued_eligibility(candidate)
+    }
+
     fn dispatch_eligibility(
         &self,
         candidate: &QueuedCandidate,

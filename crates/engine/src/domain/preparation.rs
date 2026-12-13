@@ -272,6 +272,13 @@ impl ReadinessScope {
     }
 }
 
+/// Immutable readiness evidence confirmed when the scheduler checked preparation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DispatchReadiness {
+    pub(crate) check_id: String,
+    pub(crate) scope: ReadinessScope,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadinessRecord {

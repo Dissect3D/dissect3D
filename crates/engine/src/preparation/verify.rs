@@ -268,12 +268,22 @@ pub(crate) struct PreparedExecution {
 }
 
 impl super::PreparationService {
+    pub(crate) fn dispatch_host(&self) -> super::HostSource {
+        self.host.clone()
+    }
+
     /// Queue polling compares only durable readiness and cached host scope.
     /// The attempt preparation path verifies the sealed files before launch.
     pub(crate) fn prepared_dispatch_device(
         &self,
         admitted: &ResolvedJob,
-    ) -> Result<Option<String>, ErrorCode> {
+    ) -> Result<
+        (
+            Option<String>,
+            crate::domain::preparation::DispatchReadiness,
+        ),
+        ErrorCode,
+    > {
         let selected = &admitted.selection;
         let target = ResolvedPreparationTarget::Model {
             model_id: selected.support_id.clone(),
@@ -300,10 +310,14 @@ impl super::PreparationService {
                     .as_ref()
                     .is_some_and(|prior| scope.invalidations_from(prior).is_empty())
         });
-        if ready.is_none() {
-            return Err(ErrorCode::NotPrepared);
-        }
-        Ok(scope.accelerator_identity)
+        let ready = ready.ok_or(ErrorCode::NotPrepared)?;
+        Ok((
+            scope.accelerator_identity.clone(),
+            crate::domain::preparation::DispatchReadiness {
+                check_id: ready.check_id,
+                scope,
+            },
+        ))
     }
 
     pub(crate) fn prepared_execution(

@@ -52,7 +52,7 @@ impl JobsService {
     ) -> Result<dissect3d_api::ExecutionJobSnapshot, SubmissionError> {
         let store = self.store.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            let blocker = |job: &JobId| controller.blocker(job);
+            let blocker = |jobs: &[JobId]| controller.blockers(&store, jobs);
             store.execution_job_snapshot_with(auth, id, Some(&blocker))
         })
         .await
@@ -77,7 +77,7 @@ impl JobsService {
     ) -> Result<dissect3d_api::ExecutionJobPage, SubmissionError> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            let blocker = |job: &JobId| controller.blocker(job);
+            let blocker = |jobs: &[JobId]| controller.blockers(&store, jobs);
             store.execution_job_page_with(auth, query, Some(&blocker))
         })
         .await

@@ -14,14 +14,15 @@ use dissect3d_api::{
 };
 use dissect3d_platform::{
     NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand, ProbeError, ProbeExitStatus,
-    ProbeOutput, detect_native_accelerators, run_probe_process, run_probe_process_cancellable,
+    ProbeOutput, ProbeRunError, detect_native_accelerators, run_probe_process,
+    run_probe_process_cancellable,
 };
 use std::ffi::OsString;
 use std::io::Write;
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The only argument of an engine binary started as a device-probe child.
 pub const INTERNAL_DEVICE_PROBE_FLAG: &str = "--internal-device-probe";
@@ -51,6 +52,10 @@ pub(crate) enum ProbeConfig {
     /// Unit tests: a canned probe result in place of a child process.
     #[cfg(test)]
     Scripted(std::sync::Arc<dyn Fn() -> Result<ProbeOutput, ProbeError> + Send + Sync>),
+    #[cfg(test)]
+    ScriptedWithCleanup(
+        std::sync::Arc<dyn Fn() -> Result<ProbeOutput, ProbeRunError> + Send + Sync>,
+    ),
 }
 
 impl ProbeConfig {
@@ -60,7 +65,7 @@ impl ProbeConfig {
             #[cfg(feature = "test-support")]
             Self::FixtureCommand { .. } => ProbeProvenance::TestSupportFixture,
             #[cfg(test)]
-            Self::Scripted(_) => ProbeProvenance::TestSupportFixture,
+            Self::Scripted(_) | Self::ScriptedWithCleanup(_) => ProbeProvenance::TestSupportFixture,
         }
     }
 }
@@ -93,13 +98,41 @@ pub(crate) fn run(
     max_stdout_bytes: usize,
     canceled: Option<&std::sync::atomic::AtomicBool>,
 ) -> ProbeOutcome {
+    run_probe(config, timeout, max_stdout_bytes, |command| {
+        match canceled {
+            Some(canceled) => run_probe_process_cancellable(command, canceled),
+            None => run_probe_process(command),
+        }
+        .map_err(ProbeRunError::from)
+    })
+    .0
+}
+
+/// Keep the native cleanup verdict separate from the child-authored code.
+pub(super) fn run_initial(
+    config: &ProbeConfig,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    shutdown_deadline: impl Fn() -> Option<Instant>,
+) -> (ProbeOutcome, bool) {
+    run_probe(config, timeout, max_stdout_bytes, |command| {
+        command.run_until_shutdown(shutdown_deadline)
+    })
+}
+
+fn run_probe(
+    config: &ProbeConfig,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    launch: impl FnOnce(&ProbeCommand) -> Result<ProbeOutput, ProbeRunError>,
+) -> (ProbeOutcome, bool) {
     #[cfg(feature = "test-support")]
     let mut legacy_identity = false;
     let (executable, args) = match config {
-        ProbeConfig::Disabled => return ProbeOutcome::Failed("probe_disabled".to_owned()),
+        ProbeConfig::Disabled => return (ProbeOutcome::Failed("probe_disabled".to_owned()), true),
         ProbeConfig::NativeSelfExec => match std::env::current_exe() {
             Ok(executable) => (executable, vec![OsString::from(INTERNAL_DEVICE_PROBE_FLAG)]),
-            Err(_) => return ProbeOutcome::Failed("probe_failed".to_owned()),
+            Err(_) => return (ProbeOutcome::Failed("probe_failed".to_owned()), true),
         },
         #[cfg(feature = "test-support")]
         ProbeConfig::FixtureCommand {
@@ -111,7 +144,11 @@ pub(crate) fn run(
             (executable.clone(), args.clone())
         }
         #[cfg(test)]
-        ProbeConfig::Scripted(script) => return classify(script()),
+        ProbeConfig::Scripted(script) => {
+            return observation_and_cleanup(script().map_err(ProbeRunError::from));
+        }
+        #[cfg(test)]
+        ProbeConfig::ScriptedWithCleanup(script) => return observation_and_cleanup(script()),
     };
     let command = ProbeCommand {
         executable,
@@ -121,15 +158,23 @@ pub(crate) fn run(
         max_stdout_bytes,
         max_stderr_bytes: MAX_PROBE_STDERR_BYTES,
     };
-    let outcome = classify(match canceled {
-        Some(canceled) => run_probe_process_cancellable(&command, canceled),
-        None => run_probe_process(&command),
-    });
+    let (outcome, cleanup_confirmed) = observation_and_cleanup(launch(&command));
     #[cfg(feature = "test-support")]
     if legacy_identity {
-        return with_legacy_identities(outcome);
+        return (with_legacy_identities(outcome), cleanup_confirmed);
     }
-    outcome
+    (outcome, cleanup_confirmed)
+}
+
+fn observation_and_cleanup(result: Result<ProbeOutput, ProbeRunError>) -> (ProbeOutcome, bool) {
+    let cleanup_confirmed = match &result {
+        Ok(output) => output.cleanup_confirmed,
+        Err(failed) => failed.cleanup_confirmed,
+    };
+    (
+        classify(result.map_err(|failed| failed.error)),
+        cleanup_confirmed,
+    )
 }
 
 /// Give each CUDA device of a legacy fixture report that carries no identity

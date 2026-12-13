@@ -316,9 +316,18 @@ fn the_blocker_scan_reports_every_blocked_queued_job_and_reserves_nothing() {
     assert_eq!(
         blocked,
         vec![
-            (job(3), "storage_integrity_fault"),
-            (job(5), "profile_not_executable"),
-            (job(38), "profile_not_executable"),
+            (
+                job(3),
+                super::scheduler::QueuedBlocker::Eligibility("storage_integrity_fault")
+            ),
+            (
+                job(5),
+                super::scheduler::QueuedBlocker::Eligibility("profile_not_executable")
+            ),
+            (
+                job(38),
+                super::scheduler::QueuedBlocker::Eligibility("profile_not_executable")
+            ),
         ]
     );
     assert!(

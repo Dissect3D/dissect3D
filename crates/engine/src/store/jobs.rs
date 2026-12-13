@@ -216,9 +216,11 @@ fn legacy_queued(state: Option<&str>) -> Result<()> {
 }
 
 /// Page size defaults to 20 and is capped at 100.
+pub(super) const MAX_JOB_PAGE: u8 = 100;
+
 pub(super) fn page_limit(limit: Option<u8>) -> Result<u8> {
     let limit = limit.unwrap_or(20);
-    if !(1..=100).contains(&limit) {
+    if !(1..=MAX_JOB_PAGE).contains(&limit) {
         return Err(invalid());
     }
     Ok(limit)

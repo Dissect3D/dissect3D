@@ -2,14 +2,18 @@
 //! atomically at `CreateProcessW` (`PROC_THREAD_ATTRIBUTE_JOB_LIST` with a
 //! suspended, windowless start), with separate stdout and stderr pipes and
 //! optional private stdin.
-use super::{CLEANUP_GRACE, Capture, ProbeCommand, ProbeError, ProbeExitStatus, ProbeOutput};
+#[cfg(test)]
+use super::shutdown_regressions::{FailureAt, inject_failure};
+use super::{
+    CANCELLATION_POLL, Cancellation, Capture, Cleanup, ProbeCommand, ProbeError, ProbeExitStatus,
+    ProbeOutput, ProbeRunError,
+};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::{
     ffi::OsStrExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -179,9 +183,27 @@ fn environment_block(command: &ProbeCommand) -> Vec<u16> {
 pub(super) fn run(
     command: &ProbeCommand,
     deadline: Instant,
-    canceled: Option<&AtomicBool>,
+    shutdown: Cancellation<'_>,
     input: Option<Vec<u8>>,
+) -> Result<ProbeOutput, ProbeRunError> {
+    let mut child_created = false;
+    run_inner(command, deadline, shutdown, input, &mut child_created).map_err(|error| {
+        ProbeRunError {
+            error,
+            cleanup_confirmed: !child_created,
+        }
+    })
+}
+
+fn run_inner(
+    command: &ProbeCommand,
+    deadline: Instant,
+    shutdown: Cancellation<'_>,
+    input: Option<Vec<u8>>,
+    child_created: &mut bool,
 ) -> Result<ProbeOutput, ProbeError> {
+    #[cfg(test)]
+    inject_failure(FailureAt::JobSetup)?;
     let job = private_job()?;
     let (stdout, child_stdout) = pipe()?;
     let (stderr, child_stderr) = pipe()?;
@@ -223,6 +245,8 @@ pub(super) fn run(
             return Err(ProbeError::IoFailed(io::Error::last_os_error()));
         }
     }
+    #[cfg(test)]
+    inject_failure(FailureAt::BeforeCreate)?;
     let mut process = PROCESS_INFORMATION::default();
     // Job assignment is atomic with creation and precedes any child
     // instruction; the suspended start is an additional ownership gate.
@@ -247,6 +271,7 @@ pub(super) fn run(
             &mut process,
         )
     };
+    *child_created = created != 0;
     let launch_error = io::Error::last_os_error();
     // The child (if any) holds its own copies; closing ours lets end of file
     // reach the readers once every member has exited.
@@ -259,6 +284,8 @@ pub(super) fn run(
     // SAFETY: CreateProcessW succeeded and transferred a unique thread handle.
     let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.cast()) };
     // From here every early return drops `job`, killing the whole tree.
+    #[cfg(test)]
+    inject_failure(FailureAt::AfterCreate)?;
     let capture = Capture::start(
         File::from(stdout),
         command.max_stdout_bytes,
@@ -277,17 +304,16 @@ pub(super) fn run(
     }
     drop(thread);
 
-    let exit = wait_exit(&child, deadline, canceled)?;
-    let cleanup_confirmed = terminate(&job, &child, Instant::now() + CLEANUP_GRACE);
+    let exit = wait_exit(&child, deadline, shutdown)?;
+    let cleanup = Cleanup::new(shutdown);
+    let cleanup_confirmed = terminate(&job, &child, &cleanup);
     drop(job);
-    let drain_started = Instant::now();
-    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = capture.finish(drain_started)?;
+    let cleanup = cleanup.next_phase();
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = capture.finish(&cleanup)?;
     if let Some(input) = input {
-        let result = input
-            .recv_timeout((drain_started + CLEANUP_GRACE).saturating_duration_since(Instant::now()))
-            .map_err(|_| {
-                ProbeError::ContainmentFailed("probe input writer stopped or stayed open")
-            })?;
+        let result = cleanup.wait(&input).map_err(|_| {
+            ProbeError::ContainmentFailed("probe input writer stopped or stayed open")
+        })?;
         if cleanup_confirmed && exit == Some(0) {
             result.map_err(ProbeError::IoFailed)?;
         }
@@ -306,15 +332,15 @@ pub(super) fn run(
 fn wait_exit(
     child: &OwnedHandle,
     deadline: Instant,
-    canceled: Option<&AtomicBool>,
+    shutdown: Cancellation<'_>,
 ) -> Result<Option<i32>, ProbeError> {
     let handle: HANDLE = child.as_raw_handle().cast();
     loop {
-        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if shutdown.requested() {
             return Ok(None);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let remaining = if canceled.is_some() {
+        let remaining = if !matches!(shutdown, Cancellation::None) {
             remaining.min(Duration::from_millis(15))
         } else {
             remaining
@@ -339,9 +365,9 @@ fn wait_exit(
 }
 
 /// Terminates every job member and confirms the job is empty and the direct
-/// child signaled, within `deadline`. Termination is repeated while members
+/// child signaled, within the shared cleanup deadline. Termination is repeated while members
 /// remain, so a process created during termination is also killed.
-fn terminate(job: &OwnedHandle, child: &OwnedHandle, deadline: Instant) -> bool {
+fn terminate(job: &OwnedHandle, child: &OwnedHandle, cleanup: &Cleanup<'_>) -> bool {
     let job: HANDLE = job.as_raw_handle().cast();
     loop {
         // SAFETY: `job` is a live owned job handle with termination rights.
@@ -364,11 +390,10 @@ fn terminate(job: &OwnedHandle, child: &OwnedHandle, deadline: Instant) -> bool 
         if terminated && queried && info.ActiveProcesses == 0 && exited {
             return true;
         }
-        if Instant::now() >= deadline {
+        let remaining = cleanup.remaining();
+        if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(
-            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        std::thread::sleep(remaining.min(CANCELLATION_POLL));
     }
 }

@@ -223,6 +223,10 @@ fn model_text(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
+pub(crate) fn physical_reservation_key(physical_id: &PhysicalDeviceId) -> String {
+    format!("physical:{}", physical_id.as_str())
+}
+
 /// The device's private key and validated memory values.
 struct Keyed {
     physical_id: Option<PhysicalDeviceId>,
@@ -250,7 +254,7 @@ fn keyed(sample: &DeviceSample) -> Result<Keyed, CoreError> {
                 physical_id: Some(physical_id.clone()),
                 tracked_bytes: None,
                 device_id: sample.device_id.clone(),
-                key: format!("physical:{}", physical_id.as_str()),
+                key: physical_reservation_key(physical_id),
                 memory_model: sample.memory.memory_model(),
                 baseline: Some((*total_bytes, *free_bytes)),
             })

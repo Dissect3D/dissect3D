@@ -113,9 +113,13 @@ pub struct EngineInfo {
     /// Optional result-publication capability, absent on older or inactive engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_publication: Option<crate::ResultPublicationCapability>,
-    /// Optional live accelerator inventory, absent on older engines.
+    /// Optional live accelerator inventory, absent until the first observation
+    /// completes and on older engines without inventory support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::ResourceInventory>,
+    /// State of the first observation while no inventory exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_probe_status: Option<crate::ResourceProbeStatus>,
     /// Optional resource-management capability, absent where `models.unload`
     /// is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]

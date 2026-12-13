@@ -35,7 +35,10 @@ use crate::domain::{
 };
 use crate::execution::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
 use crate::execution::loaded::{LoadedProfile, LoadedWorkers, Reservation};
-use crate::execution::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
+use crate::execution::scheduler::{
+    DispatchStore, Eligibility, QueueEligibility, QueuedBlocker, dispatch_turn,
+    merge_dispatch_blocker, observe_blocker, queued_blockers, verified_blockers,
+};
 use crate::execution::shutdown::ShutdownClock;
 use crate::execution::types::{
     AttemptEnd, AttemptExit, AttemptPlan, StopIntent, VerifiedAttemptInput, attempt_inputs_max,
@@ -107,6 +110,13 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     type Launcher: WorkerLauncher;
     /// Blocking eligibility of one queued job; reserves nothing.
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility;
+    fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
+        None
+    }
+
+    fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
+        self.eligibility(candidate).into()
+    }
     fn dispatch_eligibility(
         &self,
         candidate: &QueuedCandidate,
@@ -264,7 +274,8 @@ pub(crate) struct ExecutionHandle {
 struct Owned {
     stops: StopRegistry,
     report: Mutex<Report>,
-    blocked: Mutex<HashMap<JobId, &'static str>>,
+    blocked: Mutex<HashMap<JobId, QueuedBlocker>>,
+    preparation_host: Option<crate::preparation::HostSource>,
     loaded: Arc<LoadedWorkers>,
     /// The accelerator inventory that gates reservation release, when the
     /// host composes one.
@@ -332,11 +343,40 @@ impl ExecutionHandle {
         }
         self.owned.stops.signal(job_id, intent)
     }
-    /// A queued job's blocker as of the latest eligibility scan; `None` when
-    /// it is eligible and waits for its turn, or is not queued.
+    /// Recheck device reservations on the authorized jobs in this read.
+    pub(crate) fn blockers(
+        &self,
+        store: &crate::Store,
+        jobs: &[JobId],
+    ) -> HashMap<JobId, &'static str> {
+        let candidates = {
+            let blocked = self.owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.iter()
+                .filter_map(|job| {
+                    blocked
+                        .get(job)
+                        .map(|blocker| (job.clone(), blocker.clone()))
+                })
+                .collect()
+        };
+        verified_blockers(
+            store,
+            self.owned.resources.as_deref(),
+            &self.owned.loaded,
+            self.owned.preparation_host.as_ref(),
+            candidates,
+        )
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn blocker(&self, job_id: &JobId) -> Option<&'static str> {
         let blocked = self.owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
-        blocked.get(job_id).copied()
+        observe_blocker(
+            blocked.get(job_id)?,
+            self.owned.resources.as_deref(),
+            &self.owned.loaded.device_usage(),
+        )
+        .err()
     }
     /// The workers this controller holds loaded, for discovery observations.
     pub(crate) fn loaded(&self) -> Arc<LoadedWorkers> {
@@ -486,6 +526,7 @@ fn start_controller<S: ControllerStore, A: AttemptSource>(
         stops: StopRegistry::default(),
         report: Mutex::new(Report::default()),
         blocked: Mutex::new(HashMap::new()),
+        preparation_host: deps.source.dispatch_host(),
         loaded,
         resources,
         clock: Arc::default(),
@@ -607,6 +648,13 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
         if owned.stopping.load(Ordering::Acquire) {
             continue;
         }
+        if owned
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.initial_probe_pending())
+        {
+            continue;
+        }
         let free = max_active - active;
         let dispatching = free > 0
             && owned.active.send_if_modified(|count| {
@@ -625,9 +673,9 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             // through the turn, which would drop records already committed.
             let eligibility = |candidate: &QueuedCandidate| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    source.eligibility(candidate)
+                    source.queued_eligibility(candidate)
                 }))
-                .unwrap_or(Eligibility::Blocked("eligibility_failed"))
+                .unwrap_or_else(|_| Eligibility::Blocked("eligibility_failed").into())
             };
             // At capacity nothing is dispatched, but blockers stay current.
             let turn = dispatching.then(|| {
@@ -655,12 +703,26 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
         .await;
         let turn = match turn {
             Ok((turn, scanned)) => {
-                if let Some(Ok(scanned)) = scanned {
-                    let mut combined: HashMap<_, _> = scanned.into_iter().collect();
-                    if let Some(turn) = &turn {
-                        combined.extend(turn.blocked.iter().cloned());
+                match scanned {
+                    Some(Ok(scanned)) => {
+                        let mut combined: HashMap<_, _> = scanned.into_iter().collect();
+                        if let Some(turn) = &turn {
+                            for (job, code) in &turn.blocked {
+                                merge_dispatch_blocker(
+                                    &mut combined,
+                                    job,
+                                    code,
+                                    owned.resources.as_deref(),
+                                );
+                            }
+                        }
+                        *blocked.lock().unwrap_or_else(|e| e.into_inner()) = combined;
                     }
-                    *blocked.lock().unwrap_or_else(|e| e.into_inner()) = combined;
+                    Some(Err(_)) => blocked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|_, blocker| matches!(blocker, QueuedBlocker::Eligibility(_))),
+                    None => {}
                 }
                 match turn {
                     Some(turn) => Ok(turn),
@@ -750,16 +812,20 @@ impl Drop for AbortOnDrop {
 /// changes (a release without a launch takes none); `None` if none is due.
 fn recovery_cooldown(owned: &Owned) -> Option<Duration> {
     let resources = owned.resources.as_ref()?;
-    if owned.stopping.load(Ordering::Acquire) {
+    if owned.stopping.load(Ordering::Acquire) || resources.initial_probe_pending() {
         return None;
     }
     let unhealthy = resources.any_unhealthy();
     let blocked = owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = blocked.values().any(|code| match *code {
-        "device_unhealthy" => unhealthy,
-        "insufficient_memory" | "hardware_unknown" => true,
-        _ => false,
-    });
+    let usage = owned.loaded.device_usage();
+    let waiting =
+        blocked.values().any(
+            |blocker| match observe_blocker(blocker, Some(resources), &usage) {
+                Err("device_unhealthy") => unhealthy,
+                Err("insufficient_memory" | "hardware_unknown") => true,
+                _ => false,
+            },
+        );
     waiting.then(|| Duration::from_millis(resources.policy().recovery_probe_cooldown_ms))
 }
 

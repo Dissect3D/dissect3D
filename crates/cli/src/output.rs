@@ -413,7 +413,11 @@ pub(crate) fn engine_summary(data: &serde_json::Value) -> Option<String> {
         let dispatch = if enabled { "enabled" } else { "disabled" };
         let _ = write!(summary, "\n  Worker dispatch: {dispatch}");
     }
-    append_gpu_summary(&mut summary, &data["resources"]);
+    if data["resource_probe_status"] == "pending" {
+        summary.push_str("\n  GPU probe:       pending");
+    } else {
+        append_gpu_summary(&mut summary, &data["resources"]);
+    }
     let _ = write!(
         summary,
         "\n  Instance:        {instance}\n  Installation:    {installation}"
@@ -645,3 +649,7 @@ fn human_value(data: &serde_json::Value) -> String {
 #[cfg(test)]
 #[path = "output_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "resource_probe_output_regressions.rs"]
+mod resource_probe_output_regressions;

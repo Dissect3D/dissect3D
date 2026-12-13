@@ -920,7 +920,7 @@ async fn the_controller_publishes_current_queued_blockers_even_at_capacity() {
     assert_eq!(handle.blocker(&running), None, "not queued");
     // The snapshot carries the controller's answer, not a static one.
     let auth = authorize(&shared.f);
-    let lookup = |job: &JobId| handle.blocker(job);
+    let lookup = |jobs: &[JobId]| handle.blockers(&shared.f.store, jobs);
     let read = |job: &JobId| {
         shared
             .f

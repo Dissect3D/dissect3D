@@ -16,7 +16,8 @@
 //! accepted durably by the Store; this projection only refuses early
 //! ([`LoadedWorkers::unload_conflicts`]) and keeps released memory tracked as
 //! unloading until the Store release commits.
-use dissect3d_api::{MemoryModel, ResolvedJob};
+use crate::domain::resources::PhysicalDeviceId;
+use dissect3d_api::{MemoryModel, ProbeDeviceDescriptor, ResolvedJob};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -118,6 +119,12 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeviceUsage {
+    pub(crate) tracked_bytes: u64,
+    pub(crate) unconfirmed: bool,
+    pub(crate) unloading: bool,
+}
 /// Loaded workers by attempt ID, or by allocation ID for a standalone idle
 /// allocation.
 #[derive(Debug, Default)]
@@ -234,6 +241,37 @@ impl LoadedWorkers {
                 kind: LoadedKind::Unconfirmed,
                 reservation,
             });
+    }
+
+    /// Attribute unresolved holds only to a uniquely observed physical GPU.
+    pub(crate) fn bind_recovered_devices(&self, devices: &[ProbeDeviceDescriptor]) {
+        let mut ordinals = HashMap::new();
+        for device in devices {
+            if let Some(id) = device
+                .physical_device_id
+                .as_deref()
+                .and_then(PhysicalDeviceId::parse)
+            {
+                ordinals
+                    .entry(id)
+                    .and_modify(|ordinal| *ordinal = None)
+                    .or_insert(Some(&device.device_id));
+            }
+        }
+        for entry in self.map().values_mut() {
+            if entry.kind != LoadedKind::Unconfirmed {
+                continue;
+            }
+            if let Some(physical) = entry
+                .reservation
+                .allocation
+                .as_ref()
+                .and_then(|grant| grant.physical_id.as_ref())
+            {
+                entry.reservation.device_id = ordinals.get(physical).copied().flatten().cloned();
+                entry.resources = entry.reservation.device_id.iter().cloned().collect();
+            }
+        }
     }
     /// The attempt's worker acknowledged its load. Repeats keep the first time.
     pub(crate) fn loaded(&self, attempt_id: &str, profile: LoadedProfile, resources: Vec<String>) {
@@ -474,15 +512,28 @@ impl LoadedWorkers {
     /// Engine-tracked bytes per device: active (from dispatch), loaded and
     /// cleanup-unconfirmed attempts alike.
     pub(crate) fn tracked_by_device(&self) -> HashMap<String, u64> {
-        let mut tracked = HashMap::new();
+        self.device_usage()
+            .into_iter()
+            .map(|(device, usage)| (device, usage.tracked_bytes))
+            .collect()
+    }
+
+    /// Capture memory and lifecycle facts together for all selected devices.
+    pub(crate) fn device_usage(&self) -> HashMap<String, DeviceUsage> {
+        let mut devices: HashMap<String, DeviceUsage> = HashMap::new();
         for entry in self.map().values() {
             if let Some(device_id) = &entry.reservation.device_id {
-                let bytes = tracked.entry(device_id.clone()).or_insert(0u64);
-                *bytes = bytes.saturating_add(entry.reservation.memory_bytes);
+                let usage = devices.entry(device_id.clone()).or_default();
+                usage.tracked_bytes = usage
+                    .tracked_bytes
+                    .saturating_add(entry.reservation.memory_bytes);
+                usage.unconfirmed |= entry.kind == LoadedKind::Unconfirmed;
+                usage.unloading |= entry.kind == LoadedKind::Unloading;
             }
         }
-        tracked
+        devices
     }
+
     /// Held workers serving `profile`; a dispatched attempt whose load is
     /// not yet acknowledged is not held.
     pub(crate) fn for_profile(&self, profile: &LoadedProfile) -> Vec<LoadedWorker> {

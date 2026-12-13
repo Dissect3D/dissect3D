@@ -7,6 +7,7 @@ use dissect3d_api::{
     ExecutionJobState, ExecutionJobSummary, ExecutionOutcome, ExecutionPolicy, ExecutionRecord,
     JobId, JobsQuery, StorageStatus,
 };
+use std::collections::HashMap;
 
 pub(super) enum ReadCommand {
     Snapshot(
@@ -159,15 +160,30 @@ fn timestamp(value: i64) -> Result<TimestampMs, CoreError> {
     TimestampMs::new(value.try_into().map_err(|_| CoreError::InvalidStore)?)
         .map_err(|_| CoreError::InvalidStore)
 }
-/// The engine-owned blocker of one queued job, from the dispatch controller's
-/// latest eligibility scan (`None`: eligible, waiting for its turn). Without
-/// a controller every queued job reads `execution_unavailable`.
-pub(crate) type QueuedBlocker<'a> = &'a (dyn Fn(&JobId) -> Option<&'static str> + Sync);
+/// Resolves live blockers once for the queued rows in an authorized read.
+/// Without a controller every queued job reads `execution_unavailable`.
+type ResolvedBlockers = HashMap<JobId, &'static str>;
+pub(crate) type QueuedBlockers<'a> = &'a (dyn Fn(&[JobId]) -> ResolvedBlockers + Sync);
+
+fn resolve_blockers(
+    rows: &[RawSummary],
+    lookup: Option<QueuedBlockers<'_>>,
+) -> Result<Option<ResolvedBlockers>, CoreError> {
+    let Some(lookup) = lookup else {
+        return Ok(None);
+    };
+    let queued = rows
+        .iter()
+        .filter(|row| row.state == "queued")
+        .map(|row| JobId::parse(&row.id).map_err(|_| CoreError::InvalidStore))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(lookup(&queued)))
+}
 
 /// Decode and validate one stored row; a corrupt row fails closed, never skipped.
 fn decode_summary(
     row: &RawSummary,
-    blocker: Option<QueuedBlocker<'_>>,
+    blocker: Option<&ResolvedBlockers>,
 ) -> Result<ExecutionJobSummary, CoreError> {
     let state = match row.state.as_str() {
         "queued" => ExecutionJobState::Queued,
@@ -208,9 +224,11 @@ fn decode_summary(
     let job_id = JobId::parse(&row.id).map_err(|_| CoreError::InvalidStore)?;
     let blockers = match (state, blocker) {
         (ExecutionJobState::Queued, None) => vec!["execution_unavailable".into()],
-        (ExecutionJobState::Queued, Some(lookup)) => {
-            lookup(&job_id).map(str::to_owned).into_iter().collect()
-        }
+        (ExecutionJobState::Queued, Some(lookup)) => lookup
+            .get(&job_id)
+            .map(|code| (*code).to_owned())
+            .into_iter()
+            .collect(),
         _ => vec![],
     };
     let summary = ExecutionJobSummary {
@@ -278,7 +296,7 @@ fn decode_summary(
 }
 fn decode(
     row: &RawSnapshot,
-    blocker: Option<QueuedBlocker<'_>>,
+    blocker: Option<&ResolvedBlockers>,
 ) -> Result<ExecutionJobSnapshot, CoreError> {
     let snapshot = ExecutionJobSnapshot {
         summary: decode_summary(&row.summary, blocker)?,
@@ -398,7 +416,7 @@ pub(super) fn pack(raw: &RawPage) -> Result<ExecutionJobPage, SubmissionError> {
 /// response cap is measured on the bytes actually sent.
 fn pack_with(
     raw: &RawPage,
-    blocker: Option<QueuedBlocker<'_>>,
+    blocker: Option<&ResolvedBlockers>,
 ) -> Result<ExecutionJobPage, SubmissionError> {
     let capacity = || SubmissionError::from(CoreError::CapacityExceeded("control_response_bytes"));
     let mut items = raw
@@ -464,13 +482,14 @@ impl Store {
         &self,
         auth: AuthContext,
         id: JobId,
-        blocker: Option<QueuedBlocker<'_>>,
+        blocker: Option<QueuedBlockers<'_>>,
     ) -> Result<ExecutionJobSnapshot, CoreError> {
         for _ in 0..4 {
             let row = self.request(|reply| {
                 Command::ExecutionRead(ReadCommand::Snapshot(auth.clone(), id.clone(), reply))
             })?;
-            let snapshot = decode(&row, blocker);
+            let live = resolve_blockers(std::slice::from_ref(&row.summary), blocker)?;
+            let snapshot = decode(&row, live.as_ref());
             if self.request(|reply| {
                 Command::ExecutionRead(ReadCommand::Confirm(
                     auth.clone(),
@@ -501,13 +520,14 @@ impl Store {
         &self,
         auth: AuthContext,
         query: JobsQuery,
-        blocker: Option<QueuedBlocker<'_>>,
+        blocker: Option<QueuedBlockers<'_>>,
     ) -> Result<ExecutionJobPage, SubmissionError> {
         for _ in 0..4 {
             let raw = self.request(|reply| {
                 Command::ExecutionRead(ReadCommand::Page(auth.clone(), query.clone(), reply))
             })?;
-            let page = pack_with(&raw, blocker);
+            let live = resolve_blockers(&raw.rows, blocker)?;
+            let page = pack_with(&raw, live.as_ref());
             let fresh: bool = self.request(|reply| {
                 Command::ExecutionRead(ReadCommand::ConfirmPage(auth.clone(), raw.keys(), reply))
             })?;

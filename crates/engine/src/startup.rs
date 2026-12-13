@@ -606,9 +606,19 @@ async fn run_engine_inner(
         .await
         .map_err(|_| StartupError::Root)?;
     let identity = store.identity().map_err(|_| StartupError::Store)?;
-    // The first observation exists before readiness; a failed or hung probe
-    // is recorded as `probe_failed` and never stops startup.
-    resources.refresh().await;
+    #[cfg(feature = "test-support")]
+    let live_idle_fixture =
+        matches!(&composition, Composition::Execution(_, _, config, ..) if config.live_idle);
+    #[cfg(not(feature = "test-support"))]
+    let live_idle_fixture = false;
+    let initial_probe = if live_idle_fixture {
+        // This explicit fixture installs a contained worker and its verified
+        // allocation before serving. Its initial observation qualifies the fixture.
+        resources.refresh().await;
+        None
+    } else {
+        resources.prepare_initial_probe()
+    };
     let service_root =
         OwnedRoot::open(data_root, RootPurpose::EngineData).map_err(|_| StartupError::Root)?;
     let bootstrap = BootstrapListener::bind(&service_root, identity.instance_id.as_str())
@@ -719,6 +729,7 @@ async fn run_engine_inner(
             });
             // Unresolved discrete holds stay tracked, at the
             // current ordinal of their own GPU, and blocked until released.
+            bind_recovered_devices(&resources, &loaded);
             restore_holds(&recovered.holds, &loaded, &resources);
             let idle_profile = crate::execution_fixture::idle_tree::profile(&fixture);
             for row in &recovered.standalone {
@@ -915,6 +926,18 @@ async fn run_engine_inner(
         let _ = http_task.await;
         return Err(StartupError::Discovery);
     }
+    let initial_probe = initial_probe.map(|probe| {
+        let execution = execution.as_ref().map(Arc::downgrade);
+        let authority = Arc::clone(&store);
+        probe.start(move || {
+            // The probe task retains the Store and its lease until the native
+            // runner returns, even if shutdown stops waiting for its join.
+            let _authority = authority;
+            if let Some(execution) = execution.and_then(|execution| execution.upgrade()) {
+                execution.wake();
+            }
+        })
+    });
 
     let shutdown_request = async {
         tokio::select! {
@@ -928,7 +951,22 @@ async fn run_engine_inner(
             deadline = shutdown_requested.recv() => deadline.ok_or(StartupError::Store),
         }
     };
-    let end = supervise_http(shutdown_request, &mut http_task).await;
+    let service = supervise_http(shutdown_request, &mut http_task);
+    let end = if let Some(probe) = &initial_probe {
+        tokio::pin!(service);
+        tokio::select! {
+            biased;
+            end = &mut service => end,
+            expired = probe.expire_observation() => {
+                if expired && let Some(execution) = &execution {
+                    execution.wake();
+                }
+                service.await
+            }
+        }
+    } else {
+        service.await
+    };
     running.store(false, Ordering::Release);
     native_cancelled.store(true, Ordering::Release);
     let drain_deadline = match &end {
@@ -936,24 +974,37 @@ async fn run_engine_inner(
         _ => Instant::now(),
     };
     let _ = stop_http.send(drain_deadline);
+    // On an unexpected service failure give native cleanup the same bounded
+    // budget as execution. Normal shutdown shares the one Store deadline.
+    let cleanup_deadline = match &end {
+        LifetimeEnd::Shutdown(Ok(deadline)) => *deadline,
+        _ => {
+            Instant::now()
+                + Duration::from_millis(u64::from(CorePolicy::default().shutdown_timeout_ms))
+        }
+    };
+    let probe_stop = async {
+        if let Some(probe) = initial_probe {
+            let cleanup_confirmed = probe
+                .cancel_and_join(cleanup_deadline)
+                .await
+                .map_err(|_| StartupError::Runtime)?;
+            if !cleanup_confirmed {
+                return Err(StartupError::ShutdownDeadline);
+            }
+        }
+        Ok(())
+    };
     // Running attempts stop within the same core deadline, before
     // the final store/session completion. An early end (HTTP failure) still
     // stops them, with a fresh bounded deadline; its result is an error anyway.
-    let execution_stop = match &execution {
-        Some(handle) => {
-            let deadline = match &end {
-                LifetimeEnd::Shutdown(Ok(deadline)) => *deadline,
-                _ => {
-                    Instant::now()
-                        + Duration::from_millis(u64::from(
-                            CorePolicy::default().shutdown_timeout_ms,
-                        ))
-                }
-            };
-            handle.shutdown(deadline).await
+    let execution_stop = async {
+        match &execution {
+            Some(handle) => handle.shutdown(cleanup_deadline).await,
+            None => crate::execution::controller::ShutdownOutcome::Clean,
         }
-        None => crate::execution::controller::ShutdownOutcome::Clean,
     };
+    let (execution_stop, probe_stop) = tokio::join!(execution_stop, probe_stop);
     // Always stop both channels, including signal/storage and HTTP-task errors.
     let bootstrap_result = tokio::task::spawn_blocking(move || bootstrap_thread.join()).await;
     let result = match end {
@@ -970,7 +1021,7 @@ async fn run_engine_inner(
             Err(_) => Err(StartupError::Runtime),
         },
     };
-    let result = result.and({
+    let result = result.and(probe_stop).and({
         if matches!(bootstrap_result, Ok(Ok(()))) {
             Ok(())
         } else {
@@ -1019,6 +1070,7 @@ async fn start_catalog_execution(
     .map_err(|_| StartupError::Runtime)?
     .map_err(|_| StartupError::Store)?;
     let loaded = Arc::new(LoadedWorkers::default());
+    bind_recovered_devices(&resources, &loaded);
     restore_holds(&recovered.holds, &loaded, &resources);
     let source = Arc::new(ProductionAttemptSource::new(
         store.clone(),
@@ -1039,6 +1091,18 @@ async fn start_catalog_execution(
     );
     handle.adopt_holds(recovered.holds);
     Ok(Arc::new(handle))
+}
+
+fn bind_recovered_devices(
+    resources: &ResourceMonitor,
+    loaded: &Arc<crate::execution::loaded::LoadedWorkers>,
+) {
+    let loaded = Arc::downgrade(loaded);
+    resources.bind_recovered_devices(move |devices| {
+        if let Some(loaded) = loaded.upgrade() {
+            loaded.bind_recovered_devices(devices);
+        }
+    });
 }
 
 enum LifetimeEnd {
@@ -1153,3 +1217,7 @@ fn discovery_bootstrap(endpoint: &BootstrapEndpoint) -> Result<BootstrapAddress,
 #[cfg(test)]
 #[path = "startup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "startup_probe_regressions.rs"]
+mod startup_probe_regressions;

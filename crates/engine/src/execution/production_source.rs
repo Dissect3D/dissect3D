@@ -5,7 +5,7 @@ use super::controller::{AttemptSource, PreparedAttempt};
 use super::launcher::PlatformLauncher;
 use super::legality::WorkerExpectation;
 use super::loaded::LoadedWorkers;
-use super::scheduler::Eligibility;
+use super::scheduler::{Eligibility, QueueEligibility, QueuedDevice};
 use super::shutdown::ShutdownClock;
 use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
 use crate::domain::adapter_platform::PartSetPublishContext;
@@ -13,7 +13,7 @@ use crate::domain::adapter_platform::supports_host_python;
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::preparation::{PreparationService, PreparedExecution};
-use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
+use crate::resources::{DeviceSelector, ResourceMonitor};
 use crate::store::Store;
 use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
@@ -209,11 +209,11 @@ impl ProductionAttemptSource {
     fn queued_device(
         &self,
         candidate: &QueuedCandidate,
-    ) -> Result<(String, String, Option<u64>), Eligibility> {
+    ) -> Result<(String, QueuedDevice), Eligibility> {
         let resolved = self
             .captured(&candidate.resolved_json)
             .map_err(|_| Eligibility::Blocked("not_prepared"))?;
-        let device = self
+        let (device, readiness) = self
             .preparation
             .prepared_dispatch_device(&resolved)
             .map_err(|_| Eligibility::Blocked("not_prepared"))?;
@@ -224,35 +224,20 @@ impl ProductionAttemptSource {
             });
         }
         let device = device.ok_or(Eligibility::Blocked("hardware_unknown"))?;
-        if self.loaded.unconfirmed_on(&device) {
-            return Err(Eligibility::Blocked("cleanup_unconfirmed"));
-        }
         let model = self
             .catalog
             .model(&resolved.selection.support_ref)
             .ok_or(Eligibility::Blocked("not_prepared"))?;
-        let required = discrete_requirement(&model.declaration, &device);
-        let tracked = self
-            .loaded
-            .tracked_by_device()
-            .get(&device)
-            .copied()
-            .unwrap_or(0);
-        let state = self.resources.device_state(&device, tracked);
-        match state {
-            DeviceDispatchState::Available {
-                effective_free_bytes,
-                ..
-            } if insufficient_vram(required, effective_free_bytes) => {
-                Err(Eligibility::Blocked("insufficient_memory"))
-            }
-            DeviceDispatchState::Available { .. } => {
-                Ok((resolved.selection.support_id, device, required))
-            }
-            DeviceDispatchState::ProbeFailed => Err(Eligibility::Blocked("hardware_unknown")),
-            DeviceDispatchState::Unavailable => Err(Eligibility::Blocked("device_unavailable")),
-            DeviceDispatchState::Unhealthy(_) => Err(Eligibility::Blocked("device_unhealthy")),
-        }
+        let required_bytes = discrete_requirement(&model.declaration, &device);
+        Ok((
+            resolved.selection.support_id,
+            QueuedDevice {
+                device_id: device,
+                required_bytes,
+                fixture: false,
+                readiness: Some(Arc::new(readiness)),
+            },
+        ))
     }
 }
 
@@ -261,10 +246,19 @@ impl AttemptSource for ProductionAttemptSource {
 
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility {
         match self.queued_device(candidate) {
-            Ok((_, device, _)) => Eligibility::Ready {
-                resources: vec![device],
-            },
+            Ok((_, selection)) => selection.eligibility(&self.resources, &self.loaded),
             Err(ineligible) => ineligible,
+        }
+    }
+
+    fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
+        Some(self.preparation.dispatch_host())
+    }
+
+    fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
+        match self.queued_device(candidate) {
+            Ok((_, selection)) => QueueEligibility::Device(selection),
+            Err(ineligible) => ineligible.into(),
         }
     }
 
@@ -273,10 +267,20 @@ impl AttemptSource for ProductionAttemptSource {
         candidate: &QueuedCandidate,
         shutdown: &ShutdownClock,
     ) -> Eligibility {
-        let (model_id, device, required_bytes) = match self.queued_device(candidate) {
+        let (model_id, selection) = match self.queued_device(candidate) {
             Ok(target) => target,
             Err(ineligible) => return ineligible,
         };
+        if let blocked @ Eligibility::Blocked(_) =
+            selection.eligibility(&self.resources, &self.loaded)
+        {
+            return blocked;
+        }
+        let QueuedDevice {
+            device_id: device,
+            required_bytes,
+            ..
+        } = selection;
         let policy = self.resources.policy();
         let deadline = Instant::now()
             + Duration::from_millis(policy.probe_timeout_ms.min(policy.reclamation_timeout_ms));

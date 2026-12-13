@@ -22,7 +22,7 @@ use crate::execution::controller::{AttemptSource, PreparedAttempt};
 use crate::execution::launcher::PlatformLauncher;
 use crate::execution::legality::WorkerExpectation;
 use crate::execution::loaded::LoadedWorkers;
-use crate::execution::scheduler::Eligibility;
+use crate::execution::scheduler::{Eligibility, QueueEligibility, QueuedDevice};
 use crate::execution::shutdown::ShutdownClock;
 use crate::execution::types::{AttemptPlan, SupervisionLimits};
 use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
@@ -129,41 +129,19 @@ impl DeviceGate {
         }))
     }
 
+    fn queued_device(&self) -> QueuedDevice {
+        QueuedDevice {
+            device_id: self.device_id.clone(),
+            required_bytes: self.required_vram_bytes,
+            fixture: true,
+            readiness: None,
+        }
+    }
+
     /// Whether the device can take this attempt now, from live facts.
     fn eligibility(&self) -> Eligibility {
-        let tracked = self
-            .loaded
-            .tracked_by_device()
-            .get(&self.device_id)
-            .copied()
-            .unwrap_or(0);
-        match self.resources.device_state(&self.device_id, tracked) {
-            DeviceDispatchState::Unavailable => Eligibility::Blocked("device_unavailable"),
-            // An escaped or uncertain process may still hold the device. This
-            // precedes the health check, so a recovery probe that restores
-            // health never lets work dispatch while the hold remains.
-            _ if self.loaded.unconfirmed_on(&self.device_id) => {
-                Eligibility::Blocked("cleanup_unconfirmed")
-            }
-            DeviceDispatchState::Unhealthy(_) => Eligibility::Blocked("device_unhealthy"),
-            DeviceDispatchState::ProbeFailed => Eligibility::Blocked("hardware_unknown"),
-            // An idle allocation being unloaded still occupies the device.
-            _ if self.loaded.is_unloading_for_device(&self.device_id) => {
-                Eligibility::Blocked("insufficient_memory")
-            }
-            DeviceDispatchState::Available {
-                effective_free_bytes,
-                ..
-            } => match (self.required_vram_bytes, effective_free_bytes) {
-                (Some(required), Some(free)) if free < required => {
-                    Eligibility::Blocked("insufficient_memory")
-                }
-                // An unknown fit dispatches without a memory-fit claim.
-                _ => Eligibility::Ready {
-                    resources: vec![self.device_id.clone()],
-                },
-            },
-        }
+        self.queued_device()
+            .eligibility(&self.resources, &self.loaded)
     }
 
     fn grant(&self) -> Option<DeviceGrant> {
@@ -415,6 +393,22 @@ impl AttemptSource for FixtureAttempts {
             (Some(_), _) => Eligibility::Ready {
                 resources: vec![CPU_RESOURCE.to_owned()],
             },
+        }
+    }
+
+    fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
+        match (self.profile(&candidate.resolved_json), &self.device) {
+            (Some(Profile::Fixture(_)), Some(device)) => {
+                QueueEligibility::Device(device.queued_device())
+            }
+            (Some(Profile::Python(..)), Some(device)) if self.python_cuda_mismatch() => {
+                QueueEligibility::Device(device.queued_device())
+            }
+            (None, _) => Eligibility::Blocked(NOT_EXECUTABLE).into(),
+            (Some(_), _) => Eligibility::Ready {
+                resources: vec![CPU_RESOURCE.to_owned()],
+            }
+            .into(),
         }
     }
 

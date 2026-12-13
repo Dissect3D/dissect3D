@@ -22,6 +22,10 @@ impl HostSource {
         self.snapshot().0
     }
 
+    pub(crate) fn readiness_scope(&self) -> ReadinessScope {
+        self.snapshot().1
+    }
+
     pub(super) fn snapshot(&self) -> (HostFacts, ReadinessScope) {
         match self {
             Self::Live(resources) => live_snapshot(resources),

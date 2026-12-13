@@ -15,8 +15,8 @@ use crate::domain::adapter_platform::ValidationFindings;
 use crate::domain::attempt_observation::{AttemptPhase, KnownProgress, ObservationUpdate};
 use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::preparation::{
-    ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord, ReadinessStatus,
-    ResolvedPreparationTarget,
+    ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord, ReadinessScope,
+    ReadinessStatus, ResolvedPreparationTarget,
 };
 
 /// (state, phase, outcome, job cleanup, reason, attempt cleanup, revision)
@@ -157,11 +157,12 @@ fn readiness_history(f: &Fixture, record: &ReadinessRecord) -> Vec<String> {
         .collect()
 }
 
-fn install_model_check(
+pub(super) fn install_model_check(
     f: &Fixture,
     selection: &dissect3d_api::SelectionSnapshot,
     admitted: &dissect3d_api::PreparedReadiness,
     revision: &str,
+    scope: Option<ReadinessScope>,
 ) -> (ResolvedPreparationTarget, ReadinessRecord) {
     let db = db(f);
     let model = selection.support_id.clone();
@@ -175,7 +176,7 @@ fn install_model_check(
         check_id: admitted.check_id.clone(),
         realization_id: admitted.runtime_realization.clone(),
         fingerprint: admitted.fingerprint.clone(),
-        scope: None,
+        scope,
         checked_at_ms: 1,
         status: ReadinessStatus::Ready,
         freshness: ReadinessFreshness::Fresh,
@@ -225,6 +226,7 @@ fn final_admission_rechecks_installation_after_input_validation_and_preserves_ex
         &before.facts().resolved.selection,
         &before.facts().resolved.readiness,
         revision,
+        None,
     );
     let mut invalid = ready.clone();
     invalid.check_id = "concurrent_invalid".into();
@@ -277,7 +279,7 @@ fn preparation_ref_binds_only_the_running_attempt_and_its_current_admitted_check
     db.execute("UPDATE jobs SET resolved_json=json_set(resolved_json,'$.readiness.check_id',?2) WHERE job_id=?1",
         rusqlite::params![job.as_str(), admitted.check_id]).unwrap();
     let revision = "catalog-for-preparation-bind";
-    let (target, record) = install_model_check(&f, &resolved.selection, &admitted, revision);
+    let (target, record) = install_model_check(&f, &resolved.selection, &admitted, revision, None);
     let bind = |attempt_id: &str, rev: &str, snapshot: &dissect3d_api::PreparedReadiness| {
         f.store.bind_job_preparation_refs(
             job.clone(),

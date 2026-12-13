@@ -1345,6 +1345,9 @@ mod execution_resource_tests;
 #[path = "execution_resource_regressions.rs"]
 mod execution_resource_regressions;
 
+#[path = "device_reservation_regressions.rs"]
+mod device_reservation_regressions;
+
 #[path = "unload_service_tests.rs"]
 mod unload_service_tests;
 

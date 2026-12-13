@@ -18,6 +18,7 @@ impl Client {
             || !info.core.required_features.is_empty()
             || info.core.installation_id != self.installation_id
             || info.core.instance_id != self.instance_id
+            || (info.core.resource_probe_status.is_some() && info.core.resources.is_some())
         {
             return Err(ClientError::Incompatible);
         }

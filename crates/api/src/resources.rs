@@ -38,6 +38,14 @@ pub enum ProbeStatus {
     ProbeFailed,
 }
 
+/// A public startup state before the engine has a completed inventory.
+/// The private probe-child protocol continues to use [`ProbeStatus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceProbeStatus {
+    Pending,
+}
+
 /// Where an inventory observation came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
