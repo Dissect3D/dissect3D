@@ -5,6 +5,7 @@
 //! listeners are bound and the HTTPS accept loop acknowledges readiness.
 
 use crate::resources::{ProbeConfig, ResourceMonitor};
+use crate::support::{Catalog, DiscoveryLimits, intake};
 use crate::{BootstrapServeError, CorePolicy, HttpError, HttpServer, Store};
 use dissect3d_api::{
     BootstrapAddress, DiscoveryRecord, MAX_DISCOVERY_BYTES, ProcessReference, decode_json,
@@ -75,24 +76,14 @@ impl From<HttpError> for StartupError {
 /// must never re-execute its own binary as a probe child. The engine binary
 /// uses [`run_engine_with_native_probe`].
 pub async fn run_engine(data_root: &Path) -> Result<(), StartupError> {
-    run_engine_with_catalog(
-        data_root,
-        crate::support::Catalog::empty(),
-        ResourceMonitor::disabled(),
-    )
-    .await
+    run_engine_with_deployment(data_root, None, ResourceMonitor::disabled()).await
 }
 
 /// [`run_engine`] with crash-isolated native device probing: the current
 /// executable must handle [`crate::INTERNAL_DEVICE_PROBE_FLAG`] by calling
 /// [`crate::run_internal_device_probe`] before anything else.
 pub async fn run_engine_with_native_probe(data_root: &Path) -> Result<(), StartupError> {
-    run_engine_with_catalog(
-        data_root,
-        crate::support::Catalog::empty(),
-        native_probe_monitor(),
-    )
-    .await
+    run_engine_with_deployment(data_root, None, native_probe_monitor()).await
 }
 
 fn native_probe_monitor() -> Arc<ResourceMonitor> {
@@ -107,7 +98,12 @@ fn native_probe_monitor() -> Arc<ResourceMonitor> {
 #[cfg(feature = "test-support")]
 pub async fn run_discovery_test_engine(data_root: &Path) -> Result<(), StartupError> {
     let catalog = crate::support::test_support::catalog().map_err(|_| StartupError::Discovery)?;
-    run_engine_with_catalog(data_root, catalog, native_probe_monitor()).await
+    run_engine_with_catalog(
+        data_root,
+        std::future::ready(Ok(catalog)),
+        native_probe_monitor(),
+    )
+    .await
 }
 
 /// Supplementary ambiguity/pagination host; has no prepared admission fixture.
@@ -115,7 +111,12 @@ pub async fn run_discovery_test_engine(data_root: &Path) -> Result<(), StartupEr
 pub async fn run_selection_test_engine(data_root: &Path) -> Result<(), StartupError> {
     let catalog =
         crate::support::test_support::selection_catalog().map_err(|_| StartupError::Discovery)?;
-    run_engine_with_catalog(data_root, catalog, ResourceMonitor::disabled()).await
+    run_engine_with_catalog(
+        data_root,
+        std::future::ready(Ok(catalog)),
+        ResourceMonitor::disabled(),
+    )
+    .await
 }
 
 /// `test-support` resource options of the execution host. With
@@ -177,8 +178,7 @@ impl ExecutionResourceConfig {
     }
 }
 
-/// Adapter host options for `test-support`. The normal engine
-/// has none of them and keeps an empty catalog.
+/// Adapter host options for the explicit `test-support` execution host.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default)]
 pub struct TestAdapterHostConfig {
@@ -479,9 +479,30 @@ async fn run_execution_test_engine_with_http_fixture(
     result
 }
 
+async fn run_engine_with_deployment(
+    data_root: &Path,
+    deploy_dir: Option<&Path>,
+    resources: Arc<ResourceMonitor>,
+) -> Result<(), StartupError> {
+    let catalog = async {
+        let deploy_dir = deploy_dir.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            let limits = DiscoveryLimits::default();
+            match deploy_dir {
+                Some(dir) => intake::load_deployment_catalog(&dir, limits),
+                None => intake::load_startup_catalog(limits),
+            }
+        })
+        .await
+        .map_err(|_| StartupError::Discovery)?
+        .map_err(|_| StartupError::Discovery)
+    };
+    run_engine_with_catalog(data_root, catalog, resources).await
+}
+
 async fn run_engine_with_catalog(
     data_root: &Path,
-    catalog: crate::support::Catalog,
+    catalog: impl Future<Output = Result<Catalog, StartupError>>,
     resources: Arc<ResourceMonitor>,
 ) -> Result<(), StartupError> {
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
@@ -494,31 +515,25 @@ async fn run_engine_with_catalog(
         OwnedRoot::create_private(data_root, RootPurpose::EngineData)
     }
     .map_err(|_| StartupError::Root)?;
-    let diagnostic_path = data_root.to_path_buf();
-    let result = run_engine_with_root(data_root, root, Arc::new(catalog), resources).await;
+    let result = async {
+        let lease = AuthorityLease::acquire(&root).map_err(|_| StartupError::Authority)?;
+        let catalog = Arc::new(catalog.await?);
+        run_engine_inner(
+            data_root,
+            root,
+            lease,
+            Composition::Catalog(catalog),
+            resources,
+        )
+        .await
+    }
+    .await;
     if let Err(error) = result
-        && let Ok(root) = OwnedRoot::open(&diagnostic_path, RootPurpose::EngineData)
+        && let Ok(root) = OwnedRoot::open(data_root, RootPurpose::EngineData)
     {
         crate::diagnostics::record_startup_failure(&root, error);
     }
     result
-}
-
-async fn run_engine_with_root(
-    data_root: &Path,
-    root: OwnedRoot,
-    catalog: Arc<crate::support::Catalog>,
-    resources: Arc<ResourceMonitor>,
-) -> Result<(), StartupError> {
-    let lease = AuthorityLease::acquire(&root).map_err(|_| StartupError::Authority)?;
-    run_engine_inner(
-        data_root,
-        root,
-        lease,
-        Composition::Catalog(catalog),
-        resources,
-    )
-    .await
 }
 
 /// What the HTTP host is composed with.
@@ -1136,41 +1151,5 @@ fn discovery_bootstrap(endpoint: &BootstrapEndpoint) -> Result<BootstrapAddress,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn sweeps_preparation_staging_before_serving_readiness() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root =
-            OwnedRoot::create_private(&tmp.path().join("engine"), RootPurpose::EngineData).unwrap();
-        let stage = RelativePath::parse("staging/prep/op_crash/fragment").unwrap();
-        root.write_atomic(&stage, b"unfinished").unwrap();
-        let untouched = RelativePath::parse("installations/models/fixture/active/asset").unwrap();
-        root.write_atomic(&untouched, b"active").unwrap();
-
-        crate::preparation::recovery::sweep_before_readiness(Arc::new(root))
-            .await
-            .unwrap();
-
-        let root = OwnedRoot::open(&tmp.path().join("engine"), RootPurpose::EngineData).unwrap();
-        assert!(matches!(
-            root.open_read_only(&stage),
-            Err(PlatformError::NotFound)
-        ));
-        assert_eq!(
-            std::fs::read(root.path_for_native_vfs(&untouched)).unwrap(),
-            b"active"
-        );
-    }
-    #[tokio::test]
-    async fn http_failure_is_observed_without_a_shutdown_request() {
-        let mut http = tokio::spawn(async { Err(HttpError::Accept) });
-        let end = tokio::time::timeout(
-            Duration::from_secs(1),
-            supervise_http(std::future::pending(), &mut http),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(end, LifetimeEnd::HttpEnded));
-    }
-}
+#[path = "startup_tests.rs"]
+mod tests;

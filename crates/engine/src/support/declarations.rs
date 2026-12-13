@@ -11,8 +11,8 @@ use crate::domain::adapter_platform::{
 };
 use dissect3d_api::DeclarationValue as Value;
 use dissect3d_api::{
-    ModelDetail, ModelSummary, RuntimeDetail, RuntimeSummary, SchemaAttachment, TaskBindingDetail,
-    TaskKey, decode_json,
+    ContentDigest, ModelDetail, ModelSummary, RuntimeDetail, RuntimeSummary, SchemaAttachment,
+    TaskBindingDetail, TaskKey, decode_json,
 };
 use serde::Deserialize;
 use serde::Serialize;
@@ -55,21 +55,41 @@ fn part_set_validator(validator: &Value) -> bool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Index {
+pub(super) struct Index {
     schema_version: String,
     required_features: Vec<String>,
-    documents: Vec<Document>,
+    pub(super) documents: Vec<Document>,
     aliases: Vec<Alias>,
+}
+
+impl Index {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
+        let index: Self = decode_json(bytes).map_err(|_| CatalogError::InvalidPackage)?;
+        if index.schema_version != "1.0"
+            || !index.required_features.is_empty()
+            || index.documents.len() > 1024
+            || index.aliases.len() > 1024
+        {
+            return Err(CatalogError::InvalidPackage);
+        }
+        Ok(index)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+pub(super) struct Document {
     kind: String,
     #[serde(rename = "ref")]
     reference: String,
-    sha256: String,
-    byte_length: u64,
+    pub(super) sha256: ContentDigest,
+    pub(super) byte_length: u64,
+}
+
+impl Document {
+    pub(super) fn identity(&self) -> (&str, &str) {
+        (&self.kind, &self.reference)
+    }
 }
 
 #[derive(Deserialize)]
@@ -109,17 +129,12 @@ pub(super) fn build_catalog(
         aggregate_bytes = aggregate_bytes
             .checked_add(package.index_bytes.len())
             .ok_or(CatalogError::LimitExceeded)?;
-        let index: Index =
-            decode_json(&package.index_bytes).map_err(|_| CatalogError::InvalidPackage)?;
-        if index.schema_version != "1.0"
-            || !index.required_features.is_empty()
-            || index.documents.len() != package.document_bytes.len()
-            || index.documents.len() > 1024
-            || index.aliases.len() > 1024
-        {
+        let index = Index::decode(&package.index_bytes)?;
+        if index.documents.len() != package.document_bytes.len() {
             return Err(CatalogError::InvalidPackage);
         }
         for (entry, bytes) in index.documents.into_iter().zip(package.document_bytes) {
+            let sha256 = entry.sha256.as_str();
             aggregate_bytes = aggregate_bytes
                 .checked_add(bytes.len())
                 .ok_or(CatalogError::LimitExceeded)?;
@@ -128,10 +143,8 @@ pub(super) fn build_catalog(
             }
             if !matches!(entry.kind.as_str(), "support" | "runtime" | "schema")
                 || !valid_reference(&entry.reference, entry.kind == "schema")
-                || entry.sha256.len() != 64
-                || !is_digest(&entry.sha256)
                 || usize::try_from(entry.byte_length).ok() != Some(bytes.len())
-                || super::digest(&bytes) != entry.sha256
+                || super::digest(&bytes) != sha256
             {
                 return Err(CatalogError::InvalidPackage);
             }
@@ -141,18 +154,18 @@ pub(super) fn build_catalog(
             }
             let key = (entry.kind.clone(), entry.reference.clone());
             if let Some(existing) = documents.get(&key) {
-                if existing.digest != entry.sha256 || existing.bytes != bytes {
+                if existing.digest != sha256 || existing.bytes != bytes {
                     return Err(CatalogError::ConflictingIdentity);
                 }
             } else {
                 document_rows.insert(format!(
                     "D\t{}\t{}\t{}\n",
-                    entry.kind, entry.reference, entry.sha256
+                    entry.kind, entry.reference, sha256
                 ));
                 documents.insert(
                     key,
                     RawDocument {
-                        digest: entry.sha256,
+                        digest: sha256.to_owned(),
                         bytes,
                         value,
                     },

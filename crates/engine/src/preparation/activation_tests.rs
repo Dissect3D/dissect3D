@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
+#[path = "fallback_policy_regressions.rs"]
+mod fallback_policy_regressions;
 #[path = "outside_in_provider.rs"]
 mod outside_in_provider;
 
@@ -29,15 +31,15 @@ impl Launcher {
     #[cfg(unix)]
     fn image(self) -> Vec<u8> {
         match self {
-            Self::Guarded => "#!/bin/sh\n[ \"$PYTORCH_ENABLE_MPS_FALLBACK\" = 0 ] && [ \"$DISSECT3D_DISALLOW_UNDECLARED_FALLBACK\" = 1 ] && [ -z \"$HTTPS_PROXY\" ]\n",
+            Self::Guarded => "#!/bin/sh\nIFS= read -r _\n[ \"$PYTORCH_ENABLE_MPS_FALLBACK\" = 0 ] && [ \"$DISSECT3D_DISALLOW_UNDECLARED_FALLBACK\" = 1 ] && [ -z \"$HTTPS_PROXY\" ]\n",
             Self::Loop => "#!/bin/sh\nwhile :; do :; done\n",
             Self::StartedLoop => {
                 "#!/bin/sh\numask 077\n: > \"${0%/*}/probe_started\"\nwhile :; do :; done\n"
             }
             Self::DamageAsset => {
-                "#!/bin/sh\nprintf damage > \"${0%/*}/../assets/shards/a.bin\"\n"
+                "#!/bin/sh\nIFS= read -r _\nprintf damage > \"${0%/*}/../assets/shards/a.bin\"\n"
             }
-            Self::DropExecute => "#!/bin/sh\n/bin/chmod 600 \"$0\"\n",
+            Self::DropExecute => "#!/bin/sh\nIFS= read -r _\n/bin/chmod 600 \"$0\"\n",
             Self::Refuse => "#!/bin/sh\nexit 1\n",
         }
         .into()

@@ -2,6 +2,7 @@
 
 mod compatibility;
 pub(crate) mod declarations;
+pub(crate) mod intake;
 // The explicit execution host's engine-owned discovery facts.
 #[cfg(feature = "test-support")]
 pub(crate) mod live_facts;
@@ -256,8 +257,6 @@ impl Catalog {
     }
 
     /// Load controlled catalog packages with the full declaration checks.
-    /// Available in production builds; normal startup still passes
-    /// [`Catalog::empty`] until curated production packages ship.
     pub(crate) fn load_controlled_packages(
         packages: Vec<ControlledPackage>,
         limits: DiscoveryLimits,

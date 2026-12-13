@@ -1,23 +1,24 @@
 //! Windows probe launch: a private kill-on-close Job Object assigned
 //! atomically at `CreateProcessW` (`PROC_THREAD_ATTRIBUTE_JOB_LIST` with a
-//! suspended, windowless start), with separate stdout and stderr pipes.
+//! suspended, windowless start), with separate stdout and stderr pipes and
+//! optional private stdin.
 use super::{CLEANUP_GRACE, Capture, ProbeCommand, ProbeError, ProbeExitStatus, ProbeOutput};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::{
     ffi::OsStrExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::{JobObjects::*, Pipes::CreatePipe, Threading::*};
 
-/// One anonymous pipe the child writes: `(parent read end, child write end)`.
-/// Both start non-inheritable.
-fn output_pipe() -> Result<(File, OwnedHandle), ProbeError> {
+/// One anonymous pipe, with both ends initially non-inheritable.
+fn pipe() -> Result<(OwnedHandle, OwnedHandle), ProbeError> {
     let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: CreatePipe writes two new handles on success; null attributes
     // make them non-inheritable.
@@ -31,7 +32,21 @@ fn output_pipe() -> Result<(File, OwnedHandle), ProbeError> {
             OwnedHandle::from_raw_handle(write.cast()),
         )
     };
-    Ok((File::from(read), write))
+    Ok((read, write))
+}
+
+fn start_input(pipe: OwnedHandle, bytes: Vec<u8>) -> Result<Receiver<io::Result<()>>, ProbeError> {
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("d3d-probe-stdin".into())
+        .spawn(move || {
+            // Only the contained job owns the read end, so terminating the
+            // job releases a blocked write. Close our end before reporting.
+            let result = File::from(pipe).write_all(&bytes);
+            let _ = send.send(result);
+        })
+        .map_err(ProbeError::IoFailed)?;
+    Ok(receive)
 }
 
 /// A private, unnamed, non-inheritable job that kills every member when its
@@ -165,18 +180,25 @@ pub(super) fn run(
     command: &ProbeCommand,
     deadline: Instant,
     canceled: Option<&AtomicBool>,
+    input: Option<Vec<u8>>,
 ) -> Result<ProbeOutput, ProbeError> {
     let job = private_job()?;
-    let (stdout, child_stdout) = output_pipe()?;
-    let (stderr, child_stderr) = output_pipe()?;
-    let inherited: [HANDLE; 2] = [
+    let (stdout, child_stdout) = pipe()?;
+    let (stderr, child_stderr) = pipe()?;
+    let stdin = input
+        .map(|bytes| pipe().map(|(read, write)| (read, write, bytes)))
+        .transpose()?;
+    let mut inherited: Vec<HANDLE> = vec![
         child_stdout.as_raw_handle().cast(),
         child_stderr.as_raw_handle().cast(),
     ];
+    if let Some((child_stdin, _, _)) = &stdin {
+        inherited.push(child_stdin.as_raw_handle().cast());
+    }
     let jobs: [HANDLE; 1] = [job.as_raw_handle().cast()];
     let mut attributes = Attributes::new()?;
     attributes.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-    // Exactly the two output pipe ends are inherited; stdin is absent.
+    // Inherit only the child ends. Probes without input keep absent stdin.
     attributes.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
 
     let application: Vec<u16> = command
@@ -191,7 +213,7 @@ pub(super) fn run(
     startup.StartupInfo.cb = std::mem::size_of_val(&startup) as u32;
     startup.lpAttributeList = attributes.list;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = std::ptr::null_mut();
+    startup.StartupInfo.hStdInput = inherited.get(2).copied().unwrap_or(std::ptr::null_mut());
     startup.StartupInfo.hStdOutput = inherited[0];
     startup.StartupInfo.hStdError = inherited[1];
     for &handle in &inherited {
@@ -238,11 +260,17 @@ pub(super) fn run(
     let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.cast()) };
     // From here every early return drops `job`, killing the whole tree.
     let capture = Capture::start(
-        stdout,
+        File::from(stdout),
         command.max_stdout_bytes,
-        stderr,
+        File::from(stderr),
         command.max_stderr_bytes,
     )?;
+    let input = stdin
+        .map(|(child_stdin, writer, bytes)| {
+            drop(child_stdin);
+            start_input(writer, bytes)
+        })
+        .transpose()?;
     // SAFETY: `thread` is the live primary thread handle of the suspended child.
     if unsafe { ResumeThread(thread.as_raw_handle().cast()) } == u32::MAX {
         return Err(ProbeError::IoFailed(io::Error::last_os_error()));
@@ -251,7 +279,19 @@ pub(super) fn run(
 
     let exit = wait_exit(&child, deadline, canceled)?;
     let cleanup_confirmed = terminate(&job, &child, Instant::now() + CLEANUP_GRACE);
-    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = capture.finish(Instant::now())?;
+    drop(job);
+    let drain_started = Instant::now();
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = capture.finish(drain_started)?;
+    if let Some(input) = input {
+        let result = input
+            .recv_timeout((drain_started + CLEANUP_GRACE).saturating_duration_since(Instant::now()))
+            .map_err(|_| {
+                ProbeError::ContainmentFailed("probe input writer stopped or stayed open")
+            })?;
+        if cleanup_confirmed && exit == Some(0) {
+            result.map_err(ProbeError::IoFailed)?;
+        }
+    }
     Ok(ProbeOutput {
         status: exit.map_or(ProbeExitStatus::TimedOut, ProbeExitStatus::Exited),
         stdout,

@@ -27,11 +27,28 @@ a release decision. Build with the [lockfile](../Cargo.lock) and the
 
 | Surface and owner | Readers and compatibility rule | Verification and change trigger |
 | --- | --- | --- |
-| **Catalog and preparation.** The engine owns [catalog declarations](../crates/engine/src/support/declarations.rs) and the catalog revision. The [preparation API](../crates/api/src/preparation.rs) uses `prep-1.0`. | Discovery and preparation resolve declared identities and installed content. The normal engine ships an empty catalog. Preserve readable sealed legacy v2 paths and readiness fingerprints. | Pin the exact declarations, realization, and assets used for qualification. Check invalid declarations and [prior readiness records](../crates/engine/src/preparation/activation_tests.rs). Changes to declaration bytes affect content identities. Changes to their interpretation or to the preparation API require compatibility review. |
+| **Catalog and preparation.** The engine owns [catalog declarations](../crates/engine/src/support/declarations.rs) and the catalog revision. The [preparation API](../crates/api/src/preparation.rs) uses `prep-1.0`. | Discovery and preparation resolve declared identities and installed content. An absent [deployment pin](#local-catalog-selection) selects the empty catalog. Preserve readable sealed legacy v2 paths and readiness fingerprints. | Pin the exact declarations, realization, and assets used for qualification. Check invalid declarations and [prior readiness records](../crates/engine/src/preparation/activation_tests.rs). Changes to declaration bytes affect content identities. Changes to their interpretation or to the preparation API require compatibility review. |
 | **Submission, execution, and resources.** The shared API owns [submission](../crates/api/src/submission.rs) `ds-0.1`, [execution](../crates/api/src/execution.rs) `we-0.1`, and [resources](../crates/api/src/resources.rs) `rm-0.1`. The engine owns [canonicalization](../crates/engine/src/domain/equivalence.rs) versions 1 and 2. | API clients use negotiated capabilities. The Store preserves exact request meaning for same-key replay. | Check unknown fields and capabilities, ambiguous acknowledgement recovery, bounded observations, cancellation, and retry linkage. Review the affected capability or canonicalization version when request semantics change. [Submission protocol](../crates/api/tests/submission_protocol.rs) and [execution client tests](../crates/engine/tests/execution_protocol_client.rs) give entry points. |
 | **CLI request files.** [Queued submission](../crates/cli/src/commands/submission.rs) accepts only `cli_request_version` `1.0`. The [execution request reader](../crates/cli/src/commands/execution/request.rs) accepts `1.0` and `1.1`. | The CLI reads authored requests. An optional `execution` policy is available only with execution request `1.1`. Each reader rejects unsupported versions. | Exercise version and policy rules against each reader. The reader modules contain focused tests, and the [CLI request tests](../crates/cli/tests/submission_definition.rs) exercise the queued command boundary. Review the affected request version when fields or their interpretation change. |
 | **CLI recovery records.** The [pending record dispatcher](../crates/cli/src/submissions.rs) selects the queued reader for `record_version` `1.0` and the [execution reader](../crates/cli/src/submissions/execution.rs) for `1.1`. | The CLI rejects unknown record versions. The execution reader also requires `job_contract` `we-0.1`. Supported records preserve the exact pending request and its recovery identity. | Check recovery for both supported versions and refusal of unsupported versions. The reader modules contain focused validation and round-trip tests. Review the affected record version when fields or replay semantics change. |
 | **Results and adapter outputs.** The engine publishes [results](../crates/api/src/results.rs) under `rp-0.1` with manifest `1.0`. The [adapter platform capability](../crates/api/src/types.rs) uses `ap-1.0`. Part-set descriptions and results use `part-set-description/1.0` and `part-set-1.0`. | Publication validates worker descriptions and candidate artifacts. Result clients read the committed manifest and artifacts with their required features and digests. | Check historical manifests, unsupported features, and artifact integrity using the [result protocol tests](../crates/api/tests/result_protocol.rs) and [pinned schemas](../dissect3d_conformance/schemas/PROVENANCE.md). Review the affected version when required features, file roles, or artifact interpretation change. |
+
+## Local catalog selection
+
+At startup the engine looks for `catalog-pin.json` beside its executable.
+Obtain the pin from an authenticated deployment artifact supplied by the
+maintainer independently of the package being checked. Only the deployment
+owner should be able to change that directory and the pin. The
+[loader](../crates/engine/src/support/intake.rs) checks the selected local
+`index.json` against the pin and verifies each content-addressed declaration
+against the index. These checks establish consistency with the local pin.
+They do not authenticate a publisher or fetch a remote feed.
+
+Only a missing pin selects the empty default. An unreadable or invalid
+selection stops startup before the engine opens SQLite or publishes an
+endpoint. Check `run/diagnostics.json` for `discovery_unavailable`. Correct
+the deployment and restart the engine to load a new selection. Listing a
+declaration does not establish hardware support or preparation readiness.
 
 ## Model and runtime identities
 

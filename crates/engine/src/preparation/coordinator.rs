@@ -403,7 +403,7 @@ impl Coordinator {
             &staging,
             &staged_runtime,
             &work.runtime.verify_probes,
-            &work.runtime.declared_cpu_fallbacks,
+            &work.declared_cpu_fallbacks,
             Duration::from_secs(60),
         )?;
         files.extend(staged_runtime.files);
@@ -507,14 +507,18 @@ impl Coordinator {
             }
             ResolvedPreparationTarget::Runtime { runtime_id } => (runtime_id, vec![]),
         };
-        let runtime = catalog
+        let record = catalog
             .runtime(runtime_id)
-            .and_then(|r| r.realization.clone())
+            .ok_or(SubmitError::IncompatibleRealization)?;
+        let runtime = record
+            .realization
+            .clone()
             .filter(|r| r.kind == realizer.kind())
             .ok_or(SubmitError::IncompatibleRealization)?;
         let binding = target.fingerprint(kind, None);
         Ok(Work {
             runtime,
+            declared_cpu_fallbacks: record.declared_cpu_fallbacks.clone(),
             realizer,
             assets,
             target,
@@ -528,6 +532,8 @@ impl Coordinator {
 pub(super) struct Work {
     pub(super) realizer: Arc<dyn RuntimeRealizer>,
     pub(super) runtime: RealizationDescriptor,
+    /// Effective catalog policy shared with the worker launch.
+    pub(super) declared_cpu_fallbacks: Vec<String>,
     pub(super) assets: Vec<AssetClosure>,
     target: ResolvedPreparationTarget,
     binding: [u8; 32],

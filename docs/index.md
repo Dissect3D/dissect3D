@@ -1,8 +1,9 @@
 # Documentation
 
-Dissect3D is a local service and CLI for 3D processing jobs. The normal
-engine currently ships an empty catalog; see the [README](../README.md) for
-capabilities and tested hosts.
+Dissect3D is a local service and CLI for 3D processing jobs. A source build
+starts with an empty catalog unless the deployment [selects a local
+catalog](compatibility.md#local-catalog-selection). See the [README](../README.md)
+for capabilities and tested hosts.
 
 - **Get started:** [Build, enroll and discover](getting-started.md).
 - **Operate the local service:** use the walkthrough for startup and shutdown;

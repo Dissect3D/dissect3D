@@ -11,8 +11,10 @@ job metadata in SQLite. It keeps captured inputs and result files on disk.
 
 - Start, inspect and stop the engine, and enroll and revoke CLI access.
 - Discover declared models, runtimes and tasks, and explicitly prepare and
-  verify declared profiles. The shipped catalog is empty, so discovery
-  returns no model support and dispatch stays inactive.
+  verify declared profiles. A source build ships without a catalog pin.
+  Discovery then returns no models and dispatch stays inactive. A deployment
+  can [select a local catalog](docs/compatibility.md#local-catalog-selection)
+  at startup.
 - Submit bounded jobs to a catalog that provides eligible support, recover
   submissions by replaying the exact request, and list or show the current
   client's jobs. A new empty CLI profile can request queued-submission grants

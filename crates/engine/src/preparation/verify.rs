@@ -113,7 +113,7 @@ impl Coordinator {
             &context,
             &installed.runtime,
             &probes,
-            &work.runtime.declared_cpu_fallbacks,
+            &work.declared_cpu_fallbacks,
             Duration::from_secs(60),
         )
         .map_err(VerifyFailure::runtime)?;

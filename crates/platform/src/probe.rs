@@ -29,6 +29,8 @@ use windows as os;
 pub const DEFAULT_PROBE_MAX_OUTPUT_BYTES: usize = 65_536;
 /// Largest capture [`ProbeCommand::validate`] accepts for either stream.
 const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Bound on one probe's private input stream.
+const MAX_PROBE_INPUT_BYTES: usize = 192 * 1024;
 /// Bound on confirming tree termination and on draining the pipes afterwards.
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 
@@ -75,6 +77,17 @@ impl ProbeCommand {
             return Err(invalid("probe output bounds are out of range"));
         }
         Ok(())
+    }
+
+    /// Supplies private, bounded stdin to this contained probe, then closes the
+    /// writer. The payload never becomes a command-line or environment value.
+    /// Blocks the calling thread, like [`run_probe_process_cancellable`].
+    pub fn run_cancellable_with_input(
+        &self,
+        input: Vec<u8>,
+        canceled: &AtomicBool,
+    ) -> Result<ProbeOutput, ProbeError> {
+        run_with_cancel(self, Some(canceled), Some(input))
     }
 }
 
@@ -134,7 +147,7 @@ impl std::error::Error for ProbeError {}
 /// for at most the timeout plus a bounded cleanup grace; call it off async
 /// executor threads.
 pub fn run_probe_process(command: &ProbeCommand) -> Result<ProbeOutput, ProbeError> {
-    run_with_cancel(command, None)
+    run_with_cancel(command, None, None)
 }
 
 /// Request native containment and output drain when the caller abandons its sample.
@@ -142,18 +155,25 @@ pub fn run_probe_process_cancellable(
     command: &ProbeCommand,
     canceled: &AtomicBool,
 ) -> Result<ProbeOutput, ProbeError> {
-    run_with_cancel(command, Some(canceled))
+    run_with_cancel(command, Some(canceled), None)
 }
 
 fn run_with_cancel(
     command: &ProbeCommand,
     canceled: Option<&AtomicBool>,
+    input: Option<Vec<u8>>,
 ) -> Result<ProbeOutput, ProbeError> {
     command.validate()?;
+    if input
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_PROBE_INPUT_BYTES)
+    {
+        return Err(ProbeError::InvalidCommand("probe input is too large"));
+    }
     let deadline = Instant::now()
         .checked_add(command.timeout)
         .ok_or(ProbeError::InvalidCommand("probe timeout is out of range"))?;
-    os::run(command, deadline, canceled)
+    os::run(command, deadline, canceled, input)
 }
 
 /// One bounded capture: the kept bytes and whether more arrived.
@@ -280,3 +300,6 @@ pub fn detect_native_accelerators() -> NativeProbeSnapshot {
 #[cfg(test)]
 #[path = "probe_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod input_regressions;

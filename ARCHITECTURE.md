@@ -13,10 +13,12 @@ results. The CLI calls its authenticated loopback HTTPS API. The Store actor
 owns the database connection and durable metadata transitions. Workers
 communicate with the engine through a bounded private protocol.
 
-Normal startup uses an empty catalog, keeps dispatch inactive and serves
-read-only result and storage routes. A composition with a declared executable
-catalog can start the controller with a managed Python worker. The explicit
-`test-support` host supplies a controlled attempt source for tests.
+Normal startup validates the optional `catalog-pin.json` and its pinned bundle
+beside the running executable before opening the Store or binding listeners.
+Without a pin, the catalog is empty and dispatch is inactive. A composition
+with a declared executable catalog can start the controller with a managed
+Python worker. The explicit `test-support` host supplies a controlled attempt
+source for tests.
 
 ```text
 CLI -- HTTPS/JSON --> HTTP handlers --> engine services --> Store
@@ -44,7 +46,7 @@ dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
 | Crate | Path | Role |
 | --- | --- | --- |
 | `dissect3d-api` | `crates/api/` | Shared wire types, public error codes and strict JSON decoding. The optional `client` feature adds the HTTP client (`Client`) that the CLI and tests use. It has no project dependencies. |
-| `dissect3d-platform` | `crates/platform/` | Owns native handles and OS operations for files, authority leases, private bootstrap IPC, process lifetime, worker containment, console input and device probes. The worker launcher holds a single-use start gate until the Store binds the launch. The macOS guardian retains a nonce-bound cleanup verdict for restart reconciliation. This crate builds the `dissect3d-worker-guardian` binary and has no project dependencies. |
+| `dissect3d-platform` | `crates/platform/` | Owns native handles and OS operations for files, authority leases, private bootstrap IPC, process lifetime, worker containment, console input and device probes. [`deployment_files`](crates/platform/src/deployment_files.rs) confines bounded reads beneath an opened deployment directory. The worker launcher holds a single-use start gate until the Store binds the launch. The macOS guardian retains a nonce-bound cleanup verdict for restart reconciliation. This crate builds the `dissect3d-worker-guardian` binary and has no project dependencies. |
 | `dissect3d-connection` | `crates/connection/` | Engine discovery validation, process identity checks and native readiness probes shared by the CLI and engine test hosts. |
 | `dissect3d-engine` | `crates/engine/` | The engine library and `dissect3d-engine` binary own authenticated HTTP routes, discovery, durable state, preparation, submission, worker supervision and result publication. |
 | `dissect3d-cli` | `crates/cli/` | The `dissect3d` client declares arguments in [`args.rs`](crates/cli/src/args.rs) and parses and dispatches them in [`lib.rs`](crates/cli/src/lib.rs). [`commands.rs`](crates/cli/src/commands.rs) and `commands/` orchestrate connected requests, polling, downloads and job control. Authorization lives in `connection/` and pending recovery records in `submissions.rs` and `submissions/`. The observation modules share polling, reconnect and signal handling across foreground run, jobs watch and jobs wait. Output code renders human and JSON command results. |
@@ -68,12 +70,12 @@ and Windows.
 
 | Module | Responsibility |
 | --- | --- |
-| `startup` | Acquires root authority, recovers durable state, starts listeners and publishes readiness. Also contains the `test-support` entry points. |
+| `startup` | Acquires root authority, loads the deployment catalog for normal startup, recovers durable state, starts listeners and publishes readiness. The separate `test-support` entry points supply their own catalogs. |
 | `bootstrap` | Private same-owner enrollment over native IPC, before any HTTP credential exists. |
 | `credentials` | Credential and grant records passed into the store actor (`AuthContext`, `VerifiedEnrollment`, grant policies). Raw tokens never appear here. |
 | `http` | Applies request bounds, TLS, Host and Origin policy, authentication and error mapping. Route modules own access, discovery, inputs, jobs, operations, results and storage. `http/operations.rs` dispatches operations by `kind` and serves creator-private reads. `http/framing.rs` owns shared response framing. |
 | `tls` | Installation certificate authority and the per-run loopback HTTPS identity. |
-| `support` | Owns catalog identities, resolution, compatibility and paginated discovery. `support/declarations.rs` decodes catalog records and validates them with the declaration and task schema helpers. The catalog revision binds its declaration bytes and aliases and is used for discovery pagination. `ObservationSource` supplies operational facts, including prepared profiles and loaded workers in the explicit execution host. |
+| `support` | Owns catalog identities, resolution, compatibility and paginated discovery. [`support/intake.rs`](crates/engine/src/support/intake.rs) reads the local pin and validates the content-addressed closure. `support/declarations.rs` decodes catalog records and validates them with the declaration and task schema helpers. The catalog revision binds its declaration bytes and aliases and is used for discovery pagination. `ObservationSource` supplies operational facts, including prepared profiles and loaded workers in the explicit execution host. |
 | `submission` | Durable submission orchestration, bounded OBJ fixture validation, and typed media inspection in `submission/media.rs` using shared OBJ and GLB parsers. |
 | `queued_admission` | Validates closed schemas, cross-input constraints and captured input bytes. The Store sees the immutable candidate facts in `queued_admission/verified.rs`, and the candidate holds input pins through the Store reply. The Store recomputes exact replay using `domain/equivalence.rs`. |
 | `inputs` | Input upload capture and publication, budgets, policy limits and conservative recovery. |

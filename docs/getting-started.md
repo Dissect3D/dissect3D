@@ -2,8 +2,9 @@
 
 This walkthrough is for someone evaluating the local service from a source
 checkout. It builds the CLI and engine, enrolls a fresh CLI profile, checks
-discovery and stops the engine. The normal engine's catalog is empty: this
-journey does not run a model.
+discovery and stops the engine. Use a fresh build directory without a
+`catalog-pin.json` beside the engine executable. This leaves the catalog empty
+for the walkthrough. No model runs.
 
 ## Before you begin
 
