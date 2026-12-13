@@ -1,4 +1,4 @@
-"""Command line for the conformance kit (FEAT-15 C-05).
+"""Command line for the conformance kit.
 
 Run::
 

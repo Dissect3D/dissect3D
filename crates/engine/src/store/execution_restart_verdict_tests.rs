@@ -1,16 +1,13 @@
-//! WE-S21 (WE-005, CT-WORKER §3 as amended by CR-WK-01, user decision
-//! 2026-12-01) through real engine processes on macOS, which has no tested
-//! owner-death subtree containment: restart may confirm an earlier worker's
+//! Engine process tests on macOS. Restart may confirm an earlier worker's
 //! cleanup only from the guardian's durable `CLEAN` verdict bound to the
 //! attempt's recorded session nonce (`guardian_clean_verdict`). A missing
 //! verdict leaves a visible cleanup fault whose holds keep conflicting work
-//! from dispatching. Expectations come from the contract, not production code.
-//! Scenarios (c) FAULT verdict and (d) nonce mismatch are specified in
-//! `test-cases.md` and not exercised here. Evidence is the host it ran on.
+//! from dispatching. See `execution_restart_verdict_fault_tests` for fault
+//! verdicts, nonce mismatches and surviving workers.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,
@@ -61,7 +58,7 @@ impl Drop for Host {
     }
 }
 
-/// A prepared r2 root with one enrolled, execution-authorized client.
+/// A prepared execution fixture and one enrolled client authorized to run it.
 fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("engine");
@@ -196,7 +193,7 @@ async fn held_worker(
     (host, api, held.job_id, tree)
 }
 
-/// WE-S21 (a): the guardian finishes its own cleanup after engine death and
+/// The guardian finishes its own cleanup after engine death and
 /// leaves its CLEAN verdict; restart confirms with `guardian_clean_verdict`,
 /// never `owner_death_containment`, and the freed slot runs new work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -226,7 +223,7 @@ async fn macos_restart_confirms_cleanup_only_from_the_guardian_clean_verdict() {
     host.kill();
 }
 
-/// WE-S21 (b): the guardian is frozen before engine death and then killed, so
+/// The guardian is frozen before engine death and then killed, so
 /// it never writes a verdict. The guardian leads its own process group
 /// (`POSIX_SPAWN_SETPGROUP`); when the engine dies that group is orphaned with
 /// a stopped member, so the kernel may already have ended it with SIGHUP (then

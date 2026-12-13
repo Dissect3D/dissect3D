@@ -1,10 +1,10 @@
-//! WE-P04 launch-identity record and release-time identity check
-//! (2026-11-19). Dispatch stays inactive; identities and evidence come from
+//! Launch-identity persistence and verification at release. Identity and
+//! cleanup evidence come from
 //! the test constructors, as a launch and its native witness would report them.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::{AttemptRef, CleanupEvidence, CleanupOutcome, CleanupReport, test_identity};
 use super::execution_page_tests::reopen;

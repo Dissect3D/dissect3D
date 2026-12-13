@@ -1,9 +1,9 @@
-//! WE-003 exact linked retry at the Store seam (2026-11-17). Dispatch stays
-//! inactive; terminal sources come from real cancellation or isolated SQL setup.
+//! Exact linked retry through the Store. The tests create terminal source
+//! jobs through cancellation or isolated SQL setup.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,

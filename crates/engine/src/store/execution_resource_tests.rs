@@ -1,11 +1,11 @@
-//! FEAT-07a controller resource behaviour against the real Store: the
-//! post-exit reclamation gate keeps holds on timeout (AC-06), a declared
+//! Controller resource behavior against the real Store. The
+//! post-exit reclamation gate keeps holds on timeout, a declared
 //! accelerator failure marks its device before the outcome is written, and
-//! a bounded recovery re-probe restores dispatch (AC-07).
+//! a bounded recovery re-probe restores dispatch.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::execution_controller_tests::{Faults, Shared, Source, accept, facts, terminal, until};
 use super::*;
@@ -146,9 +146,8 @@ async fn stuck_vram_after_exit_fails_the_job_and_keeps_every_hold() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_low_reading_once_running_never_lowers_the_reclamation_baseline() {
-    // S-05 lowers free memory as soon as the job is visible as running,
-    // which can precede the pre-launch probe: the dispatch-time baseline
-    // must still hold, so stuck memory faults instead of converging.
+    // A low pre-launch reading must preserve the dispatch-time baseline.
+    // Otherwise the later reclamation probe could treat stuck memory as free.
     let shared = Shared::new(Fixture::new(), Faults::default());
     let gpu = device(15_000_000_000);
     let policy = ResourcePolicy {

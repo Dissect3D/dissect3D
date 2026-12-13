@@ -1,4 +1,4 @@
-//! RP-P03/7: offline corruption or removal of committed result bytes.
+//! Offline corruption or removal of committed result bytes.
 //!
 //! A real publication commits through the Store. Then, with the engine
 //! stopped, one test-owned committed object is damaged and the Store is
@@ -6,12 +6,11 @@
 //! The verified read reports `artifact_unavailable` or
 //! `storage_integrity_fault` as found, and nothing is re-hashed into the
 //! record, rebuilt, rewritten or run as another attempt. Reclamation and the
-//! audit never follow a damaged reference out of the owned root. HTTP
-//! status mapping is RP-P04/3.
+//! audit never follow a damaged reference out of the owned root.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::publication_crash_tests::publication_job;
 use super::results::FileRole;

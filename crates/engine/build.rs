@@ -1,4 +1,4 @@
-//! Build closure of the r2 execution-fixture worker (WE-P05/3, test-only use).
+//! Build closure of the test-only r2 execution fixture worker.
 //!
 //! Hashes every file of this crate and of each workspace crate it depends on
 //! by path (found transitively from the manifests, so `include_bytes!` targets

@@ -1,4 +1,4 @@
-"""The eight mandatory conformance checks (FEAT-15 AC-07) and the report.
+"""The eight mandatory conformance checks and the report.
 
 One *nominal* host (network denied, undeclared CPU fallback disabled, plus the
 optional ``--inject-adapter-fault``) carries the declaration, admission,

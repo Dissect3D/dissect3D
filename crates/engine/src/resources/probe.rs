@@ -1,4 +1,4 @@
-//! Device-probe invocation and strict report decoding (FEAT-07a C-01).
+//! Device-probe invocation and strict report decoding.
 //!
 //! The engine never loads accelerator driver code itself: it runs a
 //! short-lived child (normally itself with [`INTERNAL_DEVICE_PROBE_FLAG`])
@@ -26,7 +26,7 @@ use std::time::Duration;
 /// The only argument of an engine binary started as a device-probe child.
 pub const INTERNAL_DEVICE_PROBE_FLAG: &str = "--internal-device-probe";
 
-/// Bound on captured probe diagnostics (C-01).
+/// Bound on captured probe diagnostics.
 const MAX_PROBE_STDERR_BYTES: usize = 65_536;
 /// Longest error code accepted from a probe child.
 const MAX_ERROR_CODE_BYTES: usize = 64;

@@ -196,7 +196,7 @@ pub(crate) struct RuntimeVerificationArgs {
     pub(crate) run: PreparationRunArgs,
 }
 
-/// A `FEAT-08b` lifecycle command this engine and CLI do not offer yet.
+/// Arguments for unavailable model and runtime lifecycle commands.
 #[derive(Debug, Args)]
 pub(crate) struct DeferredLifecycleArgs {
     /// Any arguments are accepted and ignored; the command is unavailable.
@@ -360,11 +360,11 @@ pub(crate) enum ModelsCommand {
     Prepare(Box<ModelPreparationArgs>),
     /// Check a model installation and record its readiness.
     Verify(Box<ModelVerificationArgs>),
-    /// Not available yet (`FEAT-08b`).
+    /// Not available yet.
     Update(DeferredLifecycleArgs),
-    /// Not available yet (`FEAT-08b`).
+    /// Not available yet.
     Repair(DeferredLifecycleArgs),
-    /// Not available yet (`FEAT-08b`).
+    /// Not available yet.
     Remove(DeferredLifecycleArgs),
     /// Release loaded model memory, keeping installed files.
     #[command(group(
@@ -396,11 +396,11 @@ pub(crate) enum RuntimesCommand {
     Prepare(Box<RuntimePreparationArgs>),
     /// Check a runtime realization and record its readiness.
     Verify(Box<RuntimeVerificationArgs>),
-    /// Not available yet (`FEAT-08b`).
+    /// Not available yet.
     Update(DeferredLifecycleArgs),
-    /// Not available yet (`FEAT-08b`).
+    /// Not available yet.
     Repair(DeferredLifecycleArgs),
-    /// Not available yet (`FEAT-08b`).
+    /// Not available yet.
     Remove(DeferredLifecycleArgs),
 }
 

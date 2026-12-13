@@ -1,4 +1,4 @@
-//! FEAT-07a AC-03: readiness stays separate from live accelerator facts.
+//! Readiness stays separate from live accelerator facts.
 use super::*;
 use crate::domain::resources::ResourcePolicy;
 use crate::resources::ProbeConfig;

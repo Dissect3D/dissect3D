@@ -10,7 +10,7 @@ publish.workspace = true
 native-test-hooks = []
 
 [dependencies]
-# FEAT-08a blob staging verifies SHA-256 while bytes stream.
+# Preparation verifies each blob's SHA-256 as it streams to disk.
 sha2 = "=0.11.1"
 
 [target.'cfg(unix)'.dependencies]

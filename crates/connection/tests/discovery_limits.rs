@@ -1,13 +1,12 @@
-//! 2026-11-13 defect regression (`CS-S20`, `CSC-006`): `verify_engine` read
-//! discovery records up to 65,536 bytes although the client contract caps
-//! protected discovery at 16,384 bytes (`CT-CLI-SURFACE` §2).
+//! `verify_engine` rejects discovery records larger than `MAX_DISCOVERY_BYTES`
+//! (16,384 bytes). A prior version read up to 65,536 bytes.
 //!
 //! Each record carries a non-loopback `base_url`, so a record that is read
 //! and decoded fails validation as `InvalidDiscovery` before any process or
 //! native probe. A record refused at the read never reaches validation.
 #![expect(
     clippy::expect_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 use dissect3d_api::{
     BootstrapAddress, DiscoveryRecord, InstallationId, InstanceId, MAX_DISCOVERY_BYTES,

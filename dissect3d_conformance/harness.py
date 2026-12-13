@@ -1,4 +1,4 @@
-"""Isolated engine host for conformance runs (FEAT-15 C-05, C-06).
+"""Isolated engine host for conformance runs.
 
 Each host gets a private temporary root: ``execution_fixture_tool prepare``,
 the ``execution_test_host`` with the package under test, two CLI profiles
@@ -39,7 +39,7 @@ ARTIFACT_BYTES_MAX = 268_435_456
 DIAGNOSTIC_BYTES_MAX = 1_048_576
 TEARDOWN_SECONDS = 1.0
 ADAPTER_HOST_MODULE = "dissect3d_adapter_host"
-# Set by the engine for every offline worker (MI-007).
+# Set by the engine for every offline worker.
 OFFLINE_ENVIRONMENT = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "DISSECT3D_OFFLINE_MODE",
                        "DISSECT3D_NETWORK_DENIED")
 

@@ -1,8 +1,7 @@
-//! Isolated execution host for the explicitly prepared r2 package (WE-P06,
-//! WE-P09, WE-P11.1, FEAT-07a). Prepare its data root first with
-//! `execution_fixture_tool`. FEAT-15 adds the `C-06` flags: `--python-bin`,
-//! `--catalog-package`, the fallback and network guards and the deterministic
-//! fault and manifest-feature injections for the shared Python adapter host.
+//! Isolated execution host for the prepared r2 fixture. Prepare its data root
+//! with `execution_fixture_tool`. The shared Python adapter host takes
+//! `--python-bin`, `--catalog-package`, fallback and network guards, and flags
+//! for deterministic faults and manifest feature injection.
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,7 +16,7 @@ const PROBE_ARGS_MAX: usize = 16;
 const FAIL_CODE_MAX_BYTES: usize = 64;
 const CATALOG_PACKAGES_MAX: usize = 16;
 const FEATURE_MAX_BYTES: usize = 128;
-/// Deterministic reference-adapter faults (`C-06`).
+/// Deterministic reference-adapter faults.
 const ADAPTER_FAULTS: &[&str] = &[
     "missing_part",
     "placeholder_single_vertex",

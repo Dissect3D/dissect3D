@@ -242,7 +242,7 @@ impl Worker {
         #[cfg(feature = "native-test-hooks")]
         drop(assignment_copy);
         // Inherit only the listed pipes, inputs, optional verified adapter
-        // source and optional start gate (WC-001, WE-004).
+        // source and optional start gate.
         // SAFETY: `attributes.0` is initialized. The `inherited` buffer
         // stays allocated and unchanged until after the list is deleted,
         // and its handle owners stay live through CreateProcessW.

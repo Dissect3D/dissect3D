@@ -1,6 +1,6 @@
 #![expect(
     clippy::expect_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 use dissect3d_api::{
     EngineInfo, InputId, JobRequest, SubmissionId, SubmissionValue, decode_job_request,

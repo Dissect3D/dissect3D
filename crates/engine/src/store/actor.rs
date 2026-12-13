@@ -15,7 +15,10 @@ pub(super) enum Command {
     Allocation(allocations::AllocationCommand),
     #[cfg_attr(
         not(all(test, feature = "test-support")),
-        expect(dead_code, reason = "private result consumers follow in RP-P03/WE-P06")
+        expect(
+            dead_code,
+            reason = "test-support exercises the full result command set"
+        )
     )]
     Results(results::ResultCommand),
     #[cfg(all(test, feature = "test-support"))]
@@ -52,7 +55,7 @@ pub(super) enum Command {
         not(test),
         expect(
             dead_code,
-            reason = "HTTP reads operations through show_maintenance_operation (FEAT-07a C-03)"
+            reason = "HTTP reads operations through show_maintenance_operation"
         )
     )]
     ShowOperation(

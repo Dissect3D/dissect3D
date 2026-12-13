@@ -29,6 +29,6 @@ unwrap_used = "deny"
 debug = "line-tables-only"
 
 # Debug test workers hash their own large unoptimized binary before `hello`;
-# optimized sha2 keeps that well inside the 10 s handshake bound (WE-P06/3).
+# optimized sha2 keeps that well inside the 10 s handshake bound.
 [profile.dev.package.sha2]
 opt-level = 3

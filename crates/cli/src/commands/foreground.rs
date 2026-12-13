@@ -1,9 +1,9 @@
-//! Polling foreground `run` orchestration (`WE-P08.5`, `CR-CS-02`–`CR-CS-04`).
+//! Foreground `run` with polling observation.
 //!
 //! Submits through the negotiated `we-0.1` boundary, observes authoritative
 //! snapshots with a bounded poll cadence and optional monotonic
-//! `--observe-timeout-ms`, wires `--output DIR` through `FEAT-05`'s
-//! `download_result`, and drives the Esc and two-stage Ctrl+C controls.
+//! `--observe-timeout-ms`, uses `download_result` for `--output DIR`, and
+//! handles Esc and two-stage Ctrl+C.
 
 pub(crate) mod interrupt;
 
@@ -270,7 +270,7 @@ pub(crate) fn run_foreground(
         {
             return Ok(render_foreground_end(&cancel_wait_end(job_id, stop)));
         }
-        // C-01: retire Esc input queued before the receipt, then arm.
+        // Retire Esc input queued before the receipt so it cannot detach this run.
         if let Err(stop) = controls.arm(&client, &capability, &job_id, deadline).await {
             return Ok(render_foreground_end(&cancel_wait_end(job_id, stop)));
         }
@@ -323,7 +323,7 @@ const WITNESS_RECEIPT: &str = "";
 #[cfg(not(feature = "native-test-hooks"))]
 const WITNESS_OBSERVATION_STARTED: &str = "";
 
-/// Publish an S-17 boundary marker in a witness build (no-op otherwise).
+/// Publish a foreground polling test marker when `native-test-hooks` is enabled.
 fn witness_mark(name: &str, body: &str) {
     #[cfg(feature = "native-test-hooks")]
     if let Some(witness) = dissect3d_platform::native_witness::NativeWitness::from_env() {
@@ -447,7 +447,7 @@ const ARM_ACK_WAIT: Duration = Duration::from_secs(5);
 /// Foreground input is scoped to the CLI process, while the engine owns the job.
 pub(crate) struct ForegroundControls {
     state: InterruptStateMachine,
-    /// The reader's arm boundary; set only by a successful arming (C-01).
+    /// Set after the reader acknowledges arming. Earlier Esc input is ignored.
     armed_at: Option<std::time::Instant>,
     ctrl_c: CtrlCListener,
     terminate: TerminationSignals,

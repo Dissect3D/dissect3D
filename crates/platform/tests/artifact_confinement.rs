@@ -1,8 +1,8 @@
-//! RP-P02/2: capture from a real per-attempt staging folder on the native
-//! filesystem. Every refusal must leave the outside world unread.
+//! Artifact capture from a native per-attempt staging directory. Rejected
+//! candidates must leave files outside that directory unread.
 #![expect(
     clippy::unwrap_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 use dissect3d_platform::{
     ATTEMPT_ENTRIES_MAX, AttemptRoot, OwnedRoot, PlatformError, RelativePath, RootPurpose,

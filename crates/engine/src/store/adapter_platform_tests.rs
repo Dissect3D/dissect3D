@@ -1,5 +1,5 @@
-//! FEAT-15 `T-02`: the SQLite `v9 -> v10` upgrade (`CR-SM-02`) and the
-//! limit-mode-aware publication caps on real SQLite (every OS).
+//! SQLite publication metadata survives reopening, and each publication mode
+//! enforces its own storage limits.
 #![expect(
     clippy::disallowed_methods,
     reason = "Migration tests open the SQLite file directly to plant v9 rows and inspect the \

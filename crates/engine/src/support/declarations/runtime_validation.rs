@@ -55,7 +55,7 @@ pub(super) fn validate_runtime(
             .ok_or(CatalogError::InvalidPackage)?,
         None => Vec::new(),
     };
-    // C-03 may carry the list inside the realization instead.
+    // A managed runtime may declare the list inside its realization.
     let declared_cpu_fallbacks = match &realization {
         Some(realization) if declared_cpu_fallbacks.is_empty() => {
             realization.declared_cpu_fallbacks.clone()

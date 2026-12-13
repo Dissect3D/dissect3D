@@ -1,12 +1,9 @@
-//! Supplementary attempt-deadline cases: WE-P03 dispatch-reply timing (AD-01/AD-02,
-//! 2026-11-17) and RP-P03 publication timing (AD-01..AD-05, 2026-11-23).
-//! Kept beside the Store because the timing record and the actor pause hook are
-//! crate-private; the proposed `tests/attempt_deadline.rs` target would need new
-//! public hooks. Dispatch stays inactive outside tests.
+//! Dispatch replies and publication honor the attempt deadline owned by the
+//! Store. These tests pause the actor at specific boundaries and advance time.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::AttemptRef;
 use super::execution_page_tests::reopen;
@@ -57,7 +54,7 @@ fn wait_until(deadline: Instant) {
     }
 }
 
-/// AD-01: a reply held across expiry carries the Store's original record. It
+/// A reply held across expiry carries the Store's original record. It
 /// neither starts nor renews a budget, and the Store keeps the same record.
 #[test]
 fn delayed_dispatch_reply_cannot_renew_the_store_owned_timing_record() {
@@ -102,7 +99,7 @@ fn delayed_dispatch_reply_cannot_renew_the_store_owned_timing_record() {
     assert_eq!(attempt_of(&f, &job), (attempt, revision));
 }
 
-/// AD-01/AD-02: after an abandoned reply, a controller recovering the dispatch
+/// After an abandoned reply, a controller recovering the dispatch
 /// obtains the same record, sees expiry before launch, and creates no attempt.
 #[test]
 fn recovering_an_abandoned_dispatch_returns_the_same_record_and_rechecks_expiry() {
@@ -139,7 +136,7 @@ fn recovering_an_abandoned_dispatch_returns_the_same_record_and_rechecks_expiry(
     );
 }
 
-// RP-P03/3-/4 publication cases (2026-11-23). The final eligibility check is
+// For publication, the final eligibility check is
 // the Store's own sample of this record immediately before success COMMIT.
 
 fn timed_running(f: &Fixture, key: &str, timeout_ms: i64) -> AttemptRef {
@@ -200,7 +197,7 @@ fn published() -> (String, Option<String>, Option<String>, i64) {
     ("succeeded".into(), None, Some("published".into()), 1)
 }
 
-/// AD-01: an eligible success COMMIT whose reply is held until after expiry
+/// An eligible success COMMIT whose reply is held until after expiry
 /// stays committed. The late expiry cannot turn it into a deadline failure.
 #[test]
 fn an_eligible_commit_acknowledged_after_expiry_stays_committed() {
@@ -228,7 +225,7 @@ fn an_eligible_commit_acknowledged_after_expiry_stays_committed() {
     );
 }
 
-/// AD-01: the success COMMIT passed its final check in time but completes
+/// The success COMMIT passed its final check in time but completes
 /// only after expiry (the barrier stands in for a slow COMMIT/fsync). It
 /// stays committed; nothing re-reads the clock after the check.
 #[test]
@@ -263,7 +260,7 @@ fn an_eligible_commit_completing_after_expiry_stays_committed() {
     );
 }
 
-/// AD-01: the acknowledgement is lost entirely. Re-querying after expiry
+/// The acknowledgement is lost entirely. Re-querying after expiry
 /// returns the committed identity; nothing reports failure.
 #[test]
 fn a_lost_commit_acknowledgement_is_recovered_by_reading_after_expiry() {
@@ -288,7 +285,7 @@ fn a_lost_commit_acknowledgement_is_recovered_by_reading_after_expiry() {
     assert_eq!(outcome(&f, &attempt), published());
 }
 
-/// AD-02: the caller saw an eligible clock and enqueued the commit, but the
+/// The caller saw an eligible clock and enqueued the commit, but the
 /// actor reached it only after expiry. The Store's fresh check refuses it and
 /// nothing is staged; the attempt can still end with its deadline outcome.
 #[test]
@@ -333,7 +330,7 @@ fn shift_dispatch_wall(f: &Fixture, attempt: &AttemptRef, delta: &str) {
         .unwrap();
 }
 
-/// AD-04: diagnostic wall-clock readings (the stored dispatch time and the
+/// Diagnostic wall-clock readings (the stored dispatch time and the
 /// commit's publication time) move backward and forward; eligibility follows
 /// only the monotonic record. The Store's own `now_ms()` is not injectable.
 #[test]
@@ -363,7 +360,7 @@ fn diagnostic_wall_clock_readings_never_decide_publication_eligibility() {
     assert_eq!(outcome(&f, &expired).0, "running");
 }
 
-/// AD-05: restart. An uncommitted active attempt with a prepared candidate
+/// Restart. An uncommitted active attempt with a prepared candidate
 /// is interrupted with no live clock and is never salvaged; a success that
 /// committed before restart stays successful however much time passed.
 #[test]

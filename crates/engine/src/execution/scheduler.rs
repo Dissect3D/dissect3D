@@ -1,4 +1,4 @@
-//! One central dispatch turn (WE-P06/1; WE-002).
+//! One central dispatch turn.
 //!
 //! Queue order is acceptance sequence among currently eligible jobs. The turn
 //! reads queued jobs oldest first in bounded pages and asks the caller's

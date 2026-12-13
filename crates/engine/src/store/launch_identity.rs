@@ -1,5 +1,4 @@
-//! Launch-identity persistence and the release-time identity check (WE-P04;
-//! WC-003, ENG-031/035, WE-004/005).
+//! Launch-identity persistence and the release-time identity check.
 //!
 //! Right after a confirmed contained spawn, the supervisor records the
 //! worker's native identity (process and guardian creation evidence plus the
@@ -7,7 +6,7 @@
 //! reaches the worker. Releasing reservations on a native cleanup witness then
 //! requires the witness's identity to equal that record. A missing or
 //! mismatched identity rejects before any write, and holds stay. Restart keeps
-//! the record (it is durable), so recovery (WE-P07) can identify survivors.
+//! the record, so recovery can identify survivors.
 use super::cleanup::{AttemptRef, CleanupEvidence, read_attempt};
 use super::execution::{ExecutionCommand, LiveAttempts};
 use super::*;

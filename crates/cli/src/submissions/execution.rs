@@ -1,7 +1,7 @@
 //! Execution-aware pending records (`record_version: "1.1"`, `job_contract: "we-0.1"`).
 //!
 //! Covers both `jobs.submit` and `jobs.retry` operations under the shared
-//! `CT-CLI-SURFACE §2` profile limits (1 MiB/record, 1,024 records / 64 MiB total).
+//! profile limits (1 MiB per record, 1,024 records and 64 MiB in total).
 
 use super::{MAX_RECORD_BYTES, RecordError, SubmissionRecords};
 use dissect3d_api::{

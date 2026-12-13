@@ -1,5 +1,5 @@
 //! Accelerator inventory, probe protocol and resource-management capability
-//! records (FEAT-07a C-01, C-02, CR-AC-01).
+//! records.
 //!
 //! Unknown or inapplicable memory values are `null` on the wire, never
 //! estimated. Discrete-VRAM and unified-memory fields stay distinct so an

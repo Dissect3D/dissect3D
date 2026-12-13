@@ -1,10 +1,10 @@
-//! FEAT-07a T-01: bounded, contained device-probe subprocesses (AC-01, AC-02).
+//! Deadlines, cancellation, and process-tree containment for device probes.
 //!
 //! The probe children are this test binary re-executed with a private marker,
 //! so every case runs a real native child under the platform containment.
 #![expect(
     clippy::unwrap_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 
 use dissect3d_platform::{

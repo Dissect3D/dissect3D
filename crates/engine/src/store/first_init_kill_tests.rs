@@ -1,7 +1,7 @@
 //! Process-kill witness for an interrupted first-time initialization.
 //!
 //! A child copy of this test binary runs the real fresh-init path and parks
-//! inside it after `PRAGMA journal_mode=WAL` and before the consolidated-v1
+//! inside it after `PRAGMA journal_mode=WAL` and before the Store
 //! schema and markers commit, with the staged connection still open. At the
 //! second kill point a further connection also holds an open write
 //! transaction whose uncommitted frames have spilled into the staged WAL,

@@ -25,8 +25,7 @@ pub(crate) enum InspectionScope {
     },
 }
 
-/// Snapshot supplied by real engine owners in later preparation/resource phases.
-/// Phase 2 constructs only the explicit unavailable/absent values below.
+/// Operational facts supplied by the host's observation source.
 #[derive(Clone, Debug)]
 pub(crate) struct ObservationFacts {
     pub(crate) installation_status: String,
@@ -51,13 +50,13 @@ pub(crate) struct ObservationFacts {
 }
 
 /// The owner of the operational facts each discovery observation explains.
-/// The normal engine and the Phase 2 hosts use [`PhaseTwoFacts`]; an explicit
-/// execution host supplies its engine-owned facts instead (WE-P06/6).
+/// The normal engine and discovery fixtures use [`PhaseTwoFacts`]. A host with
+/// prepared execution can supply installation and worker observations.
 pub(crate) trait ObservationSource: Send + Sync {
     fn facts(&self, scope: &InspectionScope) -> ObservationFacts;
 }
 
-/// The Phase 2 unavailable/absent facts.
+/// Default observations when preparation and execution facts are unavailable.
 pub(crate) struct PhaseTwoFacts;
 impl ObservationSource for PhaseTwoFacts {
     fn facts(&self, scope: &InspectionScope) -> ObservationFacts {

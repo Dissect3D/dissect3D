@@ -1,5 +1,5 @@
-//! WE-P02.1 guardian verdict codec: the grammar, every malformed form it
-//! rejects, and the guardian environment value. Runs on every host.
+//! Guardian verdict codec tests for valid records, rejected forms, and the
+//! guardian environment value. Runs on every host.
 use super::*;
 
 const NONCE: [u8; 16] = [

@@ -2,7 +2,7 @@
 
 mod compatibility;
 pub(crate) mod declarations;
-// The explicit execution host's engine-owned discovery facts (WE-P06/6).
+// The explicit execution host's engine-owned discovery facts.
 #[cfg(feature = "test-support")]
 pub(crate) mod live_facts;
 mod observations;
@@ -92,9 +92,9 @@ pub(crate) struct ModelRecord {
     pub(crate) test_only: bool,
     pub(crate) declaration: dissect3d_api::DeclarationValue,
     pub(crate) adapter_entrypoint: Option<crate::domain::adapter_platform::AdapterEntrypoint>,
-    /// FEAT-08a: released (immutable pins) or development declaration.
+    /// Released (immutable pins) or development declaration.
     pub(crate) release_stage: declarations::ReleaseStage,
-    /// FEAT-08a acquisition closures of this support's assets (CR-CAT-04).
+    /// Acquisition closures of this support's assets.
     pub(crate) asset_closures: Vec<declarations::AssetClosure>,
     pub(crate) schemas: Vec<SchemaAttachment>,
     pub(crate) tasks: Vec<TaskBindingRecord>,
@@ -112,9 +112,9 @@ pub(crate) struct RuntimeRecord {
     pub(crate) test_only: bool,
     pub(crate) declaration: dissect3d_api::DeclarationValue,
     pub(crate) declared_cpu_fallbacks: Vec<String>,
-    /// FEAT-08a: released (immutable pins) or development declaration.
+    /// Released (immutable pins) or development declaration.
     pub(crate) release_stage: declarations::ReleaseStage,
-    /// FEAT-08a managed realization descriptor (CR-CAT-04), when declared.
+    /// Managed realization descriptor, when declared.
     pub(crate) realization: Option<declarations::RealizationDescriptor>,
     pub(crate) unresolved_paths: Vec<String>,
 }
@@ -362,8 +362,8 @@ pub(crate) fn fixture_catalog() -> Catalog {
 #[path = "support_tests.rs"]
 mod tests;
 
-/// The outcome of [`check_controlled_packages`]: what a validated catalog
-/// declares for managed preparation (FEAT-08a `CR-CAT-04`).
+/// Managed preparation declarations returned by [`check_controlled_packages`]
+/// after catalog validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogCheck {
     pub revision: String,

@@ -181,11 +181,11 @@ pub(crate) enum ReadinessInvalidationReason {
     HostEnvironmentChanged,
     ConformanceKitVersionChanged,
     OfflineDependencyMissing,
-    /// Retired (`CR-CAT-05`): read back from earlier v2 records, never raised.
+    /// Read from earlier v2 records only.
     PolicyRevisionChanged,
-    /// Retired (`CR-CAT-05`): read back from earlier v2 records, never raised.
+    /// Read from earlier v2 records only.
     CoverageRevisionChanged,
-    /// Retired (`CR-CAT-05`): read back from earlier v2 records, never raised.
+    /// Read from earlier v2 records only.
     OfflineIsolationUnavailable,
 }
 

@@ -1,4 +1,4 @@
-//! Persistence tests for the FEAT-15 constraints in consolidated v1.
+//! Persistence tests for part-set metadata and publication constraints.
 
 #[path = "adapter_platform_tests.rs"]
 mod tests;

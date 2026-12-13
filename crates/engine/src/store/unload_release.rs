@@ -1,4 +1,4 @@
-//! Durable live unload (FEAT-07b T-06, CR-RM-03, v11).
+//! Durable live unload acceptance and release.
 //!
 //! Acceptance is one transaction: an exact replay of the retained binding
 //! wins, then active and unconfirmed matching work is re-checked, and the

@@ -102,10 +102,8 @@ pub(crate) struct ControlLease<'p> {
 impl ControlLease<'_> {
     /// Refuse a proof for a different profile handle.
     ///
-    /// This deliberately compares handles, not profile-root identity: a second
-    /// `Profile` opened for the same directory is refused with `Conflict`, which
-    /// fails closed. Callers (including WE-P08's command wiring) must pass the
-    /// same `Profile` handle that produced the lease.
+    /// The lease is bound to the `Profile` handle that acquired it. A second
+    /// `Profile` opened for the same directory is refused with `Conflict`.
     fn require(&self, profile: &Profile) -> Result<(), ConnectionError> {
         if std::ptr::eq(self.profile, profile) {
             Ok(())

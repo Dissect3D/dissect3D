@@ -1,5 +1,4 @@
-//! The authoritative publication transaction (RP-P03/1-/3, /5; RP-003,
-//! ENG-030/031/045, WE-002-WE-005).
+//! Atomic publication of a result and its successful job outcome.
 //!
 //! Only this commit makes an attempt succeed. In one IMMEDIATE transaction it
 //! verifies the job's current attempt and session, the absence of committed
@@ -85,7 +84,7 @@ pub(crate) struct PublicationReceipt {
 /// Why an eligible-looking commit was definitely not made. Nothing changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommitRefusal {
-    /// User cancellation committed first (WE-003): it stays authoritative.
+    /// A user cancellation committed before publication takes precedence.
     Canceled,
     /// The job is no longer running (already terminal or never dispatched).
     NotRunning,
@@ -240,7 +239,7 @@ pub(super) fn commit_publication(
     }
     // The barrier commits each running attempt's durable stop intent and the
     // actor sets `stopping` in the same turn, so for this instance the flag
-    // and the marks agree; after restart no attempt is running (WE-P07/3).
+    // and the marks agree; after restart no attempt is running.
     if stopping {
         return Ok(CommitOutcome::Refused(CommitRefusal::ShutdownBarrier));
     }

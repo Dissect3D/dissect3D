@@ -1,5 +1,4 @@
-//! FEAT-15 `test-support` catalog packages and shared Python adapter host
-//! profiles (`C-06`). Never compiled into the normal engine.
+//! Catalog packages and shared Python adapter profiles for `test-support`.
 //!
 //! A `--catalog-package <dir>` is matched to its `index.json` strictly by
 //! the exact SHA-256 of each document file in `<dir>` and `<dir>/schemas`.
@@ -21,7 +20,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Core host files hashed into `hello.worker_build_sha256`, in sorted order,
-/// each fed as `<name>\n<bytes>\n` (plan Approach, `T-03`).
+/// each fed as `<name>\n<bytes>\n`.
 const HOST_FILES: [&str; 6] = [
     "__init__.py",
     "__main__.py",
@@ -143,7 +142,7 @@ pub(crate) fn load_package(dir: &Path) -> Result<CatalogPackage, FixtureError> {
     })
 }
 
-/// Explicit launch options of the shared host (`C-06`).
+/// Explicit launch options of the shared host.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HostLaunch {
     pub(crate) python_bin: PathBuf,

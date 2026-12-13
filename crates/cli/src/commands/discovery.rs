@@ -173,7 +173,7 @@ pub(super) fn connected<T>(
 }
 
 /// [`connected`] for a command whose exit set narrows the shared connection
-/// mapping (`models unload`, CR-CS-06).
+/// mapping, such as `models unload`.
 pub(super) fn connected_mapping<T>(
     config: &ConfigFile,
     config_path: &Path,

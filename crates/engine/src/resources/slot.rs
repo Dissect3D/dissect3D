@@ -1,4 +1,4 @@
-//! The engine's single device-probe slot (FEAT-07b T-01): at most one probe
+//! The engine's single device-probe slot ensures at most one probe
 //! child runs at a time. Ordinary blocking refreshes wait on a condition
 //! variable. Evidence callers wait asynchronously, without occupying a
 //! blocking thread, and give up at their absolute deadline. A permit is

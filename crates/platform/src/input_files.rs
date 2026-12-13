@@ -26,7 +26,7 @@ pub struct PrivateInputWriter {
     file: File,
     length: u64,
     /// Bytes this writer may accept: [`MAX_INPUT_BYTES`] for inputs, the
-    /// declared length for a FEAT-08a blob.
+    /// declared length for a preparation blob.
     limit: u64,
     failed: bool,
 }
@@ -123,9 +123,8 @@ impl Read for PrivateInputReader {
 impl OwnedRoot {
     /// Root-specific namespace preflight, not a durability witness for a later
     /// mutation. Every actual write must still execute all of its barriers.
-    /// Unix syncs every ancestor. Windows follows the DS-G04 protocol: it
-    /// re-verifies the retained root's identity against a fresh no-follow open
-    /// and flushes the root, never pre-existing ancestors above it.
+    /// Unix syncs every ancestor. Windows verifies the retained root's identity
+    /// against a fresh no-follow open and flushes only the root.
     pub fn check_durable_mutation_support(&self) -> Result<(), PlatformError> {
         #[cfg(unix)]
         {
@@ -526,7 +525,7 @@ impl OwnedRoot {
 
     /// Windows counterpart of the Unix quarantine: the same feature pairing,
     /// one direct child renamed by handle without following it, then the
-    /// DS-G04 directory flushes and root identity recheck.
+    /// directory flushes and root identity recheck.
     #[cfg(windows)]
     pub fn quarantine_owned_entry(
         &self,
@@ -588,7 +587,7 @@ impl PrivateInputWriter {
     }
 
     /// Publish like [`PrivateInputWriter::finish`], but close the handle
-    /// before the name is published (`DS-G04`). On Unix the closed file is
+    /// before the name is published. On Unix the closed file is
     /// linked without replacing an existing name and the published name is
     /// reopened without following links and matched to the closed file's
     /// identity. Windows publication already closes before its no-replace

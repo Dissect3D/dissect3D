@@ -7,7 +7,7 @@ publish.workspace = true
 default-run = "dissect3d"
 
 [features]
-# FEAT-06a S-17 witness build only: native receipt/observation markers and
+# Native polling tests use receipt and observation markers and
 # reader fences. Never enabled by normal builds.
 native-test-hooks = ["dissect3d-platform/native-test-hooks"]
 

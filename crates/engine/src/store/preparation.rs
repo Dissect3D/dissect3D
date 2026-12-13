@@ -3,7 +3,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "T-03, T-06 and T-07 consume the Store preparation command surface"
+        reason = "some Store preparation helpers are used only by tests"
     )
 )]
 

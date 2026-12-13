@@ -53,7 +53,7 @@ fn queued(blockers: &[&str]) -> ExecutionJobSnapshot {
 
 #[test]
 fn queued_blocker_only_changes_at_equal_revision_are_valid_changed_reads() {
-    // CR-JL-03: absent -> present -> different -> clear on one queued job.
+    // Exercise blockers appearing, changing, and clearing on one queued job.
     let sequence = [
         queued(&[]),
         queued(&["insufficient_memory"]),

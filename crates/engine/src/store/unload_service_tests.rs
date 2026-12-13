@@ -1,13 +1,13 @@
-//! FEAT-07a T-08 `models.unload` orchestration against the real Store, kept
-//! as FEAT-07b T-06 accounting regressions: an idle allocation (a durable
-//! standalone grant whose recorded tree has already exited) is released only
-//! after native evidence and reclamation converge; a stuck release keeps its
-//! memory unconfirmed and marks the device; an executing attempt is
-//! protected; exact replays return the original operation.
+//! Exercise `models.unload` through the Store. An idle worker can still
+//! have a live process tree when the engine accepts the unload request.
+//! Release requires native cleanup evidence and accelerator reclamation.
+//! A stuck release leaves memory unconfirmed and marks the device.
+//! Unload protects executing attempts and exact replays return the original
+//! operation.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::*;
 use crate::domain::operations::UnloadPhase;
@@ -639,7 +639,7 @@ async fn a_joined_unload_fails_when_the_shared_release_ends_unconfirmed() {
     let second = host.unload("u-second").await.unwrap();
     let joined = host.settled(&second.operation_id).await;
     assert_eq!(joined.state, OperationState::Failed);
-    // CR-RM-03: every receipt naming the faulted member fails with its reason.
+    // Every receipt naming the faulted member fails with the same reason.
     assert_eq!(joined.error.as_deref(), Some("reclamation_timeout"));
     assert_eq!(
         host.settled(&first.operation_id).await.error.as_deref(),

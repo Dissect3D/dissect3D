@@ -1,9 +1,9 @@
-//! Result-publication tables in consolidated format v1 (RP-P02/1, CR-SM-02).
+//! Store tables for result publication.
 //!
 //! One allocation per attempt carries the publication identities and the
 //! storage charge from before any file is written until either a committed
 //! result keeps it or reclamation has durably deleted every file. Prepared
-//! content stays private: only a `results` row (written by RP-P03's commit)
+//! content stays private until `results_commit` writes the `results` row that
 //! makes an allocation public, and only an allocation in `prepared` may be
 //! committed. Reclamation moves an allocation to `reclaiming` first, so a
 //! reclaimed identity can never be published afterwards.

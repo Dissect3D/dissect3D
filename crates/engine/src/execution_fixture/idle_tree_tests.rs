@@ -1,9 +1,8 @@
-//! FEAT-07b T-02: a separately contained CPU root and child held at a launch
-//! barrier, for the future standalone idle allocation. The engine owns the
-//! native tree through `WorkerProcess`; the fixture only adds bounded,
-//! test-only handshakes. Here the identity callback is a test closure; the
-//! FEAT-07b T-06 unload tests (`store::unload_service_tests`) record it in
-//! the Store and hand the tree to the engine's unload release.
+//! Tests for a contained CPU root that waits at its launch gate before
+//! starting a child. The engine owns the native tree through `WorkerProcess`.
+//! These tests supply a closure for identity recording. The unload tests
+//! (`store::unload_service_tests`) record identity in the Store and hand the
+//! tree to the engine's unload service.
 //!
 //! Members are watched through handles opened at fixture startup: on Windows
 //! independent process handles, on Unix a pid checked against its recorded
@@ -103,7 +102,7 @@ impl IdleTree {
         self.process.identity()
     }
 
-    /// Run the (T-06: Store) identity callback, then open the gate. A
+    /// Run the identity callback, then open the gate. A
     /// refused callback abandons the gate: the root exits without a child.
     pub(crate) fn identity_recorded(
         &mut self,
@@ -181,7 +180,7 @@ impl IdleTree {
         Ok(confirmed)
     }
 
-    /// Engine-side markers T-04/T-06 emit around reclamation and commit.
+    /// Engine-side markers emitted around reclamation and commit.
     fn probe_started(&mut self) -> Result<(), FixtureError> {
         self.step(Handshake::ProbeStarted)
     }

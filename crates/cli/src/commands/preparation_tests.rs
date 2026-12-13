@@ -101,7 +101,7 @@ fn missing_or_unsafe_credential_files_exit_6_without_echoing_contents() {
 
 #[test]
 fn the_provider_is_the_single_declared_token_provider() {
-    // The accepted CR-CAT-04 asset shape: provider beside a string prerequisite.
+    // Each asset declares its provider next to its access prerequisite.
     let declaration = serde_json::json!({
         "assets": [
             {"id": "a", "provider_id": "hf", "access_prerequisite": "token_required"},

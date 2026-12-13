@@ -7,12 +7,11 @@ use crate::{
 };
 
 impl Client {
-    /// Non-failing `/v1/info` probe returning `ExecutionEngineInfo`.
+    /// Probe `/v1/info` before choosing a submission mode.
     ///
-    /// When `job_execution` is absent, returns `Ok(info)` with `job_execution: None`
-    /// so callers can select Stage 3 vs negotiated `we-0.1` mode without failing.
-    /// When `job_execution` is present, validates its contract and `dispatch_enabled`
-    /// consistency once.
+    /// If `job_execution` is absent, callers must still check for a compatible
+    /// `submission` capability before using queued-only mode. When present,
+    /// `we-0.1` must agree with `submission` on whether dispatch is enabled.
     pub async fn execution_info(&self) -> Result<ExecutionEngineInfo, ClientError> {
         let info: ExecutionEngineInfo = self.get_submission("/v1/info").await?;
         if info.core.api_version != API_VERSION

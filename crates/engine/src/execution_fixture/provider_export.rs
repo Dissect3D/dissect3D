@@ -1,5 +1,4 @@
-//! Test-support export of `DISSECT3D_EXECUTION_FIXTURE` (`D1`, `WE-P08.1`,
-//! `WE-P09`).
+//! Test-support export of `DISSECT3D_EXECUTION_FIXTURE`.
 //!
 //! Supports both `write-provider-fixture` (base keys from two pre-enrolled
 //! profiles) and `enroll-and-export` (real CLI native-bootstrap enrollment and
@@ -198,13 +197,12 @@ pub fn write_execution_provider_fixture(
 
 /// Enroll real execution-policy CLI profiles against live `execution_test_host`
 /// instances and export a complete `execution-fixture-r1` JSON file including
-/// `pre_receipt_hold_cli_config_file` and `cancel_wait_hold_cli_config_file`
-/// (`WE-P09`, `fixture-contract.md`).
+/// `pre_receipt_hold_cli_config_file` and `cancel_wait_hold_cli_config_file`.
 ///
 /// When `cancel_wait_hold_data_root` is `None`, `cancel_wait_hold_cli_config_file`
 /// points to client A's config on `data_root` (which must be started with
 /// `--cancel-wait-hold-ms`) so provider-side polling on `base_url` observes the
-/// running and `cancel_requested` states as required by `WE-S17`.
+/// running and `cancel_requested` states.
 pub fn enroll_and_export_execution_fixture(
     data_root: &Path,
     pre_receipt_hold_data_root: &Path,

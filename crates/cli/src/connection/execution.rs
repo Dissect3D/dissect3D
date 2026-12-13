@@ -1,4 +1,4 @@
-//! Native execution authority helpers. WE-P08 owns their user-command wiring.
+//! Native enrollment and reauthorization for execution access.
 use super::*;
 use dissect3d_api::{
     EXECUTION_AUTHORIZATION_CONTRACT, EXECUTION_GRANTS, ExecutionAuthorizationReceipt,

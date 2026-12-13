@@ -1,10 +1,10 @@
-//! WE-P05/3 preparation of the r2 package: install, contained probe,
+//! Preparation of the r2 package covers installation, contained probing,
 //! activation, re-verification on load, refusal of tampering and reuse, and a
 //! real supervised attempt by the installed worker (copy into staging).
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::preparation::{PreparedExecutionFixture, WorkerLaunch, load, prepare};
 use super::{

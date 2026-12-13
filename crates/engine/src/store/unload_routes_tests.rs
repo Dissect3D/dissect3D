@@ -1,11 +1,11 @@
-//! FEAT-07a T-08 `models.unload` over real HTTPS on the explicit execution
-//! host (prepared r2 package, controller holding idle workers, contained r2
-//! worker): grant, decoding, idempotency, creator privacy, active-execution
-//! protection and idle release. A normal host answers `operation_unavailable`.
+//! `models.unload` over HTTPS on a prepared execution fixture with contained
+//! idle workers. Covers grants, decoding, idempotency, creator privacy,
+//! protection of active attempts and idle release. A normal host answers
+//! `operation_unavailable`.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::execution_routes_tests::{enroll, submit, terminal, wait};
 use super::fixture_attempts_tests::worker_launch;

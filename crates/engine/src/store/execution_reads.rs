@@ -176,7 +176,7 @@ fn decode_summary(
         "failed" => ExecutionJobState::Failed,
         "canceled" => ExecutionJobState::Canceled,
         "interrupted" => ExecutionJobState::Interrupted,
-        // Success exists only with its committed result (RP-P03).
+        // Success and its result row commit together in `results_commit`.
         "succeeded" => ExecutionJobState::Succeeded,
         // The fixture never produces partial results; their declared task
         // semantics are not implemented, so no partial view is fabricated.
@@ -256,8 +256,9 @@ fn decode_summary(
             .transpose()?,
         outcome: row.outcome.as_ref().map(|code| ExecutionOutcome {
             code: code.clone(),
-            // These failures repeat on any retry of the same prepared
-            // selection (`MI-012`, `MI-007`, `CR-JL-02`, `CR-JL-04`).
+            // A linked retry preserves the prepared selection and its policy.
+            // Mark undeclared CPU fallback and offline environment
+            // failures as ineligible for linked retry.
             retryable: matches!(
                 state,
                 ExecutionJobState::Failed
@@ -435,7 +436,7 @@ fn pack_with(
     }
 }
 impl Store {
-    /// Read-only private seam; WE-P06 still owns negotiated route activation.
+    /// Read a creator-scoped execution snapshot.
     /// Same model as the page: bounded by the actor queue, decoded here and
     /// confirmed afterwards. It never takes a submission/retry preparation slot.
     pub(crate) fn execution_job_snapshot(
@@ -485,9 +486,8 @@ impl Store {
         Err(CoreError::Busy)
     }
 
-    /// Creator-scoped execution page (private seam; WE-P06 owns the route). It
-    /// uses only the bounded actor queue, not the shared preparation gate: rows
-    /// are captured in one actor turn, decoded and packed here, and returned only
+    /// Creator-scoped execution page. Capture rows in one bounded actor turn
+    /// and decode and pack them outside the actor. Return the page only
     /// if every captured revision and the `jobs.list` grant are still current.
     pub(crate) fn execution_job_page(
         &self,

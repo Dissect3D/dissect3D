@@ -1,5 +1,5 @@
-//! FEAT-07a T-07: schema v9, `resource-management-v1` authorization and the
-//! durable `models.unload` store commands.
+//! Persistence of `resource-management-v1` authorization and durable
+//! `models.unload` operations.
 #![expect(
     clippy::disallowed_methods,
     reason = "Migration tests open SQLite directly to build the exact v8 shape the store API \

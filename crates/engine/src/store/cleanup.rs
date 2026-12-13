@@ -1,8 +1,8 @@
-//! WE-P03 cleanup-witness transitions (ENG-030/031/035, WE-002/003/005).
+//! Attempt cleanup evidence and reservation release.
 //!
 //! This is the only writer of attempt/job `cleanup_status`, `cleanup_reason`
-//! and `resource_reservations.released` after dispatch. Supervision (WE-P04),
-//! shutdown and restart recovery (WE-P07) report a typed outcome for one
+//! and `resource_reservations.released` after dispatch. Supervision,
+//! shutdown and restart recovery report a typed outcome for one
 //! attempt; the Store checks identity and legality and commits the cleanup
 //! facts, any reservation release, one revision and its event together.
 use super::execution::{
@@ -37,7 +37,7 @@ impl From<&DispatchRecord> for AttemptRef {
 /// public, no worker message and no enum tag can. Acknowledgement, EOF, a pong
 /// or one PID disappearing is not cleanup. It keeps the witness's native
 /// identity; release requires it to equal the identity recorded at launch
-/// (`launch_identity`). WE-P07 adds restart-recovery evidence.
+/// (`launch_identity`).
 ///
 /// Cloning repeats the same established fact about the same identity; it
 /// mints nothing new. Publication needs it once for the commit and again
@@ -49,8 +49,8 @@ pub(crate) struct CleanupEvidence {
     /// When this process established the termination. A reclamation sample
     /// counts only if its probe started at or after this instant.
     confirmed_at: std::time::Instant,
-    /// The same-device memory sample a discrete grant's release needs
-    /// (FEAT-07b CR-RM-01), evaluated in the confirming transaction.
+    /// The confirming transaction checks same-device memory evidence
+    /// before releasing a discrete accelerator grant.
     reclamation: Option<Box<crate::domain::resources::DeviceSample>>,
 }
 
@@ -69,13 +69,13 @@ pub(crate) fn conformance_launch_id(identity: &dissect3d_platform::WorkerIdentit
     digest.finalize().into()
 }
 /// What established the termination. Restart evidence stays distinguishable
-/// from a live witness in the recorded cleanup reason (decision 2026-11-24).
+/// from a live witness in the recorded cleanup reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EvidenceKind {
     /// The supervisor's native whole-tree witness.
     Witness,
     /// Restart found no recorded tree member alive (owner-death containment).
-    /// Never on macOS, which has no tested owner-death containment (WE-005).
+    /// macOS uses the guardian verdict instead.
     #[cfg(not(target_os = "macos"))]
     OwnerDeathContainment,
     /// Restart found a recorded member alive and ended it by verified identity.
@@ -94,7 +94,7 @@ impl CleanupEvidence {
             reclamation: None,
         }
     }
-    /// Restart reconciliation of an earlier instance's worker (WE-P07/4).
+    /// Restart reconciliation of an earlier instance's worker.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn after_restart(absent: dissect3d_platform::SurvivorsAbsent) -> Self {
         Self {
@@ -109,7 +109,7 @@ impl CleanupEvidence {
         }
     }
     /// macOS restart reconciliation: the guardian's verdict, read only after
-    /// no recorded member was found alive (WE-005, CR-WK-01).
+    /// no recorded member was found alive.
     #[cfg(target_os = "macos")]
     pub(crate) fn guardian_clean_verdict(
         verdict: dissect3d_platform::GuardianCleanVerdict,

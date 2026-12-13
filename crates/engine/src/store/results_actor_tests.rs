@@ -1,4 +1,4 @@
-//! RP-P02/5-/6 through the real Store actor and a genuinely dispatched
+//! Publication accounting through the real Store actor and a dispatched
 //! attempt (the connection-level suite is `results_tests.rs`).
 use super::retry_tests::{accept, db, dispatch};
 use super::*;

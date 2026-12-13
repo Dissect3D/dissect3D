@@ -15,8 +15,8 @@ enum SubmissionSendState {
     Accepted(Box<AcceptanceReceipt>),
 }
 
-/// Error data for a known acceptance: the lossless receipt plus the additive
-/// recovery-save facts (`CSD-04`/`CSD-05`) the error already reported.
+/// Error data combining the lossless receipt with the existing information
+/// about the failed recovery save.
 #[derive(serde::Serialize)]
 struct KnownAcceptance<'a> {
     #[serde(flatten)]

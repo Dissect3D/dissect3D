@@ -1,9 +1,8 @@
-//! WE-P04 Store finalization and observation writers (2026-11-18). Dispatch
-//! stays inactive; confirmed evidence comes only from the test constructor.
+//! Store finalization and observation with constructed cleanup evidence.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::{AttemptRef, CleanupOutcome, CleanupReport};
 use super::execution_page_tests::reopen;
@@ -542,7 +541,7 @@ fn each_typed_end_finalizes_running_work_with_its_safe_outcome_and_releases_on_c
             "interrupted",
             "engine_shutdown",
         ),
-        // Publication refusals after confirmed cleanup (decision 2026-11-23).
+        // Publication refusals after confirmed cleanup.
         (
             AttemptEnd::ResultValidationFailed,
             "failed",
@@ -935,7 +934,7 @@ fn invalid_validation_findings_leave_attempt_and_store_untouched() {
     assert_eq!(event_count(&f, &job), before_events);
 }
 
-/// `CR-JL-04`: both offline outcomes are terminal, not retryable and publish
+/// Both offline failure codes are terminal, forbid linked retries and publish
 /// nothing.
 #[test]
 fn offline_failures_fail_without_retry_or_publication() {

@@ -1,4 +1,4 @@
-//! Test-support receipt and worker gates for the FEAT-06a S-17 native
+//! Test-support receipt and worker gates for the native
 //! witness driver (`execution_test_host --native-witness-gates`).
 //!
 //! The receipt gate holds the HTTP reply of a successful `POST /v1/jobs`

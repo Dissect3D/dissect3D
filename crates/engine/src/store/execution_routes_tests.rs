@@ -1,15 +1,10 @@
-//! WE-P06 execution routes over real HTTPS: the explicit execution host
-//! (prepared r2 package, controller, contained r2 worker) driven by the real
-//! `dissect3d_api` client, plus raw requests for negotiation and body checks.
-//!
-//! Credentials are enrolled and execution-authorized through the Store with a
-//! known secret, so this checks routes and authorization, not native
-//! enrollment (the CLI's `auth setup --execution-access` is WE-P08). Evidence
-//! is the host it ran on (WSL2/ext4 here), not native acceptance elsewhere.
+//! Exercise the prepared execution fixture over HTTPS with the API client
+//! and raw requests for header negotiation and body validation. The harness
+//! enrolls and authorizes test credentials directly through the Store.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,
@@ -71,7 +66,7 @@ pub(super) fn enroll(store: &Store, identity: &StoreIdentity, n: u8) -> (ClientI
     (client, secret)
 }
 
-/// A prepared r2 root with its Store and two enrolled clients.
+/// A Store root with the prepared execution fixture and two enrolled clients.
 struct Prepared {
     dir: tempfile::TempDir,
     path: PathBuf,
@@ -517,8 +512,8 @@ async fn unnegotiated_or_malformed_execution_requests_are_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn negotiation_replays_only_existing_stage3_bindings_and_needs_a_controller() {
     let contract = ("Dissect3D-Job-Contract", "we-0.1");
-    // A prepared host without a controller: Stage 3 accepts fresh queued work,
-    // and negotiated execution requests are refused.
+    // Without a controller, the host accepts queued submissions and refuses
+    // requests negotiated for execution.
     let (host, clients) = Host::serve(Prepared::new(), false).await;
     let client = host.client(&clients[0]);
     let input = client
@@ -577,7 +572,7 @@ async fn negotiation_replays_only_existing_stage3_bindings_and_needs_a_controlle
     assert_eq!(replay["job_id"], original.as_str());
     assert_eq!(replay["replayed"], true);
     assert_eq!(replay["job_contract"], JOB_CONTRACT);
-    // A Stage 3 body without a binding never becomes fresh work.
+    // A queued-submission body requires an existing binding on the execution route.
     let (status, error) = host
         .raw(
             reqwest::Method::POST,
@@ -607,8 +602,8 @@ async fn negotiation_replays_only_existing_stage3_bindings_and_needs_a_controlle
     host.stop().await;
 }
 
-/// A retained r1 job, captured under the older exact profile at the Store
-/// (this host serves no r1 catalog), for the first client.
+/// Submit a job directly through the Store under the first client, using the
+/// earlier submission fixture profile that this host cannot resolve.
 fn accept_r1(prepared: &Prepared, input: &InputId) -> JobId {
     let root = OwnedRoot::open(&prepared.path, RootPurpose::EngineData).unwrap();
     let r1 = crate::submission_fixture::verified_fixture_for_admission(&root);
@@ -681,10 +676,9 @@ fn captured(path: &std::path::Path, job: &str) -> (String, i64, i64) {
         .unwrap()
 }
 
-/// WE-P06/2: jobs queued while dispatch was disabled keep their IDs,
-/// bindings and exact resolutions when the execution host activates; eligible
-/// work runs in acceptance order and the older r1 job stays blocked in place,
-/// never remapped to r2 and holding no attempt or reservation.
+/// When dispatch becomes active, queued jobs keep their IDs, bindings and
+/// exact resolutions. Eligible jobs run in acceptance order. The job bound
+/// to the unavailable profile stays queued without an attempt or reservation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn activation_runs_jobs_queued_while_dispatch_was_disabled_in_order() {
     let contract = ("Dissect3D-Job-Contract", "we-0.1");
@@ -701,7 +695,8 @@ async fn activation_runs_jobs_queued_while_dispatch_was_disabled_in_order() {
                 .input_id,
         );
     }
-    // Oldest first: the r1 job, then two Stage 3 jobs (the first holds).
+    // Accept the unavailable profile first, then two jobs for the executable
+    // profile. The first executable job pauses before its result candidate.
     let r1 = accept_r1(host.prepared.as_ref().unwrap(), &inputs[0]);
     let stage3 = |input: &InputId, parameters: serde_json::Value| {
         serde_json::json!({
@@ -757,7 +752,8 @@ async fn activation_runs_jobs_queued_while_dispatch_was_disabled_in_order() {
     let first = JobId::parse(jobs[0].clone()).unwrap();
     let second = JobId::parse(jobs[1].clone()).unwrap();
     wait(&client, &first, |s| s.summary.phase == "executing").await;
-    // The second waits its turn without a blocker; the r1 job is blocked.
+    // The second executable job waits its turn. The unavailable profile
+    // blocks the oldest job.
     let snapshot = client.execution_job(&second).await.unwrap();
     assert_eq!(snapshot.summary.state, ExecutionJobState::Queued);
     assert!(
@@ -803,7 +799,7 @@ async fn activation_runs_jobs_queued_while_dispatch_was_disabled_in_order() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(order, jobs);
-    // The r1 job is untouched: same resolution, no attempt, no reservation.
+    // The oldest job retains its resolution without an attempt or reservation.
     let r1_now = client.execution_job(&r1).await.unwrap();
     assert_eq!(r1_now.summary.state, ExecutionJobState::Queued);
     assert_eq!(captured(&path, r1.as_str()), (before[0].clone(), 0, 0));
@@ -813,7 +809,7 @@ async fn activation_runs_jobs_queued_while_dispatch_was_disabled_in_order() {
     host.stop().await;
 }
 
-/// WE-P06/5: a lost submission, cancel or retry reply is reconciled by
+/// A lost submission, cancel or retry reply is reconciled by
 /// repeating the same request. It finds the committed outcome (the same job,
 /// the current cancel effect, the same retry job), never a second job or a
 /// fabricated Busy; staging expiry does not stop exact replay of the
@@ -911,11 +907,10 @@ async fn listed(host: &Host, loaded: bool) -> Vec<serde_json::Value> {
     page["items"].as_array().unwrap().clone()
 }
 
-/// WE-P06/6: the execution host feeds engine-owned facts into discovery.
-/// The prepared selection is installed, ready and eligible but not loaded;
-/// a held worker reports loaded with its reserved resource, and only
-/// confirmed cleanup clears it. The host without a controller keeps the
-/// Phase 2 answer.
+/// Discovery on a host without a controller reports `execution_unavailable`.
+/// The prepared selection starts installed, ready and eligible once the
+/// controller starts. The worker appears as loaded with its reserved resource
+/// until cleanup is confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discovery_reports_installed_ready_and_loaded_facts_from_their_owners() {
     let (host, clients) = Host::serve(Prepared::new(), false).await;
@@ -983,7 +978,7 @@ async fn discovery_reports_installed_ready_and_loaded_facts_from_their_owners() 
     host.stop().await;
 }
 
-/// WE-P06/6: a credential without the execution grants is refused by every
+/// A credential without the execution grants is refused by every
 /// control route, before any job lookup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn control_routes_need_their_grants() {

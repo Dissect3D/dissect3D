@@ -192,7 +192,7 @@ fn publish_cli_profiles(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "launched by the protected FEAT-08a Python consumer"]
+#[ignore = "requires a fixture mode and handoff from the managed preparation harness"]
 async fn managed_preparation_provider() {
     let mode = std::env::var("D3D_PREPARATION_FIXTURE_MODE").unwrap();
     let handoff =

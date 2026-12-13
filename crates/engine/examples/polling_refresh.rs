@@ -1,4 +1,4 @@
-//! FEAT-06a S-16 test-only refresh requester for a running polling-contract
+//! Test-only refresh requester for a running polling-contract
 //! `execution_test_host`. Usage: `polling_refresh ABSOLUTE_ENGINE_DATA_ROOT`.
 //!
 //! It opens the owner-checked engine data root, refuses a root without the
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-/// Inside the accepted runner's eight-second limit.
+/// Leave one second of the driver's eight-second limit for process overhead.
 const CONSUME_DEADLINE: Duration = Duration::from_millis(7_000);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 

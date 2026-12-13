@@ -1,4 +1,4 @@
-//! Engine-controlled capture of a closed candidate (RP-P02/3; ENG-045/048).
+//! Engine-controlled capture of a closed candidate.
 //!
 //! The only producers of `ClosedCandidate` and `VerifiedInputSet`. Capture
 //! needs the supervisor's `CleanupEvidence` for this attempt's session, so it
@@ -7,7 +7,7 @@
 //! must match the retained staging folder's listing exactly; lengths and
 //! digests are recomputed from the bytes read through verified handles and
 //! must equal the report. Nothing here reopens a checked path, reads a worker
-//! path, or mutates the captured input snapshot. Inactive until RP-P03/WE-P06.
+//! path, or mutates the captured input snapshot.
 use super::{
     CandidateFileRef, ClosedCandidate, PublicationError, VerifiedInputSet, budget, digest_hex, hex,
     stream_digest,

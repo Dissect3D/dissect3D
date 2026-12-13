@@ -39,7 +39,7 @@ impl ProcessWatcher {
     }
 
     /// Like [`ProcessWatcher::new`], with the right to end that exact process
-    /// through [`ProcessWatcher::kill`] (restart reconciliation, WE-P07/4).
+    /// through [`ProcessWatcher::kill`] during restart reconciliation.
     pub fn new_terminable(identity: &ProcessIdentity) -> Result<Self, PlatformError> {
         Self::open(identity, true)
     }
@@ -298,7 +298,7 @@ fn open_linux_process(identity: &ProcessIdentity) -> Result<std::os::fd::OwnedFd
 ///   process group or session still pins the number: members of that group
 ///   may still be running, so cleanup is not established and it stays `Io`.
 ///
-/// Every other error stays a failure (WE-P07 restart evidence, fail closed).
+/// Every other error leaves cleanup unconfirmed.
 #[cfg(target_os = "linux")]
 fn pidfd_open_error(error: rustix::io::Errno, identity: &ProcessIdentity) -> PlatformError {
     match error {

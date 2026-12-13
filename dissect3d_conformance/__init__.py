@@ -1,4 +1,4 @@
-"""Dissect3D model conformance kit (FEAT-15 C-05).
+"""Dissect3D model conformance kit.
 
 Runs a support definition, runtime profile and Python adapter through the real
 test-support engine host, shared adapter host, public API and CLI enrollment,

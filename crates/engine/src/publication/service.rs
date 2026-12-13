@@ -1,5 +1,4 @@
-//! One candidate from confirmed cleanup to exactly one authoritative outcome
-//! (RP-P03; RP-001/003, WE-002-WE-005; outcome codes decided 2026-11-23).
+//! Publication takes one candidate from confirmed cleanup to one outcome.
 //!
 //! Order: capture through the retained staging handle, verify the captured
 //! input snapshot, validate independently, prepare durably and privately,

@@ -1,6 +1,6 @@
 //! Durable shutdown operations: request, signal, progress, completion and
 //! operation reads. Both barriers also mark running attempts with durable
-//! engine-shutdown stop intent in the same transaction (WE-P07/3).
+//! engine-shutdown stop intent in the same transaction.
 
 use super::*;
 
@@ -136,7 +136,7 @@ pub(super) fn request_shutdown(
             ],
         )
         .map_err(|_| CoreError::StoreUnavailable)?;
-    // WE-P07/3: the barrier and every running attempt's stop intent commit
+    // The barrier and every running attempt's stop intent commit
     // together, so publication sees either neither or both.
     execution::mark_shutdown_intent(&transaction)?;
     if fail_before_commit {
@@ -282,7 +282,7 @@ pub(super) fn show_operation(
     let Some((operation, kind, instance, state, phase, created, updated, error)) = record else {
         return Err(CoreError::NotFound);
     };
-    // A `models.unload` row is served by its own route (FEAT-07a C-03).
+    // A `models.unload` row is read through the unload operation query.
     if kind == dissect3d_api::MODELS_UNLOAD_KIND {
         return Err(CoreError::NotFound);
     }

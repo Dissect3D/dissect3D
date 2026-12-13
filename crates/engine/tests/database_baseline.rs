@@ -1,4 +1,4 @@
-//! CR-SM-05 outside-in tests through the Store actor and normal engine startup.
+//! Store format and refusal tests through the Store actor and normal engine startup.
 #![expect(
     clippy::disallowed_methods,
     clippy::expect_used,

@@ -188,7 +188,7 @@ impl OwnedRoot {
 
     /// The retained handle on the root directory itself. It is opened for
     /// attributes only, which does not block renames; it is the identity
-    /// reference for the DS-G04 recheck.
+    /// reference for checking a fresh no-follow open of the root.
     #[cfg(windows)]
     pub(crate) fn windows_root_handle(&self) -> &File {
         // Construction refuses an empty chain, so the last handle always exists.

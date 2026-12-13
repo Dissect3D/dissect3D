@@ -1,9 +1,8 @@
-//! Autonomous recovery of unresolved accelerator holds (FEAT-07b T-05, AC-03,
-//! CT-WORKER §5 CR-RM-01, CT-JOB-LIFECYCLE §5 CR-RM-02).
+//! Autonomous recovery of unresolved accelerator holds.
 //!
 //! A hold is registered only after its native whole-tree verdict is
 //! established: by the supervisor's witness when initial reclamation failed,
-//! or by restart reconciliation under CT-WORKER §3. The engine then re-probes
+//! or by restart reconciliation. The engine then re-probes
 //! the hold's own physical GPU, independently of clients and queued work, and
 //! offers a qualifying sample to the Store, which alone decides and commits
 //! the release. A healthy inventory refresh never releases anything.

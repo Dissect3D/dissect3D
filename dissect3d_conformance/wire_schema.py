@@ -1,8 +1,8 @@
 """Pinned wire schemas and the bounded JSON Schema subset the kit validates with.
 
 The kit verifies worker frames, part-set descriptions and published manifests
-against vendored copies of the accepted FEAT-04/FEAT-15 schemas so it runs from
-a clean clone without third-party packages. Each copy is pinned by SHA-256
+against bundled schemas so a clean clone needs no third-party packages.
+Each copy is pinned by SHA-256
 (see ``schemas/PROVENANCE.md``). The validator implements exactly the Draft
 2020-12 keywords these schemas use; a unit test fails if a pinned schema gains
 an unimplemented keyword.

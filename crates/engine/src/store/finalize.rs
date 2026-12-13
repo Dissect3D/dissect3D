@@ -1,12 +1,11 @@
-//! WE-P04 Store writers for supervised attempts (WE-002/003/004/005,
-//! ENG-029/030/031).
+//! Store writes for supervised attempts.
 //!
 //! `finalize` owns `running` -> `failed`/`interrupted` with a safe outcome
 //! code, applying the supervisor's cleanup facts through the single cleanup
-//! writer, with one revision and event in one transaction. Success is owned by
-//! publication (RP-P03) and never written here. A committed user cancellation
-//! takes the cancellation path instead. `observe` persists coalesced phase and
-//! progress for running work only.
+//! writer, with one revision and event in one transaction. `results_commit`
+//! records success together with the result. A committed user cancellation
+//! takes precedence. `observe` persists coalesced phase and progress for
+//! running work only.
 use super::cleanup::{
     AttemptRef, CleanupEvidence, CleanupReceipt, cleanup_transition, read_attempt,
     write_cleanup_facts,
@@ -73,7 +72,7 @@ fn terminal_for(end: AttemptEnd) -> Option<(&'static str, &'static str)> {
         AttemptEnd::OfflineDependencyMissing => {
             ("failed", dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE)
         }
-        // The worker schema's `engine_shutdown` reason (WE-005: interrupted).
+        // Engine shutdown interrupts the attempt.
         AttemptEnd::Stopped(StopIntent::EngineShutdown) => ("interrupted", "engine_shutdown"),
         // A user stop follows committed cancellation: never a running outcome.
         AttemptEnd::Stopped(StopIntent::UserCancel | StopIntent::Continue) => return None,
@@ -161,14 +160,14 @@ pub(super) fn finalize(
     let attempt = &finalization.attempt;
     let basis = cleanup_basis(&finalization.cleanup);
     // Only a supervisor of this running instance can know no process was
-    // created; after restart that claim is never accepted (WE-P07 recovery).
+    // created; after restart that claim is never accepted.
     if matches!(basis, CleanupBasis::NeverLaunched) && !live.contains(&attempt.attempt_id) {
         return Err(CoreError::Conflict);
     }
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let facts = read_attempt(&tx, attempt)?;
     let result = match facts.state.as_str() {
-        // A committed user cancellation encountered first wins (WE-003).
+        // A committed user cancellation encountered first wins.
         "cancel_requested" | "canceled" => FinalizationReceipt {
             receipt: cleanup_transition(&tx, attempt, &facts, basis)?,
             path: FinalizationPath::Cancellation,

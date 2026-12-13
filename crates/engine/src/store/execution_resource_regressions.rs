@@ -1,9 +1,9 @@
-//! 2026-12-04 regression (FEAT-07a feature-gate reopen): a queued job blocked
+//! A queued job blocked
 //! as `insufficient_memory` or `hardware_unknown` was judged on the cached
 //! device reading, and only `device_unhealthy` armed a re-probe. A cancel
 //! that landed before launch (`NeverLaunched`, so no reclamation probe) left
-//! a low pre-launch reading cached and the next job queued forever (S-05(a);
-//! AC-04, AC-05, AC-06). Such work is now re-probed on the bounded cooldown.
+//! a low pre-launch reading cached and the next job queued indefinitely.
+//! The scheduler re-probes these blockers on the bounded cooldown.
 use super::execution_controller_tests::{Faults, Shared, Source, accept, terminal, until};
 use super::execution_resource_tests::{GPU, controller, device, monitor};
 use super::*;

@@ -3,7 +3,7 @@
     target_os = "macos",
     expect(
         clippy::unwrap_used,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+        reason = "invalid fixtures or failed setup must fail the integration test"
     )
 )]
 #![cfg(target_os = "macos")]

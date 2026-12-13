@@ -1,4 +1,4 @@
-//! FEAT-08a engine-owned preparation: admission, durable operations and
+//! Engine-owned preparation handles admission, durable operations,
 //! acquisition, realization and bounded shutdown.
 
 pub(crate) mod acquisition;
@@ -38,7 +38,7 @@ pub(crate) const SUPPORTED_KINDS: [PreparationOperationKind; 4] = [
     PreparationOperationKind::RuntimesVerify,
 ];
 
-/// `FEAT-08b` lifecycle kinds, refused with `operation_unavailable`.
+/// Reserved replacement, repair and removal kinds return `operation_unavailable`.
 pub(crate) const DEFERRED_KINDS: [&str; 6] = [
     "models.update",
     "models.repair",
@@ -105,7 +105,7 @@ pub(crate) struct PreparationService {
     catalog: Arc<Catalog>,
     host: HostSource,
     coordinator: Option<Arc<coordinator::Coordinator>>,
-    /// Route tests fix declaration facts before T-05 declarations exist.
+    /// Route tests supply declaration facts directly.
     #[cfg(test)]
     profile_override: Option<gate::ProfileFacts>,
 }
@@ -200,7 +200,7 @@ impl PreparationService {
         self.host.facts()
     }
 
-    /// The additive `GET /v1/info` preparation block (C-02).
+    /// The additive `GET /v1/info` preparation block.
     pub(crate) fn capability(&self) -> PreparationCapability {
         PreparationCapability {
             contract_version: PREPARATION_CONTRACT_VERSION.to_owned(),

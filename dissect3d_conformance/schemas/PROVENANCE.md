@@ -14,8 +14,8 @@ working. Line endings are pinned to LF in `.gitattributes`.
 | [`adapter-platform/part-set-manifest.schema.json`](adapter-platform/part-set-manifest.schema.json) | part-set-1.0 published manifest, public commit `6f115ff9a41854f2c97806885883905fb8a9b76f` | `5cdcbef2bfd57b14408e0f386bdff220ee9da1e6df4ed73b653d7568b7cc15ed` |
 | [`durable-submission/wire.schema.json`](durable-submission/wire.schema.json) | Durable-submission wire definitions referenced by the manifest schema, public commit `6f115ff9a41854f2c97806885883905fb8a9b76f` | `78c884acc765ef933c5769ab2a1ef22e899b89ec201f609b4cb1bcb8b5f2a63c` |
 
-The worker schema includes the 64-file candidate limit (CR-WK-03), optional
-`device_grant` on load and execute (CR-WK-02), closed `release_failed` report
-(CR-WK-07), and correlated post-candidate `released` (CR-WK-08). Kit 1.2
+The worker schema limits a candidate to 64 files and permits an optional
+`device_grant` on load and execute. It defines the closed `release_failed`
+report and the correlated `released` message after a candidate. Kit 1.2
 uses the copies above. A change to an accepted schema requires owning review
 and a new pin. Advance the kit version when its checks change.

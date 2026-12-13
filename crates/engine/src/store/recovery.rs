@@ -1,9 +1,9 @@
-//! WE-P07/4 restart reconciliation reads (WE-005, ENG-031/035). Startup has
+//! Read attempts that need restart reconciliation. Startup has
 //! already marked formerly running work `interrupted` and kept durable
 //! cancellation intent. What remains is ownership: every attempt of an
 //! earlier engine instance whose cleanup is not confirmed still holds its
 //! reservations. Each is offered with its recorded launch identity, so
-//! recovery can establish cleanup (user decision 2026-11-24) and report it
+//! recovery can establish cleanup and report it
 //! through `cleanup::record_cleanup`, the only writer of cleanup facts.
 use super::cleanup::AttemptRef;
 use super::execution::ExecutionCommand;
@@ -25,8 +25,8 @@ pub(crate) struct RecoveryCandidate {
     pub(crate) identity: Option<WorkerIdentity>,
     /// Keyset position: the next page starts after it.
     pub(crate) cursor: RecoveryCursor,
-    /// The attempt's unreleased evidence-backed accelerator grant (v11,
-    /// FEAT-07b CR-RM-01). Its release needs memory evidence besides the
+    /// The attempt's unreleased evidence-backed accelerator grant.
+    /// Its release needs memory evidence besides the
     /// native verdict; legacy ordinal holds are not offered here.
     pub(crate) grant: Option<HeldGrant>,
 }

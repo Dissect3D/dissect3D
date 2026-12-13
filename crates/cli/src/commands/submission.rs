@@ -192,8 +192,8 @@ impl LocalDefinition {
                 if !(1..=268_435_456).contains(&length) || total > 1_073_741_824 {
                     return Err(DefinitionError);
                 }
-                // The Stage 3 capture contract uses binary transport; task
-                // validation, rather than a filename suffix, establishes format.
+                // Uploads use binary transport. Task validation determines the
+                // format independently of the filename suffix.
                 let media_type = "application/octet-stream";
                 opened.push(OpenInput {
                     role: role.clone(),
@@ -471,8 +471,7 @@ async fn send_record(
     Ok(data)
 }
 
-/// The engine accepted the job but its local receipt could not be saved
-/// (`CSD-05`, `CT-CLI-SURFACE §4` row 19): the shared recovery-save rule with
+/// Report a failed local receipt save after engine acceptance, including
 /// the known `sub_id` and `job_id`.
 fn unsaved_receipt_error(data: &SubmissionSuccess) -> super::CommandError {
     super::CommandError::recovery_save_failure(

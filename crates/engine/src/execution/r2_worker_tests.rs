@@ -1,4 +1,4 @@
-//! WE-P05/4 real supervisor tests with the r2 controlled CPU worker
+//! Supervisor tests with the r2 controlled CPU worker
 //! (`execution_fixture`): the test binary re-executes itself as that worker
 //! through `PlatformLauncher`, with the resolution, effective parameters and
 //! input passed as inherited read-only handles and one private staging folder
@@ -140,7 +140,7 @@ impl Attempt {
             evidence: None,
             limits: SupervisionLimits {
                 // The worker hashes its own executable before `hello`; a large
-                // unoptimized test binary needs the contract's handshake bound.
+                // unoptimized test binary needs the full worker handshake bound.
                 handshake: SupervisionLimits::CONTRACT.handshake,
                 load: SupervisionLimits::CONTRACT.load,
                 ..process_limits()

@@ -1,8 +1,8 @@
-//! Deterministic handoff regressions; no protected oracle or assertion is changed.
+//! Deterministic Store admission, execution and recovery tests.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,
@@ -684,7 +684,7 @@ fn snapshot_decode_cannot_outlive_revocation_or_a_changed_revision() {
 
 /// The single execution read uses the page's model: the bounded actor queue,
 /// decoding outside the actor and a final confirmation. It never takes a
-/// submission/retry preparation slot (2026-11-18 gate split).
+/// submission or retry preparation slot.
 #[test]
 fn snapshot_reads_neither_wait_for_nor_consume_submission_preparation_slots() {
     let f = Fixture::new();
@@ -770,7 +770,7 @@ fn observation_that_ages_inside_the_transaction_rolls_back_before_commit() {
     assert_eq!(accepted.acceptance_sequence, 1);
 }
 
-// 2026-11-17 repair slice: invalidation follows committed admission facts only.
+// Only changes to committed admission facts invalidate prepared work.
 fn fixture_credentials() -> (ClientId, TokenDigest) {
     (
         ClientId::parse("cli_11111111111111111111111111111111").unwrap(),
@@ -1068,7 +1068,7 @@ fn measure_fresh_admission_observation_age_under_load() {
     }
 }
 
-// 2026-11-17 admission follow-up: sequence assignment and per-command invalidation.
+// Sequence assignment and invalidation by individual admission commands.
 type Work = (
     IdempotencyKey,
     SubmittedJobRequest,
@@ -1302,91 +1302,93 @@ fn unbound_probe_does_not_persist_the_engine_clock() {
 
 #[path = "retry_tests.rs"]
 mod retry_tests;
-// 2026-11-17 execution pages and retained-history accounting.
+
 #[path = "accounting_tests.rs"]
 mod accounting_tests;
+
 #[path = "attempt_deadline_tests.rs"]
 mod attempt_deadline_tests;
+
 #[path = "execution_page_tests.rs"]
 mod execution_page_tests;
-// 2026-11-18 cleanup-witness transitions.
+
 #[path = "cleanup_tests.rs"]
 mod cleanup_tests;
-// 2026-11-18 WE-P04 failure finalization and observation writers.
+
 #[path = "finalize_tests.rs"]
 mod finalize_tests;
-// 2026-11-19 WE-P04 launch identity and release-time identity check.
+
 #[path = "launch_identity_tests.rs"]
 mod launch_identity_tests;
-// 2026-11-20 RP-P02 result metadata through the Store actor.
+
 #[path = "results_actor_tests.rs"]
 mod results_actor_tests;
-// 2026-11-23 RP-P03 authoritative publication transaction.
+
 #[path = "results_commit_tests.rs"]
 mod results_commit_tests;
-// 2026-11-23 RP-P03/6 process death around each durable publication step.
+
 #[path = "publication_crash_tests.rs"]
 mod publication_crash_tests;
-// 2026-11-23 RP-P03/7 offline corruption of committed result bytes.
+
 #[path = "publication_corruption_tests.rs"]
 mod publication_corruption_tests;
-// 2026-11-23 WE-P06/1 central dispatch turns.
+
 #[path = "dispatch_turn_tests.rs"]
 mod dispatch_turn_tests;
-// 2026-11-23 WE-P06 execution controller.
+
 #[path = "execution_controller_tests.rs"]
 mod execution_controller_tests;
-// 2026-12-03 FEAT-07a T-06 reclamation, device faults and recovery probes.
+
 #[path = "execution_resource_tests.rs"]
 mod execution_resource_tests;
-// 2026-12-04 FEAT-07a gate reopen: memory and hardware blockers re-probed.
+
 #[path = "execution_resource_regressions.rs"]
 mod execution_resource_regressions;
-// 2026-12-03 FEAT-07a T-08 models.unload orchestration.
+
 #[path = "unload_service_tests.rs"]
 mod unload_service_tests;
-// 2026-12-03 FEAT-07a T-08 models.unload routes over real HTTPS.
+
 #[path = "unload_routes_tests.rs"]
 mod unload_routes_tests;
-// 2026-12-05 FEAT-07b T-03 durable allocations and the v10 to v11 upgrade.
+
 #[path = "allocations_tests.rs"]
 mod allocations_tests;
-// 2026-11-23 WE-P06/3 real attempt source for the prepared r2 package.
+
 #[path = "fixture_attempts_tests.rs"]
 mod fixture_attempts_tests;
-// 2026-11-23 WE-P06 execution routes over real HTTPS.
+
 #[path = "execution_routes_tests.rs"]
 mod execution_routes_tests;
-// 2026-11-24 WE-P07/4 restart reconciliation of earlier workers.
+
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
-// 2026-12-05 FEAT-07b T-05 unresolved discrete holds across restart.
+
 #[path = "hold_recovery_tests.rs"]
 mod hold_recovery_tests;
-// 2026-12-06 FEAT-07b T-06 durable live-unload acceptance and settlement.
+
 #[path = "unload_release_tests.rs"]
 mod unload_release_tests;
-// 2026-12-02 WE-P02.2 macOS restart confirms only from the guardian verdict (CR-WK-01).
+
 #[cfg(target_os = "macos")]
 #[path = "recovery_verdict_tests.rs"]
 mod recovery_verdict_tests;
-// 2026-11-24 WE-P07/3-4 through real engine processes.
+
 #[path = "execution_restart_tests.rs"]
 mod execution_restart_tests;
-// 2026-12-02 WE-P11.3 a stale execution_test_host is reported before launch.
+
 #[path = "stale_test_host_regressions.rs"]
 mod stale_test_host_regressions;
-// 2026-12-01 WE-S21 macOS restart cleanup only from the guardian CLEAN verdict (CR-WK-01).
+
 #[cfg(target_os = "macos")]
 #[path = "execution_restart_verdict_tests.rs"]
 mod execution_restart_verdict_tests;
-// 2026-12-02 WE-P02.4 WE-S21 (c) FAULT verdict, (d) nonce mismatch, (e) live survivor.
+
 #[cfg(target_os = "macos")]
 #[path = "execution_restart_verdict_fault_tests.rs"]
 mod execution_restart_verdict_fault_tests;
-// 2026-11-24 WE-P07/3 durable engine-shutdown stop intent.
+
 #[path = "shutdown_intent_tests.rs"]
 mod shutdown_intent_tests;
-// 2026-11-24 WE-P07/4 engine death at named execution points.
+
 #[path = "execution_kill_tests.rs"]
 mod execution_kill_tests;

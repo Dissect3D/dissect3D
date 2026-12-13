@@ -1,4 +1,4 @@
-//! WE-P03: every profile writer requires this profile's `ControlLease` proof.
+//! Profile writers require the `ControlLease` of the profile they modify.
 //! A proof from another `Profile` handle is refused before any byte is written.
 use super::*;
 

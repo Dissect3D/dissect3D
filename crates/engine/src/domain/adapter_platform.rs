@@ -1,4 +1,4 @@
-//! Below-store adapter-platform vocabulary (FEAT-15, `CR-CAT-02`, `CR-JL-02`).
+//! Shared types for adapter declarations and output validation.
 //!
 //! Shared by the store (persisted validation findings) and the catalog,
 //! admission and publication services above it, so none of them owns these
@@ -15,7 +15,7 @@ pub(crate) fn supports_host_python(version: &str) -> bool {
             .is_some_and(|minor| minor >= 10)
 }
 
-/// Closed `support.tasks[].task_shape` enum (`C-01`).
+/// Closed `support.tasks[].task_shape` enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TaskShape {
     ImagePartCount,
@@ -45,7 +45,7 @@ impl TaskShape {
     }
 }
 
-/// `adapter.entrypoint` for `managed_python` execution (`C-01`).
+/// `adapter.entrypoint` for `managed_python` execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterEntrypoint {
     pub(crate) module: String,
@@ -89,14 +89,14 @@ pub(crate) struct PartSetPublishContext {
     pub(crate) declared_cpu_fallbacks: Vec<String>,
     pub(crate) intentional_modifications: Vec<String>,
     pub(crate) conformance_kit_version: Option<String>,
-    /// Test-only `--inject-manifest-required-feature` (`C-06`, `S-09`).
+    /// Test-only `--inject-manifest-required-feature`.
     #[cfg(feature = "test-support")]
     pub(crate) extra_required_features: Vec<String>,
 }
 
 /// Most findings one attempt records (`part-set-manifest.schema.json`).
 pub(crate) const VALIDATION_FINDINGS_MAX: usize = 128;
-/// The `validation_findings_json` column's `CHECK` bound (`CR-SM-02`).
+/// The `validation_findings_json` column's `CHECK` bound.
 pub(crate) const VALIDATION_FINDINGS_JSON_BYTES_MAX: usize = 32_768;
 
 /// Findings that do not fit the bounded, closed finding shape.

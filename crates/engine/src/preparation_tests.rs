@@ -1,6 +1,5 @@
-//! T-03 preparation routes over real loopback HTTPS: durable acceptance,
-//! idempotent replay, creator-private listing, the C-07 gate and the
-//! acquisition-credential edge.
+//! Preparation routes over loopback HTTPS cover durable acceptance, idempotent
+//! replay, creator-private listing, admission and acquisition credentials.
 use super::gate::{
     AccessPrerequisite, HostAccelerator, HostArch, HostFacts, HostOs, ProfileFacts, ProfileTarget,
     TargetAccelerator,
@@ -367,7 +366,7 @@ async fn info_advertises_preparation_and_durable_prepare_replays_by_key() {
     assert_eq!(first["target"]["kind"], "model");
     let id = first["operation_id"].as_str().unwrap().to_owned();
 
-    // Review focus #3: a rotated credential replays; changed consent conflicts.
+    // Credential rotation preserves exact replay. Changed consent conflicts.
     let (status, replay) = host
         .prepare(
             0x41,
@@ -598,7 +597,7 @@ async fn request_shapes_grants_deferred_kinds_and_credential_edge_fail_closed() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
-    // S-08: untested profile on an eligible target.
+    // Untested profile on an eligible target.
     let host = Host::start(
         windows_host(),
         Some(cuda_profile(false, AccessPrerequisite::None)),
@@ -634,7 +633,7 @@ async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
     assert_eq!(status, 201, "{body}");
     drop(host);
 
-    // S-07: an out-of-scope host refuses even with consent and the grant.
+    // An out-of-scope host refuses even with consent and the grant.
     let linux = Host::start(
         HostFacts {
             os: HostOs::Linux,

@@ -1,6 +1,6 @@
-//! WE-P06/3 attempt source for the explicitly prepared r2 package: the
-//! controller's eligibility and attempt preparation from verified prepared
-//! support, its readiness facts and the job's exact captured resolution.
+//! The controller's attempt source for the prepared r2 package checks
+//! eligibility and prepares each attempt using verified support, readiness
+//! facts and the job's exact captured resolution.
 //!
 //! Only the captured `ResolvedJob` bytes from the Store are read; nothing is
 //! re-resolved, remapped or re-read from a source. A job whose captured
@@ -11,7 +11,7 @@
 //! folder. The worker is launched only through the contained platform launcher.
 //!
 //! A host started with `--fixture-require-device` gates the legacy r2
-//! fixture on that accelerator (FEAT-07a). The job reserves the device and
+//! fixture on that accelerator. The job reserves the device and
 //! its worker receives a device grant. Python profiles continue to use CPU.
 use super::packages::{HostLaunch, PythonProfile};
 use super::preparation::PreparedExecutionFixture;
@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The one resource the CPU fixture profile reserves (WE-002).
+/// The one resource the CPU fixture profile reserves.
 pub(crate) const CPU_RESOURCE: &str = "cpu:fixture";
 /// The fixture's single input role.
 const MESH_ROLE: &str = "mesh";
@@ -54,7 +54,7 @@ enum Profile<'a> {
     Python(&'a PythonProfile, Box<ResolvedJob>),
 }
 
-/// FEAT-15 Python adapter profiles of this host and their launch options.
+/// Python adapter profiles of this host and their launch options.
 pub(crate) struct PythonHost {
     pub(crate) profiles: Vec<PythonProfile>,
     pub(crate) launch: HostLaunch,
@@ -208,7 +208,7 @@ impl FixtureAttempts {
         }
     }
 
-    /// Also execute the FEAT-15 Python adapter profiles (`C-06`).
+    /// Also execute the Python adapter profiles.
     pub(crate) fn with_python(mut self, host: Option<PythonHost>) -> Self {
         self.python = host.map(|host| {
             let admissions = host
@@ -221,7 +221,7 @@ impl FixtureAttempts {
         self
     }
 
-    /// The next `fail_execution` attempt declares `code` (FEAT-07a S-06).
+    /// The next `fail_execution` attempt declares `code`.
     pub(crate) fn with_fail_code_once(self, code: Option<String>) -> Self {
         *self
             .fail_code_once
@@ -236,7 +236,7 @@ impl FixtureAttempts {
         self
     }
 
-    /// Test-only: tighter supervision bounds, never above the contract.
+    /// Test-only supervision bounds capped by `SupervisionLimits::CONTRACT`.
     #[cfg(test)]
     pub(crate) fn with_limits(mut self, limits: SupervisionLimits) -> Self {
         assert!(limits.within_contract(), "test limits above the contract");

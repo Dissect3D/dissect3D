@@ -1,10 +1,10 @@
-//! The WE-P05 controlled CPU worker for `test.mesh-copy@fixture-r2` on
+//! The controlled CPU worker for `test.mesh-copy@fixture-r2` on
 //! `test.cpu@fixture-r2` (task `dissect3d.test.mesh-copy` 1.0, variant
 //! `fixture`). Test-only: the normal catalog never advertises it, and only an
 //! explicitly prepared, isolated host launches it.
 //!
 //! It speaks the private protocol over the inherited control pipes and reaches
-//! files only through what the engine passed (user decision 2026-11-19):
+//! files only through inherited engine handles:
 //! the resolution document, the effective parameters and each input arrive as
 //! inherited read-only handles named by value; the output goes into the one
 //! engine-created private staging folder named by `output_staging_handle`.
@@ -23,15 +23,15 @@ pub(crate) mod attempts;
 pub(crate) mod conformance_stdout;
 #[cfg(feature = "test-support")]
 pub(crate) mod idle_tree;
-// FEAT-07b T-02 contained idle-tree barrier; T-06 unload tests reuse it.
+// Contained idle-tree fixture shared by the launch and unload tests.
 #[cfg(all(test, feature = "test-support"))]
 #[path = "execution_fixture/idle_tree_tests.rs"]
 pub(crate) mod idle_tree_tests;
-// Discovery facts of the execution host (WE-P06/6).
+// Discovery facts of the execution host.
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/observations.rs"]
 pub(crate) mod observations;
-// FEAT-15 catalog packages and the shared Python adapter host (C-06).
+// Catalog packages and the shared Python adapter host.
 #[cfg(feature = "test-support")]
 #[path = "execution_fixture/packages.rs"]
 pub(crate) mod packages;
@@ -63,7 +63,7 @@ pub(crate) const STAGES: &[&str] = &["copy"];
 /// Candidate names inside the staging folder.
 pub(crate) const OUTPUT_NAME: &str = "mesh.obj";
 pub(crate) const DESCRIPTION_NAME: &str = "output.json";
-/// One 1-MiB OBJ per attempt (RP-P02/5 proposed policy).
+/// One 1-MiB OBJ per attempt.
 const MESH_BYTES_MAX: u64 = 1_048_576;
 /// Bounds on the engine-written documents the worker reads.
 const RESOLUTION_BYTES_MAX: u64 = 262_144;
@@ -75,7 +75,7 @@ const INPUTS_INVALID: &str = "inputs_invalid";
 const INPUT_MISMATCH: &str = "input_mismatch";
 const DECLARED_FAILURE: &str = "fixture_declared_failure";
 /// A safe failure code a `fail_execution` attempt declares instead of
-/// [`DECLARED_FAILURE`] (FEAT-07a test-support `--fixture-fail-worker-code-once`).
+/// [`DECLARED_FAILURE`] when the host sets `--fixture-fail-worker-code-once`.
 pub(crate) const FAIL_CODE_ENV: &str = "DISSECT3D_FIXTURE_FAIL_CODE";
 const OUTPUT_FAILED: &str = "output_write_failed";
 
@@ -126,8 +126,7 @@ const fn marker_bytes() -> [u8; MARKER.len()] {
 /// digest of the exact build closure this binary was compiled from.
 /// Preparation requires the installed worker to contain the marker for the
 /// closure it records, so a worker built from any other sources, dependency
-/// lock or toolchain is refused (WE-P05/1 and /3: no recorded identity that is
-/// never executed).
+/// lock or toolchain is refused.
 static SOURCE_MARKER: [u8; MARKER.len()] = marker_bytes();
 
 /// The marker expected for a recorded closure digest (runtime, preparation).
@@ -513,7 +512,7 @@ mod test_fault {
     /// `survive_control_eof`: when the hold began (monotonic).
     static SURVIVING_SINCE: OnceLock<Instant> = OnceLock::new();
 
-    /// Private harness faults at the hold point (WE-S21 (c), (e)).
+    /// Private harness faults at the hold point.
     pub(super) fn on_hold() {
         match std::env::var(super::FAULT_ENV).as_deref() {
             // A child in the worker's own process group, alive at engine death.

@@ -1,4 +1,4 @@
-//! `WorkerSupervisor` (WE-P04, WC-003, ENG-033/035): owns one worker process,
+//! `WorkerSupervisor` owns one worker process,
 //! its control channel, diagnostics drain and phase timers for one attempt.
 //!
 //! The attempt budget is the Store-created `Arc<AttemptTiming>` carried by the
@@ -43,7 +43,7 @@ pub(crate) trait SupervisedProcess: Send + 'static {
     fn identity(&self) -> WorkerIdentity;
     fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupEvidence, CleanupFault>;
     /// Let a gated worker start, once, after its identity is durably
-    /// recorded (FEAT-07b T-02). An ungated process has nothing to open.
+    /// recorded. An ungated process has nothing to open.
     fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
         Ok(())
     }
@@ -103,7 +103,7 @@ impl LaunchLedger for Store {
 }
 
 /// Safe cleanup code when the launch identity could not be durably recorded:
-/// the Store would refuse a release, so holds stay until recovery (WE-P07).
+/// the Store would refuse a release, so holds stay until recovery.
 const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
 
 /// How long the evidence host waits for an ended worker's diagnostics to close.
@@ -206,7 +206,7 @@ struct Attempt<'a, R, W> {
     capture: Arc<Mutex<DiagnosticCapture>>,
     stop: watch::Receiver<StopIntent>,
     observations: &'a watch::Sender<Option<ObservationUpdate>>,
-    /// Caps every stop phase once engine shutdown began (WE-P07/3).
+    /// Caps every stop phase once engine shutdown began.
     shutdown: &'a ShutdownClock,
 }
 
@@ -249,7 +249,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                     Some(self.session.load(self.plan.resolution_handle.clone()))
                 }
                 Phase::Loaded => {
-                    // The original budget, rechecked before permission (AD-01).
+                    // The original budget, rechecked before permission.
                     if timing.expired() {
                         self.note(DiagnosticCategory::DeadlineExceeded);
                         return Verdict::End(AttemptEnd::DeadlineExceeded);
@@ -489,7 +489,7 @@ async fn terminate<P: SupervisedProcess>(mut process: P, bound: Duration) -> Att
     let deadline = Instant::now() + bound;
     let task = tokio::task::spawn_blocking(move || process.terminate_tree(deadline));
     // The blocking call keeps ownership if it outlives this bound; the
-    // uncertainty is reported and holds stay (WE-004: no bound proves cleanup).
+    // uncertainty is reported and holds stay. A timeout cannot establish cleanup.
     match tokio::time::timeout(bound, task).await {
         Ok(Ok(Ok(evidence))) => AttemptCleanup::Confirmed(evidence),
         Ok(Ok(Err(fault))) => AttemptCleanup::Fault(fault_code(fault)),
@@ -534,7 +534,7 @@ impl WorkerSupervisor {
     }
 
     /// `run`, with every stop phase capped by the engine's shared shutdown
-    /// deadline once `shutdown` has one (WE-P07/3).
+    /// deadline once `shutdown` has one.
     pub(crate) async fn run_until<L: WorkerLauncher, K: LaunchLedger>(
         dispatch: &DispatchRecord,
         plan: AttemptPlan,
@@ -570,7 +570,7 @@ impl WorkerSupervisor {
                 &capture,
             );
         }
-        // The Store's original budget; a late start gets no new one (AD-01).
+        // The Store's original budget; a late start gets no new one.
         if dispatch.timing.expired() {
             note(DiagnosticCategory::DeadlineExceeded);
             return ended(

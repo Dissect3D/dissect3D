@@ -1,5 +1,5 @@
 //! Creator-scoped public read queries for committed results, manifests,
-//! artifacts, and storage usage (`RP-004`, `RP-005`).
+//! artifacts, and storage usage.
 //!
 //! Every read re-verifies the caller's active grant inside SQLite and scopes
 //! rows strictly to `jobs.client_id`. Uncommitted allocations (without a
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 const RESULTS_COLLECTION: &str = "results";
 
-/// Opaque cursor for `GET /v1/results?limit=20&cursor=...` (`RP-004`, `RP-S12`).
+/// Opaque cursor for `GET /v1/results?limit=20&cursor=...`.
 ///
 /// Binds creator, installation, instance, collection, order, limit, the
 /// publication high-water sequence captured at traversal start, and the

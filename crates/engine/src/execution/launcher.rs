@@ -1,11 +1,11 @@
-//! The native `WorkerLauncher` (WE-P04, WC-001/WC-003): one contained worker
+//! The native `WorkerLauncher` starts one contained worker
 //! process per attempt through `dissect3d_platform::WorkerProcess`, with its
 //! inherited private control pipes and separate diagnostics pipe.
 //!
 //! The launch environment is exactly the verified command's finite list plus
 //! the supervisor-created session identity; the platform adds the control
 //! endpoint variable. No ambient environment, public credential or database
-//! authority reaches the worker. Inactive until WE-P06 composes it.
+//! authority reaches the worker.
 use super::legality::SessionIdentity;
 use super::supervisor::{
     LaunchFailure, Launched, StartGateFailed, SupervisedProcess, WorkerLauncher,
@@ -22,8 +22,8 @@ use std::time::Instant;
 /// an engine-private correlation ID, not a credential.
 pub(crate) const WORKER_SESSION_ENV: &str = "DISSECT3D_WORKER_SESSION";
 
-/// Launches one verified `WorkerCommand` (WE-P05 supplies it from prepared
-/// support; never a shell or a public parameter).
+/// Launches one verified `WorkerCommand` from prepared support. The command
+/// comes from the engine rather than the client.
 pub(crate) struct PlatformLauncher {
     command: WorkerCommand,
 }
@@ -33,7 +33,7 @@ impl PlatformLauncher {
     }
 
     /// Hold the worker at its single-use start gate until the supervisor has
-    /// durably recorded its launch identity (FEAT-07b T-02). A CUDA grant
+    /// durably recorded its launch identity. A CUDA grant
     /// passes its physical device privately through the gate, never through
     /// the environment, so neither client nor ambient settings can replace
     /// it and it never reaches diagnostics. CPU and MPS launches stay ungated

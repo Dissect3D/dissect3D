@@ -1,4 +1,4 @@
-//! FEAT-07b T-05 engine-owned recovery of unresolved holds: cadence, the
+//! Recovery of unresolved holds exercises cadence, the
 //! shared probe slot, same-GPU identity, shutdown and ambiguous Store
 //! replies. Scripted probe output stands in for the native child; the Store
 //! is replaced by a recording settlement (its rule is tested in

@@ -26,7 +26,7 @@ pub(crate) struct SubmissionService {
     jobs: Arc<crate::jobs::JobsService>,
     validation: Arc<Semaphore>,
     keys: Mutex<KeyGates>,
-    /// C-07 admission for production (non-test-only) selections.
+    /// Compatibility and qualification checks for production selections.
     preparation: Option<Arc<crate::preparation::PreparationService>>,
 }
 
@@ -73,7 +73,7 @@ impl SubmissionService {
         }
     }
 
-    /// Run the C-07 gate before durable acceptance of production selections.
+    /// Check qualification and compatibility before accepting production selections.
     pub(crate) fn with_preparation_gate(
         mut self,
         preparation: Arc<crate::preparation::PreparationService>,
@@ -115,7 +115,7 @@ impl SubmissionService {
         self.submit_request(auth, key, SubmittedJobRequest::Execution(request))
             .await
     }
-    /// WE-003 exact linked retry. Replay of a retained binding never consults
+    /// Exact linked retry. Replay of a retained binding never consults
     /// readiness or reconciliation; fresh work requires both.
     pub(crate) async fn retry_execution(
         &self,
@@ -141,7 +141,7 @@ impl SubmissionService {
             .await
             .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
     }
-    /// WE-001: an original Stage 3 body under the negotiated header replays
+    /// A legacy submission body under the execution negotiation header replays
     /// its retained binding exactly. It never creates fresh work on an
     /// execution-enabled engine.
     pub(crate) async fn replay_legacy(
@@ -260,7 +260,7 @@ impl SubmissionService {
             let production;
             let prepared = match prepared.for_request(&catalog, request.base()) {
                 Ok(prepared) => prepared,
-                // C-07: an unprepared production selection reports its gate
+                // An unprepared production selection reports its gate
                 // tier (for example `incompatible_profile`) before
                 // `not_prepared`. Prepared admissions were admitted by their
                 // preparation owner.

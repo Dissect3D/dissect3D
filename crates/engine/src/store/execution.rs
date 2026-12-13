@@ -108,7 +108,7 @@ pub(super) enum ExecutionCommand {
         DispatchRequest,
         SyncSender<Result<DispatchRecord, CoreError>>,
     ),
-    /// Dispatch with fresh device evidence (FEAT-07b CR-RM-01).
+    /// Dispatch with fresh device evidence.
     DispatchWithEvidence(
         DispatchRequest,
         Box<super::allocations::DispatchEvidence>,
@@ -149,7 +149,7 @@ pub(super) enum ExecutionCommand {
         usize,
         SyncSender<Result<Vec<QueuedCandidate>, CoreError>>,
     ),
-    /// Earlier instances' attempts with unconfirmed cleanup (WE-P07/4).
+    /// Earlier instances' attempts with unconfirmed cleanup.
     Recovery(
         Option<super::recovery::RecoveryCursor>,
         SyncSender<Result<Vec<super::recovery::RecoveryCandidate>, CoreError>>,
@@ -159,8 +159,8 @@ pub(super) enum ExecutionCommand {
     HoldNextCommit(SyncSender<()>, std::sync::mpsc::Receiver<()>),
 }
 impl Store {
-    // WE-P04/06 must supply fresh readiness, input-integrity and eligibility checks
-    // before using this private seam. No current service calls it.
+    // The scheduler checks readiness, input integrity and eligibility before
+    // dispatch. Use dispatch_attempt_with_evidence for a discrete device.
     pub(crate) fn dispatch_attempt(
         &self,
         request: DispatchRequest,
@@ -168,7 +168,7 @@ impl Store {
         request.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::Dispatch(request, reply)))
     }
-    /// Dispatch with a fresh sample of one requested device (CR-RM-01). The
+    /// Dispatch with a fresh sample of one requested device. The
     /// attempt, its reservations and the allocation commit together; the
     /// record's `resources` keep their public-safe IDs.
     pub(crate) fn dispatch_attempt_with_evidence(
@@ -281,7 +281,7 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             // Cleanup facts are recorded even while stopping: shutdown and
-            // recovery must be able to establish them (WE-005).
+            // recovery must be able to establish them.
             ExecutionCommand::Cleanup(report, reply) => {
                 let result = if stopping && deadline.is_some() {
                     Err(CoreError::Busy)
@@ -291,7 +291,7 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             // Shutdown records `interrupted` outcomes, so finalization also
-            // runs while stopping (WE-005).
+            // runs while stopping.
             ExecutionCommand::Finalize(finalization, reply) => {
                 let result = super::finalize::finalize(connection, self, finalization);
                 let _ = reply.send(result);
@@ -305,13 +305,13 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             // A launch that completes during shutdown is still recorded, so
-            // restart recovery can identify the worker (WE-005).
+            // restart recovery can identify the worker.
             ExecutionCommand::Launch(record, reply) => {
                 let result = super::launch_identity::record_launch(connection, self, record);
                 let _ = reply.send(result);
             }
             // The shutdown barrier refuses inside the transaction, so its
-            // ordering against publication is decided by the actor (RP-P03/1).
+            // ordering against publication is decided by the actor.
             ExecutionCommand::CommitPublication(commit, reply) => {
                 let result =
                     super::results_commit::commit_publication(connection, self, *commit, stopping);
@@ -535,7 +535,7 @@ pub(super) fn dispatch_with(
     Ok(record)
 }
 
-/// Per-job persisted event history bound (ENG-029, ENG-046). Pruning drops the
+/// Per-job persisted event history bound. Pruning drops the
 /// oldest events first and never the newest; job records hold the authoritative
 /// facts, so retention never erases terminal, cancellation or cleanup state.
 #[derive(Clone, Copy, Debug)]
@@ -624,8 +624,8 @@ pub(super) fn record_event_within(
     Ok(())
 }
 
-/// The phase of running work that carries durable engine-shutdown stop intent
-/// (WE-P07/3). No supervisor observation writes it, and observations are
+/// The phase of running work with durable engine-shutdown stop intent.
+/// The shutdown barrier sets it, and supervisor observations are
 /// refused once the barrier committed, so it stays until the outcome.
 pub(super) const SHUTDOWN_PHASE: &str = "engine_stopping";
 
@@ -644,7 +644,7 @@ fn running_jobs(tx: &Transaction<'_>) -> Result<Vec<(String, String)>, CoreError
     Ok(jobs)
 }
 
-/// WE-P07/3: inside the shutdown barrier transaction, mark every running
+/// Inside the shutdown barrier transaction, mark every running
 /// attempt with durable engine-shutdown stop intent, one revision and event
 /// each. `cancel_requested` is not running, so an earlier user cancellation
 /// keeps winning; queued jobs stay queued. The caller commits or rolls back
@@ -668,8 +668,7 @@ pub(super) fn mark_shutdown_intent(tx: &Transaction<'_>) -> Result<(), CoreError
 /// Restart reconciliation: only `running` work becomes `interrupted`, as an
 /// engine shutdown when the barrier had already marked it. Durable
 /// user cancellation stays `cancel_requested` with its holds and awaits
-/// termination evidence, which `cleanup::record_cleanup` turns into `canceled`
-/// (WE-005, ENG-031; ENG-004 "unless durable user cancellation already won").
+/// termination evidence, which `cleanup::record_cleanup` turns into `canceled`.
 pub(super) fn interrupt_active(tx: &Transaction<'_>) -> Result<(), CoreError> {
     for (job, phase) in running_jobs(tx)? {
         let outcome = if phase == SHUTDOWN_PHASE {

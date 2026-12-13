@@ -1,9 +1,9 @@
-//! Durable allocation and unload membership regressions on disposable v1 stores.
+//! Durable allocation and unload membership tests on disposable Stores.
 //! Samples and native evidence come from test constructors.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::allocations::{
     AllocationId, DispatchEvidence, IdleRelease, NewIdleAllocation, bind_unload_members,
@@ -156,8 +156,6 @@ fn standalone_cleanup_accepts_only_same_device_gain_from_a_sealed_anchor() {
     assert!(allocation(&f, &id).is_none());
 }
 
-/// Return the fixture's store to the exact v10 format: v11 only added these
-/// two tables, so dropping them and the marker reproduces v10.
 #[test]
 fn a_discrete_dispatch_holds_the_physical_key_across_ordinals_and_blocks_ordinal_holds() {
     let f = Fixture::new();
@@ -353,7 +351,7 @@ fn discrete_release_needs_a_same_allocation_reclamation_verdict() {
     );
     assert_eq!(allocation(&f, &id), Some(("held".into(), None)));
     // A reading taken before termination was established never qualifies,
-    // even if it shows the baseline (QA T-03 finding 1).
+    // even if it shows the baseline.
     let early = discrete("cuda:0", GPU_A, 20 * GIB, 16 * GIB);
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!(

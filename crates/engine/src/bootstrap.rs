@@ -73,7 +73,7 @@ enum Request {
         authorization_id: String,
         secret_hex: SecretHex,
     },
-    /// FEAT-07a: offered only by a host that enables resource management.
+    /// Offered only by a host that enables resource management.
     ResourceCapabilities {
         bootstrap_version: String,
         installation_id: InstallationId,
@@ -236,7 +236,7 @@ pub fn serve_bootstrap_once(
 /// Whether committed replies reach the client.
 pub(crate) enum AckPolicy {
     Deliver,
-    /// `test-support` only (`WE-S15`, `WE-P11.1`): while the counter is above
+    /// `test-support` only. While the counter is above
     /// zero, a committed `authorize_execution` reply is not written and the
     /// channel is dropped. Every other reply is always delivered.
     #[cfg(feature = "test-support")]
@@ -272,8 +272,8 @@ pub(crate) fn serve_bootstrap_once_with_cancel(
 }
 
 /// As [`serve_bootstrap_once_with_cancel`]; `resource_management_enabled`
-/// also accepts `resource_capabilities` and `authorize_resource_management`
-/// (FEAT-07a C-03), which are otherwise invalid requests.
+/// also accepts `resource_capabilities` and `authorize_resource_management`,
+/// which are otherwise invalid requests.
 pub(crate) fn serve_bootstrap_once_with_options(
     listener: &BootstrapListener,
     store: &Store,

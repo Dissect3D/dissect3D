@@ -25,7 +25,7 @@ pub use verdict::{
     write_guardian_verdict,
 };
 
-/// Names the worker's two inherited private control endpoints (WC-001) as
+/// Names the worker's two inherited private control endpoints as
 /// `<engine-to-worker>:<worker-to-engine>` native handle or descriptor values.
 /// The platform sets it; a caller-supplied value is rejected.
 pub const WORKER_CONTROL_ENV: &str = "DISSECT3D_WORKER_CONTROL";
@@ -36,14 +36,14 @@ pub const WORKER_CONTROL_ENV: &str = "DISSECT3D_WORKER_CONTROL";
 pub const WORKER_INPUTS_ENV: &str = "DISSECT3D_WORKER_INPUTS";
 
 /// Names the Darwin guardian's inherited verdict directory and the attempt's
-/// session nonce as `<descriptor>:<32 lowercase hex>` (WE-005, CR-WK-01).
+/// session nonce as `<descriptor>:<32 lowercase hex>`.
 /// The platform sets it for the guardian only and strips it from the
 /// worker's environment; a caller-supplied value is rejected.
 pub const GUARDIAN_VERDICT_ENV: &str = "DISSECT3D_GUARDIAN_VERDICT";
 
-/// Names the worker's inherited single-use start gate (FEAT-07b T-02) as one
-/// native handle or descriptor value. The platform sets it only for a gated
-/// launch; a caller-supplied value is rejected.
+/// Names the worker's inherited single-use start gate as one native handle
+/// or descriptor value. The platform sets it only for a gated launch and
+/// rejects a caller-supplied value.
 pub const WORKER_GATE_ENV: &str = "DISSECT3D_WORKER_GATE";
 
 /// The only message the start gate carries, optionally followed by
@@ -137,11 +137,11 @@ impl WorkerCommand {
         Ok(value)
     }
 
-    /// Hold the worker at a single-use start gate (FEAT-07b T-02): it waits
-    /// before any driver, adapter or child work until
-    /// [`WorkerProcess::open_start_gate`]. `expected_device` is an opaque
-    /// private token (ASCII letters, digits and `-`) delivered only through
-    /// the gate, never in the environment, arguments or `Debug`.
+    /// Hold the worker at a single-use start gate. It waits for
+    /// [`WorkerProcess::open_start_gate`] before starting a driver, adapter,
+    /// or child work. `expected_device` is a private token (ASCII letters,
+    /// digits and `-`) delivered only through the gate, never in the
+    /// environment, arguments or `Debug`.
     pub fn start_gate(&mut self, expected_device: Option<&str>) -> Result<(), PlatformError> {
         let mut message = START_GATE_OPEN.as_bytes().to_vec();
         if let Some(device) = expected_device {
@@ -162,7 +162,7 @@ impl WorkerCommand {
     }
 
     /// Hold the existing owner-private `directory` beneath `root` for the
-    /// guardian's durable cleanup verdict (WE-005, CR-WK-01). The guardian
+    /// guardian's durable cleanup verdict. The guardian
     /// receives only a descriptor, never a path, and the worker never
     /// inherits it. Optional: without it the guardian writes no record, which
     /// restart reads as missing (a cleanup fault).
@@ -176,7 +176,7 @@ impl WorkerCommand {
         Ok(())
     }
 
-    /// Pass a read-only view of `file` to the worker (WE-004 scoped input).
+    /// Pass a read-only view of `file` to the worker.
     /// Returns the native value the worker sees in [`WORKER_INPUTS_ENV`] and
     /// adopts with [`worker_inherited_input`]. The worker can never write
     /// through it: Windows reopens the file with read access only; Unix
@@ -269,13 +269,12 @@ pub enum CleanupFault {
     NativeFailure,
 }
 
-/// Restart evidence about a previous engine's worker (WE-P07/4; user decision
-/// 2026-11-24): no recorded member of its tree (guardian, worker) still
-/// matches its pid and start marker. A member found alive was ended through a
-/// handle bound to the verified process. The rest of the tree relies on the
-/// tested owner-death containment (Linux guardian lifeline, Windows
-/// kill-on-close Job); this is that evidence kind, distinct from a
-/// [`CleanupConfirmed`] live witness. Only [`reconcile_survivors`] mints it.
+/// Restart evidence that no recorded member of the previous engine's worker
+/// tree (guardian or worker) still matches its PID and start marker.
+/// [`reconcile_survivors`] ends any matching survivor through a handle bound
+/// to that process. Cleanup of the rest of the tree relies on the Linux
+/// guardian lifeline or Windows kill-on-close Job Object. This evidence is
+/// separate from [`CleanupConfirmed`], which records live cleanup.
 #[derive(Clone, Debug)]
 pub struct SurvivorsAbsent {
     identity: WorkerIdentity,

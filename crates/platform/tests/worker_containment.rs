@@ -1,9 +1,9 @@
-//! Supplementary WE-P02 regressions; these do not activate engine dispatch.
+//! Native worker containment tests that launch workers directly.
 #![cfg_attr(
     any(windows, target_os = "linux"),
     expect(
         clippy::unwrap_used,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+        reason = "invalid fixtures or failed setup must fail the integration test"
     )
 )]
 #![cfg(any(windows, target_os = "linux"))]
@@ -212,8 +212,8 @@ fn input_worker(root: std::path::PathBuf) -> ! {
     }
 }
 
-/// Worker side of the start-gate checks (FEAT-07b T-02): wait at the gate
-/// before any other work, then report what it delivered.
+/// The test worker waits at the start gate before doing other work, then
+/// reports the value it received.
 fn gate_worker(root: std::path::PathBuf) -> ! {
     let outcome = match dissect3d_platform::worker_wait_start_gate() {
         Ok(Some(opened)) => format!("opened device={}", opened.expected_device().unwrap_or("-")),

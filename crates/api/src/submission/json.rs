@@ -1,4 +1,4 @@
-//! Strict, lossless JSON request handling for Stage 3.
+//! Strict, lossless JSON request handling for durable submission.
 
 use super::JobRequest;
 use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -243,7 +243,7 @@ pub fn decode_job_request(bytes: &[u8]) -> Result<JobRequest, SubmissionDecodeEr
     serde_json::from_slice(bytes).map_err(|_| SubmissionDecodeError::InvalidRequest)
 }
 
-/// Strictly decode a bounded Stage 3 response without converting numeric
+/// Strictly decode a bounded submission response without converting numeric
 /// parameter values through `serde_json::Value` or floating point.
 pub fn decode_submission_json<T: DeserializeOwned>(
     bytes: &[u8],

@@ -1,6 +1,6 @@
 #![expect(
     clippy::unwrap_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 use dissect3d_api::{decode_result_manifest, validate_result_filename};
 use serde_json::{Value, json};

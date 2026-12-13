@@ -230,7 +230,7 @@ pub(super) fn check_growth_capacity<'i>(
         |row| row.get(0),
     ))?;
     // Lifetime job bindings: submission and retry bindings share one cap
-    // (2026-11-17 user-confirmed E2); neither is ever evicted.
+    // and both are retained for replay.
     let bindings: i64 = sql(transaction.query_row(
         "SELECT (SELECT count(*) FROM submission_bindings)+(SELECT count(*) FROM retry_bindings)",
         [],

@@ -1,5 +1,4 @@
-//! Bounded safe-read reconnect for polling observation (`FEAT-06a`,
-//! `CT-CLI-SURFACE §2` `CR-CS-05`).
+//! Bounded reconnect for read-only job polling.
 //!
 //! A reconnect attempt re-runs protected discovery and credential binding off
 //! the async executor, pins the engine to the initial session's

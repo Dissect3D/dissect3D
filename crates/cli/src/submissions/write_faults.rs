@@ -1,4 +1,4 @@
-//! Test-only durable-write fault seam for recovery records (`WE-S18`, `WE-P11.2`).
+//! Test-only durable-write faults for recovery records.
 //!
 //! The armed fault is thread-local and fires once, on the `nth_write`
 //! recovery-record write made by this thread. Only writes that pass

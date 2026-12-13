@@ -1,4 +1,4 @@
-//! Durable accelerator allocations and unload membership (CR-SM-03).
+//! Durable accelerator allocations and unload membership.
 //!
 //! Job-bound allocations share the attempt's launch identity. Standalone idle
 //! grants carry their own. Discrete grants use a private physical key and
@@ -11,14 +11,14 @@ use crate::domain::resources::{
 };
 use dissect3d_api::MemoryModel;
 
-/// Concurrently held standalone idle grants per isolated host (S-07, S-09).
+/// Concurrently held standalone idle grants per isolated host.
 pub(crate) const MAX_STANDALONE_ALLOCATIONS: i64 = 2;
 /// Allocations bound to one unload receipt.
 pub(crate) const MAX_UNLOAD_MEMBERS: usize = 2;
 /// Most rows one recovery read returns.
 pub(crate) const RECOVERY_PAGE: usize = 32;
 
-/// Create the allocation and unload-membership tables in consolidated v1.
+/// Create the allocation and unload-membership tables during Store initialization.
 pub(super) fn add_allocation_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     sql(tx.execute_batch(
         "CREATE TABLE accelerator_allocations (
@@ -102,7 +102,7 @@ impl AllocationId {
     }
 }
 
-/// Fresh evidence for one device of a job dispatch (CR-RM-01).
+/// Fresh evidence for one device of a job dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DispatchEvidence {
     /// The canonical model the job loads.
@@ -166,7 +166,7 @@ pub(crate) struct AllocationRecovery {
     pub(crate) state: &'static str,
     pub(crate) launch_nonce: Option<[u8; 16]>,
     pub(crate) launch_identity: Option<dissect3d_platform::WorkerIdentity>,
-    /// A sealed occupied anchor exists (T-05 may reuse it after restart).
+    /// A sealed occupied anchor exists for restart recovery.
     pub(crate) anchored: bool,
     pub(crate) locator: RelativePath,
     /// The original grant and evidence used for recovery.
@@ -517,7 +517,7 @@ fn unified_observed(evidence: &CleanupEvidence, slot: &str) -> bool {
 
 /// The reclaimed free bytes, if `sample` is a qualifying reading of the
 /// grant's own GPU: same physical key and total, and free within
-/// `min(64 MiB, total / 20)` of the baseline (CR-RM-01).
+/// `min(64 MiB, total / 20)` of the baseline.
 fn reclaimed_free(
     key: &str,
     baseline_total: Option<i64>,
@@ -653,7 +653,7 @@ impl Store {
         }
         self.allocation(|reply| AllocationCommand::Recovery(after, limit, reply))
     }
-    /// One unreleased allocation, as recovery reads it (T-06 releases).
+    /// Read one unreleased allocation before reconciling cleanup.
     pub(crate) fn unreleased_allocation(
         &self,
         allocation: AllocationId,
@@ -886,7 +886,7 @@ fn anchor(
 
 /// Allocation-only release of a standalone grant. A released grant that no
 /// receipt names is deleted in the same transaction; members are retained,
-/// and the unfinished receipts naming them are settled in it (T-06).
+/// and the transaction settles their unfinished receipts.
 fn release_idle(
     db: &mut Connection,
     id: &AllocationId,
@@ -1103,7 +1103,7 @@ fn recovery_page(
 }
 
 /// The unreleased evidence-backed grant of one job attempt, as restart
-/// recovery needs it (FEAT-07b T-05).
+/// recovery needs it.
 pub(super) fn held_job_grant(
     db: &Connection,
     attempt_id: &str,
@@ -1161,7 +1161,7 @@ pub(super) fn held_job_grant(
 }
 
 /// Bind an unload receipt's immutable original membership, in the caller's
-/// receipt transaction (CT-OPERATIONS ยง2). Members are held standalone
+/// receipt transaction. Members are held standalone
 /// grants; they are retained with the receipt.
 pub(super) fn bind_unload_members(
     tx: &Transaction<'_>,
@@ -1197,11 +1197,10 @@ pub(super) fn bind_unload_members(
     Ok(())
 }
 
-/// Test-support accounting idle (`--fixture-hold-idle-loaded`, FEAT-07b
-/// T-06): in the caller's unload acceptance transaction, retain the released
-/// grant of an attempt whose cleanup is already confirmed as a standalone
-/// row, so the receipt can name it. The row binds the attempt's recorded,
-/// already-exited launch identity (its nonce included) and is labelled
+/// For `--fixture-hold-idle-loaded`, retain the released grant of an
+/// attempt with confirmed cleanup as a standalone row in the unload
+/// acceptance transaction so the receipt can name it. The row binds the
+/// recorded launch identity of the exited worker (its nonce included) and is labelled
 /// `accounting:` in `profile_ref`; no live tree or new identity is minted.
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn seed_accounting(

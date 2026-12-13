@@ -4,8 +4,7 @@
 //!
 //! `DISSECT3D_TEST_PACKAGE_CLOSURE=<dir with one *.tar.gz and *.whl>`
 //!
-//! Extraction here is test scaffolding. It selects no package format
-//! (`ENG-016` stays open) and proves no model inference.
+//! The test extracts the archives to exercise runtime sealing and publication.
 use super::realizer::{StagedRuntime, StagingDir, run_verify_probes};
 use crate::support::declarations::VerifyProbe;
 use dissect3d_platform::preparation_files::publish_immutable_dir;

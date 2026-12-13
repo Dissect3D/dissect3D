@@ -76,8 +76,8 @@ pub(super) fn setup(
 }
 
 /// Persist the active credential after the engine returned an enrollment
-/// receipt. Under `CR-CS-01`, an execution-access save failure reports exit
-/// `19` `recovery_storage_failed` with `accepted: true` and `receipt_confirmed: true`.
+/// receipt. An execution-access save failure reports exit `19` and
+/// `recovery_storage_failed` with `accepted: true` and `receipt_confirmed: true`.
 pub(super) fn save_after_enroll(
     credential: &ProfileCredential,
     receipt: &dissect3d_api::EnrollmentReceipt,
@@ -101,7 +101,7 @@ pub(super) fn save_after_enroll(
 
 /// Save the pending credential before enrollment. A credential retained from
 /// an earlier attempt may already have been enrolled, so its save failure is
-/// "acceptance unknown" (`CSD-05`); a fresh one keeps the connection mapping.
+/// "acceptance unknown". A fresh credential uses the connection error mapping.
 pub(super) fn save_before_enroll(
     credential: &ProfileCredential,
     reused: bool,

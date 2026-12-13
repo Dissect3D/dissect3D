@@ -1,5 +1,4 @@
-//! Test-only native witness controls for FEAT-06a S-17 (feature
-//! `native-test-hooks`; absent from ordinary builds).
+//! Native polling test controls gated by `native-test-hooks`.
 //!
 //! [`NativeWitness`] is a file side channel in a private directory named by
 //! `DISSECT3D_NATIVE_WITNESS_DIR`. The witness CLI and its `Esc` reader write

@@ -27,7 +27,7 @@ from .protocol import (
     read_frame,
 )
 
-# CT-JOB-LIFECYCLE bounds every uploaded input received by the worker.
+# Apply the submission size limit again at the worker boundary.
 MAX_INPUT_BYTES = 268_435_456
 MAX_ADAPTER_SOURCE_BYTES = 1_048_576
 

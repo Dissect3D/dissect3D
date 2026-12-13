@@ -1,5 +1,4 @@
-//! Console interrupt delivery setup (`WE-P08.5`) and the interactive `Esc`
-//! terminal boundary (`FEAT-06a` `C-01`).
+//! Console interrupt delivery and interactive `Esc` input.
 //!
 //! On Windows, a child process started with `CREATE_NEW_PROCESS_GROUP` inherits
 //! the `ENABLE_IGNORE_CTRL_C` console flag. Calling `SetConsoleCtrlHandler(None, FALSE)`

@@ -1,9 +1,9 @@
-//! WE-P07/4 restart reconciliation (user decision 2026-11-24): attempts of a
+//! Restart reconciliation covers attempts of a
 //! dead engine instance, their recorded launch identities and real processes.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::AttemptRef;
 #[cfg(target_os = "linux")]
@@ -13,7 +13,7 @@ use super::execution_page_tests::reopen;
 use super::launch_identity::LaunchRecord;
 use super::launch_identity_tests::launched;
 use super::retry_tests::{accept, db, dispatch};
-// Only the non-macOS durable-cancellation case authorizes (WE-005, D-2).
+// Only the non-macOS durable-cancellation test needs execution grants.
 #[cfg(not(target_os = "macos"))]
 use super::retry_tests::authorize;
 use super::*;
@@ -52,7 +52,7 @@ fn linux_identity(pid: u32) -> ProcessIdentity {
     }
 }
 
-// macOS confirms only from a guardian verdict (WE-005, CR-WK-01, D-2); its
+// macOS requires a guardian verdict to confirm cleanup. Its
 // counterpart is `recovery_verdict_tests`.
 #[cfg(not(target_os = "macos"))]
 #[test]
@@ -114,7 +114,7 @@ fn an_attempt_without_a_recorded_identity_keeps_its_holds_as_a_fault() {
     assert_eq!(facts(&f, &attempt).4, 1);
 }
 
-// macOS confirms only from a guardian verdict (WE-005, CR-WK-01, D-2); its
+// macOS requires a guardian verdict to confirm cleanup. Its
 // counterpart is `recovery_verdict_tests`.
 #[cfg(not(target_os = "macos"))]
 #[test]

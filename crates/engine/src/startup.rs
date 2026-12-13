@@ -118,7 +118,7 @@ pub async fn run_selection_test_engine(data_root: &Path) -> Result<(), StartupEr
     run_engine_with_catalog(data_root, catalog, ResourceMonitor::disabled()).await
 }
 
-/// `test-support` resource options of the execution host (FEAT-07a). With
+/// `test-support` resource options of the execution host. With
 /// no `probe_cmd`, the host probes natively by re-executing itself.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default)]
@@ -177,7 +177,7 @@ impl ExecutionResourceConfig {
     }
 }
 
-/// FEAT-15 `test-support` adapter host options (`C-06`). The normal engine
+/// Adapter host options for `test-support`. The normal engine
 /// has none of them and keeps an empty catalog.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default)]
@@ -288,9 +288,8 @@ pub async fn run_submission_test_engine(data_root: &Path) -> Result<(), StartupE
     result
 }
 
-/// Isolated execution host backed by the explicitly prepared r2 package
-/// (WE-P06/WE-P09): prepared admission plus the controller, so accepted jobs
-/// dispatch to the contained r2 worker. Never the normal composition.
+/// Isolated execution host that admits jobs against the prepared r2 package
+/// and dispatches them to the contained r2 worker.
 #[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine(data_root: &Path) -> Result<(), StartupError> {
     run_execution_test_engine_with_holds(
@@ -311,9 +310,7 @@ pub async fn run_execution_test_engine_with_holds(
         .await
 }
 
-/// Isolated execution host with explicit host-side `test-support` holds
-/// (`WE-P09`, `fixture-contract.md`) and resource options (FEAT-07a). Never
-/// available in normal builds.
+/// Isolated execution host with `test-support` hold and resource options.
 #[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine_with_config(
     data_root: &Path,
@@ -329,8 +326,8 @@ pub async fn run_execution_test_engine_with_config(
     .await
 }
 
-/// Isolated execution host with the FEAT-15 adapter options (`C-06`): the
-/// r2 fixture plus explicitly loaded catalog packages and Python profiles.
+/// Isolated execution host with the r2 fixture and optional catalog packages
+/// and Python adapter profiles.
 #[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine_with_adapters(
     data_root: &Path,
@@ -359,7 +356,7 @@ pub async fn run_execution_test_engine_with_polling_fixture(
     run_execution_test_engine_with_http_fixture(data_root, holds, resources, adapters, kind).await
 }
 
-/// The FEAT-06a S-17 native witness host: the accepted polling-contract
+/// The native witness host provides the polling-contract
 /// trace plus a receipt gate on committed submissions and a worker gate
 /// before every attempt, both released by files in the private root.
 #[cfg(feature = "test-support")]
@@ -377,8 +374,8 @@ pub async fn run_execution_test_engine_with_native_witness_gates(
     .await
 }
 
-/// The separate FEAT-06a S-16 comparison-control host: the default execution
-/// fixture with the `polling_conflict_fixture` script from the private root.
+/// The polling comparison host runs the default execution fixture with the
+/// `polling_conflict_fixture` script from the private root.
 #[cfg(feature = "test-support")]
 pub async fn run_execution_test_engine_with_polling_conflict_fixture(
     data_root: &Path,
@@ -595,14 +592,14 @@ async fn run_engine_inner(
         .map_err(|_| StartupError::Root)?;
     let identity = store.identity().map_err(|_| StartupError::Store)?;
     // The first observation exists before readiness; a failed or hung probe
-    // is recorded as `probe_failed` and never stops startup (C-01).
+    // is recorded as `probe_failed` and never stops startup.
     resources.refresh().await;
     let service_root =
         OwnedRoot::open(data_root, RootPurpose::EngineData).map_err(|_| StartupError::Root)?;
     let bootstrap = BootstrapListener::bind(&service_root, identity.instance_id.as_str())
         .map_err(|_| StartupError::Bootstrap)?;
     let bootstrap_endpoint = discovery_bootstrap(bootstrap.endpoint())?;
-    // Only an explicit execution test host may withhold acknowledgements (WE-P11.1).
+    // Only an explicit execution test host may withhold acknowledgements.
     #[cfg(feature = "test-support")]
     let ack = match &composition {
         Composition::Execution(_, holds, ..) if holds.drop_authorization_acks > 0 => {
@@ -615,12 +612,12 @@ async fn run_engine_inner(
     #[cfg(not(feature = "test-support"))]
     let ack = crate::bootstrap::AckPolicy::Deliver;
     // Resource-management reauthorization is offered only where
-    // `models.unload` is served: the explicit execution host (FEAT-07a C-03).
+    // `models.unload` is served: the explicit execution host.
     #[cfg(feature = "test-support")]
     let resource_management = matches!(composition, Composition::Execution(..));
     #[cfg(not(feature = "test-support"))]
     let resource_management = false;
-    // The execution controller, when this host composes one (WE-P07/3).
+    // The execution controller, when this host composes one.
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
     let server = match composition {
         Composition::Catalog(catalog) => {
@@ -690,7 +687,7 @@ async fn run_engine_inner(
                 OwnedRoot::open(data_root, RootPurpose::EngineData)
                     .map_err(|_| StartupError::Root)?,
             );
-            // WE-P07/4: earlier workers are reconciled before any dispatch.
+            // Earlier workers are reconciled before any dispatch.
             let recovery_store = store.clone();
             let recovery_root = Arc::clone(&attempts_root);
             let recovered = tokio::task::spawn_blocking(move || {
@@ -705,7 +702,7 @@ async fn run_engine_inner(
             } else {
                 crate::execution::loaded::LoadedWorkers::default()
             });
-            // FEAT-07b T-05: unresolved discrete holds stay tracked, at the
+            // Unresolved discrete holds stay tracked, at the
             // current ordinal of their own GPU, and blocked until released.
             restore_holds(&recovered.holds, &loaded, &resources);
             let idle_profile = crate::execution_fixture::idle_tree::profile(&fixture);
@@ -760,7 +757,7 @@ async fn run_engine_inner(
                 }
             }
             let refresh_root = Arc::clone(&attempts_root);
-            // FEAT-06a S-17: only the native witness host gates attempts.
+            // Only the native witness host gates attempts.
             let gates = matches!(polling, PollingHttpFixture::Witness(_))
                 .then(|| Arc::clone(&attempts_root));
             let gate = device.clone().map(|(device_id, required_vram_bytes)| {
@@ -794,7 +791,7 @@ async fn run_engine_inner(
             handle.adopt_holds(recovered.holds);
             let handle = Arc::new(handle);
             execution = Some(Arc::clone(&handle));
-            // FEAT-06a S-16: only a polling-contract host with a probe serves
+            // Only a polling-contract host with a probe serves
             // the one-shot refresh request.
             if matches!(polling, PollingHttpFixture::Contract(_)) && config.probe_cmd.is_some() {
                 let _ = crate::execution::polling_refresh::spawn(
@@ -849,7 +846,7 @@ async fn run_engine_inner(
         trust_anchor_sha256: ca_sha256.to_vec(),
     };
     let encoded = serde_json::to_vec(&discovery).map_err(|_| StartupError::Discovery)?;
-    // Never publish a record that clients must refuse to read (CSC-006).
+    // Validate the discovery record before publishing it so clients can connect.
     if encoded.len() > MAX_DISCOVERY_BYTES {
         return Err(StartupError::Discovery);
     }
@@ -924,7 +921,7 @@ async fn run_engine_inner(
         _ => Instant::now(),
     };
     let _ = stop_http.send(drain_deadline);
-    // WE-005: running attempts stop within the same core deadline, before
+    // Running attempts stop within the same core deadline, before
     // the final store/session completion. An early end (HTTP failure) still
     // stops them, with a fresh bounded deadline; its result is an error anyway.
     let execution_stop = match &execution {
@@ -965,7 +962,7 @@ async fn run_engine_inner(
             Err(StartupError::Runtime)
         }
     });
-    // Uncertain worker cleanup is never a clean shutdown (WE-005).
+    // Uncertain worker cleanup is never a clean shutdown.
     let result = result.and(
         if execution_stop == crate::execution::controller::ShutdownOutcome::Clean {
             Ok(())
@@ -1035,9 +1032,9 @@ enum LifetimeEnd {
 }
 
 /// Reconstruct the projection of holds restart reconciliation left
-/// unresolved (FEAT-07b T-05): tracked memory at the GPU's current ordinal,
-/// unconfirmed cleanup (unattributed if the GPU is absent), and a recorded reclamation fault on the GPU. The
-/// Store excludes their devices independently of this view.
+/// unresolved. Track memory at the GPU's current ordinal, unconfirmed cleanup
+/// (unattributed if the GPU is absent), and the GPU's reclamation fault.
+/// The Store excludes held devices independently of this view.
 fn restore_holds(
     holds: &[crate::execution::recovery::UnresolvedHold],
     loaded: &crate::execution::loaded::LoadedWorkers,

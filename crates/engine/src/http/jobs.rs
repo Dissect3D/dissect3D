@@ -27,9 +27,9 @@ pub(super) fn routes() -> Router<Arc<ServiceState>> {
         .route("/v1/jobs/{job_id}/retry", post(retry))
 }
 
-/// WE-001 negotiation: `Ok(true)` for exactly one `Dissect3D-Job-Contract:
-/// we-0.1`, `Ok(false)` without the header, and 409 `incompatible_contract`
-/// for anything else.
+/// Execution negotiation accepts one `Dissect3D-Job-Contract` header with value
+/// `we-0.1`. A missing header yields `Ok(false)`. All other values and repeated
+/// headers yield `409 incompatible_contract`.
 pub(super) fn negotiated(headers: &axum::http::HeaderMap) -> Result<bool, SubmissionError> {
     let mut values = headers.get_all(JOB_CONTRACT_HEADER).iter();
     match (values.next(), values.next()) {
@@ -90,7 +90,7 @@ async fn json_body(request: Request<Body>) -> Result<axum::body::Bytes, Submissi
     }
 }
 
-/// The closed WE-003 control body: exactly api 1.0 and no required features.
+/// The control body accepts API 1.0 with an empty required-feature list.
 fn control_body(bytes: &[u8]) -> Result<(), SubmissionError> {
     let body: ExecutionControlRequest = dissect3d_api::decode_submission_json(bytes, 65_536)
         .map_err(|_| SubmissionError::from(ErrorCode::InvalidRequest))?;
@@ -127,7 +127,7 @@ fn accepted(receipt: ExecutionAcceptance) -> Response {
 }
 
 /// Negotiated submission: a fresh execution request, or the exact replay of
-/// an original Stage 3 body's retained binding. The controller is woken
+/// a legacy submission body's retained binding. The controller is woken
 /// after acceptance; a replay changes nothing.
 async fn submit_execution(
     state: &ServiceState,
@@ -412,7 +412,7 @@ pub(super) fn error(problem: SubmissionError) -> Response {
         | ErrorCode::CleanupUnconfirmed
         | ErrorCode::NotPrepared
         | ErrorCode::IncompatibleProfile
-        // C-07 gate tiers on an unprepared production selection.
+        // Qualification and compatibility tiers on an unprepared production selection.
         | ErrorCode::AcquisitionPrerequisiteMissing
         | ErrorCode::EvaluationConsentRequired
         | ErrorCode::IncompatibleContract
@@ -448,8 +448,8 @@ mod tests {
         }
     }
 
-    /// FEAT-08a C-07: a gate refusal on `POST /v1/jobs` (an unprepared
-    /// production selection) carries the same status as on `POST /v1/operations`.
+    /// An unprepared production selection gets the same qualification or
+    /// compatibility refusal on job submission and operation creation.
     #[test]
     fn gate_refusals_share_the_operations_status_mapping() {
         use crate::preparation::gate::GateError;
@@ -477,8 +477,8 @@ mod tests {
         }
     }
 
-    /// WE-007: uncertain cleanup blocks conflicting work, so it is a 409 conflict
-    /// next to the other retry refusals (`cleanup_unconfirmed` user-confirmed 2026-11-17).
+    /// Unconfirmed cleanup blocks conflicting work. Retry reports
+    /// `409 cleanup_unconfirmed`.
     #[test]
     fn retry_refusals_map_to_conflict() {
         use dissect3d_api::ErrorCode;

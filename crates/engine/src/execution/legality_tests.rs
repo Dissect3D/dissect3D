@@ -1,4 +1,4 @@
-//! WE-P04 session legality (WC-001/003, WE-004). Pure, in memory.
+//! In-memory tests for worker session legality.
 use super::legality::*;
 use crate::worker_protocol::tests::{ATT, GRT, JOB, SES, frame, hello_payload};
 use crate::worker_protocol::{

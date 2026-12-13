@@ -73,9 +73,8 @@ pub(crate) struct CandidateReport {
     pub(crate) files: Vec<CandidateFile>,
 }
 
-/// The only facts kept from a declared failure's untrusted `code`
-/// (`CR-WK-02`, `CR-WK-03`, `CR-WK-06`): typed accelerator, fallback and
-/// offline failures; any other text is discarded.
+/// A declared failure's untrusted `code` is reduced to a typed accelerator,
+/// fallback or offline failure. All other text is discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerFailureCode {
     OutOfMemory,
@@ -447,8 +446,7 @@ pub(crate) enum EngineCommand {
     Load {
         resolution_handle: String,
         grant_id: String,
-        /// The one accelerator the worker may use (CR-WK-02); omitted when
-        /// the attempt holds no accelerator.
+        /// The one accelerator the worker may use, if the attempt holds a grant.
         device_grant: Option<DeviceGrant>,
     },
     Execute {

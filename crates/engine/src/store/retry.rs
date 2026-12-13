@@ -1,4 +1,4 @@
-//! WE-003 exact linked retry: bounded caller preparation and actor-only acceptance.
+//! Exact linked retry with bounded preparation and actor-only acceptance.
 //!
 //! Order matches submission. A retained retry binding is decided first (same
 //! source replays, another source conflicts) and never allocates a sequence,

@@ -1,4 +1,4 @@
-//! Supervised worker execution (WE-P04, WE-P06). Prepared catalog selections
+//! Supervised worker execution. Prepared catalog selections
 //! can dispatch through the controller. The empty normal catalog stays idle.
 //!
 //! `legality` is the pure session state machine, `progress` the pure
@@ -15,10 +15,10 @@ pub(crate) mod holds;
 pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
-// FEAT-06a S-16 inventory refresh request; only the polling-contract host.
+// Inventory refresh request for the polling-contract host.
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_refresh;
-// FEAT-06a S-17 receipt and worker gates; only the native witness host.
+// Receipt and worker gates for the native witness host.
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_receipt_fixture;
 pub(crate) mod production_source;

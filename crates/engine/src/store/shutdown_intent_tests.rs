@@ -1,4 +1,4 @@
-//! WE-P07/3 durable engine-shutdown stop intent (2026-11-24). The shutdown
+//! Durable engine-shutdown stop intent. The shutdown
 //! barrier transaction marks every running attempt with engine-shutdown stop
 //! intent, keeps an earlier user cancellation and queued work as they are,
 //! and is serialized with publication inside the Store. Restart after a
@@ -6,7 +6,7 @@
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::AttemptRef;
 use super::execution_page_tests::reopen;

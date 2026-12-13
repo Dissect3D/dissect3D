@@ -199,7 +199,7 @@ pub(super) fn stop(
     };
     // Persist the target and key before sending the mutation request. A retry
     // can then only recover this exact operation for this exact process. A
-    // reused record's key may already have reached the engine (`CSD-05`).
+    // reused record's key may already have reached the engine.
     let record = if reusable.is_some() {
         StopRecord::PossiblySent
     } else {
@@ -281,8 +281,7 @@ pub(super) fn stop(
 
 /// Mark the stop complete once process exit is confirmed and persist it. Every
 /// confirmed-exit path goes through here, so a local save failure still
-/// reports `process_exit_confirmed: true` (`CSC-005`: process exit and receipt
-/// are reported separately; `CS-S15`).
+/// reports `process_exit_confirmed: true` independently of receipt status.
 pub(super) fn record_confirmed_exit(
     pending: &mut PendingStop,
     save: impl FnOnce(&PendingStop) -> Result<(), ConnectionError>,
@@ -426,8 +425,8 @@ fn new_stop_key() -> Result<IdempotencyKey, CommandError> {
     IdempotencyKey::parse(key).map_err(|_| invalid_error())
 }
 
-/// Fresh-record form used by the protected S-CR01-4 guard: a record created
-/// by this invocation that fails to save before its request is sent.
+/// Classify a failed pre-send save for a new shutdown record.
+/// Used by the exit-code checks in `exit_rule_regressions.rs`.
 #[cfg(test)]
 fn pending_stop_storage_error(pending: &PendingStop, process_exit_confirmed: bool) -> CommandError {
     stop_record_storage_error(pending, StopRecord::Fresh, process_exit_confirmed)

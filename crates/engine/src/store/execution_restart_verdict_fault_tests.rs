@@ -1,11 +1,11 @@
-//! WE-S21 (c), (d), (e) (WE-005, CT-WORKER §3 as amended by CR-WK-01;
-//! WE-P02.4) through real engine processes on macOS. Every case leaves the
-//! earlier attempt `interrupted` with a cleanup fault whose unreleased
+//! Engine process tests on macOS for invalid or missing guardian verdicts.
+//! Every case leaves the earlier attempt `interrupted` with a cleanup fault.
+//! Its unreleased
 //! reservation keeps any conflicting attempt from committing (unique index
 //! `resource_reservation_exclusive`):
-//! - (c) the guardian saw the held worker fork and recorded `FAULT`;
-//! - (d) a well-formed `CLEAN` record names another session nonce;
-//! - (e) a live survivor is ended at restart by its verified identity, yet
+//! - The guardian saw the held worker fork and recorded `FAULT`;
+//! - A well-formed `CLEAN` record names another session nonce;
+//! - A live survivor is ended at restart by its verified identity, yet
 //!   with no guardian record cleanup is still not confirmed.
 //!
 //! Each worker carries a run-scoped token in its argv (`--skip <token>`, which
@@ -15,7 +15,7 @@
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,
@@ -76,7 +76,7 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// A prepared r2 root, its enrolled client and this run's token.
+/// A Store root with the prepared execution fixture, its enrolled client and this run's token.
 struct Run {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -269,7 +269,7 @@ async fn assert_cleanup_fault(api: &Client, run: &Run, held: &Held, reason: &str
     assert!(!alive(&held.tree), "no recorded member is alive");
 }
 
-/// WE-S21 (c): the held worker forks a child in its own process group before
+/// The held worker forks a child in its own process group before
 /// the engine dies. The guardian kills the group but has seen the fork, so it
 /// records `FAULT`; restart keeps a cleanup fault.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -296,7 +296,7 @@ async fn macos_restart_with_a_fault_verdict_keeps_a_cleanup_fault() {
     assert_eq!(run_processes(&run.token), Vec::<u32>::new());
 }
 
-/// WE-S21 (d): the guardian is frozen and killed before it writes anything;
+/// The guardian is frozen and killed before it writes anything;
 /// a well-formed `CLEAN` record for the recorded worker but with the last
 /// nonce byte flipped is planted. A record for another session never
 /// confirms: restart keeps a cleanup fault.
@@ -347,9 +347,9 @@ async fn macos_restart_with_a_mismatched_clean_verdict_keeps_a_cleanup_fault() {
     assert_eq!(run_processes(&run.token), Vec::<u32>::new());
 }
 
-/// WE-S21 (e): the worker ignores control EOF (`survive_control_eof`) and the
+/// The worker ignores control EOF (`survive_control_eof`) and the
 /// guardian is frozen, then the engine dies; the orphaned-group SIGHUP ends
-/// the frozen guardian (D-1), so no record exists and the worker survives.
+/// the frozen guardian, so no record exists and the worker survives.
 /// Restart ends the survivor by its verified identity, and still keeps a
 /// cleanup fault: termination is not a guardian verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

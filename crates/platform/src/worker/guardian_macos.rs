@@ -2,8 +2,8 @@
 //!
 //! When the launch hands it a verdict directory, the guardian durably records
 //! its verdict for the observed worker and the attempt's session nonce
-//! before it reports on stdout and before it exits (WE-005, CR-WK-01), so a
-//! guardian that finished its cleanup has always left its record.
+//! before reporting on stdout and exiting. Restart recovery can then read the
+//! record even if the engine missed the report.
 use super::spawn_macos;
 use dissect3d_platform::{
     GUARDIAN_VERDICT_ENV, GuardianVerdictKind, GuardianVerdictRecord, ProcessIdentity,
@@ -116,7 +116,7 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } != 0 {
         return Err(());
     }
-    // SIGHUP at its default action too (D-1): an ignored SIGHUP inherited from
+    // Restore the default SIGHUP action. An ignored SIGHUP inherited from
     // the engine's parent would let the kernel's SIGCONT resume a guardian
     // frozen when its engine died, and it could then record CLEAN.
     // SAFETY: `action` is a fully initialized default disposition with an

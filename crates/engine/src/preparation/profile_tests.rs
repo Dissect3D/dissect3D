@@ -1,4 +1,4 @@
-//! Gate facts derive from the declared realization and asset closures (T-05).
+//! Gate facts derive from the declared realization and asset closures.
 
 use super::*;
 use crate::support::{ControlledPackage, DiscoveryLimits};
@@ -197,7 +197,7 @@ fn mps_profiles_stay_unassessed_and_split_providers_never_load() {
         facts.target.map(|target| target.accelerator),
         Some(TargetAccelerator::AppleMps)
     );
-    // C-03 declares no MI-015/MI-016 assessment source: fail closed.
+    // Without a compatibility assessment, admission must refuse MPS.
     assert!(!facts.mps_assessment_permits);
     assert!(!facts.known_incompatibility);
     assert!(

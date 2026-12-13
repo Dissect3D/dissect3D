@@ -1,5 +1,5 @@
 //! `auth authorize --execution-access`: explicit same-client native
-//! reauthorization (`WE-006`) and `CR-CS-01` exit classification.
+//! reauthorization and exit handling for failed local saves.
 
 use super::*;
 use crate::connection::ControlLease;

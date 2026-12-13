@@ -41,7 +41,7 @@ impl JobsService {
         }
         Ok(snapshot)
     }
-    /// Execution-aware snapshot (WE-001/WE-002), creator-scoped. Another
+    /// Execution-aware snapshot, creator-scoped. Another
     /// creator's job is indistinguishable from a missing one. A queued job's
     /// blocker is the controller's, never a static answer.
     pub(crate) async fn execution_show(

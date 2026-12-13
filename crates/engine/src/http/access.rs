@@ -185,9 +185,8 @@ async fn authorize(
     {
         return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
     }
-    // `POST /v1/operations` checks its exact grant per kind after strict
-    // decoding (FEAT-07a C-03); a caller holding neither kind's grant is
-    // refused here, before any body is read.
+    // Reject callers with neither grant before reading the body. The
+    // operations route checks the specific grant once it knows the kind.
     if request.method() == Method::POST
         && request.uri().path() == "/v1/operations"
         && !holds("engine.shutdown")
@@ -310,10 +309,9 @@ fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
-/// Mutations that can commit durably before their reply: job submission,
-/// cancellation and linked retry, and every operation kind (CT-OPERATIONS:
-/// durable commit before acknowledgement). Their outcome is never replaced by
-/// a fabricated rejection (WE-P06/5).
+/// Job submission, cancellation, linked retry and all operation kinds can
+/// commit before replying. Wait for their outcome so a timeout cannot falsely
+/// report that a committed mutation was rejected.
 fn commit_capable(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && (path == "/v1/jobs"
@@ -493,7 +491,7 @@ async fn info(
         .unwrap_or_default();
     info.resources = Some(state.resources.snapshot(&tracked));
     if state.execution.is_some() {
-        // Old Stage 3 clients refuse a dispatching engine (WE-001).
+        // Submission-only clients refuse an engine that dispatches jobs.
         if let Some(submission) = info.submission.as_mut() {
             submission.dispatch_enabled = true;
         }

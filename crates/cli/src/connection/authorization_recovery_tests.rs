@@ -233,7 +233,6 @@ fn missing_profile_credential_is_refused_before_any_record_write() {
     assert!(profile.read_execution_authorization().unwrap().is_none());
 }
 
-// 2026-11-17 item 7: the proof is bound to the handle, not the directory.
 #[test]
 fn a_second_handle_to_the_same_profile_directory_is_refused() {
     let temp = tempfile::tempdir().unwrap();
@@ -253,7 +252,6 @@ fn a_second_handle_to_the_same_profile_directory_is_refused() {
     assert!(profile.read_execution_authorization().unwrap().is_none());
 }
 
-// 2026-11-17 confirmed rule D: supersession on credential change.
 fn other_client(state: &str) -> ProfileCredential {
     let (installation, _) = ids();
     super::execution_tests::credential(

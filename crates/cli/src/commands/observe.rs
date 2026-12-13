@@ -33,7 +33,7 @@ pub(crate) const MAX_OBSERVE_TIMEOUT_MS: u64 = 86_400_000;
 const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 
-/// Validated finite observation deadline (`1,000..=86,400,000` ms, `CR-CS-03`).
+/// Validated finite observation deadline (`1,000..=86,400,000` ms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ObserveTimeout(Duration);
 
@@ -501,7 +501,7 @@ pub(crate) fn validate_snapshot(
     }
 }
 
-/// CR-JL-03: at an equal revision only a queued job's `summary.blockers` may
+/// At an equal revision only a queued job's `summary.blockers` may
 /// change. The whole typed snapshot is compared after taking the previous
 /// blockers, so every other field, including any added later, stays covered
 /// by the derived equality.

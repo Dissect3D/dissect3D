@@ -1,4 +1,4 @@
-//! T-10 normal binary command-line isolation.
+//! The normal binary rejects test-only launch arguments.
 use dissect3d_api::{BootstrapAddress, DiscoveryRecord, EnrollmentReceipt, decode_json};
 use dissect3d_platform::{BootstrapEndpoint, connect_bootstrap, current_owner_identity};
 use serde_json::{Value, json};

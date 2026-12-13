@@ -1,8 +1,6 @@
-//! 2026-11-24 regression (found during WE-P07): only `POST /v1/jobs` was
-//! treated as commit-capable. A linked retry or a cancellation can commit
-//! durably before its reply, so a slow one was answered with a fabricated
-//! retryable `busy` (WE-P06/5: never fabricate after a possibly committed
-//! mutation), and every `/v1/jobs*` diagnostic was labeled `other`.
+//! Submission, linked retry and cancellation can commit before replying.
+//! These regressions cover timeout handling for commit-capable job mutations
+//! and route-specific diagnostics for `/v1/jobs` and its subroutes.
 use super::*;
 
 #[test]

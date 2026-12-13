@@ -1,7 +1,7 @@
-"""Unit tests for the Dissect3D model conformance kit (FEAT-15 T-09).
+"""Unit tests for the Dissect3D model conformance kit.
 
-These run without an engine build. The outside-in runs over the real engine are
-the FEAT-15 acceptance scenarios S-06..S-08.
+These tests run without an engine build. They check the kit in isolation
+and do not establish that an adapter works with a running engine.
 """
 
 import hashlib

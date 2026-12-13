@@ -185,12 +185,10 @@ fn has_applicable_job_evidence(model: &Value, profile: &Value, runtime_ref: &str
         })
 }
 
-/// Declaration facts of one runtime (and model, for model operations).
-/// Declaration facts from the runtime's closed realization (C-03) and, for a
-/// model, its asset closures. A runtime without a realization is a CPU-only
-/// profile. C-03 declares no MI-015/MI-016 assessment or known-incompatibility
-/// source, so no MPS profile is permitted and none is marked incompatible
-/// here (fail closed until a per-model source is specified).
+/// Facts from the runtime's realization and, for model operations, its asset
+/// closures. A runtime without a realization permits CPU only. Both MPS
+/// assessment and known incompatibility default to false until those facts
+/// have a declaration source.
 fn runtime_facts(runtime: &RuntimeRecord, model: Option<&ModelRecord>) -> ProfileFacts {
     use crate::support::declarations::{
         AccessPrerequisite as Declared, DeclaredAccelerator, DeclaredArch, DeclaredOs,

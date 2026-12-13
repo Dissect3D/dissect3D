@@ -1,11 +1,11 @@
-//! FEAT-07b T-05 restart reconciliation of unresolved discrete holds and the
-//! atomic late cleanup (AC-03, CR-RM-01/02), on disposable stores only. The
+//! Restart reconciliation of unresolved discrete accelerator holds and
+//! atomic release after cleanup confirmation on disposable Stores. The
 //! native verdict comes from restart reconciliation of a recorded test
 //! identity (no such process exists); memory samples are constructed.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::allocations::DispatchEvidence;
 #[cfg(not(target_os = "macos"))]

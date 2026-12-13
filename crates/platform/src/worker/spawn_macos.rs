@@ -83,7 +83,7 @@ pub(super) fn spawn(
     unsafe {
         libc::sigemptyset(&mut defaults);
         libc::sigaddset(&mut defaults, libc::SIGCHLD);
-        // D-1: an inherited ignored SIGHUP never survives into the child.
+        // Restore the default SIGHUP action in the child.
         libc::sigaddset(&mut defaults, libc::SIGHUP);
         libc::sigemptyset(&mut mask);
     }

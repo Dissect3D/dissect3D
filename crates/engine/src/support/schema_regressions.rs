@@ -1,4 +1,4 @@
-// Separate SD-C03 defect regressions; protected fixture bytes remain unchanged.
+// Parameter schema regressions for value constraints and reference expansion.
 fn catalog_with_parameter_schema(
     property: Value,
     definitions: Value,

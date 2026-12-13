@@ -1,4 +1,4 @@
-//! Bounded diagnostic capture, separate from the control channel (WE-004).
+//! Bounded diagnostic capture, separate from the control channel.
 //!
 //! Worker stdout/stderr bytes are counted and retained locally up to
 //! `DIAGNOSTIC_BYTES_MAX` per attempt, then truncated with a marker. They are

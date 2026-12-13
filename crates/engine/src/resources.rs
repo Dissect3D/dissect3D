@@ -1,10 +1,9 @@
-//! Accelerator inventory and device health (FEAT-07a C-01, C-02, Behaviour
-//! rules 1, 2 and 4).
+//! Accelerator inventory and device health.
 //!
 //! [`ResourceMonitor`] owns the last probe observation and per-device health.
 //! Probes run one at a time through a single slot; [`refresh`] moves that work
 //! off the async executor and [`fresh_sample`] takes private evidence from its
-//! own child within an absolute deadline (FEAT-07b T-01). No lock is held
+//! own child within an absolute deadline. No lock is held
 //! across `.await`.
 //!
 //! [`refresh`]: ResourceMonitor::refresh
@@ -110,8 +109,8 @@ impl Inventory {
             ProbeOutcome::Report(report) => {
                 self.probe_status = report.status;
                 self.probe_error_code = None;
-                // A fresh successful observation restores health (rule 4),
-                // but never a mark made while this probe was running.
+                // A successful probe can clear older health marks, but not a
+                // concurrent fault or an unresolved reclamation failure.
                 let previous = std::mem::take(&mut self.devices);
                 self.devices = report
                     .devices
@@ -147,8 +146,8 @@ impl Inventory {
             ProbeOutcome::Failed(code) => {
                 self.probe_status = ProbeStatus::ProbeFailed;
                 self.probe_error_code = Some(code);
-                // Known devices stay listed; none remains vouched for as
-                // healthy, and unhealthy ones stay unhealthy (rule 4).
+                // Keep known devices visible. A failed probe invalidates a
+                // healthy reading without erasing an existing device fault.
                 for device in &mut self.devices {
                     if device.health != DeviceHealth::Unhealthy {
                         device.health = DeviceHealth::ProbeFailed;
@@ -205,7 +204,7 @@ impl ResourceMonitor {
         &self.policy
     }
 
-    /// The `resource_management` block of `GET /v1/info` (C-02).
+    /// The `resource_management` block of `GET /v1/info`.
     pub(crate) fn capability(&self) -> ResourceManagementCapability {
         ResourceManagementCapability {
             contract_version: RESOURCE_MANAGEMENT_CAPABILITY_VERSION.to_owned(),
@@ -277,7 +276,7 @@ impl ResourceMonitor {
     }
 
     /// A fresh sample of the selected device from a probe child started for
-    /// this call, never a shared or earlier observation (FEAT-07b T-01). The
+    /// this call, never a shared or earlier observation. The
     /// slot wait and the child share the absolute `deadline`; at the deadline
     /// the caller gets [`SampleError::Timeout`] and any later reading is
     /// discarded. A child still running then keeps the slot until its bounded
@@ -430,9 +429,8 @@ impl ResourceMonitor {
         }
     }
 
-    /// The Store released the reclamation hold on `physical_id` (FEAT-07b
-    /// T-05): its fault no longer follows the GPU, and a device unhealthy
-    /// only for that reason is healthy again. Another mark stays.
+    /// Clear the reclamation fault for `physical_id` after the Store releases
+    /// its hold. The device recovers if that was its only fault.
     pub(crate) fn clear_physical_fault(&self, physical_id: &PhysicalDeviceId) {
         let mut state = self.state();
         let Some(reason) = state.reclamation_faults.remove(physical_id) else {
@@ -501,7 +499,7 @@ impl ResourceMonitor {
     }
 
     /// Probe until discrete VRAM on `device_id` returns within tolerance of
-    /// `baseline_free` (Behaviour rule 3) or `timeout` passes. Unified memory
+    /// `baseline_free` or `timeout` passes. Unified memory
     /// needs only the refreshed observation.
     pub(crate) fn wait_reclamation_blocking(
         &self,

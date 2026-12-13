@@ -1,7 +1,6 @@
-//! RP-P02/7: native faults, cancellation and caller abort during capture and
-//! durable preparation. Faults are injected at the preparation seam (or, for
-//! disk-full while writing, in the platform's own test); real-device and
-//! physical faults remain separate evidence (RP-P07).
+//! Injected I/O faults, cancellation and caller abort during capture and
+//! durable preparation. The preparation tests inject faults at the storage
+//! boundary. The platform test injects disk-full during writes.
 use super::*;
 use crate::publication::capture::capture_candidate;
 use crate::store::cleanup::{CleanupEvidence, test_identity};
@@ -192,8 +191,8 @@ fn cancellation_during_native_preparation_keeps_its_content_private_and_charged(
         }
         Ok(())
     };
-    // Started native work finishes and records its own outcome; RP-P03's
-    // commit, not preparation, refuses publication after cancellation.
+    // Started native work finishes and records its outcome. The commit checks
+    // for cancellation before publishing the prepared result.
     let prepared =
         prepare_publication_with(&env.ledger, &env.root, &env.candidate, soon(), &mut hook)
             .unwrap();

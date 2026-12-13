@@ -1,4 +1,4 @@
-//! Progress coalescing (ENG-029, WE-002). Pure: callers pass monotonic instants.
+//! Progress coalescing uses monotonic instants supplied by callers.
 //!
 //! The supervisor keeps only the latest observation in memory. It is offered
 //! for persistence on a phase change or at most once per `min_interval`, so

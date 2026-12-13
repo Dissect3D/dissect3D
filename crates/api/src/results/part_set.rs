@@ -1,5 +1,5 @@
 //! Closed `result_publication.part-set-1.0` manifest interpretation
-//! (`part-set-manifest.schema.json`, `CR-ART-01`). The `rp-0.1` records in the
+//! (`part-set-manifest.schema.json`). The `rp-0.1` records in the
 //! parent module stay untouched; the two closed shapes never share a struct.
 use super::{bounded, id, invalid, required_nullable, same_shape, validate_result_filename};
 use crate::{
@@ -13,7 +13,7 @@ pub const PART_SET_MANIFEST_FEATURE: &str = "result_publication.part-set-1.0";
 pub const PART_SET_VALIDATOR_ID: &str = "dissect3d.part_set.validator";
 pub const PART_SET_VALIDATOR_REVISION: &str = "1";
 pub const PART_SET_POLICY: &str = "part-set-declaration-v1";
-/// `CR-SM-02` per-file ceiling for a published part-set artifact.
+/// Per-file size limit for a published part-set artifact.
 pub const PART_SET_ARTIFACT_BYTES_MAX: u64 = 268_435_456;
 /// The `rp-0.1` mesh-copy artifact ceiling, kept for client download limits.
 pub const RP01_ARTIFACT_BYTES_MAX: u64 = 1_048_576;
@@ -492,7 +492,7 @@ pub fn decode_part_set_manifest(bytes: &[u8]) -> Result<PartSetManifest, Submiss
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManifestDecodeError {
     /// A `manifest_version` or required feature this client does not implement:
-    /// the client fails closed instead of guessing (`CR-AC-02`).
+    /// the client fails closed instead of guessing.
     UnsupportedFeature,
     /// Malformed, oversized or semantically invalid bytes.
     Invalid,

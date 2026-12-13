@@ -1,6 +1,5 @@
-//! 2026-11-13 policy regression (`CS-01`, `CS-05`): the shared client's default
-//! connect timeout was 2,000 ms while the governing client preference default
-//! (`CT-CLI-SURFACE` §2 `connect_timeout_ms`) is 1,000 ms.
+//! Keep the shared client and CLI defaults aligned. The client once waited
+//! twice as long as the CLI to connect when no preference was supplied.
 #![cfg(feature = "client")]
 
 use dissect3d_api::{ClientLimits, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS};

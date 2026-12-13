@@ -1,6 +1,5 @@
-//! WE-P04 supervisor core with the in-memory fake worker. These establish
-//! codec/legality/timer behavior only: not a provider, a real process or
-//! process-tree cleanup (see `process_fixture_tests` for real processes).
+//! The in-memory worker exercises codec, session legality and timers.
+//! `process_fixture_tests` exercises process-tree cleanup.
 use super::fake_worker::{
     Behavior, FakeLauncher, LaunchMode, LedgerMode, OnExecute, OnLoad, Record, TestLedger,
 };
@@ -31,7 +30,7 @@ pub(crate) fn limits() -> SupervisionLimits {
     }
 }
 /// Limits for tests that start and end real native process trees. Launch and
-/// whole-tree cleanup get the contract's bounds, since a loaded host (the
+/// whole-tree cleanup use `SupervisionLimits::CONTRACT`, since a loaded host (the
 /// full suite in parallel) can take longer than the unit harness's values:
 /// the launch bound also covers the durable identity write, which waits on
 /// SQLite alongside every other test. Only headroom: the tests still require
@@ -511,7 +510,7 @@ async fn pong_never_extends_the_load_bound_and_silent_control_only_warns() {
     assert!(categories(&r.exit).contains(&"control_unresponsive"));
 }
 
-/// WE-S09 (I level): a responsive worker that executes without reporting
+/// A responsive worker that executes without reporting
 /// progress, with no execution deadline. Silence repeats a safe `silent_stage`
 /// warning while the attempt keeps running; it never fails the attempt or
 /// fabricates progress. Only the explicit stop ends it.
@@ -722,7 +721,7 @@ async fn user_cancel_discards_a_racing_candidate_and_cleanup_fault_blocks_a_cand
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_or_stopped_attempts_never_launch_and_launch_failures_are_typed() {
-    // The Store's budget already expired: no launch and no new budget (AD-01).
+    // The Store's budget already expired: no launch and no new budget.
     let late = dispatch(Some(Duration::from_millis(1)));
     while !late.timing.expired() {
         std::thread::yield_now();

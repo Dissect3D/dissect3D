@@ -1,5 +1,5 @@
-//! The execution controller (WE-P06; WE-002/003/004, RP-003). One owner task
-//! runs every dispatch turn, so a committed `DispatchRecord` is launched once.
+//! One controller task runs every dispatch turn so a committed
+//! `DispatchRecord` is launched once.
 //!
 //! For each committed attempt the owner first registers the attempt's stop
 //! handle, keyed by attempt ID, and only then starts the attempt task. A
@@ -13,7 +13,7 @@
 //! one routing step. A candidate goes to `publication::service::publish`, the
 //! only path that succeeds a job; an ended attempt goes to finalization with
 //! its cleanup facts. `NotOwned` and `Uncertain` are recorded for restart
-//! reconciliation (WE-P07) and never retried. "Not owned" is not proof that
+//! reconciliation and never retried. "Not owned" is not proof that
 //! another writer finished the attempt, so the controller neither releases
 //! nor forgets anything for it; the Store keeps whatever holds it has.
 //!
@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-/// Host-side test-support hold options for `execution_test_host` (`WE-P09`).
+/// Host-side test hold options for `execution_test_host`.
 ///
 /// Strictly compiled behind `cfg(feature = "test-support")`; never
 /// exposed via production engine builds, CLI flags, config files, or env vars.
@@ -63,13 +63,13 @@ use tokio::sync::{mpsc, watch};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecutionTestHolds {
     /// Delay returning the `POST /v1/jobs` acceptance reply on negotiated
-    /// submissions (deterministic pre-receipt Ctrl+C window for `WE-S17`).
+    /// submissions to exercise Ctrl+C before receipt.
     pub pre_receipt_hold: Option<Duration>,
     /// Delay delivering active user cancellation from `cancel_requested` to
-    /// worker termination (deterministic cancel-wait Ctrl+C window for `WE-S17`).
+    /// worker termination to exercise Ctrl+C during cancellation.
     pub cancel_wait_hold: Option<Duration>,
-    /// Withhold this many committed native `authorize_execution` replies
-    /// (lost acknowledgement after commit, `WE-S15`, `WE-P11.1`).
+    /// Withhold this many committed native `authorize_execution` replies to
+    /// simulate acknowledgement loss.
     pub drop_authorization_acks: u32,
 }
 
@@ -79,7 +79,7 @@ const UNRECONCILED_MAX: usize = 64;
 /// Finite controller bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionLimits {
-    /// Concurrent attempts. The CPU fixture profile runs one (WE-002).
+    /// Concurrent attempts. The CPU fixture profile runs one.
     pub(crate) max_active: usize,
     /// Wall-clock budget for candidate capture and part-set validation.
     pub(crate) part_set_validation_budget_ms: u32,
@@ -101,8 +101,8 @@ pub(crate) struct PreparedAttempt<L> {
     pub(crate) part_set: Option<PartSetPublishContext>,
 }
 
-/// Verified prepared support, readiness and captured inputs, held outside
-/// the Store (WE-P06/3 supplies the real one).
+/// Verified prepared support, readiness and captured inputs held outside
+/// the Store.
 pub(crate) trait AttemptSource: Send + Sync + 'static {
     type Launcher: WorkerLauncher;
     /// Blocking eligibility of one queued job; reserves nothing.
@@ -117,7 +117,7 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     /// Blocking: create this attempt's private files and verified launch.
     /// A refusal means no process was started.
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()>;
-    /// The accelerator the attempt is granted, if any (FEAT-07a).
+    /// The accelerator the attempt is granted, if any.
     fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
         None
     }
@@ -142,7 +142,7 @@ pub(crate) trait ControllerStore:
     ) -> Result<(), CoreError> {
         Err(CoreError::Conflict)
     }
-    /// Settle an unresolved hold with a qualifying sample (FEAT-07b T-05).
+    /// Settle an unresolved hold with a qualifying sample.
     fn settle_unresolved(
         &self,
         _hold: &UnresolvedHold,
@@ -267,11 +267,11 @@ struct Owned {
     blocked: Mutex<HashMap<JobId, &'static str>>,
     loaded: Arc<LoadedWorkers>,
     /// The accelerator inventory that gates reservation release, when the
-    /// host composes one (FEAT-07a).
+    /// host composes one.
     resources: Option<Arc<ResourceMonitor>>,
-    /// The engine's shutdown deadline once shutdown began (WE-P07/3).
+    /// The engine's shutdown deadline once shutdown began.
     clock: Arc<ShutdownClock>,
-    /// Unresolved holds for engine-owned recovery (FEAT-07b T-05).
+    /// Unresolved holds for engine-owned recovery.
     unresolved: Arc<HoldQueue>,
     /// Shutdown began: no further dispatch turns.
     stopping: AtomicBool,
@@ -289,7 +289,7 @@ impl ExecutionHandle {
     pub(crate) fn wake(&self) {
         let _ = self.wake.try_send(());
     }
-    /// Wait out the host-side `pre_receipt_hold`, if configured (`WE-P09`).
+    /// Wait out the host-side `pre_receipt_hold`, if configured.
     /// Aborts immediately if engine shutdown begins.
     #[cfg(feature = "test-support")]
     pub(crate) async fn wait_pre_receipt_hold(&self) {
@@ -343,15 +343,15 @@ impl ExecutionHandle {
         Arc::clone(&self.owned.loaded)
     }
     /// Hand holds whose native verdict restart reconciliation established to
-    /// engine-owned recovery (FEAT-07b T-05). The Store keeps excluding
+    /// engine-owned recovery. The Store keeps excluding
     /// their devices until each one releases.
     pub(crate) fn adopt_holds(&self, holds: Vec<UnresolvedHold>) {
         for hold in holds {
             self.owned.unresolved.register(hold);
         }
     }
-    /// Engine-owned recovery of unresolved holds, for releases outside the
-    /// controller (FEAT-07b T-06 standalone idle allocations).
+    /// Engine-owned recovery of unresolved holds from standalone idle allocations
+    /// released outside the controller.
     pub(crate) fn hold_queue(&self) -> Arc<HoldQueue> {
         Arc::clone(&self.owned.unresolved)
     }
@@ -367,7 +367,7 @@ impl ExecutionHandle {
         (report.unreconciled.clone(), report.overflow)
     }
 
-    /// WE-P07/3, WE-005: stop for engine shutdown within the core deadline.
+    /// Stop for engine shutdown within the core deadline.
     /// The Store's shutdown barrier is already committed, so nothing new
     /// dispatches or publishes; this stops further turns, delivers
     /// `EngineShutdown` to every running attempt (an earlier user
@@ -453,7 +453,7 @@ pub(crate) fn start_prepared<S: ControllerStore, A: AttemptSource>(
     )
 }
 
-/// Start the controller with host-side `test-support` holds (`WE-P09`).
+/// Start the controller with host-side `test-support` holds.
 #[cfg(feature = "test-support")]
 pub(crate) fn start_with_holds<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
@@ -462,9 +462,9 @@ pub(crate) fn start_with_holds<S: ControllerStore, A: AttemptSource>(
     start_with_resources(deps, holds, Arc::new(LoadedWorkers::default()), None)
 }
 
-/// Start the controller of a host whose attempts may hold accelerators
-/// (FEAT-07a): `loaded` is shared with the attempt source's eligibility, and
-/// `resources` gates reservation release on post-exit reclamation.
+/// Start the controller for a host whose attempts may hold accelerators.
+/// The attempt source uses `loaded` for eligibility, and `resources` checks
+/// post-exit reclamation before releasing reservations.
 #[cfg(feature = "test-support")]
 pub(crate) fn start_with_resources<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
@@ -517,10 +517,10 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     // so their stop handles are not dropped (a dropped handle reads as an
     // engine stop the Store never committed).
     let mut closing = false;
-    // A bounded re-probe while queued work waits on a device fact (AC-05..07).
+    // A bounded re-probe while queued work waits on a device fact.
     // The deadline survives unrelated wakes, so it always fires. The refresh
     // runs off this loop and reports back, so endings, wakes and releases
-    // stay responsive while it is parked (FEAT-07b T-05).
+    // stay responsive while it is parked.
     let mut next_recovery_probe: Option<tokio::time::Instant> = None;
     let (refreshed_tx, mut refreshed) = mpsc::channel::<()>(1);
     let mut refreshing = false;
@@ -688,7 +688,7 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             let Some(stop) = stops.register(&record) else {
                 continue;
             };
-            // Tracked from dispatch, before any worker can allocate (AC-05).
+            // Tracked from dispatch, before any worker can allocate.
             reserve(&owned, &*deps.source, &record);
             active += 1;
             let attempt_id = record.attempt_id.clone();
@@ -965,9 +965,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     // The last observation lands before the outcome is written.
     drop(observed);
     let _ = persisting.await;
-    // Reservations release only after post-exit reclamation (AC-06), and a
-    // declared accelerator failure marks its device before the outcome is
-    // written (AC-07).
+    // Reservations release only after post-exit reclamation. A declared
+    // accelerator failure marks its device before the outcome is written.
     // A hold whose native cleanup is established but whose memory has not
     // converged goes to engine-owned recovery once its outcome is recorded.
     let mut unresolved = None;

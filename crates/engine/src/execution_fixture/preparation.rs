@@ -1,4 +1,4 @@
-//! WE-P05/3 explicit test-only preparation of the r2 controlled CPU package:
+//! Explicit test-only preparation of the r2 controlled CPU package:
 //! `test.mesh-copy@fixture-r2` on `test.cpu@fixture-r2`.
 //!
 //! Installs the declared package documents (resolved by the real catalog),
@@ -35,7 +35,7 @@ const TASK_ID: &str = "dissect3d.test.mesh-copy";
 const TASK_VERSION: &str = "1.0";
 const VARIANT: &str = "fixture";
 const CHECK_ID: &str = "fixture.cpu.worker-probe@2";
-/// The output validator the task binding names (RP-P01 owns its behavior).
+/// The output validator declared by the task binding.
 const VALIDATOR_ID: &str = dissect3d_api::TEST_OUTPUT_VALIDATOR_ID;
 const VALIDATOR_REVISION: &str = dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION;
 
@@ -46,8 +46,7 @@ const WORKER_FILE: &str = "execution-fixture/realization/worker";
 const GUARDIAN_FILE: &str = "execution-fixture/realization/guardian";
 const REPORT_LIMIT: usize = 1_048_576;
 /// Test-support-only cap for verifying installed fixture artifacts, including
-/// unoptimized test executables re-executed as the r2 worker (not a production
-/// contract limit).
+/// unoptimized test executables re-executed as the r2 worker.
 const FILE_LIMIT: usize = 536_870_912;
 /// Bounded recorded launch inputs (WorkerCommand validates again).
 const LAUNCH_VALUES_MAX: usize = 16;
@@ -111,7 +110,7 @@ struct Report {
 pub(crate) struct PreparedExecutionFixture {
     pub(crate) catalog: Catalog,
     /// The r2 package bytes the catalog was built from, so an explicit
-    /// FEAT-15 host can add `--catalog-package` documents beside it.
+    /// execution host can add `--catalog-package` documents beside it.
     pub(crate) package: ControlledPackage,
     pub(crate) resolved: ResolvedSelection,
     /// The exact resolution document handed to the worker.
@@ -129,7 +128,7 @@ pub(crate) struct PreparedExecutionFixture {
 }
 
 impl PreparedExecutionFixture {
-    /// The prepared (Unix) guardian, shared by FEAT-15 Python adapter launches.
+    /// The prepared (Unix) guardian, shared by Python adapter launches.
     pub(crate) fn guardian(&self) -> Option<PathBuf> {
         self.guardian.clone()
     }

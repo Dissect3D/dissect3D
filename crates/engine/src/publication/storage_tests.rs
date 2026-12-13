@@ -1,6 +1,6 @@
-//! RP-P02/4-/6 on the native filesystem, with the real Store SQL behind a
-//! test ledger. Durable paths run on Unix and on Windows (DS-G04 protocol);
-//! a root that fails its durable check must refuse before charging or writing.
+//! Publication storage tests use the native filesystem and real Store SQL
+//! behind a test ledger. An unsupported root must refuse before charging
+//! or writing.
 use super::*;
 use crate::publication::tests::MESH;
 use crate::publication::tests::{SERIAL, fixture};

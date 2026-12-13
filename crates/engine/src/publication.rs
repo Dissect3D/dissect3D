@@ -1,7 +1,6 @@
 //! Independent bounded validation of immutable captured candidate content.
 //! `capture` is the only producer of its inputs and `storage` durably prepares
-//! validated content privately (RP-P02); no dispatch, commit or public route
-//! uses any of this yet.
+//! validated content privately before the Store can commit it.
 use crate::store::execution::DispatchRecord;
 use crate::submission::obj::{MAX_BYTES, ObjError, parse_obj_until};
 use dissect3d_api::*;
@@ -320,7 +319,7 @@ pub(crate) mod policy;
 pub(crate) mod service;
 pub(crate) mod storage;
 
-/// The `result_publication` capability advertised by `/v1/info` (`RP-004`).
+/// The `result_publication` capability advertised by `/v1/info`.
 pub(crate) fn capability() -> dissect3d_api::ResultPublicationCapability {
     use crate::domain::publication_policy::{
         ARTIFACT_BYTES_PER_ATTEMPT_MAX, ARTIFACT_FILES_PER_ATTEMPT_MAX, PRIVATE_BYTES_MAX,

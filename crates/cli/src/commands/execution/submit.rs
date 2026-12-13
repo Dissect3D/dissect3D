@@ -1,5 +1,5 @@
 //! Negotiated `we-0.1` submission, pending-before-send persistence, receipt
-//! saving (`CR-CS-01`), and `jobs recover` routing across `1.0` and `1.1` records.
+//! saving, and `jobs recover` routing for `1.0` and `1.1` records.
 
 use super::request::ExecutionRequest;
 use super::{
@@ -43,7 +43,7 @@ pub(crate) struct NegotiatedSubmitContext<'a> {
 ///
 /// Probes `/v1/info` once before opening any inputs. Uses the negotiated
 /// `we-0.1` flow when the engine advertises `job_execution`; otherwise rejects
-/// execution-only options with exit `5` or delegates unchanged to Stage 3.
+/// execution-only options with exit `5` or delegates to queued submission.
 pub(crate) fn submit_or_stage3(
     args: JobDefinitionArgs,
     config: &ConfigFile,
@@ -246,8 +246,8 @@ pub(crate) async fn submit_negotiated(
     send_execution_record(ctx.client, ctx.capability, &record_lease, &record, false).await
 }
 
-/// Entry point for `jobs recover SUB_ID`, supporting both Stage 3 (`1.0`) and
-/// execution (`1.1`) records.
+/// Entry point for `jobs recover SUB_ID`, supporting queued submission (`1.0`)
+/// and execution (`1.1`) records.
 pub(crate) fn recover_any(
     id: &str,
     config: &ConfigFile,
@@ -312,8 +312,8 @@ pub(crate) fn recover_any(
                     serde_json::to_value(result).map_err(|_| super::super::invalid_error())
                 }
                 Ok(ExecutionMode::Negotiated { capability, .. }) => {
-                    // WE-001: replay the exact Stage 3 body under `we-0.1` without
-                    // rekeying, reuploading, or modifying the Stage 3 pending record.
+                    // Replay the exact queued-submission body through `we-0.1`.
+                    // Keep the original key, uploaded inputs, and pending record.
                     let _lease = {
                         let records = SubmissionRecords::lock(&profile)
                             .map_err(|err| wrap(super::super::submission::record_error(err)))?;
@@ -438,7 +438,7 @@ pub(crate) fn recover_any(
 }
 
 /// Preserve known prior acceptance (`accepted: true` + lossless receipt) or
-/// unknown prior acceptance (`accepted: null`) across Stage 3 recovery errors.
+/// unknown prior acceptance (`accepted: null`) across `1.0` recovery errors.
 fn preserve_stage3_recovery_status(
     mut error: CommandError,
     sub_id: &SubmissionId,
@@ -496,8 +496,8 @@ pub(crate) fn preserve_execution_recovery_status(
     error
 }
 
-/// Reject a `1.1` execution record against a Stage 3 engine with exit `5`,
-/// leaving the record untouched (no silent downgrade).
+/// Reject a `1.1` execution record with exit `5` if the engine lacks `we-0.1`.
+/// Leave the record intact so it can be recovered against a compatible engine.
 pub(crate) fn require_execution_mode_for_record(
     mode: &ExecutionMode,
 ) -> Result<&ExecutionCapability, CommandError> {
@@ -509,8 +509,8 @@ pub(crate) fn require_execution_mode_for_record(
     }
 }
 
-/// Persist a brand-new `1.1` record before any POST. Under `CR-CS-01`, a fresh
-/// pre-send storage failure exits `6` `storage_error`.
+/// Persist a brand-new `1.1` record before any POST. A pre-send storage
+/// failure for this fresh record reports exit `6` and `storage_error`.
 pub(crate) fn persist_fresh_execution_record<'a>(
     profile: &'a Profile,
     record: &PendingExecutionRecord,

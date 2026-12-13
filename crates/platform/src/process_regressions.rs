@@ -1,4 +1,4 @@
-//! 2026-11-24 regression (found by WE-P07/4 engine-death tests on WSL2):
+//! Regression from a WSL2 engine-death test.
 //! restart reconciliation reopened a guardian that had just exited while init
 //! reaped it. Reading `/proc/PID/stat` then fails with ESRCH, which was
 //! reported as a native I/O failure, so a cleanly exited worker tree became a
@@ -27,9 +27,8 @@ fn a_reaped_process_reads_as_absent_not_as_an_io_failure() {
     );
 }
 
-/// 2026-11-25 regression (WE-P07 deferred MAJOR, residual spurious
-/// `cleanup_native_failure` on restart): `pidfd_open` reports EINVAL, not
-/// ESRCH, when the PID number is still allocated but no thread-group leader
+/// A spurious `cleanup_native_failure` can occur on restart when `pidfd_open`
+/// returns EINVAL. The PID is still allocated, but no thread-group leader
 /// holds it. When the number now names another task (reuse, here by a
 /// thread), the recorded process is gone and was misreported as `Io`, so
 /// restart kept the holds of a tree that had exited. A live thread's TID

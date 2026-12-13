@@ -1,7 +1,7 @@
-//! FEAT-08a T-06 blob staging through the public platform API (`DS-G04`).
+//! Content-addressed blob staging through the public platform API.
 #![expect(
     clippy::unwrap_used,
-    reason = "integration test setup; engineering.md Rule 9 allows unwrap in tests"
+    reason = "failed setup must fail the integration test"
 )]
 
 use dissect3d_platform::preparation_files::{

@@ -1,5 +1,5 @@
 //! Crash-isolated, bounded device-probe subprocesses and native accelerator
-//! detection (FEAT-07a C-01).
+//! detection.
 //!
 //! A probe child runs under private fail-closed containment (a per-probe
 //! Windows Job Object, or a dedicated Unix process group) with a hard

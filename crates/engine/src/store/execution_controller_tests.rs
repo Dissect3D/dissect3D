@@ -1,4 +1,4 @@
-//! WE-P06 controller against the real Store: one owner of dispatch turns,
+//! Execution controller against the real Store: one owner of dispatch turns,
 //! the stop handle registered before launch, attempt-ID-keyed launch,
 //! candidate -> publication, ended attempt -> finalization, and explicit
 //! `NotOwned`/`Uncertain` handling without retry.
@@ -8,7 +8,7 @@
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::results::{PublicationReservation, ReclaimBatch};
 use super::results_commit::{CommitOutcome, PublicationCommit, PublicationReceipt};
@@ -312,7 +312,7 @@ pub(super) struct Source {
     /// The accelerator and memory each attempt is tracked as holding.
     pub(super) device: Option<(String, u64)>,
     /// Queued jobs are blocked `device_unhealthy` while this monitor
-    /// reports the device unhealthy (FEAT-07a AC-07).
+    /// reports the device unhealthy.
     pub(super) health: Option<Arc<crate::resources::ResourceMonitor>>,
 }
 impl Source {
@@ -1015,7 +1015,7 @@ fn outcome(f: &Fixture, job: &JobId) -> (String, Option<String>, String) {
         .unwrap()
 }
 
-/// WE-P07/3: engine shutdown stops a running worker, records it
+/// Engine shutdown stops a running worker, records it
 /// `interrupted`/`engine_shutdown` after confirmed cleanup, dispatches
 /// nothing new, keeps queued work queued, and reports clean.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1057,7 +1057,7 @@ async fn shutdown_interrupts_running_work_keeps_queued_work_and_reports_clean() 
     assert_eq!(facts(&shared.f, &queued), ("queued".into(), None, 0, 0));
 }
 
-/// WE-P07/3: a user cancellation committed before shutdown stays a
+/// A user cancellation committed before shutdown stays a
 /// cancellation; shutdown only bounds its termination.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_keeps_an_earlier_user_cancellation() {
@@ -1091,7 +1091,7 @@ async fn shutdown_keeps_an_earlier_user_cancellation() {
     );
 }
 
-/// WE-P07/3: every stop phase shares the remaining core deadline. A worker
+/// Every stop phase shares the remaining core deadline. A worker
 /// that never acknowledges cancellation costs at most what is left, not the
 /// 2-s cooperative bound plus the 5-s termination bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1105,7 +1105,7 @@ async fn shutdown_phases_are_capped_by_the_shared_deadline() {
             ..Behavior::default()
         },
     );
-    // The contract's 2-s cooperative bound alone outlasts the deadline.
+    // The 2-second cooperative stop bound alone outlasts the deadline.
     source.cooperative = Some(SupervisionLimits::CONTRACT.cooperative_cancel);
     let source = Arc::new(source);
     let (job, input) = accept(&shared.f, "shutdown-silent");
@@ -1127,8 +1127,7 @@ async fn shutdown_phases_are_capped_by_the_shared_deadline() {
     assert_eq!(outcome(&shared.f, &job).0, "interrupted");
 }
 
-/// WE-P07/3, WE-005: uncertain worker cleanup is never a clean shutdown;
-/// the outcome stays truthful and the holds stay.
+/// Uncertain worker cleanup prevents a clean shutdown and retains holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_with_uncertain_cleanup_is_unconfirmed_and_keeps_holds() {
     let shared = Shared::new(Fixture::new(), Faults::default());

@@ -1,17 +1,16 @@
-//! Workers the controller holds loaded (WE-P06/6). A worker counts as loaded
-//! from its supervisor's first `executing` phase (the worker acknowledged its
-//! load) until whole-tree cleanup of that attempt is confirmed. Preparation
+//! A worker counts as loaded from the supervisor's first `executing` phase,
+//! after load acknowledgement, until confirmed whole-tree cleanup. Preparation
 //! or a dispatch alone never counts. When cleanup is uncertain the entry
 //! stays, marked unconfirmed: a held allocation is never reported released
-//! on a guess. Restart reconciliation of such entries is WE-P07.
+//! on a guess. Startup reconciliation checks the retained launch evidence.
 //!
-//! Accelerator memory is tracked from dispatch (FEAT-07a AC-05): an attempt
+//! Accelerator memory is tracked from dispatch. An attempt
 //! reserved with [`LoadedWorkers::reserve_active`] counts towards
 //! [`LoadedWorkers::tracked_by_device`] at once, but appears loaded only after
 //! its load acknowledgement.
 //!
 //! A `test-support` host may hold a successful attempt's allocation idle
-//! after it ends (`--fixture-hold-idle-loaded`). FEAT-07b T-06: a standalone
+//! after it ends (`--fixture-hold-idle-loaded`). A standalone
 //! idle allocation is keyed by its allocation ID, with the engine's own
 //! native tree handle ([`LoadedWorkers::attach_tree`]). `models.unload` is
 //! accepted durably by the Store; this projection only refuses early
@@ -217,8 +216,8 @@ impl LoadedWorkers {
                 reservation,
             });
     }
-    /// Restart reconstruction of an earlier attempt's unresolved hold
-    /// (FEAT-07b T-05): its memory stays tracked and it shows as loaded with
+    /// Reconstruct an earlier attempt's unresolved hold after restart. Its
+    /// memory stays tracked and it shows as loaded with
     /// unconfirmed cleanup until the Store releases it.
     pub(crate) fn restore_unconfirmed(
         &self,
@@ -292,8 +291,8 @@ impl LoadedWorkers {
             _ => false,
         }
     }
-    /// Whether matching work forbids a `models.unload` now (FEAT-07b T-06:
-    /// the Store re-checks durably in the acceptance transaction). A
+    /// Whether matching work forbids `models.unload`. The Store rechecks inside
+    /// the acceptance transaction. A
     /// matching active attempt, or one with unconfirmed cleanup, refuses the
     /// whole unload. Nothing changes.
     pub(crate) fn unload_conflicts(&self, support_ref: Option<&str>) -> Result<(), UnloadConflict> {

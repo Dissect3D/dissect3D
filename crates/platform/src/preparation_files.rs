@@ -1,4 +1,4 @@
-//! FEAT-08a content-addressed blob staging (`DS-G04`).
+//! Content-addressed blob staging for runtime and model preparation.
 //!
 //! A blob is written to `blobs/sha256/<hex>.partial` beside its final name,
 //! hashed while it streams, flushed, explicitly closed, and only then

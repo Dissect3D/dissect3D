@@ -1,5 +1,4 @@
-//! Authenticated creator-scoped storage usage and engine capacity facts
-//! (`GET /v1/storage`, `RP-004`, `RP-005`).
+//! `GET /v1/storage` reports creator-scoped usage and engine capacity.
 
 use super::{AuthorizedRequest, ServiceState, access};
 use crate::CoreError;

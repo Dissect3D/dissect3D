@@ -1,4 +1,4 @@
-//! Test-only output-stream fault seam (`WE-S18`, `WE-P11.2`).
+//! Test-only write faults for stdout and stderr.
 //!
 //! Both controls are thread-local. `fail_stdout` fails the next stdout write
 //! stream requested on this thread; `capture_stderr` redirects stderr on this

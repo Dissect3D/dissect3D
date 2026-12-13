@@ -1,7 +1,7 @@
-//! 2026-11-13 defect regression (`CS-S15`, `CSC-005`): after process exit was
-//! confirmed, a failed local save of the completed pending-stop record was
-//! reported as `process_exit_confirmed: false`, or without any process
-//! outcome when no receipt was known. Every confirmed-exit path in `stop`
+//! Regression for a failed save of the completed pending-stop record. The
+//! CLI previously reported `process_exit_confirmed: false` after confirming
+//! exit, or omitted the process outcome when no receipt was known. Every
+//! confirmed-exit path in `stop`
 //! (offline target gone, lost response then observed exit, receipt then
 //! observed exit) now records completion through `record_confirmed_exit`.
 use super::*;

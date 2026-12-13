@@ -1,7 +1,7 @@
-//! The C-07 qualification and compatibility admission gate.
+//! Qualification and compatibility checks for admission.
 //!
-//! Every tier is evaluated in contract order; an earlier tier's rejection is
-//! never overridden by evaluation consent or a qualification grant.
+//! Each tier is checked in order. An earlier rejection takes precedence over
+//! evaluation consent or a qualification grant.
 
 use dissect3d_api::ErrorCode;
 
@@ -65,7 +65,7 @@ pub(crate) enum AccessPrerequisite {
 pub(crate) struct ProfileFacts {
     /// `None` is a CPU-only (undeclared accelerator) profile.
     pub(crate) target: Option<ProfileTarget>,
-    /// An `MI-015`/`MI-016` assessment permits this MPS profile.
+    /// A compatibility assessment permits this MPS profile.
     pub(crate) mps_assessment_permits: bool,
     pub(crate) known_incompatibility: bool,
     pub(crate) declaration_valid: bool,
