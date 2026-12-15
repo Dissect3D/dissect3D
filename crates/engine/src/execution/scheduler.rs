@@ -23,7 +23,7 @@
 //! a head-of-line scheduler, a blocked oldest job does not hold back eligible
 //! work behind it, and nothing is retried automatically.
 use crate::CoreError;
-use crate::domain::preparation::{DispatchReadiness, ReadinessScope};
+use crate::domain::preparation::{DispatchReadiness, StoredReadinessScope};
 use crate::execution::loaded::{DeviceUsage, LoadedWorkers};
 use crate::preparation::HostSource;
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
@@ -316,6 +316,14 @@ pub(crate) fn merge_dispatch_blocker(
     code: &'static str,
     monitor: Option<&ResourceMonitor>,
 ) {
+    // This projection was collected after dispatch and may already reflect
+    // a physical change in the same report that lacked usable telemetry.
+    if matches!(
+        blockers.get(job),
+        Some(QueuedBlocker::Eligibility("not_prepared"))
+    ) {
+        return;
+    }
     if let Some(QueuedBlocker::SelectedDevice {
         fresh_probe_failed, ..
     }) = blockers.get_mut(job)
@@ -366,7 +374,7 @@ fn readiness(blocker: &QueuedBlocker) -> Option<&DispatchReadiness> {
     }
 }
 
-fn scope_matches(check: &DispatchReadiness, scope: Option<&ReadinessScope>) -> bool {
+fn scope_matches(check: &DispatchReadiness, scope: Option<&StoredReadinessScope>) -> bool {
     scope.is_some_and(|scope| scope.invalidations_from(&check.scope).is_empty())
 }
 
@@ -380,7 +388,7 @@ pub(crate) fn verified_blockers(
     candidates: HashMap<JobId, QueuedBlocker>,
 ) -> HashMap<JobId, &'static str> {
     let usage = loaded.device_usage();
-    let scope = host.map(HostSource::readiness_scope);
+    let scope = host.and_then(|host| host.readiness_scope(store));
     let checks = candidates
         .values()
         .filter_map(|blocker| {
@@ -399,7 +407,7 @@ pub(crate) fn verified_blockers(
         (
             store.device_reservation_facts(keys, checks).ok(),
             loaded.device_usage(),
-            host.map(HostSource::readiness_scope),
+            host.and_then(|host| host.readiness_scope(store)),
         )
     };
     candidates

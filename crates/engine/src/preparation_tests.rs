@@ -24,6 +24,7 @@ const CANARY: &str = "d3d_canary_upstream_secret_987654";
 
 fn windows_host() -> HostFacts {
     HostFacts {
+        hardware_class: None,
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
@@ -140,6 +141,15 @@ impl Host {
         catalog: Catalog,
         provider: Option<url::Url>,
     ) -> Self {
+        Self::start_composed_source(HostSource::Fixed(host), profile, catalog, provider).await
+    }
+
+    async fn start_composed_source(
+        host: HostSource,
+        profile: Option<ProfileFacts>,
+        catalog: Catalog,
+        provider: Option<url::Url>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine");
         let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).unwrap();
@@ -169,27 +179,28 @@ impl Host {
         let root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
         let lease = AuthorityLease::acquire(&root).unwrap();
         let store = Arc::new(Store::open(root, lease, &CorePolicy::default()).unwrap());
-        Self::serve(dir, store, host, profile, catalog, provider).await
-    }
-
-    async fn serve(
-        dir: tempfile::TempDir,
-        store: Arc<Store>,
-        host: HostFacts,
-        profile: Option<ProfileFacts>,
-        catalog: Catalog,
-        provider: Option<url::Url>,
-    ) -> Self {
-        let path = dir.path().join("engine");
-        let server = bind_preparation_host(
-            &path,
-            store.clone(),
+        Self::serve(
+            dir,
+            store,
             HostSource::Fixed(host),
             profile,
             catalog,
             provider,
         )
-        .await;
+        .await
+    }
+
+    async fn serve(
+        dir: tempfile::TempDir,
+        store: Arc<Store>,
+        host: HostSource,
+        profile: Option<ProfileFacts>,
+        catalog: Catalog,
+        provider: Option<url::Url>,
+    ) -> Self {
+        let path = dir.path().join("engine");
+        let server =
+            bind_preparation_host(&path, store.clone(), host, profile, catalog, provider).await;
         let base_url = server.base_url();
         let ca_der = server.trust_anchor().0.to_vec();
         let (stop, stopped) = oneshot::channel();
@@ -636,6 +647,7 @@ async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
     // An out-of-scope host refuses even with consent and the grant.
     let linux = Host::start(
         HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_host()
         },
@@ -694,6 +706,7 @@ fn job_admission_gates_only_production_selections() {
         store.clone(),
         Arc::new(catalog.clone()),
         HostSource::Fixed(HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_host()
         }),
@@ -708,6 +721,7 @@ fn job_admission_gates_only_production_selections() {
         store.clone(),
         catalog.clone(),
         HostSource::Fixed(HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_host()
         }),
@@ -795,6 +809,7 @@ async fn preparation_replay_uses_durable_binding_after_host_eligibility_changes(
 async fn verify_admission_accepts_unprepared_profiles_for_compatibility_findings() {
     let host = Host::start(
         HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::CpuOnly,
@@ -823,3 +838,6 @@ async fn verify_admission_accepts_unprepared_profiles_for_compatibility_findings
 
 #[path = "preparation/activation_tests.rs"]
 mod activation_tests;
+
+#[path = "preparation/discovery_authority_regressions.rs"]
+mod discovery_authority_regressions;

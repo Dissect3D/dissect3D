@@ -19,6 +19,10 @@ use serde::Serialize;
 type Map<K, V> = BTreeMap<K, V>;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod evidence_attachment;
+pub(crate) use evidence_attachment::EvidenceAttachment;
+#[cfg(test)]
+mod evidence_attachment_tests;
 mod preparation_validation;
 mod runtime_validation;
 mod schema_validation;
@@ -79,16 +83,36 @@ impl Index {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Document {
-    kind: String,
+    kind: IndexDocumentKind,
     #[serde(rename = "ref")]
     reference: String,
     pub(super) sha256: ContentDigest,
     pub(super) byte_length: u64,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum IndexDocumentKind {
+    Support,
+    Runtime,
+    Schema,
+    EvidenceAttachment,
+}
+
+impl IndexDocumentKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Support => "support",
+            Self::Runtime => "runtime",
+            Self::Schema => "schema",
+            Self::EvidenceAttachment => "evidence_attachment",
+        }
+    }
+}
+
 impl Document {
     pub(super) fn identity(&self) -> (&str, &str) {
-        (&self.kind, &self.reference)
+        (self.kind.as_str(), &self.reference)
     }
 }
 
@@ -141,8 +165,7 @@ pub(super) fn build_catalog(
             if aggregate_bytes > limits.catalog_bytes_max {
                 return Err(CatalogError::LimitExceeded);
             }
-            if !matches!(entry.kind.as_str(), "support" | "runtime" | "schema")
-                || !valid_reference(&entry.reference, entry.kind == "schema")
+            if !valid_reference(&entry.reference, entry.kind == IndexDocumentKind::Schema)
                 || usize::try_from(entry.byte_length).ok() != Some(bytes.len())
                 || super::digest(&bytes) != sha256
             {
@@ -152,15 +175,20 @@ pub(super) fn build_catalog(
             if !bounded_value(&value, 0) {
                 return Err(CatalogError::LimitExceeded);
             }
-            let key = (entry.kind.clone(), entry.reference.clone());
+            let key = (entry.kind.as_str().to_owned(), entry.reference.clone());
             if let Some(existing) = documents.get(&key) {
-                if existing.digest != sha256 || existing.bytes != bytes {
+                if entry.kind == IndexDocumentKind::EvidenceAttachment
+                    || existing.digest != sha256
+                    || existing.bytes != bytes
+                {
                     return Err(CatalogError::ConflictingIdentity);
                 }
             } else {
                 document_rows.insert(format!(
                     "D\t{}\t{}\t{}\n",
-                    entry.kind, entry.reference, sha256
+                    entry.kind.as_str(),
+                    entry.reference,
+                    sha256
                 ));
                 documents.insert(
                     key,
@@ -203,13 +231,12 @@ pub(super) fn build_catalog(
         return Err(CatalogError::LimitExceeded);
     }
 
-    for ((kind, _), raw) in &documents {
-        if kind == "support" || kind == "runtime" {
+    for (kind, _) in documents.keys() {
+        if matches!(kind.as_str(), "support" | "runtime" | "evidence_attachment") {
             record_count = record_count
                 .checked_add(1)
                 .ok_or(CatalogError::LimitExceeded)?;
         }
-        let _ = raw;
     }
     if record_count > limits.records_max {
         return Err(CatalogError::LimitExceeded);
@@ -315,7 +342,10 @@ pub(super) fn build_catalog(
             return Err(CatalogError::ConflictingIdentity);
         }
     }
+    let evidence_attachments =
+        evidence_attachment::validate_attachments(&documents, &models, &runtimes)?;
     let catalog = Catalog {
+        evidence_attachments,
         revision: catalog_revision(document_rows.into_iter().chain(alias_rows)),
         models,
         runtimes,

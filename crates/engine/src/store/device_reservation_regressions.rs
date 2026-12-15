@@ -434,8 +434,8 @@ fn an_old_preparation_check_cannot_explain_a_current_device_hold() {
     let f = Fixture::new();
     let auth = authorize(&f);
     let monitor = Arc::new(mps_monitor());
-    let host = HostSource::Live(monitor.clone());
-    let scope = host.readiness_scope();
+    let (facts, scope) = HostSource::Live(monitor.clone()).snapshot();
+    let host = HostSource::FixedScope(facts, scope.clone());
     let revision = &f.prepared.catalog.revision;
     let request = f.request(&f.capture());
     let mut initial_readiness = f.prepared.readiness.snapshot.clone();
@@ -485,7 +485,7 @@ fn an_old_preparation_check_cannot_explain_a_current_device_hold() {
             fixture: false,
             readiness: Some(Arc::new(DispatchReadiness {
                 check_id: ready.check_id.clone(),
-                scope: scope.clone(),
+                scope: crate::domain::preparation::StoredReadinessScope::V1(scope.clone()),
             })),
         })
     })

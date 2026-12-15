@@ -118,6 +118,7 @@ fn dispatch_reconciliation_witness(store: &Store, job: &str, revision: &str) -> 
             target,
             revision.to_owned(),
             resolved.readiness,
+            None,
         )
         .unwrap();
     assert!(store.has_nonterminal_preparation_ref(realization).unwrap());

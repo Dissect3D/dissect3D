@@ -244,7 +244,7 @@ impl PreparationService {
         if acquisition.is_some() && !needs_acquisition {
             return Err(SubmitError::InvalidRequest);
         }
-        let (host, scope) = self.host.snapshot();
+        let host = self.host.facts();
         #[cfg_attr(
             not(test),
             expect(unused_mut, reason = "route tests fix profile facts")
@@ -320,7 +320,16 @@ impl PreparationService {
                     }
                     return Ok(receipt);
                 }
-                let work = coordinator.work(&catalog, resolved.target.clone(), kind, scope)?;
+                let (current, scope) = verification_host.observation(&store);
+                let scope = scope
+                    .filter(|_| current == host)
+                    .ok_or(SubmitError::Gate(GateError::IncompatibleProfile))?;
+                let mut work = coordinator.work(&catalog, resolved.target.clone(), kind, scope)?;
+                work.requires_current_physical_scope =
+                    verification_host.requires_current_physical_scope();
+                if work.requires_current_physical_scope {
+                    work.live_host = Some(verification_host);
+                }
                 let permit = coordinator.reserve()?;
                 let receipt = match store.accept_managed_preparation_operation(
                     context,
@@ -442,7 +451,11 @@ impl PreparationService {
         let Some(record) = active.readiness.as_ref().filter(|r| r.ready_and_fresh()) else {
             return Ok(None);
         };
-        let (host, scope) = self.host.snapshot();
+        if self.host.requires_current_physical_scope() && record.requires_physical_reverification()
+        {
+            return Ok(None);
+        }
+        let (host, scope) = self.host.observation(&self.store);
         if !coordinator
             .current_invalidations(
                 &self.catalog,

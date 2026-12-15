@@ -338,6 +338,7 @@ fn unified_memory_needs_only_a_refreshed_observation() {
 #[test]
 fn native_snapshots_become_valid_reports() {
     let device = NativeDeviceSnapshot {
+        hardware_class: None,
         device_id: "cuda:0".to_owned(),
         accelerator_kind: "cuda",
         physical_id: None,
@@ -585,6 +586,7 @@ const PROMPT: Duration = Duration::from_secs(2);
 #[test]
 fn native_identities_are_normalized_in_the_probe_child_and_invalid_ones_dropped() {
     let device = |physical_id: Option<&str>| NativeDeviceSnapshot {
+        hardware_class: None,
         device_id: "cuda:0".to_owned(),
         physical_id: physical_id.map(str::to_owned),
         accelerator_kind: "cuda",
@@ -880,8 +882,11 @@ fn legacy_fixture_reports_get_fixed_per_ordinal_test_identities_only_when_missin
         cuda_device(12, None, total, Some(1)),
         cuda_device(3, Some(GPU_B), total, Some(1)),
     ]);
-    let ProbeOutcome::Report(report) = with_legacy_identities(ProbeOutcome::Report(decoded(&text)))
-    else {
+    let ProbeOutcome::Report(report, _, _) = with_legacy_identities(ProbeOutcome::Report(
+        decoded(&text),
+        Default::default(),
+        None,
+    )) else {
         panic!("expected a report");
     };
     let identities: Vec<_> = report

@@ -1395,3 +1395,9 @@ mod shutdown_intent_tests;
 
 #[path = "execution_kill_tests.rs"]
 mod execution_kill_tests;
+
+#[path = "physical_launch_regressions.rs"]
+mod physical_launch_regressions;
+
+#[path = "physical_readiness_replay.rs"]
+mod physical_readiness_replay;

@@ -153,6 +153,8 @@ mod credentials;
 mod ids;
 mod preflight;
 pub(crate) mod preparation;
+#[cfg(test)]
+mod preparation_v3_tests;
 mod schema;
 mod shutdown;
 use actor::*;
@@ -163,7 +165,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4442;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;

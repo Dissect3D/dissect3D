@@ -3,8 +3,7 @@
 
 use super::SubmitError;
 use super::gate::{
-    AccessPrerequisite, HostAccelerator, HostArch, HostFacts, HostOs, ProfileFacts, ProfileTarget,
-    TargetAccelerator,
+    AccessPrerequisite, HostArch, HostFacts, HostOs, ProfileFacts, ProfileTarget, TargetAccelerator,
 };
 use crate::domain::preparation::ResolvedPreparationTarget;
 use crate::support::{Catalog, ModelRecord, RuntimeRecord};
@@ -47,7 +46,14 @@ pub(super) fn resolve_for_task(
             let model = catalog.model(selector).ok_or(SubmitError::NotFound)?;
             let runtime = model_runtime(catalog, model, runtime_selector.as_deref())?;
             let variant = model_variant(model, runtime, variant.as_deref())?;
-            let tested = tested_support(model, runtime, variant.as_deref(), host, task);
+            let tested = crate::support::evidence::evaluate_trusted_receipt_applicability(
+                catalog,
+                model,
+                &runtime.runtime_ref,
+                variant.as_deref(),
+                task.map(|task| (task.id.as_str(), task.version.as_str())),
+                host.hardware_class.as_ref(),
+            );
             Ok(ResolvedProfile {
                 target: ResolvedPreparationTarget::Model {
                     model_id: model.id.clone(),
@@ -121,70 +127,6 @@ fn model_variant(
     Ok(Some(variant.to_owned()))
 }
 
-/// The canonical platform token a tested profile names for this host.
-pub(super) fn host_platform_token(host: &HostFacts) -> Option<&'static str> {
-    match (host.os, &host.accelerator) {
-        (HostOs::Windows, HostAccelerator::NvidiaCuda { .. }) => Some("windows-x86_64-nvidia_cuda"),
-        (HostOs::Macos, HostAccelerator::AppleMps) => Some("macos-aarch64-apple_mps"),
-        _ => None,
-    }
-}
-
-/// Ordinary use needs a declared tested profile for this exact runtime,
-/// variant and host platform. Qualification never adds one.
-fn tested_support(
-    model: &ModelRecord,
-    runtime: &RuntimeRecord,
-    variant: Option<&str>,
-    host: &HostFacts,
-    task: Option<&dissect3d_api::SubmittedTask>,
-) -> bool {
-    let (Some(platform), Some(variant)) = (host_platform_token(host), variant) else {
-        return false;
-    };
-    model.declaration["tested_profiles"]
-        .as_array()
-        .is_some_and(|profiles| {
-            profiles.iter().any(|profile| {
-                profile["runtime_ref"] == runtime.runtime_ref.as_str()
-                    && profile["variant"] == variant
-                    && profile["platform"] == platform
-                    && task.is_none_or(|task| {
-                        profile["task"]["id"] == task.id.as_str()
-                            && profile["task"]["version"] == task.version.as_str()
-                            && has_applicable_job_evidence(
-                                &model.declaration,
-                                profile,
-                                &runtime.runtime_ref,
-                            )
-                    })
-            })
-        })
-}
-
-/// Historical records can omit the optional conformance fields. An explicit
-/// stale effect or a record for another runtime cannot authorize this job.
-fn has_applicable_job_evidence(model: &Value, profile: &Value, runtime_ref: &str) -> bool {
-    let Some(ids) = profile["evidence_ids"].as_array() else {
-        return false;
-    };
-    let Some(evidence) = model["evidence"].as_array() else {
-        return false;
-    };
-    !ids.is_empty()
-        && ids.iter().all(|id| {
-            evidence.iter().any(|record| {
-                record["id"] == *id
-                    && record
-                        .get("runtime_ref")
-                        .is_none_or(|value| value == runtime_ref)
-                    && record
-                        .get("conformance_validity_effect")
-                        .is_none_or(|effect| effect == "valid")
-            })
-        })
-}
-
 /// Facts from the runtime's realization and, for model operations, its asset
 /// closures. A runtime without a realization permits CPU only. Both MPS
 /// assessment and known incompatibility default to false until those facts
@@ -246,4 +188,8 @@ mod tests;
 
 #[cfg(test)]
 #[path = "profile_evidence_tests.rs"]
-mod evidence_tests;
+pub(super) mod evidence_tests;
+
+#[cfg(test)]
+#[path = "profile_g02_tests.rs"]
+mod profile_g02_tests;

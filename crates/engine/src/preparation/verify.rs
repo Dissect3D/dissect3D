@@ -10,7 +10,7 @@ use super::hybrid_realizer::check_inventory_binding;
 use super::realizer::{StagingDir, check_cancelled, run_verify_probes};
 use crate::domain::preparation::{
     PreparedRealizationRecord, ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord,
-    ReadinessScope, ReadinessStatus, ResolvedPreparationTarget,
+    ReadinessStatus, ResolvedPreparationTarget, StoredReadinessScope,
 };
 use crate::store::{
     Store,
@@ -55,14 +55,40 @@ impl Coordinator {
     ) -> Result<(), ErrorCode> {
         check_cancelled(&self.cancel)?;
         update_phase(&self.store, operation.clone(), Phase::Verifying)?;
-        let (host, scope) = request.host.snapshot();
+        let (host, scope) = request.host.fresh_observation(&self.store);
         let active = self
             .store
-            .query_active_installation(request.target.clone())
+            .query_active_readiness(request.target.clone(), request.catalog.revision.clone())
             .map_err(store_error)?
-            .filter(|active| active.target == request.target);
+            .filter(|active| active.installation.target == request.target);
         let Some(active) = active else {
             return unprepared(&self.store, operation, host, &request.facts);
+        };
+        let Some(scope) = scope else {
+            let failure =
+                VerifyFailure::scope_changed(ReadinessInvalidationReason::HostEnvironmentChanged);
+            if let Some(previous) = active.readiness {
+                let record = ReadinessRecord {
+                    check_id: format!("check_{}", operation.as_str()),
+                    checked_at_ms: super::coordinator::readiness_timestamp()?,
+                    findings: Vec::new(),
+                    invalidation_reasons: Vec::new(),
+                    ..previous
+                };
+                return settle(&self.store, operation, record, Err(failure));
+            }
+            return self
+                .store
+                .update_preparation_phase(
+                    operation,
+                    OperationUpdate {
+                        phase: Phase::Failed,
+                        findings: vec![failure.finding],
+                        progress: None,
+                        error: Some(failure.code),
+                    },
+                )
+                .map_err(store_error);
         };
         let work = self
             .work(
@@ -72,11 +98,15 @@ impl Coordinator {
                 scope.clone(),
             )
             .map_err(SubmitError::code)?;
+        let active = active.installation;
         let result = self.verify_installed(&work, &active, host, &request.facts);
         check_cancelled(&self.cancel)?;
-        let (current_host, current_scope) = request.host.snapshot();
+        let (current_host, current_scope) = request.host.fresh_observation(&self.store);
         let result = result.and_then(|()| {
             compatibility(current_host, &request.facts).map_err(VerifyFailure::host)?;
+            let current_scope = current_scope.ok_or_else(|| {
+                VerifyFailure::scope_changed(ReadinessInvalidationReason::HostEnvironmentChanged)
+            })?;
             if let Some(reason) = current_scope.invalidations_from(&scope).into_iter().next() {
                 return Err(VerifyFailure::scope_changed(reason));
             }
@@ -211,9 +241,12 @@ impl Coordinator {
         evidence: &ReadinessRecord,
         host: super::HostFacts,
         facts: &super::gate::ProfileFacts,
-        scope: ReadinessScope,
+        scope: Option<StoredReadinessScope>,
     ) -> Vec<crate::domain::preparation::ReadinessInvalidationReason> {
         use crate::domain::preparation::ReadinessInvalidationReason as Reason;
+        let Some(scope) = scope else {
+            return vec![Reason::HostEnvironmentChanged];
+        };
         let mut reasons = evidence.scope.as_ref().map_or_else(
             || vec![Reason::HostEnvironmentChanged],
             |prior| scope.invalidations_from(prior),
@@ -300,9 +333,14 @@ impl super::PreparationService {
                     && active.installation.digest == admitted.readiness.integrity_sha256
             })
             .ok_or(ErrorCode::NotPrepared)?;
-        let (_, scope) = self.host.snapshot();
+        let scope = self
+            .host
+            .readiness_scope(&self.store)
+            .ok_or(ErrorCode::NotPrepared)?;
         let ready = active.readiness.filter(|record| {
             record.ready_and_fresh()
+                && !(self.host.requires_current_physical_scope()
+                    && record.requires_physical_reverification())
                 && record.check_id == admitted.readiness.check_id
                 && record.fingerprint == admitted.readiness.fingerprint
                 && record
@@ -312,7 +350,7 @@ impl super::PreparationService {
         });
         let ready = ready.ok_or(ErrorCode::NotPrepared)?;
         Ok((
-            scope.accelerator_identity.clone(),
+            scope.ordinal().map(str::to_owned),
             crate::domain::preparation::DispatchReadiness {
                 check_id: ready.check_id,
                 scope,
@@ -320,12 +358,42 @@ impl super::PreparationService {
         ))
     }
 
+    pub(crate) fn matches_dispatch_scope(
+        &self,
+        scope: &StoredReadinessScope,
+        device: &crate::resources::PrivateDeviceSnapshot,
+    ) -> bool {
+        match scope {
+            StoredReadinessScope::V2(scope) => {
+                super::host::observed_scope(device, &self.store).as_ref() == Some(scope)
+            }
+            StoredReadinessScope::V1(_) => !self.host.requires_current_physical_scope(),
+        }
+    }
+
+    pub(crate) fn launch_physical_scope(
+        &self,
+        ordinal: Option<&str>,
+    ) -> Result<Option<crate::domain::preparation::ReadinessScopeV2>, ErrorCode> {
+        if !self.host.requires_current_physical_scope() {
+            return Ok(None);
+        }
+        match self.host.fresh_observation(&self.store).1 {
+            Some(StoredReadinessScope::V2(scope))
+                if ordinal == Some(scope.selected_ordinal.as_str()) =>
+            {
+                Ok(Some(scope))
+            }
+            _ => Err(ErrorCode::NotPrepared),
+        }
+    }
+
     pub(crate) fn prepared_execution(
         &self,
         admitted: &ResolvedJob,
     ) -> Result<PreparedExecution, ErrorCode> {
         let selected = &admitted.selection;
-        let (host, scope) = self.host.snapshot();
+        let (host, scope) = self.host.observation(&self.store);
         let resolved = super::profile::resolve(
             &self.catalog,
             &dissect3d_api::PreparationTarget::Model {
@@ -348,7 +416,8 @@ impl super::PreparationService {
         }
         let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
         let kind = dissect3d_api::PreparationOperationKind::ModelsPrepare;
-        let accelerator = scope.accelerator_identity.clone();
+        let scope = scope.ok_or(ErrorCode::NotPrepared)?;
+        let accelerator = scope.ordinal().map(str::to_owned);
         let work = coordinator
             .work(&self.catalog, resolved.target.clone(), kind, scope)
             .map_err(SubmitError::code)?;
@@ -582,22 +651,46 @@ impl crate::support::ObservationSource for PreparationFacts {
                 }
             }
             InspectionScope::Selection(selection) => {
-                if !service
-                    .catalog
-                    .model(&selection.support_ref)
-                    .is_some_and(|model| !model.asset_closures.is_empty())
-                {
+                let Some(model) = service.catalog.model(&selection.support_ref) else {
                     return facts;
-                }
-                PreparationTarget::Model {
+                };
+                let target = PreparationTarget::Model {
                     selector: selection.support_ref.clone(),
                     runtime_selector: Some(selection.runtime_ref.clone()),
                     variant: Some(selection.variant.clone()),
+                };
+                if !model.test_only
+                    && selection.unresolved_paths.is_empty()
+                    && service
+                        .catalog
+                        .runtime(&selection.runtime_ref)
+                        .is_some_and(|runtime| runtime.realization.is_some())
+                {
+                    let host = service.host.facts();
+                    let task = dissect3d_api::SubmittedTask {
+                        id: selection.task.id().into(),
+                        version: selection.task.version().into(),
+                    };
+                    if let Ok(profile) = super::profile::resolve_for_task(
+                        &service.catalog,
+                        &target,
+                        &host,
+                        Some(&task),
+                    ) {
+                        facts.project_execution_authorization(
+                            compatibility(host, &profile.facts).is_ok(),
+                            profile.facts.tested_support,
+                        );
+                    }
                 }
+                if model.asset_closures.is_empty() {
+                    return facts;
+                }
+                target
             }
             InspectionScope::Binding { .. } => return facts,
         };
-        let (host, scope) = service.host.snapshot();
+        let (host, scope) = service.host.observation(&service.store);
         let Ok(resolved) = super::profile::resolve(&service.catalog, &target, &host) else {
             return facts;
         };
@@ -631,7 +724,7 @@ impl crate::support::ObservationSource for PreparationFacts {
         #[cfg(test)]
         let profile = service.profile_override.as_ref().unwrap_or(profile);
         let mut reasons = record.invalidation_reasons.clone();
-        let live = service
+        let mut live = service
             .coordinator
             .as_ref()
             .map_or_else(Vec::new, |coordinator| {
@@ -644,6 +737,12 @@ impl crate::support::ObservationSource for PreparationFacts {
                     scope,
                 )
             });
+        if service.host.requires_current_physical_scope()
+            && record.requires_physical_reverification()
+            && !live.contains(&ReadinessInvalidationReason::HostEnvironmentChanged)
+        {
+            live.push(ReadinessInvalidationReason::HostEnvironmentChanged);
+        }
         for reason in &live {
             if !reasons.contains(reason) {
                 reasons.push(*reason);

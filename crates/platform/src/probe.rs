@@ -386,9 +386,9 @@ fn read_bounded(source: &mut impl Read, max: usize) -> io::Result<(Vec<u8>, bool
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeDeviceSnapshot {
     pub device_id: String,
-    /// Raw driver identity text read from the same device handle as the
-    /// memory counters (the NVML UUID); unvalidated here and private.
+    /// Private NVML UUID or the host identity of the built-in Apple GPU.
     pub physical_id: Option<String>,
+    pub hardware_class: Option<NativeHardwareClass>,
     /// `"cuda"` or `"mps"`.
     pub accelerator_kind: &'static str,
     pub name: String,
@@ -400,6 +400,22 @@ pub struct NativeDeviceSnapshot {
     pub total_unified_bytes: Option<u64>,
     pub recommended_working_set_bytes: Option<u64>,
     pub current_allocated_bytes: Option<u64>,
+}
+
+/// Native facts needed to match a qualification receipt. Missing fields are
+/// represented by an absent class rather than synthesized from device names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeHardwareClass {
+    Cuda {
+        os_build: String,
+        pci_vendor_id: u16,
+        pci_device_id: u16,
+        pci_subsystem_id: u32,
+    },
+    Mps {
+        os_build: String,
+        soc_model: String,
+    },
 }
 
 /// The outcome of native accelerator detection.

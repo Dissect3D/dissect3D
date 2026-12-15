@@ -176,7 +176,7 @@ pub(super) fn install_model_check(
         check_id: admitted.check_id.clone(),
         realization_id: admitted.runtime_realization.clone(),
         fingerprint: admitted.fingerprint.clone(),
-        scope,
+        scope: scope.map(crate::domain::preparation::StoredReadinessScope::V1),
         checked_at_ms: 1,
         status: ReadinessStatus::Ready,
         freshness: ReadinessFreshness::Fresh,
@@ -287,6 +287,7 @@ fn preparation_ref_binds_only_the_running_attempt_and_its_current_admitted_check
             target.clone(),
             rev.into(),
             snapshot.clone(),
+            None,
         )
     };
     let count = || {

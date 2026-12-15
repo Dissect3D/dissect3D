@@ -1,6 +1,7 @@
 //! Characterize how catalog evidence reaches the preparation and job gates.
 
 use super::*;
+use crate::preparation::gate::HostAccelerator;
 use crate::preparation::gate::{
     AdmissionContext, GateDecision, GateError, GateRequest, evaluate_admission,
 };
@@ -13,12 +14,19 @@ const MODEL: &str = "test.mesh-copy@fixture-r1";
 const RUNTIME: &str = "test.cpu@fixture-r1";
 const TASK: &str = "dissect3d.test.mesh-copy";
 
-fn load_profiles(change: impl FnOnce(&mut Value)) -> Result<Catalog, CatalogError> {
+pub(super) fn load_profiles(change: impl FnOnce(&mut Value)) -> Result<Catalog, CatalogError> {
+    load_profiles_with_receipt(change, None::<fn(&mut Value)>)
+}
+
+pub(in crate::preparation) fn load_profiles_with_receipt(
+    change: impl FnOnce(&mut Value),
+    receipt_change: Option<impl FnOnce(&mut Value)>,
+) -> Result<Catalog, CatalogError> {
     let mut index: Value = serde_json::from_slice(include_bytes!(
         "../../tests/fixtures/support-discovery/index.json"
     ))
     .unwrap();
-    let mut documents = [
+    let mut documents = vec![
         include_bytes!("../../tests/fixtures/support-discovery/schema-0.json").to_vec(),
         include_bytes!("../../tests/fixtures/support-discovery/schema-1.json").to_vec(),
         include_bytes!("../../tests/fixtures/support-discovery/schema-2.json").to_vec(),
@@ -76,17 +84,35 @@ fn load_profiles(change: impl FnOnce(&mut Value)) -> Result<Catalog, CatalogErro
         index["documents"][position]["byte_length"] = json!(bytes.len());
         documents[position] = bytes;
     }
+    if let Some(change_receipt) = receipt_change {
+        let mut receipt: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/evidence_attachment_v1.json"
+        ))
+        .unwrap();
+        receipt["support_doc_sha256"] = index["documents"][7]["sha256"].clone();
+        receipt["runtime_doc_sha256"] = index["documents"][6]["sha256"].clone();
+        change_receipt(&mut receipt);
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        index["documents"].as_array_mut().unwrap().push(json!({
+            "kind":"evidence_attachment",
+            "ref":"controlled-evidence@1",
+            "sha256":Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "byte_length":bytes.len()
+        }));
+        documents.push(bytes);
+    }
     Catalog::load_controlled_packages(
         vec![ControlledPackage {
             index_bytes: serde_json::to_vec(&index).unwrap(),
-            document_bytes: documents.into(),
+            document_bytes: documents,
         }],
         DiscoveryLimits::default(),
     )
 }
 
-fn windows_host(driver: &str) -> HostFacts {
+pub(super) fn windows_host(driver: &str) -> HostFacts {
     HostFacts {
+        hardware_class: None,
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
@@ -95,7 +121,7 @@ fn windows_host(driver: &str) -> HostFacts {
     }
 }
 
-fn model_target() -> PreparationTarget {
+pub(super) fn model_target() -> PreparationTarget {
     PreparationTarget::Model {
         selector: MODEL.into(),
         runtime_selector: None,
@@ -103,10 +129,23 @@ fn model_target() -> PreparationTarget {
     }
 }
 
-fn assert_gate_matrix(scenario: &str, catalog: &Catalog, task: (&str, &str), ordinary: [bool; 3]) {
-    let ctx = AdmissionContext {
-        host: windows_host("552.0"),
-    };
+pub(super) fn assert_gate_matrix(
+    scenario: &str,
+    catalog: &Catalog,
+    task: (&str, &str),
+    ordinary: [bool; 3],
+) {
+    assert_gate_matrix_on_host(scenario, catalog, task, ordinary, windows_host("552.0"));
+}
+
+pub(super) fn assert_gate_matrix_on_host(
+    scenario: &str,
+    catalog: &Catalog,
+    task: (&str, &str),
+    ordinary: [bool; 3],
+    host: HostFacts,
+) {
+    let ctx = AdmissionContext { host };
     let model = model_target();
     let runtime = PreparationTarget::Runtime {
         selector: RUNTIME.into(),
@@ -154,97 +193,6 @@ fn assert_gate_matrix(scenario: &str, catalog: &Catalog, task: (&str, &str), ord
 }
 
 #[test]
-fn admission_characterizes_missing_legacy_and_mismatched_profile_evidence() {
-    type Case = (&'static str, fn(&mut Value), [bool; 3]);
-    let cases: [Case; 11] = [
-        ("matching fixture", |_| {}, [true, false, true]),
-        (
-            "no tested profile",
-            |support| support["tested_profiles"] = json!([]),
-            [false; 3],
-        ),
-        (
-            "no evidence reference",
-            |support| support["tested_profiles"][0]["evidence_ids"] = json!([]),
-            [true, false, false],
-        ),
-        (
-            "legacy missing optional fields",
-            |support| {
-                let evidence = support["evidence"][0].as_object_mut().unwrap();
-                for key in [
-                    "runtime_ref",
-                    "conformance_validity_effect",
-                    "conformance_kit_version",
-                ] {
-                    evidence.remove(key).unwrap();
-                }
-            },
-            [true, false, true],
-        ),
-        (
-            "other runtime",
-            |support| support["evidence"][0]["runtime_ref"] = json!("other.cuda@1.0"),
-            [true, false, false],
-        ),
-        (
-            "other device",
-            |support| support["evidence"][0]["hardware"] = json!("fixture GPU B, driver 552.0"),
-            [true, false, true],
-        ),
-        (
-            "other driver",
-            |support| support["evidence"][0]["hardware"] = json!("fixture GPU A, driver 551.0"),
-            [true, false, true],
-        ),
-        (
-            "other OS build",
-            |support| support["evidence"][0]["scope"] = json!("fixture Windows x86_64 build 19044"),
-            [true, false, true],
-        ),
-        (
-            "other kit",
-            |support| support["evidence"][0]["conformance_kit_version"] = json!("1.2"),
-            [true, false, true],
-        ),
-        (
-            "old timestamp",
-            |support| support["evidence"][0]["observed_at"] = json!("2000-01-01T00:00:00Z"),
-            [true, false, true],
-        ),
-        (
-            "failed result text",
-            |support| support["evidence"][0]["observed_result"] = json!("failed"),
-            [true, false, true],
-        ),
-    ];
-    for (scenario, change, expected) in cases {
-        let catalog = load_profiles(change).unwrap_or_else(|error| panic!("{scenario}: {error:?}"));
-        assert_gate_matrix(scenario, &catalog, (TASK, "1.0"), expected);
-    }
-    for effect in ["revalidation_required", "invalidated"] {
-        let catalog = load_profiles(|support| {
-            support["evidence"][0]["conformance_validity_effect"] = json!(effect)
-        })
-        .unwrap();
-        assert_gate_matrix(effect, &catalog, (TASK, "1.0"), [true, false, false]);
-    }
-    let catalog = load_profiles(|_| {}).unwrap();
-    assert_gate_matrix(
-        "other task",
-        &catalog,
-        ("dissect3d.test.other", "1.0"),
-        [true, false, false],
-    );
-    assert_gate_matrix(
-        "other version",
-        &catalog,
-        (TASK, "2.0"),
-        [true, false, false],
-    );
-}
-
-#[test]
 fn catalog_rejects_dangling_evidence_references() {
     let result = load_profiles(|support| support["evidence"] = json!([]));
     assert!(
@@ -260,7 +208,7 @@ fn tested_profile_and_qualification_do_not_override_the_driver_minimum() {
     };
     let catalog = load_profiles(|_| {}).unwrap();
     let model = resolve(&catalog, &model_target(), &ctx.host).ok().unwrap();
-    assert!(model.facts.tested_support);
+
     assert_eq!(
         evaluate_admission(
             &ctx,

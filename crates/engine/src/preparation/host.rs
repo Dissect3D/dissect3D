@@ -1,10 +1,13 @@
 //! Live host facts compared by the admission gate and readiness checks.
 
 use super::gate::{HostAccelerator, HostArch, HostFacts, HostOs};
+use crate::Store;
+#[cfg(test)]
 use crate::domain::preparation::ReadinessScope;
-use crate::resources::ResourceMonitor;
+use crate::domain::preparation::{InstallationHmacKey, ReadinessScopeV2, StoredReadinessScope};
+use crate::resources::{PrivateDeviceSnapshot, ResourceMonitor};
+use crate::support::evidence::{ACTIVE_CONFORMANCE_KIT_VERSION, HardwareClass};
 use dissect3d_api::{AcceleratorKind, ProbeStatus};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Where admission reads host facts. A fixed host is composed only by tests.
@@ -18,17 +21,69 @@ pub(crate) enum HostSource {
 }
 
 impl HostSource {
+    pub(super) fn requires_current_physical_scope(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+
     pub(crate) fn facts(&self) -> HostFacts {
-        self.snapshot().0
-    }
-
-    pub(crate) fn readiness_scope(&self) -> ReadinessScope {
-        self.snapshot().1
-    }
-
-    pub(super) fn snapshot(&self) -> (HostFacts, ReadinessScope) {
         match self {
-            Self::Live(resources) => live_snapshot(resources),
+            Self::Live(resources) => live_facts(resources).0,
+            #[cfg(test)]
+            Self::Fixed(facts) | Self::FixedScope(facts, _) => facts.clone(),
+        }
+    }
+
+    pub(crate) fn readiness_scope(&self, store: &Store) -> Option<StoredReadinessScope> {
+        self.observation(store).1
+    }
+
+    pub(super) fn observation(&self, store: &Store) -> (HostFacts, Option<StoredReadinessScope>) {
+        match self {
+            Self::Live(resources) => {
+                let (facts, selected) = live_facts(resources);
+                let scope = selected
+                    .as_ref()
+                    .and_then(|device| observed_scope(device, store))
+                    .map(StoredReadinessScope::V2);
+                (facts, scope)
+            }
+            #[cfg(test)]
+            _ => {
+                let (facts, scope) = self.snapshot();
+                (facts, Some(StoredReadinessScope::V1(scope)))
+            }
+        }
+    }
+
+    /// Bracket a bounded verification or launch with live probe observations.
+    /// Runs in the caller's blocking task while the monitor owns the probe.
+    pub(super) fn fresh_observation(
+        &self,
+        store: &Store,
+    ) -> (HostFacts, Option<StoredReadinessScope>) {
+        if let Self::Live(resources) = self
+            && !tokio::runtime::Handle::current().block_on(resources.refresh_for_preparation())
+        {
+            return (self.facts(), None);
+        }
+        self.observation(store)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> (HostFacts, ReadinessScope) {
+        match self {
+            Self::Live(resources) => {
+                let (facts, selected) = live_facts(resources);
+                let scope = ReadinessScope {
+                    accelerator_identity: selected.as_ref().map(|device| device.ordinal.clone()),
+                    driver_version: selected
+                        .filter(|device| device.kind == AcceleratorKind::Cuda)
+                        .map(|device| device.driver)
+                        .filter(|driver| !driver.is_empty()),
+                    ..ReadinessScope::default()
+                };
+                (facts, scope)
+            }
             #[cfg(test)]
             Self::FixedScope(facts, scope) => (facts.clone(), scope.clone()),
             #[cfg(test)]
@@ -66,48 +121,104 @@ pub(super) fn current_arch() -> HostArch {
     }
 }
 
-fn live_snapshot(resources: &ResourceMonitor) -> (HostFacts, ReadinessScope) {
-    let inventory = resources.snapshot(&HashMap::new());
-    let cuda = inventory
-        .devices
+fn live_facts(resources: &ResourceMonitor) -> (HostFacts, Option<PrivateDeviceSnapshot>) {
+    let (status, mut devices) = resources.preparation_devices();
+    let cuda = devices
         .iter()
-        .find(|device| device.accelerator_kind == AcceleratorKind::Cuda);
-    let mps = inventory
-        .devices
+        .position(|device| device.kind == AcceleratorKind::Cuda);
+    let mps = devices
         .iter()
-        .find(|device| device.accelerator_kind == AcceleratorKind::Mps);
-    let device = cuda.or(mps);
-    let driver_version = cuda
-        .map(|device| device.driver_or_os_version.clone())
+        .position(|device| device.kind == AcceleratorKind::Mps);
+    let mut device = cuda.or(mps).map(|position| devices.swap_remove(position));
+    if let Some(current) = &mut device
+        && let Some(identity) = &current.physical_id
+        && devices
+            .iter()
+            .any(|other| other.physical_id.as_ref() == Some(identity))
+    {
+        current.physical_id = None;
+    }
+    let driver_version = device
+        .as_ref()
+        .filter(|device| device.kind == AcceleratorKind::Cuda)
+        .map(|device| device.driver.clone())
         .filter(|version| !version.is_empty());
     let accelerator = if cuda.is_some() {
-        HostAccelerator::NvidiaCuda {
-            driver_version: driver_version.clone(),
-        }
+        HostAccelerator::NvidiaCuda { driver_version }
     } else if mps.is_some() {
         HostAccelerator::AppleMps
-    } else if inventory.probe_status == ProbeStatus::NoSupportedAccelerator {
+    } else if status == ProbeStatus::NoSupportedAccelerator {
         HostAccelerator::CpuOnly
     } else {
         HostAccelerator::Unknown
     };
-    let os = current_os();
     (
         HostFacts {
-            os,
+            hardware_class: device
+                .as_ref()
+                .and_then(|device| device.hardware_class.clone()),
+            os: current_os(),
             arch: current_arch(),
             accelerator,
         },
-        // Exact native build and kit revisions are populated as production
-        // qualification evidence is established.
-        ReadinessScope {
-            accelerator_identity: device.map(|device| device.device_id.clone()),
-            driver_version,
-            ..ReadinessScope::default()
-        },
+        device,
     )
+}
+
+pub(super) fn observed_scope(
+    device: &PrivateDeviceSnapshot,
+    store: &Store,
+) -> Option<ReadinessScopeV2> {
+    let key = store.installation_hmac_key().ok()?;
+    device_scope(
+        device.hardware_class.as_ref()?,
+        &device.ordinal,
+        device.physical_id.as_ref()?.as_str(),
+        &key,
+    )
+}
+
+fn device_scope(
+    class: &HardwareClass,
+    ordinal: &str,
+    identity: &str,
+    key: &InstallationHmacKey,
+) -> Option<ReadinessScopeV2> {
+    let (os, os_build, arch, kind, driver) = match class {
+        HardwareClass::NvidiaCuda {
+            os,
+            os_build,
+            arch,
+            driver_version,
+            ..
+        } => (
+            os,
+            os_build,
+            arch,
+            AcceleratorKind::Cuda,
+            Some(driver_version.clone()),
+        ),
+        HardwareClass::AppleMps {
+            os, os_build, arch, ..
+        } => (os, os_build, arch, AcceleratorKind::Mps, None),
+    };
+    Some(ReadinessScopeV2 {
+        scope_version: 2,
+        os: os.clone(),
+        os_build: os_build.clone(),
+        arch: arch.clone(),
+        active_kit_version: ACTIVE_CONFORMANCE_KIT_VERSION.into(),
+        accelerator_kind: kind,
+        selected_ordinal: ordinal.to_owned(),
+        driver_scope: driver,
+        keyed_physical_device_hmac: key.bind_device(kind, identity).ok()?,
+    })
 }
 
 #[cfg(test)]
 #[path = "host_scope_tests.rs"]
 mod scope_tests;
+
+#[cfg(test)]
+#[path = "host_v2_tests.rs"]
+mod host_v2_tests;

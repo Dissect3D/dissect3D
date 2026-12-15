@@ -309,6 +309,7 @@ fn test_host() -> (HostFacts, ProfileFacts) {
     };
     (
         HostFacts {
+            hardware_class: None,
             os,
             arch,
             accelerator,

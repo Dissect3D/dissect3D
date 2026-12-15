@@ -2,6 +2,8 @@
 
 mod compatibility;
 pub(crate) mod declarations;
+pub(crate) mod evidence;
+pub(crate) use declarations::EvidenceAttachment;
 pub(crate) mod intake;
 // The explicit execution host's engine-owned discovery facts.
 #[cfg(feature = "test-support")]
@@ -76,6 +78,7 @@ impl Default for DiscoveryLimits {
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     pub(crate) revision: String,
+    evidence_attachments: Vec<EvidenceAttachment>,
     pub(crate) models: BTreeMap<String, ModelRecord>,
     pub(crate) runtimes: BTreeMap<String, RuntimeRecord>,
     pub(crate) tasks: BTreeMap<String, TaskBindingRecord>,
@@ -247,6 +250,7 @@ impl Catalog {
     pub(crate) fn empty() -> Self {
         Self {
             revision: empty_revision(),
+            evidence_attachments: Vec::new(),
             models: BTreeMap::new(),
             runtimes: BTreeMap::new(),
             tasks: BTreeMap::new(),
@@ -254,6 +258,10 @@ impl Catalog {
             runtime_aliases: BTreeMap::new(),
             limits: DiscoveryLimits::default(),
         }
+    }
+
+    pub(crate) fn evidence_attachments(&self) -> &[EvidenceAttachment] {
+        &self.evidence_attachments
     }
 
     /// Load controlled catalog packages with the full declaration checks.

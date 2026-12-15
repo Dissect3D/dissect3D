@@ -13,7 +13,7 @@ use crate::domain::adapter_platform::supports_host_python;
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::preparation::{PreparationService, PreparedExecution};
-use crate::resources::{DeviceSelector, ResourceMonitor};
+use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::Store;
 use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
@@ -279,6 +279,7 @@ impl AttemptSource for ProductionAttemptSource {
         let QueuedDevice {
             device_id: device,
             required_bytes,
+            readiness,
             ..
         } = selection;
         let policy = self.resources.policy();
@@ -289,15 +290,38 @@ impl AttemptSource for ProductionAttemptSource {
             tokio::select! {
                 biased;
                 _ = shutdown.started() => Err(Eligibility::Stopping),
-                result = self.resources.fresh_sample(&selector, deadline) => {
-                    result.map_err(|_| Eligibility::Blocked("hardware_unknown"))
+                result = self.resources.fresh_sample_with_device(&selector, deadline) => {
+                    result.map_err(|error| match error {
+                        SampleError::NotReported
+                        | SampleError::Invalid("missing_device_identity" | "ambiguous_device_identity") => {
+                            Eligibility::Blocked("not_prepared")
+                        }
+                        _ => Eligibility::Blocked("hardware_unknown"),
+                    })
                 }
             }
         });
-        let sample = match result {
-            Ok(sample) => sample,
+        let (sample, private) = match result {
+            Ok(observation) => observation,
             Err(ineligible) => return ineligible,
         };
+        // The bounded probe may have observed a replacement after cached
+        // eligibility. Check the exact admitted scope before committing.
+        let Ok(resolved) = self.captured(&candidate.resolved_json) else {
+            return Eligibility::Blocked("not_prepared");
+        };
+        let Ok((_, refreshed)) = self.preparation.prepared_dispatch_device(&resolved) else {
+            return Eligibility::Blocked("not_prepared");
+        };
+        if readiness.as_deref() != Some(&refreshed) {
+            return Eligibility::Blocked("not_prepared");
+        }
+        if !self
+            .preparation
+            .matches_dispatch_scope(&refreshed.scope, &private)
+        {
+            return Eligibility::Blocked("not_prepared");
+        }
         let tracked_on_device = self
             .loaded
             .tracked_by_device()
@@ -418,6 +442,10 @@ impl AttemptSource for ProductionAttemptSource {
         let launcher = PlatformLauncher::new(command)
             .with_start_gate(physical)
             .map_err(|_| ())?;
+        let physical_scope = self
+            .preparation
+            .launch_physical_scope(device.as_ref().map(|grant| grant.device_id.as_str()))
+            .map_err(|_| ())?;
         self.store
             .bind_job_preparation_refs(
                 record.job_id.clone(),
@@ -425,6 +453,7 @@ impl AttemptSource for ProductionAttemptSource {
                 installation.target,
                 self.catalog.revision.clone(),
                 resolved.readiness,
+                physical_scope,
             )
             .map_err(|_| ())?;
         let conformance_kit_version = model.declaration["evidence"]

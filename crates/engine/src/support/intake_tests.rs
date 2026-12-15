@@ -430,3 +430,46 @@ fn rejects_test_only_models_and_runtimes_that_the_controlled_loader_accepts() {
         );
     }
 }
+
+#[test]
+fn selected_catalog_checks_the_entire_receipt_closure_before_returning() {
+    // S-G02-01 through the same pinned deployment loader as normal startup.
+    let directory = tempfile::tempdir().unwrap();
+    for (test_only, version, accepted) in [
+        (false, "1.0", true),
+        (false, "99.0", false),
+        (true, "1.0", false),
+    ] {
+        let target = directory.path().join(format!("{test_only}-{version}"));
+        let mut bundle = Bundle::new(test_only, false);
+        let mut receipt: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/evidence_attachment_v1.json"
+        ))
+        .unwrap();
+        for (kind, reference) in [("support", SUPPORT), ("runtime", RUNTIME)] {
+            let document = bundle.index["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["kind"] == kind && entry["ref"] == reference)
+                .unwrap();
+            receipt[format!("{kind}_ref")] = json!(reference);
+            receipt[format!("{kind}_doc_sha256")] = document["sha256"].clone();
+        }
+        receipt["asset_digests"] = json!([EXAMPLE_SHA]);
+        receipt["runtime_component_digests"] = json!([EXAMPLE_SHA]);
+        receipt["host_scope"] = json!({
+            "accelerator_kind": "apple_mps", "arch": "aarch64", "os": "macos",
+            "os_build": "24G830", "soc_model": "Apple M1"
+        });
+        receipt["receipt_version"] = json!(version);
+        bundle.add("evidence_attachment", "receipt@1.0", encode(&receipt));
+        bundle.deploy(&target);
+        let catalog = load_deployment_catalog(&target, DiscoveryLimits::default());
+        if accepted {
+            assert_eq!(catalog.unwrap().evidence_attachments().len(), 1);
+        } else {
+            assert!(matches!(catalog, Err(CatalogError::InvalidPackage)));
+        }
+    }
+}

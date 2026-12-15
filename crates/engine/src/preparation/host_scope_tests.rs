@@ -7,6 +7,7 @@ use crate::resources::ProbeConfig;
 use dissect3d_api::{ContentDigest, DeviceHealth};
 use dissect3d_platform::{ProbeExitStatus, ProbeOutput};
 use serde_json::json;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 

@@ -34,6 +34,7 @@ pub(crate) enum HostAccelerator {
 /// Live facts about this host at admission time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostFacts {
+    pub(crate) hardware_class: Option<crate::support::evidence::HardwareClass>,
     pub(crate) os: HostOs,
     pub(crate) arch: HostArch,
     pub(crate) accelerator: HostAccelerator,

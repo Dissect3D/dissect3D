@@ -37,6 +37,14 @@ impl PhysicalDeviceId {
         Some(Self(format!("GPU-{}", uuid.to_ascii_lowercase())))
     }
 
+    pub(crate) fn parse_mps(raw: &str) -> Option<Self> {
+        let uuid = raw.strip_prefix("MPS-")?;
+        (uuid.len() == 32
+            && uuid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && uuid.bytes().any(|byte| byte != b'0'))
+        .then(|| Self(format!("MPS-{}", uuid.to_ascii_lowercase())))
+    }
+
     /// The canonical text, for the Store's private physical key only.
     pub(crate) fn as_str(&self) -> &str {
         &self.0

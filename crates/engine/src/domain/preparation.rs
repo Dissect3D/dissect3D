@@ -1,7 +1,7 @@
 //! Resolved preparation identities and the evidence persisted by Store.
 
 use dissect3d_api::{
-    ContentDigest, ObservationReason, PreparationOperationKind, PreparationTarget,
+    AcceleratorKind, ContentDigest, ObservationReason, PreparationOperationKind, PreparationTarget,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -110,16 +110,20 @@ impl ResolvedPreparationTarget {
 
 fn hash_fields(domain: &[u8], fields: &[Option<&str>]) -> [u8; 32] {
     let mut digest = Sha256::new_with_prefix(domain);
+    encode_fields(fields, |bytes| digest.update(bytes));
+    digest.finalize().into()
+}
+
+fn encode_fields(fields: &[Option<&str>], mut write: impl FnMut(&[u8])) {
     for field in fields {
         if let Some(field) = field {
-            digest.update([1]);
-            digest.update((field.len() as u64).to_be_bytes());
-            digest.update(field.as_bytes());
+            write(&[1]);
+            write(&(field.len() as u64).to_be_bytes());
+            write(field.as_bytes());
         } else {
-            digest.update([0]);
+            write(&[0]);
         }
     }
-    digest.finalize().into()
 }
 
 /// Canonical idempotency comparison after catalog resolution. Acquisition
@@ -272,11 +276,175 @@ impl ReadinessScope {
     }
 }
 
+/// Owner-private installation secret. It has no logging or wire representation.
+pub(crate) struct InstallationHmacKey([u8; 32]);
+
+impl InstallationHmacKey {
+    pub(crate) fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn bind_device(
+        &self,
+        kind: AcceleratorKind,
+        native_identity: &str,
+    ) -> Result<ContentDigest, &'static str> {
+        if native_identity.is_empty() || native_identity.chars().any(char::is_control) {
+            return Err("invalid physical identity");
+        }
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &self.0);
+        let mut context = aws_lc_rs::hmac::Context::with_key(&key);
+        context.update(b"preparation-physical-device-v1\n");
+        context.update(kind.as_str().as_bytes());
+        context.update(b"\n");
+        context.update(native_identity.as_bytes());
+        ContentDigest::parse(
+            context
+                .sign()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
+        .map_err(|_| "invalid physical binding")
+    }
+}
+
+/// Physical-device scope contains only the keyed identity, never the native ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadinessScopeV2 {
+    #[serde(deserialize_with = "readiness_scope_version_two")]
+    pub(crate) scope_version: u8,
+    pub(crate) os: String,
+    pub(crate) os_build: String,
+    pub(crate) arch: String,
+    pub(crate) active_kit_version: String,
+    pub(crate) accelerator_kind: AcceleratorKind,
+    pub(crate) selected_ordinal: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub(crate) driver_scope: Option<String>,
+    pub(crate) keyed_physical_device_hmac: ContentDigest,
+}
+
+fn readiness_scope_version_two<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    let version = u8::deserialize(deserializer)?;
+    if version != 2 {
+        return Err(serde::de::Error::custom(
+            "unsupported readiness scope version",
+        ));
+    }
+    Ok(version)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StoredReadinessScope {
+    V1(ReadinessScope),
+    V2(ReadinessScopeV2),
+}
+
+impl StoredReadinessScope {
+    pub(crate) fn invalidations_from(&self, previous: &Self) -> Vec<ReadinessInvalidationReason> {
+        match (self, previous) {
+            (Self::V1(current), Self::V1(previous)) => current.invalidations_from(previous),
+            (Self::V2(current), Self::V2(previous)) => current.invalidations_from(previous),
+            _ => vec![ReadinessInvalidationReason::HostEnvironmentChanged],
+        }
+    }
+
+    pub(crate) fn ordinal(&self) -> Option<&str> {
+        match self {
+            Self::V1(scope) => scope.accelerator_identity.as_deref(),
+            Self::V2(scope) => Some(&scope.selected_ordinal),
+        }
+    }
+
+    pub(crate) fn fingerprint(
+        &self,
+        realization: &ContentDigest,
+        key: Option<&InstallationHmacKey>,
+    ) -> Result<ContentDigest, &'static str> {
+        match self {
+            Self::V1(scope) => scope.fingerprint(realization),
+            Self::V2(scope) => {
+                scope.fingerprint(realization, key.ok_or("missing installation key")?)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_legacy(&self) -> Option<&ReadinessScope> {
+        match self {
+            Self::V1(scope) => Some(scope),
+            Self::V2(_) => None,
+        }
+    }
+}
+
+impl ReadinessScopeV2 {
+    pub(crate) fn invalidations_from(&self, previous: &Self) -> Vec<ReadinessInvalidationReason> {
+        use ReadinessInvalidationReason as Reason;
+        let mut reasons = Vec::new();
+        if self.os != previous.os
+            || self.os_build != previous.os_build
+            || self.arch != previous.arch
+            || self.accelerator_kind != previous.accelerator_kind
+            || self.selected_ordinal != previous.selected_ordinal
+            || self.driver_scope != previous.driver_scope
+            || self.keyed_physical_device_hmac != previous.keyed_physical_device_hmac
+        {
+            reasons.push(Reason::HostEnvironmentChanged);
+        }
+        if self.active_kit_version != previous.active_kit_version {
+            reasons.push(Reason::ConformanceKitVersionChanged);
+        }
+        reasons
+    }
+
+    pub(crate) fn fingerprint(
+        &self,
+        realization: &ContentDigest,
+        hmac_key: &InstallationHmacKey,
+    ) -> Result<ContentDigest, &'static str> {
+        let fields = [
+            Some(realization.as_str()),
+            Some(self.os.as_str()),
+            Some(self.os_build.as_str()),
+            Some(self.arch.as_str()),
+            Some(self.active_kit_version.as_str()),
+            Some(self.accelerator_kind.as_str()),
+            Some(self.selected_ordinal.as_str()),
+            self.driver_scope.as_deref(),
+            Some(self.keyed_physical_device_hmac.as_str()),
+        ];
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, hmac_key.as_bytes());
+        let mut context = aws_lc_rs::hmac::Context::with_key(&key);
+        context.update(b"preparation-readiness-fingerprint-v2\n");
+        encode_fields(&fields, |bytes| context.update(bytes));
+        ContentDigest::parse(
+            context
+                .sign()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
+        .map_err(|_| "invalid readiness fingerprint")
+    }
+}
+
 /// Immutable readiness evidence confirmed when the scheduler checked preparation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DispatchReadiness {
     pub(crate) check_id: String,
-    pub(crate) scope: ReadinessScope,
+    pub(crate) scope: StoredReadinessScope,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -287,7 +455,7 @@ pub(crate) struct ReadinessRecord {
     pub(crate) realization_id: String,
     pub(crate) fingerprint: ContentDigest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) scope: Option<ReadinessScope>,
+    pub(crate) scope: Option<StoredReadinessScope>,
     pub(crate) checked_at_ms: i64,
     pub(crate) status: ReadinessStatus,
     pub(crate) freshness: ReadinessFreshness,
@@ -296,6 +464,10 @@ pub(crate) struct ReadinessRecord {
 }
 
 impl ReadinessRecord {
+    pub(crate) fn requires_physical_reverification(&self) -> bool {
+        !matches!(self.scope, Some(StoredReadinessScope::V2(_)))
+    }
+
     pub(crate) fn ready_and_fresh(&self) -> bool {
         self.status == ReadinessStatus::Ready
             && self.freshness == ReadinessFreshness::Fresh

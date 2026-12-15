@@ -10,6 +10,9 @@ use url::Url;
 mod fallback_policy_regressions;
 #[path = "outside_in_provider.rs"]
 mod outside_in_provider;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "physical_verify_regressions.rs"]
+mod physical_verify_regressions;
 
 const PIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHARD: &str = "declared fixture shard";
@@ -407,6 +410,7 @@ fn controlled_host() -> (HostFacts, ProfileFacts) {
     } else {
         (
             HostFacts {
+                hardware_class: None,
                 os: HostOs::Macos,
                 arch: HostArch::Aarch64,
                 accelerator: HostAccelerator::AppleMps,
@@ -1215,7 +1219,15 @@ fn prior_v2_fingerprints_keep_their_meaning() {
         );
         let record: ReadinessRecord = serde_json::from_str(line).unwrap();
         let scope = record.scope.unwrap();
-        assert_eq!(scope.fingerprint(&realization).unwrap().as_str(), expected);
+        assert_eq!(
+            scope
+                .as_legacy()
+                .unwrap()
+                .fingerprint(&realization)
+                .unwrap()
+                .as_str(),
+            expected
+        );
     }
 }
 
@@ -1661,4 +1673,145 @@ async fn connected_cli_ctrl_c_detaches_while_engine_activates() {
     assert_eq!(snapshot["state"], "succeeded");
     assert_eq!(snapshot["phase"], "activated");
     upstream.abort();
+}
+
+#[tokio::test]
+async fn live_discovery_marks_legacy_readiness_invalid_without_replacing_evidence() {
+    let (base, _, server) = upstream().await;
+    let catalog = Arc::new(composed_catalog(&base, digest(SHARD)));
+    let host = start_catalog(base, (*catalog).clone()).await;
+    let (status, receipt) = host
+        .prepare(
+            0x41,
+            "legacy-current-projection",
+            "models.prepare",
+            model(),
+            json!({}),
+            Some(credential("huggingface", CANARY)),
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    assert_eq!(settled(&host, &receipt).await["phase"], "activated");
+
+    let model = catalog.model(MODEL).unwrap();
+    let (scope, _, _) =
+        crate::support::for_model_binding(&catalog, model, &model.tasks[0], None).unwrap();
+    let (controlled, _) = controlled_host();
+    let controlled = Arc::new(PreparationService::new(
+        host.store.clone(),
+        catalog.clone(),
+        HostSource::Fixed(controlled),
+    ));
+    let live = Arc::new(PreparationService::new(
+        host.store.clone(),
+        catalog.clone(),
+        HostSource::Live(crate::resources::ResourceMonitor::disabled()),
+    ));
+    let prior = controlled
+        .observations(Arc::new(crate::support::PhaseTwoFacts))
+        .facts(&scope);
+    let current = live
+        .observations(Arc::new(crate::support::PhaseTwoFacts))
+        .facts(&scope);
+    assert_eq!(prior.readiness_status, "ready");
+    assert_eq!(current.readiness_status, "invalid");
+    assert_eq!(current.freshness, "invalidated");
+    assert_eq!(current.fingerprint, prior.fingerprint);
+    assert_eq!(current.check_id, prior.check_id);
+    assert_eq!(
+        serde_json::to_value(&current.findings).unwrap(),
+        serde_json::to_value(&prior.findings).unwrap()
+    );
+    assert_eq!(current.invalidation_reasons.len(), 1);
+    assert_eq!(
+        current.invalidation_reasons[0].code,
+        "host_environment_changed"
+    );
+    use crate::domain::preparation::ResolvedPreparationTarget;
+    use crate::store::preparation::{
+        ActivationOutcome, ManagedPreparationGuard, OperationUpdate, PreparationAcceptance,
+    };
+    use dissect3d_api::PreparationOperationPhase as Phase;
+    let target = ResolvedPreparationTarget::Model {
+        model_id: model.id.clone(),
+        runtime_id: catalog.runtime(RUNTIME).unwrap().id.clone(),
+        variant: Some("fixture".to_owned()),
+    };
+    let active = host
+        .store
+        .query_active_readiness(target.clone(), catalog.revision.clone())
+        .unwrap()
+        .unwrap();
+    let readiness = active.readiness.unwrap();
+    let context = host
+        .store
+        .authenticate(
+            ClientId::parse(format!("cli_{}", "41".repeat(16))).unwrap(),
+            TokenDigest::new(Sha256::digest([0x41; 32]).into()),
+        )
+        .unwrap();
+    let kind = PreparationOperationKind::ModelsPrepare;
+    let repeated = host
+        .store
+        .accept_managed_preparation_operation(
+            context.clone(),
+            IdempotencyKey::parse("repeat-legacy-live").unwrap(),
+            kind,
+            target.clone(),
+            None,
+            ManagedPreparationGuard {
+                catalog_revision: catalog.revision.clone(),
+                expected: Some((
+                    active.installation.digest.clone(),
+                    readiness.fingerprint.clone(),
+                )),
+                requires_current_physical_scope: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(repeated, PreparationAcceptance::AlreadyPrepared));
+
+    // An operation accepted before a competitor activated must still check
+    // the active readiness transactionally when it reaches activation.
+    let racing = host
+        .store
+        .accept_preparation_operation(
+            context,
+            IdempotencyKey::parse("race-legacy-live").unwrap(),
+            kind,
+            target,
+            None,
+        )
+        .unwrap();
+    for phase in [
+        Phase::Resolving,
+        Phase::Staging,
+        Phase::Verifying,
+        Phase::Activating,
+    ] {
+        host.store
+            .update_preparation_phase(
+                racing.operation_id.clone(),
+                OperationUpdate {
+                    phase,
+                    findings: vec![],
+                    progress: None,
+                    error: None,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        host.store
+            .activate_managed_preparation(
+                racing.operation_id,
+                active.installation,
+                readiness,
+                catalog.revision.clone(),
+                true,
+            )
+            .unwrap(),
+        ActivationOutcome::AlreadyPreparedConflict
+    );
+    server.abort();
 }

@@ -6,10 +6,10 @@ use super::acquisition::{
 };
 use super::hybrid_realizer::{INVENTORY_FILE, read_inventory, staging_entry_reserve};
 use super::realizer::{RuntimeRealizer, StagingDir, check_cancelled, run_verify_probes};
-use super::{AcquisitionAuth, SubmitError};
+use super::{AcquisitionAuth, HostSource, SubmitError};
 use crate::domain::preparation::{
-    PreparedBlobRecord, PreparedRealizationRecord, ReadinessFreshness, ReadinessRecord,
-    ReadinessScope, ReadinessStatus, ResolvedPreparationTarget,
+    InstallationHmacKey, PreparedBlobRecord, PreparedRealizationRecord, ReadinessFreshness,
+    ReadinessRecord, ReadinessStatus, ResolvedPreparationTarget, StoredReadinessScope,
 };
 use crate::execution::shutdown::ShutdownClock;
 use crate::store::preparation::{ActivationOutcome, ManagedPreparationGuard, OperationUpdate};
@@ -409,6 +409,12 @@ impl Coordinator {
         files.extend(staged_runtime.files);
         verify_preparation_tree(&self.root, staged, &files, &self.cancel)
             .map_err(platform_error)?;
+        if let Some(host) = &work.live_host
+            && let (_, current) = host.fresh_observation(&self.store)
+            && current.as_ref() != Some(&work.scope)
+        {
+            return Err(ErrorCode::IncompatibleProfile);
+        }
         update_phase(&self.store, operation.clone(), Phase::Activating)?;
         check_cancelled(&self.cancel)?;
         let realization_id = format!("rel_{}", operation.as_str());
@@ -439,6 +445,7 @@ impl Coordinator {
             candidate,
             readiness,
             work.catalog_revision.clone(),
+            work.requires_current_physical_scope,
         );
         match outcome {
             Ok(ActivationOutcome::Activated) if published => Ok(()),
@@ -488,7 +495,7 @@ impl Coordinator {
         catalog: &Catalog,
         target: ResolvedPreparationTarget,
         kind: dissect3d_api::PreparationOperationKind,
-        scope: ReadinessScope,
+        scope: StoredReadinessScope,
     ) -> Result<Work, SubmitError> {
         let realizer = self
             .realizer
@@ -516,6 +523,11 @@ impl Coordinator {
             .filter(|r| r.kind == realizer.kind())
             .ok_or(SubmitError::IncompatibleRealization)?;
         let binding = target.fingerprint(kind, None);
+        let scope_key = if matches!(scope, StoredReadinessScope::V2(_)) {
+            Some(self.store.installation_hmac_key()?)
+        } else {
+            None
+        };
         Ok(Work {
             runtime,
             declared_cpu_fallbacks: record.declared_cpu_fallbacks.clone(),
@@ -524,7 +536,10 @@ impl Coordinator {
             target,
             binding,
             catalog_revision: catalog.revision.clone(),
+            requires_current_physical_scope: false,
             scope,
+            scope_key,
+            live_host: None,
         })
     }
 }
@@ -538,7 +553,10 @@ pub(super) struct Work {
     target: ResolvedPreparationTarget,
     binding: [u8; 32],
     catalog_revision: String,
-    scope: ReadinessScope,
+    scope: StoredReadinessScope,
+    scope_key: Option<InstallationHmacKey>,
+    pub(super) live_host: Option<HostSource>,
+    pub(super) requires_current_physical_scope: bool,
 }
 
 impl Work {
@@ -574,11 +592,6 @@ impl Work {
         realization_id: &str,
         digest: &ContentDigest,
     ) -> Result<ReadinessRecord, ErrorCode> {
-        let checked_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|time| i64::try_from(time.as_millis()).ok())
-            .ok_or(ErrorCode::StoreUnavailable)?;
         Ok(ReadinessRecord {
             check_id: format!("check_{}", operation.as_str()),
             configuration_id: self
@@ -587,10 +600,10 @@ impl Work {
             realization_id: realization_id.to_owned(),
             fingerprint: self
                 .scope
-                .fingerprint(digest)
+                .fingerprint(digest, self.scope_key.as_ref())
                 .map_err(|_| ErrorCode::IntegrityCheckFailed)?,
             scope: Some(self.scope.clone()),
-            checked_at_ms,
+            checked_at_ms: readiness_timestamp()?,
             status: ReadinessStatus::Ready,
             freshness: ReadinessFreshness::Fresh,
             findings: vec![],
@@ -608,7 +621,7 @@ impl Work {
                 let digest = self.realization_digest(pins)?;
                 let fingerprint = self
                     .scope
-                    .fingerprint(&digest)
+                    .fingerprint(&digest, self.scope_key.as_ref())
                     .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
                 Ok((digest, fingerprint))
             })
@@ -617,8 +630,17 @@ impl Work {
         Ok(ManagedPreparationGuard {
             catalog_revision: self.catalog_revision.clone(),
             expected,
+            requires_current_physical_scope: self.requires_current_physical_scope,
         })
     }
+}
+
+pub(super) fn readiness_timestamp() -> Result<i64, ErrorCode> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_millis()).ok())
+        .ok_or(ErrorCode::StoreUnavailable)
 }
 
 struct File {

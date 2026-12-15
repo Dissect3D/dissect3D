@@ -2,6 +2,7 @@ use super::*;
 
 fn windows_cuda() -> HostFacts {
     HostFacts {
+        hardware_class: None,
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
@@ -12,6 +13,7 @@ fn windows_cuda() -> HostFacts {
 
 fn mac_mps() -> HostFacts {
     HostFacts {
+        hardware_class: None,
         os: HostOs::Macos,
         arch: HostArch::Aarch64,
         accelerator: HostAccelerator::AppleMps,
@@ -67,6 +69,7 @@ fn tier_one_rejects_out_of_scope_hosts_even_with_evaluation_consent() {
     let request = request(&profile);
     let out_of_scope = [
         HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_cuda()
         },
@@ -75,11 +78,13 @@ fn tier_one_rejects_out_of_scope_hosts_even_with_evaluation_consent() {
             ..windows_cuda()
         },
         HostFacts {
+            hardware_class: None,
             os: HostOs::Macos,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::CpuOnly,
         },
         HostFacts {
+            hardware_class: None,
             os: HostOs::Macos,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::AppleMps,
@@ -193,6 +198,7 @@ fn tier_three_requires_the_declared_provider_credential_and_a_valid_declaration(
     );
     // Tier one still wins over a missing credential.
     let host = HostFacts {
+        hardware_class: None,
         os: HostOs::Linux,
         ..windows_cuda()
     };

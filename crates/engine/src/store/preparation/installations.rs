@@ -140,6 +140,7 @@ pub(super) fn bind_job_preparation_refs(
     target: &ResolvedPreparationTarget,
     revision: &str,
     admitted: &dissect3d_api::PreparedReadiness,
+    physical_scope: Option<&crate::domain::preparation::ReadinessScopeV2>,
 ) -> Result<(), CoreError> {
     let tx = transaction(db)?;
     let json: Option<String> = sql(tx
@@ -162,12 +163,57 @@ pub(super) fn bind_job_preparation_refs(
     if !matches_installed_job(&tx, &job_resolution, revision)? {
         return Err(CoreError::Conflict);
     }
+    let current = read_active_readiness(&tx, target, revision)?
+        .and_then(|active| active.readiness)
+        .ok_or(CoreError::Conflict)?;
+    use crate::domain::preparation::StoredReadinessScope;
+    match (current.scope, physical_scope) {
+        (Some(StoredReadinessScope::V2(expected)), Some(observed)) if &expected == observed => {
+            validate_attempt_device(&tx, attempt, observed)?;
+        }
+        (Some(StoredReadinessScope::V2(_)), _) | (_, Some(_)) => return Err(CoreError::Conflict),
+        (_, None) => {}
+    }
     sql(tx.execute(
         "INSERT INTO job_preparation_refs(job_id,realization_id) VALUES(?1,?2)
          ON CONFLICT(job_id,realization_id) DO NOTHING",
         [job.as_str(), &admitted.runtime_realization],
     ))?;
     sql(tx.commit())
+}
+
+fn validate_attempt_device(
+    db: &Connection,
+    attempt: &str,
+    scope: &crate::domain::preparation::ReadinessScopeV2,
+) -> Result<(), CoreError> {
+    use dissect3d_api::AcceleratorKind;
+    let allocation: Option<(String, String, String)> = sql(db
+        .query_row(
+            "SELECT device_id,device_key,memory_model FROM accelerator_allocations
+         WHERE attempt_id=?1 AND origin='job' AND state='held'",
+            [attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional())?;
+    let (ordinal, key, memory) = allocation.ok_or(CoreError::Conflict)?;
+    if ordinal != scope.selected_ordinal {
+        return Err(CoreError::Conflict);
+    }
+    match scope.accelerator_kind {
+        AcceleratorKind::Cuda if memory == "discrete_vram" => {
+            let raw = key.strip_prefix("physical:").ok_or(CoreError::Conflict)?;
+            let hmac = super::super::schema::read_installation_key(db)?
+                .bind_device(AcceleratorKind::Cuda, raw)
+                .map_err(|_| CoreError::InvalidStore)?;
+            if hmac != scope.keyed_physical_device_hmac {
+                return Err(CoreError::Conflict);
+            }
+        }
+        AcceleratorKind::Mps if memory == "unified_memory" && key == ordinal => {}
+        _ => return Err(CoreError::Conflict),
+    }
+    Ok(())
 }
 
 fn insert_readiness(
@@ -301,6 +347,7 @@ pub(super) fn activate(
     mut candidate: PreparedRealizationRecord,
     mut readiness: ReadinessRecord,
     catalog_revision: Option<&str>,
+    requires_current_physical_scope: bool,
 ) -> Result<ActivationOutcome, CoreError> {
     let tx = transaction(db)?;
     let record = snapshot(&tx, operation, None)?;
@@ -328,6 +375,8 @@ pub(super) fn activate(
                 record.realization_id == active.realization_id
                     && record.fingerprint == readiness.fingerprint
                     && record.ready_and_fresh()
+                    && !(requires_current_physical_scope
+                        && record.requires_physical_reverification())
             })
         {
             return Ok(ActivationOutcome::AlreadyPreparedConflict);

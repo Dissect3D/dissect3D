@@ -12,6 +12,7 @@
 pub(crate) mod probe;
 mod slot;
 
+use crate::support::declarations::evidence_attachment::HardwareClass;
 #[cfg(feature = "test-support")]
 pub(crate) use probe::FixtureIdentity;
 pub(crate) use probe::ProbeConfig;
@@ -23,10 +24,10 @@ use crate::domain::resources::{
     reclamation_converged,
 };
 use dissect3d_api::{
-    DeviceHealth, DeviceInventoryEntry, DeviceMemoryInventory, MemoryModel, ProbeDeviceDescriptor,
-    ProbeProvenance, ProbeReport, ProbeStatus, RESOURCE_MANAGEMENT_CAPABILITY_VERSION,
-    RESOURCE_MANAGEMENT_GRANT, ResourceInventory, ResourceManagementCapability,
-    ResourceManagementLimits, TimestampMs,
+    AcceleratorKind, DeviceHealth, DeviceInventoryEntry, DeviceMemoryInventory, MemoryModel,
+    ProbeDeviceDescriptor, ProbeProvenance, ProbeReport, ProbeStatus,
+    RESOURCE_MANAGEMENT_CAPABILITY_VERSION, RESOURCE_MANAGEMENT_GRANT, ResourceInventory,
+    ResourceManagementCapability, ResourceManagementLimits, TimestampMs,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -171,14 +172,40 @@ pub(crate) enum DeviceDispatchState {
     ProbeFailed,
 }
 
+pub(crate) struct PrivateDeviceSnapshot {
+    pub(crate) ordinal: String,
+    pub(crate) kind: AcceleratorKind,
+    pub(crate) driver: String,
+    pub(crate) hardware_class: Option<HardwareClass>,
+    pub(crate) physical_id: Option<PhysicalDeviceId>,
+}
+
 struct DeviceRecord {
     descriptor: ProbeDeviceDescriptor,
+    hardware_class: Option<HardwareClass>,
+    mps_identity: Option<PhysicalDeviceId>,
     health: DeviceHealth,
     unhealthy_reason: Option<&'static str>,
     observed_at_ms: TimestampMs,
     /// Probes started when the device was marked unhealthy: only a
     /// successful probe started later restores it.
     unhealthy_after_probe: u64,
+}
+
+impl DeviceRecord {
+    fn preparation_snapshot(&self) -> PrivateDeviceSnapshot {
+        let descriptor = &self.descriptor;
+        PrivateDeviceSnapshot {
+            ordinal: descriptor.device_id.clone(),
+            kind: descriptor.accelerator_kind,
+            driver: descriptor.driver_or_os_version.clone(),
+            hardware_class: self.hardware_class.clone(),
+            physical_id: match descriptor.accelerator_kind {
+                AcceleratorKind::Cuda => physical_identity(descriptor),
+                AcceleratorKind::Mps => self.mps_identity.clone(),
+            },
+        }
+    }
 }
 
 struct Inventory {
@@ -207,7 +234,7 @@ impl Inventory {
         self.probe_number = probe_number;
         self.observation_generation = self.observation_generation.wrapping_add(1);
         match outcome {
-            ProbeOutcome::Report(report) => {
+            ProbeOutcome::Report(report, mut hardware, mps_identity) => {
                 self.probe_status = report.status;
                 self.probe_error_code = None;
                 if let Some(bind) = &self.bind_recovered_devices {
@@ -234,6 +261,10 @@ impl Inventory {
                                 && old.unhealthy_after_probe >= probe_number
                         });
                         DeviceRecord {
+                            hardware_class: hardware.remove(&descriptor.device_id),
+                            mps_identity: (descriptor.device_id == "mps:0")
+                                .then(|| mps_identity.clone())
+                                .flatten(),
                             descriptor,
                             health: if fault.is_some() {
                                 DeviceHealth::Unhealthy
@@ -467,6 +498,26 @@ impl ResourceMonitor {
         selector: &DeviceSelector,
         deadline: Instant,
     ) -> Result<DeviceSample, SampleError> {
+        self.probe_sample(selector, deadline, false)
+            .await
+            .map(|(sample, _)| sample)
+    }
+
+    /// Keep the memory and private readiness facts from the same probe.
+    pub(crate) async fn fresh_sample_with_device(
+        self: &Arc<Self>,
+        selector: &DeviceSelector,
+        deadline: Instant,
+    ) -> Result<(DeviceSample, PrivateDeviceSnapshot), SampleError> {
+        self.probe_sample(selector, deadline, true).await
+    }
+
+    async fn probe_sample(
+        self: &Arc<Self>,
+        selector: &DeviceSelector,
+        deadline: Instant,
+        publish_unusable_report: bool,
+    ) -> Result<(DeviceSample, PrivateDeviceSnapshot), SampleError> {
         let deadline_at = tokio::time::Instant::from_std(deadline);
         let permit = self
             .slot
@@ -478,7 +529,7 @@ impl ResourceMonitor {
         let flag = Arc::clone(&cancel.0);
         let selector = selector.clone();
         let work = tokio::task::spawn_blocking(move || {
-            monitor.sample_blocking(permit, &selector, deadline, &flag)
+            monitor.sample_blocking(permit, &selector, deadline, &flag, publish_unusable_report)
         });
         match tokio::time::timeout_at(deadline_at, work).await {
             Ok(Ok(sample)) if Instant::now() < deadline => sample,
@@ -494,7 +545,8 @@ impl ResourceMonitor {
         selector: &DeviceSelector,
         deadline: Instant,
         canceled: &AtomicBool,
-    ) -> Result<DeviceSample, SampleError> {
+        publish_unusable_report: bool,
+    ) -> Result<(DeviceSample, PrivateDeviceSnapshot), SampleError> {
         let _permit = permit;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || canceled.load(Ordering::Acquire) {
@@ -514,14 +566,49 @@ impl ResourceMonitor {
             return Err(SampleError::Timeout);
         }
         let sample = match &outcome {
-            ProbeOutcome::Report(report) => select_sample(report, selector, started, observed)?,
-            ProbeOutcome::Failed(code) => {
-                self.state().apply(outcome.clone(), now(), probe_number);
-                return Err(SampleError::ProbeFailed(code.clone()));
+            ProbeOutcome::Report(report, _, _) => {
+                select_sample(report, selector, started, observed)
             }
+            ProbeOutcome::Failed(code) => Err(SampleError::ProbeFailed(code.clone())),
         };
-        self.state().apply(outcome, now(), probe_number);
-        Ok(sample)
+        // An unusable report can supersede readiness for fresh dispatch.
+        // Reclamation retains the tracked hold when a sample cannot be used.
+        if let Err(error) = &sample
+            && !publish_unusable_report
+            && matches!(outcome, ProbeOutcome::Report(..))
+        {
+            return Err(error.clone());
+        }
+        let mut inventory = self.state();
+        inventory.apply(outcome, now(), probe_number);
+        let sample = sample?;
+        let private = inventory
+            .device(&sample.device_id)
+            .ok_or(SampleError::NotReported)?
+            .preparation_snapshot();
+        Ok((sample, private))
+    }
+
+    /// Private device facts from one successful observation.
+    pub(crate) fn preparation_devices(&self) -> (ProbeStatus, Vec<PrivateDeviceSnapshot>) {
+        let inventory = self.state();
+        if inventory.initial_probe_pending || inventory.probe_status != ProbeStatus::Ok {
+            return (inventory.probe_status, Vec::new());
+        }
+        let devices = inventory
+            .devices
+            .iter()
+            .map(DeviceRecord::preparation_snapshot)
+            .collect();
+        (inventory.probe_status, devices)
+    }
+
+    /// Verify that the bounded refresh observed the device after this call began.
+    pub(crate) async fn refresh_for_preparation(self: &Arc<Self>) -> bool {
+        let before = self.probes_started.load(Ordering::Acquire);
+        self.refresh().await;
+        let inventory = self.state();
+        inventory.probe_number > before && inventory.probe_status == ProbeStatus::Ok
     }
 
     /// The current inventory with `tracked_by_device` engine allocations.

@@ -141,6 +141,7 @@ type Reply<T> = SyncSender<Result<T, CoreError>>;
 pub(crate) struct ManagedPreparationGuard {
     pub(crate) catalog_revision: String,
     pub(crate) expected: Option<(ContentDigest, ContentDigest)>,
+    pub(crate) requires_current_physical_scope: bool,
 }
 
 pub(super) struct PreparationAdmission {
@@ -153,6 +154,7 @@ pub(super) struct PreparationAdmission {
 }
 
 pub(super) enum PreparationCommand {
+    ReadInstallationKey(Reply<crate::domain::preparation::InstallationHmacKey>),
     AcceptOperation(PreparationAdmission, Reply<PreparationAcceptance>),
     ReplayOperation(
         AuthContext,
@@ -179,6 +181,7 @@ pub(super) enum PreparationCommand {
         PreparedRealizationRecord,
         ReadinessRecord,
         Option<String>,
+        bool,
         Reply<ActivationOutcome>,
     ),
     RecordReadiness(ReadinessRecord, Option<VerificationSettlement>, Reply<()>),
@@ -197,6 +200,7 @@ pub(super) enum PreparationCommand {
         ResolvedPreparationTarget,
         String,
         dissect3d_api::PreparedReadiness,
+        Option<crate::domain::preparation::ReadinessScopeV2>,
         Reply<()>,
     ),
     QueryLatestReadiness(String, Reply<Option<ReadinessRecord>>),
@@ -381,6 +385,8 @@ fn accept(
                         record.realization_id == active.realization_id
                             && record.fingerprint == *fingerprint
                             && record.ready_and_fresh()
+                            && !(guard.requires_current_physical_scope
+                                && record.requires_physical_reverification())
                     })
             });
         if !same_ready {
@@ -693,6 +699,9 @@ fn has_nonterminal_job_ref(db: &Connection, realization_id: &str) -> Result<bool
 pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping: bool) {
     use PreparationCommand::*;
     match command {
+        ReadInstallationKey(reply) => {
+            let _ = reply.send(super::schema::read_installation_key(db));
+        }
         AcceptOperation(request, reply) => {
             let _ = reply.send(accept(db, request, stopping));
         }
@@ -711,11 +720,25 @@ pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping:
         RecordVerifiedBlob(record, reply) => {
             let _ = reply.send(record_blob(db, record));
         }
-        ActivateFirstTime(id, record, readiness, catalog_revision, reply) => {
+        ActivateFirstTime(
+            id,
+            record,
+            readiness,
+            catalog_revision,
+            requires_current_physical_scope,
+            reply,
+        ) => {
             let _ = reply.send(if stopping {
                 Err(CoreError::Busy)
             } else {
-                activate(db, &id, record, readiness, catalog_revision.as_deref())
+                activate(
+                    db,
+                    &id,
+                    record,
+                    readiness,
+                    catalog_revision.as_deref(),
+                    requires_current_physical_scope,
+                )
             });
         }
         RecordReadiness(record, settlement, reply) => {
@@ -731,12 +754,18 @@ pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping:
         QueryActiveReadiness(target, revision, reply) => {
             let _ = reply.send(active_readiness(db, &target, &revision));
         }
-        BindJobPreparationRefs(job, attempt, target, revision, admitted, reply) => {
+        BindJobPreparationRefs(job, attempt, target, revision, admitted, physical_scope, reply) => {
             let _ = reply.send(if stopping {
                 Err(CoreError::Busy)
             } else {
                 installations::bind_job_preparation_refs(
-                    db, &job, &attempt, &target, &revision, &admitted,
+                    db,
+                    &job,
+                    &attempt,
+                    &target,
+                    &revision,
+                    &admitted,
+                    physical_scope.as_ref(),
                 )
             });
         }
@@ -756,6 +785,12 @@ pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping:
 }
 
 impl Store {
+    pub(crate) fn installation_hmac_key(
+        &self,
+    ) -> Result<crate::domain::preparation::InstallationHmacKey, CoreError> {
+        self.request(|reply| Command::Preparation(PreparationCommand::ReadInstallationKey(reply)))
+    }
+
     pub(crate) fn accept_preparation_operation(
         &self,
         ctx: AuthContext,
@@ -866,7 +901,7 @@ impl Store {
     ) -> Result<ActivationOutcome, CoreError> {
         self.request(|reply| {
             Command::Preparation(PreparationCommand::ActivateFirstTime(
-                id, record, readiness, None, reply,
+                id, record, readiness, None, false, reply,
             ))
         })
     }
@@ -877,6 +912,7 @@ impl Store {
         record: PreparedRealizationRecord,
         readiness: ReadinessRecord,
         catalog_revision: String,
+        requires_current_physical_scope: bool,
     ) -> Result<ActivationOutcome, CoreError> {
         self.request(|reply| {
             Command::Preparation(PreparationCommand::ActivateFirstTime(
@@ -884,6 +920,7 @@ impl Store {
                 record,
                 readiness,
                 Some(catalog_revision),
+                requires_current_physical_scope,
                 reply,
             ))
         })
@@ -942,6 +979,7 @@ impl Store {
         target: ResolvedPreparationTarget,
         catalog_revision: String,
         admitted: dissect3d_api::PreparedReadiness,
+        physical_scope: Option<crate::domain::preparation::ReadinessScopeV2>,
     ) -> Result<(), CoreError> {
         self.request(|reply| {
             Command::Preparation(PreparationCommand::BindJobPreparationRefs(
@@ -950,6 +988,7 @@ impl Store {
                 target,
                 catalog_revision,
                 admitted,
+                physical_scope,
                 reply,
             ))
         })

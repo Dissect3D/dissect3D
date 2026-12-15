@@ -8,24 +8,26 @@
 //! never reaches an API response or log.
 
 use crate::domain::resources::PhysicalDeviceId;
+use crate::support::declarations::evidence_attachment::HardwareClass;
 use dissect3d_api::{
     AcceleratorKind, MemoryModel, ProbeDeviceDescriptor, ProbeMemoryObservation, ProbeProvenance,
     ProbeReport, ProbeStatus, ProbeVersion, decode_json,
 };
 use dissect3d_platform::{
-    NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand, ProbeError, ProbeExitStatus,
-    ProbeOutput, ProbeRunError, detect_native_accelerators, run_probe_process,
+    NativeDeviceSnapshot, NativeHardwareClass, NativeProbeSnapshot, ProbeCommand, ProbeError,
+    ProbeExitStatus, ProbeOutput, ProbeRunError, detect_native_accelerators, run_probe_process,
     run_probe_process_cancellable,
 };
-use std::ffi::OsString;
 use std::io::Write;
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, ffi::OsString};
 
 /// The only argument of an engine binary started as a device-probe child.
 pub const INTERNAL_DEVICE_PROBE_FLAG: &str = "--internal-device-probe";
+const NATIVE_PROBE_DETAILS_ENV: &str = "DISSECT3D_INTERNAL_PROBE_DETAILS";
 
 /// Bound on captured probe diagnostics.
 const MAX_PROBE_STDERR_BYTES: usize = 65_536;
@@ -53,6 +55,8 @@ pub(crate) enum ProbeConfig {
     #[cfg(test)]
     Scripted(std::sync::Arc<dyn Fn() -> Result<ProbeOutput, ProbeError> + Send + Sync>),
     #[cfg(test)]
+    ScriptedNative(std::sync::Arc<dyn Fn() -> Result<ProbeOutput, ProbeError> + Send + Sync>),
+    #[cfg(test)]
     ScriptedWithCleanup(
         std::sync::Arc<dyn Fn() -> Result<ProbeOutput, ProbeRunError> + Send + Sync>,
     ),
@@ -65,7 +69,9 @@ impl ProbeConfig {
             #[cfg(feature = "test-support")]
             Self::FixtureCommand { .. } => ProbeProvenance::TestSupportFixture,
             #[cfg(test)]
-            Self::Scripted(_) | Self::ScriptedWithCleanup(_) => ProbeProvenance::TestSupportFixture,
+            Self::Scripted(_) | Self::ScriptedNative(_) | Self::ScriptedWithCleanup(_) => {
+                ProbeProvenance::TestSupportFixture
+            }
         }
     }
 }
@@ -86,7 +92,11 @@ pub(crate) enum FixtureIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeOutcome {
     /// A validated report whose status is `ok` or `no_supported_accelerator`.
-    Report(ProbeReport),
+    Report(
+        ProbeReport,
+        BTreeMap<String, HardwareClass>,
+        Option<PhysicalDeviceId>,
+    ),
     /// A safe `[a-z0-9_]` code; never a path, driver message or stderr text.
     Failed(String),
 }
@@ -145,20 +155,31 @@ fn run_probe(
         }
         #[cfg(test)]
         ProbeConfig::Scripted(script) => {
-            return observation_and_cleanup(script().map_err(ProbeRunError::from));
+            return observation_and_cleanup(script().map_err(ProbeRunError::from), false);
         }
         #[cfg(test)]
-        ProbeConfig::ScriptedWithCleanup(script) => return observation_and_cleanup(script()),
+        ProbeConfig::ScriptedNative(script) => {
+            return observation_and_cleanup(script().map_err(ProbeRunError::from), true);
+        }
+        #[cfg(test)]
+        ProbeConfig::ScriptedWithCleanup(script) => {
+            return observation_and_cleanup(script(), false);
+        }
     };
+    let native = matches!(config, ProbeConfig::NativeSelfExec);
+    let mut env = probe_environment();
+    if native {
+        env.push((NATIVE_PROBE_DETAILS_ENV.into(), "1".into()));
+    }
     let command = ProbeCommand {
         executable,
         args,
-        env: probe_environment(),
+        env,
         timeout,
         max_stdout_bytes,
         max_stderr_bytes: MAX_PROBE_STDERR_BYTES,
     };
-    let (outcome, cleanup_confirmed) = observation_and_cleanup(launch(&command));
+    let (outcome, cleanup_confirmed) = observation_and_cleanup(launch(&command), native);
     #[cfg(feature = "test-support")]
     if legacy_identity {
         return (with_legacy_identities(outcome), cleanup_confirmed);
@@ -166,13 +187,16 @@ fn run_probe(
     (outcome, cleanup_confirmed)
 }
 
-fn observation_and_cleanup(result: Result<ProbeOutput, ProbeRunError>) -> (ProbeOutcome, bool) {
+fn observation_and_cleanup(
+    result: Result<ProbeOutput, ProbeRunError>,
+    native: bool,
+) -> (ProbeOutcome, bool) {
     let cleanup_confirmed = match &result {
         Ok(output) => output.cleanup_confirmed,
         Err(failed) => failed.cleanup_confirmed,
     };
     (
-        classify(result.map_err(|failed| failed.error)),
+        classify_report(result.map_err(|failed| failed.error), native),
         cleanup_confirmed,
     )
 }
@@ -181,7 +205,7 @@ fn observation_and_cleanup(result: Result<ProbeOutput, ProbeRunError>) -> (Probe
 /// the fixed test identity of its ordinal.
 #[cfg(feature = "test-support")]
 pub(super) fn with_legacy_identities(outcome: ProbeOutcome) -> ProbeOutcome {
-    let ProbeOutcome::Report(mut report) = outcome else {
+    let ProbeOutcome::Report(mut report, hardware, mps_identity) = outcome else {
         return outcome;
     };
     for device in &mut report.devices {
@@ -192,7 +216,7 @@ pub(super) fn with_legacy_identities(outcome: ProbeOutcome) -> ProbeOutcome {
         let ordinal = device.device_id.strip_prefix("cuda:").unwrap_or_default();
         device.physical_device_id = Some(format!("GPU-00000000-0000-4000-8000-{ordinal:0>12}"));
     }
-    ProbeOutcome::Report(report)
+    ProbeOutcome::Report(report, hardware, mps_identity)
 }
 
 /// A contained probe inherits no environment except, on Windows, the system
@@ -210,7 +234,12 @@ pub(crate) fn probe_environment() -> Vec<(OsString, OsString)> {
 }
 
 /// Reduce a probe result to a validated report or a safe failure code.
+#[cfg(test)]
 pub(crate) fn classify(result: Result<ProbeOutput, ProbeError>) -> ProbeOutcome {
+    classify_report(result, false)
+}
+
+fn classify_report(result: Result<ProbeOutput, ProbeError>, native: bool) -> ProbeOutcome {
     let failed = |code: &str| ProbeOutcome::Failed(code.to_owned());
     let Ok(output) = result else {
         return failed("probe_failed");
@@ -228,15 +257,45 @@ pub(crate) fn classify(result: Result<ProbeOutput, ProbeError>) -> ProbeOutcome 
     if output.stdout_truncated {
         return failed("probe_output_too_large");
     }
-    let Ok(report) = decode_json::<ProbeReport>(&output.stdout) else {
+    let legacy =
+        || decode_json::<ProbeReport>(&output.stdout).map(|report| (report, BTreeMap::new(), None));
+    let decoded = if native {
+        decode_json::<NativeReport>(&output.stdout)
+            .map(|wire| (wire.report, wire.hardware_classes, wire.mps_identity))
+            .or_else(|_| legacy())
+    } else {
+        legacy()
+    };
+    let Ok((report, mut hardware, mps_identity)) = decoded else {
         return failed("probe_invalid_output");
     };
     if report.validate().is_err() {
         return failed("probe_invalid_output");
     }
+    hardware.retain(|ordinal, class| {
+        class.validate_and_normalize()
+            && report.devices.iter().any(|device| {
+                device.device_id == *ordinal
+                    && match class {
+                        HardwareClass::NvidiaCuda { driver_version, .. } => {
+                            device.accelerator_kind == AcceleratorKind::Cuda
+                                && device.driver_or_os_version == *driver_version
+                        }
+                        HardwareClass::AppleMps { .. } => {
+                            device.accelerator_kind == AcceleratorKind::Mps
+                        }
+                    }
+            })
+    });
+    let mps_identity = mps_identity
+        .as_deref()
+        .filter(|_| matches!(hardware.get("mps:0"), Some(HardwareClass::AppleMps { .. })))
+        .and_then(PhysicalDeviceId::parse_mps);
     match report.status {
         ProbeStatus::ProbeFailed => ProbeOutcome::Failed(safe_error_code(report.error_code)),
-        ProbeStatus::Ok | ProbeStatus::NoSupportedAccelerator => ProbeOutcome::Report(report),
+        ProbeStatus::Ok | ProbeStatus::NoSupportedAccelerator => {
+            ProbeOutcome::Report(report, hardware, mps_identity)
+        }
     }
 }
 
@@ -255,8 +314,8 @@ fn safe_error_code(code: Option<String>) -> String {
 /// Body of the `--internal-device-probe` child: query the native driver in
 /// this short-lived process and write one report to stdout.
 pub fn run_internal_device_probe() -> ExitCode {
-    let report = native_report(detect_native_accelerators());
-    let Ok(bytes) = serde_json::to_vec(&report) else {
+    let extended = std::env::var_os(NATIVE_PROBE_DETAILS_ENV).is_some_and(|value| value == "1");
+    let Ok(bytes) = encode_native_report(detect_native_accelerators(), extended) else {
         return ExitCode::FAILURE;
     };
     let mut stdout = std::io::stdout().lock();
@@ -264,6 +323,79 @@ pub fn run_internal_device_probe() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+fn encode_native_report(
+    snapshot: NativeProbeSnapshot,
+    extended: bool,
+) -> serde_json::Result<Vec<u8>> {
+    // Preserve the closed FEAT-07a report unless the native parent requests
+    // the private readiness observations for this child.
+    if !extended {
+        return serde_json::to_vec(&native_report(snapshot));
+    }
+    let hardware_classes = match &snapshot {
+        NativeProbeSnapshot::Ok(devices) => devices
+            .iter()
+            .filter_map(|device| {
+                hardware_class(device).map(|class| (device.device_id.clone(), class))
+            })
+            .collect(),
+        _ => BTreeMap::new(),
+    };
+    let mps_identity = match &snapshot {
+        NativeProbeSnapshot::Ok(devices) => devices
+            .iter()
+            .find(|device| device.accelerator_kind == "mps" && device.device_id == "mps:0")
+            .and_then(|device| device.physical_id.clone()),
+        _ => None,
+    };
+    let report = NativeReport {
+        report: native_report(snapshot),
+        hardware_classes,
+        mps_identity,
+    };
+    serde_json::to_vec(&report)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeReport {
+    report: ProbeReport,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hardware_classes: BTreeMap<String, HardwareClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mps_identity: Option<String>,
+}
+
+fn hardware_class(device: &NativeDeviceSnapshot) -> Option<HardwareClass> {
+    let os = std::env::consts::OS.to_owned();
+    let arch = std::env::consts::ARCH.to_owned();
+    Some(match device.hardware_class.as_ref()? {
+        NativeHardwareClass::Cuda {
+            os_build,
+            pci_vendor_id,
+            pci_device_id,
+            pci_subsystem_id,
+        } => HardwareClass::NvidiaCuda {
+            os,
+            arch,
+            os_build: os_build.clone(),
+            pci_vendor_id: format!("0x{pci_vendor_id:04x}"),
+            pci_device_id: format!("0x{pci_device_id:04x}"),
+            pci_subsystem_id: format!("0x{pci_subsystem_id:08x}"),
+            driver_version: device.driver_or_os_version.clone(),
+        },
+        NativeHardwareClass::Mps {
+            os_build,
+            soc_model,
+        } => HardwareClass::AppleMps {
+            os,
+            arch,
+            os_build: os_build.clone(),
+            soc_model: soc_model.clone(),
+        },
+    })
 }
 
 pub(crate) fn native_report(snapshot: NativeProbeSnapshot) -> ProbeReport {
@@ -338,3 +470,7 @@ fn device_text(value: &str) -> String {
     }
     text
 }
+
+#[cfg(test)]
+#[path = "probe_hardware_regressions.rs"]
+mod hardware_regressions;
