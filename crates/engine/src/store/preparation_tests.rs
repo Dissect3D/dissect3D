@@ -1321,6 +1321,9 @@ mod cleanup_tests;
 #[path = "finalize_tests.rs"]
 mod finalize_tests;
 
+#[path = "qualification_observation_tests.rs"]
+mod qualification_observation_tests;
+
 #[path = "managed_dispatch_tests.rs"]
 mod managed_dispatch_tests;
 

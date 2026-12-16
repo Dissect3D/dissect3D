@@ -327,6 +327,7 @@ pub(super) fn commit_publication(
     live.hold_commit();
     // A failed COMMIT is uncertain, never a definite refusal.
     tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
+    live.qualification.finalize(attempt, false);
     live.forget(&attempt.attempt_id);
     Ok(CommitOutcome::Committed(PublicationReceipt {
         result_id: commit.result_id,

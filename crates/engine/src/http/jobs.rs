@@ -23,6 +23,7 @@ pub(super) fn routes() -> Router<Arc<ServiceState>> {
     Router::new()
         .route("/v1/jobs", post(submit).get(list))
         .route("/v1/jobs/{job_id}", get(show))
+        .route("/v1/jobs/{job_id}/observation", get(observation))
         .route("/v1/jobs/{job_id}/cancel", post(cancel))
         .route("/v1/jobs/{job_id}/retry", post(retry))
 }
@@ -393,6 +394,29 @@ async fn list(
     }
     match state.jobs.list(auth.context, query).await {
         Ok(page) => Json(page).into_response(),
+        Err(problem) => error(problem),
+    }
+}
+
+async fn observation(
+    State(state): State<Arc<ServiceState>>,
+    Extension(auth): Extension<AuthorizedRequest>,
+    Path(id): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    if request.uri().query().is_some() {
+        return error(ErrorCode::InvalidRequest.into());
+    }
+    match negotiated(request.headers()) {
+        Ok(true) => {}
+        Ok(false) => return error(ErrorCode::IncompatibleContract.into()),
+        Err(problem) => return error(problem),
+    }
+    let Ok(id) = JobId::parse(id) else {
+        return error(ErrorCode::NotFound.into());
+    };
+    match state.jobs.qualification_observation(auth.context, id).await {
+        Ok(bytes) => ([(CONTENT_TYPE, "application/json")], bytes).into_response(),
         Err(problem) => error(problem),
     }
 }

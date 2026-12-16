@@ -426,6 +426,39 @@ pub(crate) fn engine_summary(data: &serde_json::Value) -> Option<String> {
     Some(summary)
 }
 
+pub(crate) fn attempt_observation_summary(
+    raw: &serde_json::value::RawValue,
+    id: &str,
+) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw.get()).ok()?;
+    let id = escape_terminal_field(id);
+    if !value["available"].as_bool()? {
+        let reason = escape_terminal_field(value["unavailable_reason"].as_str()?);
+        return Some(format!(
+            "Job {id}\n  Launch observation unavailable ({reason})"
+        ));
+    }
+    let observation = &value["observation"];
+    let field = |key| observation[key].as_str().map(escape_terminal_field);
+    let attempt = field("attempt_id")?;
+    let launch = field("launch_id")?;
+    let installation = field("installation_id")?;
+    let instance = field("instance_id")?;
+    let native = escape_terminal_field(observation["native_cleanup"]["evidence_kind"].as_str()?);
+    let confirmed = observation["native_cleanup"]["confirmed"].as_bool()?;
+    let ack = observation["cancel_acknowledged"].as_bool()?;
+    let complete = observation["complete"].as_bool()?;
+    let guard = observation["offline_guard"]["intercepted_python_connections"]
+        .as_u64()
+        .map_or_else(
+            || "unavailable".into(),
+            |count| format!("{count} intercepted Python connections"),
+        );
+    Some(format!(
+        "Job {id}\n  Attempt: {attempt}\n  Launch: {launch}\n  Installation: {installation}\n  Instance: {instance}\n  Offline guard: {guard}\n  Cancellation acknowledged: {ack}\n  Native cleanup: {native} (confirmed: {confirmed})\n  Complete: {complete}"
+    ))
+}
+
 fn append_engine_capabilities(summary: &mut String, data: &serde_json::Value) {
     use std::fmt::Write;
 

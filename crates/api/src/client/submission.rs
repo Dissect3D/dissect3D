@@ -4,6 +4,45 @@
 use super::*;
 
 impl Client {
+    /// Fixed-route raw request for the kit's controlled admission vectors.
+    /// Only the local verified client can construct the authenticated request.
+    pub async fn qualification_admission_vector(
+        &self,
+        body: Vec<u8>,
+        media: &str,
+        job_key: Option<&IdempotencyKey>,
+    ) -> Result<(u16, serde_json::Value), ClientError> {
+        if body.is_empty()
+            || body.len() > 262_144
+            || media.len() > 128
+            || !media.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+            || (job_key.is_some() && media != "application/json")
+        {
+            return Err(ClientError::InvalidMaterial);
+        }
+        let path = if job_key.is_some() {
+            "/v1/jobs"
+        } else {
+            "/v1/inputs"
+        };
+        let mut request = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .header(AUTHORIZATION, self.authorization()?)
+            .header(crate::JOB_CONTRACT_HEADER, crate::JOB_CONTRACT)
+            .header(reqwest::header::CONTENT_TYPE, media)
+            .header(reqwest::header::CONTENT_LENGTH, body.len())
+            .body(body);
+        if let Some(key) = job_key {
+            request = request.header("Idempotency-Key", key.as_str());
+        }
+        let response = request.send().await.map_err(|_| ClientError::Transport)?;
+        let status = response.status().as_u16();
+        let wire = read_bounded(response, self.limits.max_response_bytes).await?;
+        let body = decode_json(&wire).map_err(|_| ClientError::InvalidResponse)?;
+        Ok((status, body))
+    }
+
     /// Stream one exact-length input to the engine after capability and grant
     /// checks. The source is read through a two-chunk bounded channel.
     pub async fn create_input<R>(

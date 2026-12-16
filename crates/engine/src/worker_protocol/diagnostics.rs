@@ -73,7 +73,6 @@ impl DiagnosticCapture {
         *count = count.saturating_add(1);
     }
 
-    #[cfg(feature = "test-support")]
     pub(crate) fn retained(&self) -> &[u8] {
         &self.retained
     }

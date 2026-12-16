@@ -65,6 +65,23 @@ const SUMMARY_FROM: &str = "FROM jobs j
      JOIN job_execution e USING(job_id)
      LEFT JOIN job_attempts a USING(job_id)
      LEFT JOIN results res USING(job_id)";
+
+pub(super) fn observation_scope(
+    db: &Connection,
+    auth: &AuthContext,
+    id: &JobId,
+) -> Result<(String, Option<String>), CoreError> {
+    require_active_grant(db, auth, "jobs.show")?;
+    sql(db
+        .query_row(
+            "SELECT e.state,a.attempt_id FROM jobs j JOIN job_execution e USING(job_id)
+         LEFT JOIN job_attempts a USING(job_id) WHERE j.job_id=?1 AND j.client_id=?2",
+            rusqlite::params![id.as_str(), auth.client_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())?
+    .ok_or(CoreError::NotFound)
+}
 impl RawSummary {
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {

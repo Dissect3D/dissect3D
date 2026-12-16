@@ -371,15 +371,22 @@ impl super::PreparationService {
     pub(crate) fn launch_physical_scope(
         &self,
         ordinal: Option<&str>,
-    ) -> Result<Option<crate::domain::preparation::ReadinessScopeV2>, ErrorCode> {
+    ) -> Result<
+        (
+            Option<crate::domain::preparation::ReadinessScopeV2>,
+            Option<crate::support::evidence::HardwareClass>,
+        ),
+        ErrorCode,
+    > {
         if !self.host.requires_current_physical_scope() {
-            return Ok(None);
+            return Ok((None, None));
         }
-        match self.host.fresh_observation(&self.store).1 {
+        let (facts, scope) = self.host.fresh_observation(&self.store);
+        match scope {
             Some(StoredReadinessScope::V2(scope))
                 if ordinal == Some(scope.selected_ordinal.as_str()) =>
             {
-                Ok(Some(scope))
+                Ok((Some(scope), facts.hardware_class))
             }
             _ => Err(ErrorCode::NotPrepared),
         }

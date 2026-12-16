@@ -1,6 +1,7 @@
 //! Closed conformance receipts in the pinned catalog document closure.
 
 use super::*;
+pub(crate) use crate::domain::qualification_observation::HardwareClass;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,30 +30,6 @@ struct AdapterIdentity {
     revision: String,
     sha256: ContentDigest,
     interface_version: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
-#[serde(
-    tag = "accelerator_kind",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub(crate) enum HardwareClass {
-    NvidiaCuda {
-        os: String,
-        os_build: String,
-        arch: String,
-        pci_vendor_id: String,
-        pci_device_id: String,
-        pci_subsystem_id: String,
-        driver_version: String,
-    },
-    AppleMps {
-        os: String,
-        os_build: String,
-        arch: String,
-        soc_model: String,
-    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -208,7 +185,7 @@ fn matches_digest_set(actual: &[ContentDigest], expected: &BTreeSet<&str>) -> bo
             == *expected
 }
 
-fn asset_digests(model: &ModelRecord) -> Result<BTreeSet<&str>, CatalogError> {
+pub(crate) fn asset_digests(model: &ModelRecord) -> Result<BTreeSet<&str>, CatalogError> {
     if model.asset_closures.is_empty() {
         return model.declaration["assets"]
             .as_array()
@@ -225,7 +202,7 @@ fn asset_digests(model: &ModelRecord) -> Result<BTreeSet<&str>, CatalogError> {
         .collect()
 }
 
-fn component_digests(runtime: &RuntimeRecord) -> Result<BTreeSet<&str>, CatalogError> {
+pub(crate) fn component_digests(runtime: &RuntimeRecord) -> Result<BTreeSet<&str>, CatalogError> {
     if let Some(realization) = &runtime.realization {
         return Ok(realization
             .components

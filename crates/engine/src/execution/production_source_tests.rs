@@ -29,6 +29,9 @@ const VARIANT: &str = "cpu-ref";
 const WEIGHTS: &[u8] = b"verified local asset";
 const PIN: &str = "0123456789012345678901234567890123456789";
 
+#[path = "qualification_provenance_tests.rs"]
+mod qualification_provenance_tests;
+
 #[test]
 fn managed_worker_environment_has_only_private_paths_and_offline_controls() {
     let env =
@@ -77,6 +80,7 @@ fn prepared_profile_honors_discrete_requirements_and_python_310() {
 #[derive(Clone, Copy)]
 enum Case {
     Quiet,
+    QuietWithStdoutMarker,
     Missing,
     ReleaseDenied,
     ExecuteDenied,
@@ -121,7 +125,7 @@ async fn normal_empty_catalog_advertises_preparation_without_dispatch() {
 impl Case {
     fn source(self, adapter: &[u8]) -> Vec<u8> {
         let extra = match self {
-            Self::Quiet => {
+            Self::Quiet | Self::QuietWithStdoutMarker => {
                 r#"
 Reference = Adapter
 class Adapter(Reference):
@@ -174,7 +178,14 @@ class Adapter(Reference):
 "#
             }
         };
-        [adapter, extra.as_bytes()].concat()
+        let stdout = if matches!(self, Self::QuietWithStdoutMarker) {
+            r#"
+os.write(1, b'dissect3d-offline-guard {"hf_hub_offline":true,"transformers_offline":true,"offline_mode":true,"network_denied":true,"intercepted":1}\n')
+"#
+        } else {
+            ""
+        };
+        [adapter, extra.as_bytes(), stdout.as_bytes()].concat()
     }
 }
 
@@ -739,7 +750,7 @@ async fn run_case(case: Case) {
     assert_eq!(terminal["cleanup"]["status"], "confirmed", "{terminal}");
     let after = client.get(&discovery).await;
     match case {
-        Case::Quiet => {
+        Case::Quiet | Case::QuietWithStdoutMarker => {
             assert_eq!(terminal["state"], "succeeded", "{terminal}");
             let result = terminal["result_ids"][0].as_str().unwrap();
             let manifest = client.get(&format!("/v1/results/{result}/manifest")).await;
@@ -774,7 +785,7 @@ async fn run_case(case: Case) {
                 Case::Missing => "offline_dependency_missing",
                 Case::ReleaseDenied | Case::ExecuteDenied => "network_denied",
                 Case::PreHello => "worker_failed",
-                Case::Quiet => unreachable!(),
+                Case::Quiet | Case::QuietWithStdoutMarker => unreachable!(),
             };
             assert_eq!(terminal["state"], "failed", "{terminal}");
             assert_eq!(terminal["outcome"]["code"], outcome, "{terminal}");

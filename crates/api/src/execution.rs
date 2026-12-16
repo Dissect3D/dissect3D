@@ -3,6 +3,8 @@ use crate::{
     JobId, JobRequest, ResolvedJob, StorageStatus, SubmissionDecodeError, SubmissionValue,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub(crate) mod observation;
 use std::collections::BTreeMap;
 mod native;
 pub use native::*;

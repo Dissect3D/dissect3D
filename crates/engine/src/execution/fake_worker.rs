@@ -258,6 +258,7 @@ impl WorkerLauncher for FakeLauncher {
             control_from_worker: engine_read,
             control_to_worker: engine_write,
             diagnostics,
+            stdout: None,
         })
     }
 }

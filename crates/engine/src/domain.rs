@@ -9,7 +9,6 @@
 pub(crate) mod adapter_platform;
 pub(crate) mod attempt_observation;
 pub(crate) mod attempt_outcome;
-#[cfg(feature = "test-support")]
 pub(crate) mod conformance;
 pub(crate) mod equivalence;
 pub(crate) mod input_policy;
@@ -17,6 +16,7 @@ pub(crate) mod media;
 pub(crate) mod operations;
 pub(crate) mod preparation;
 pub(crate) mod publication_policy;
+pub(crate) mod qualification_observation;
 pub(crate) mod resources;
 mod submission_error;
 

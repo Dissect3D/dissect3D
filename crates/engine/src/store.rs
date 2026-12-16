@@ -84,6 +84,7 @@ pub(crate) mod admission;
 )]
 pub(crate) mod allocations;
 pub(crate) mod jobs;
+mod qualification_observations;
 pub(crate) mod retry;
 pub(crate) mod submission;
 

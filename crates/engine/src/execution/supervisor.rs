@@ -12,8 +12,12 @@
 //! The result is a typed `AttemptExit`; nothing here commits an outcome.
 use super::cleanup_proof::NeverLaunched;
 use super::progress::{AttemptPhase, ObservationUpdate, ProgressClass, ProgressCoalescer};
+use crate::domain::conformance::OfflineGuard;
 #[cfg(feature = "test-support")]
-use crate::domain::conformance::{AttemptEvidence, AttemptFact, OfflineGuard};
+use crate::domain::conformance::{AttemptEvidence, AttemptFact};
+use crate::domain::qualification_observation::{
+    CollectedObservation, GuardObservation, NativeCleanupObservation,
+};
 use crate::domain::resources::DeviceSample;
 use crate::execution::legality::{Observation, Phase, Session, SessionIdentity};
 use crate::execution::shutdown::ShutdownClock;
@@ -35,6 +39,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
+
+#[cfg(test)]
+#[path = "qualification_observation_tests.rs"]
+mod qualification_observation_tests;
 
 /// External termination of the whole worker tree. Only native closure
 /// evidence (`CleanupEvidence`) confirms it.
@@ -70,6 +78,7 @@ pub(crate) struct Launched<P, R, W, D> {
     pub(crate) control_from_worker: R,
     pub(crate) control_to_worker: W,
     pub(crate) diagnostics: D,
+    pub(crate) stdout: Option<D>,
 }
 
 /// Blocking native launch of exactly one worker; runs off the runtime under
@@ -95,10 +104,28 @@ pub(crate) trait WorkerLauncher: Send + 'static {
 /// restart recovery and the release check can bind cleanup to this worker.
 pub(crate) trait LaunchLedger: Send + Sync + 'static {
     fn record_launch(&self, record: LaunchRecord) -> Result<(), CoreError>;
+
+    fn stage_qualification(
+        &self,
+        _launch: LaunchRecord,
+        _observation: CollectedObservation,
+        _deadline: Instant,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Conflict)
+    }
 }
 impl LaunchLedger for Store {
     fn record_launch(&self, record: LaunchRecord) -> Result<(), CoreError> {
         self.record_launch_identity(record)
+    }
+
+    fn stage_qualification(
+        &self,
+        launch: LaunchRecord,
+        observation: CollectedObservation,
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        self.stage_qualification_observation(launch, observation, deadline)
     }
 }
 
@@ -107,8 +134,56 @@ impl LaunchLedger for Store {
 const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
 
 /// How long the evidence host waits for an ended worker's diagnostics to close.
-#[cfg(feature = "test-support")]
 const EVIDENCE_DRAIN: Duration = Duration::from_millis(500);
+
+async fn drain_diagnostics(
+    mut reader: impl AsyncRead + Unpin,
+    capture: Option<&Mutex<DiagnosticCapture>>,
+) -> bool {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => return true,
+            Ok(read) => {
+                if let Some(capture) = capture {
+                    let Ok(mut capture) = capture.lock() else {
+                        return false;
+                    };
+                    capture.capture(&buffer[..read]);
+                }
+                tokio::task::consume_budget().await;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+async fn finish_qualification_diagnostics(
+    deadline: Instant,
+    shutdown: &ShutdownClock,
+    stderr: &mut tokio::task::JoinHandle<bool>,
+    stdout: &mut tokio::task::JoinHandle<bool>,
+    capture: &Mutex<DiagnosticCapture>,
+) -> (bool, Option<GuardObservation>) {
+    let drained = shutdown
+        .within(deadline, async {
+            let (stderr, stdout) = tokio::join!(stderr, stdout);
+            matches!((stderr, stdout), (Ok(true), Ok(true)))
+        })
+        .await
+        == Some(true);
+    let Ok(capture) = capture.lock() else {
+        return (false, None);
+    };
+    if !drained || capture.summary().truncated {
+        return (false, None);
+    }
+    (
+        true,
+        OfflineGuard::from_diagnostics(capture.retained()).map(Into::into),
+    )
+}
 
 /// Control-channel reader/writer around the pure frame codec.
 struct Control<R, W> {
@@ -485,16 +560,31 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
     }
 }
 
-async fn terminate<P: SupervisedProcess>(mut process: P, bound: Duration) -> AttemptCleanup {
+async fn terminate<P: SupervisedProcess>(
+    mut process: P,
+    bound: Duration,
+) -> (AttemptCleanup, NativeCleanupObservation) {
     let deadline = Instant::now() + bound;
     let task = tokio::task::spawn_blocking(move || process.terminate_tree(deadline));
     // The blocking call keeps ownership if it outlives this bound; the
     // uncertainty is reported and holds stay. A timeout cannot establish cleanup.
     match tokio::time::timeout(bound, task).await {
-        Ok(Ok(Ok(evidence))) => AttemptCleanup::Confirmed(evidence),
-        Ok(Ok(Err(fault))) => AttemptCleanup::Fault(fault_code(fault)),
-        Ok(Err(_)) => AttemptCleanup::Fault(fault_code(CleanupFault::NativeFailure)),
-        Err(_) => AttemptCleanup::Fault(fault_code(CleanupFault::Deadline)),
+        Ok(Ok(Ok(evidence))) => (
+            AttemptCleanup::Confirmed(evidence),
+            NativeCleanupObservation::LIVE,
+        ),
+        Ok(Ok(Err(fault))) => (
+            AttemptCleanup::Fault(fault_code(fault)),
+            NativeCleanupObservation::FAULT,
+        ),
+        Ok(Err(_)) => (
+            AttemptCleanup::Fault(fault_code(CleanupFault::NativeFailure)),
+            NativeCleanupObservation::FAULT,
+        ),
+        Err(_) => (
+            AttemptCleanup::Fault(fault_code(CleanupFault::Deadline)),
+            NativeCleanupObservation::PENDING,
+        ),
     }
 }
 
@@ -630,7 +720,9 @@ impl WorkerSupervisor {
         };
         #[cfg(feature = "test-support")]
         let observed_identity = plan.evidence.as_ref().map(|_| record.identity.clone());
-        let write = tokio::task::spawn_blocking(move || ledger.record_launch(record));
+        let qualified_launch = plan.qualification.as_ref().map(|_| record.clone());
+        let launch_ledger = Arc::clone(&ledger);
+        let write = tokio::task::spawn_blocking(move || launch_ledger.record_launch(record));
         if !matches!(
             tokio::time::timeout_at(launch_deadline, write).await,
             Ok(Ok(Ok(())))
@@ -640,7 +732,7 @@ impl WorkerSupervisor {
             let Launched { mut process, .. } = launched;
             // The worker never starts work; it exits at end-of-file.
             process.abandon_start_gate();
-            let cleanup = match terminate(process, shutdown.cap(limits.termination)).await {
+            let cleanup = match terminate(process, shutdown.cap(limits.termination)).await.0 {
                 AttemptCleanup::Confirmed(_) => AttemptCleanup::Fault(IDENTITY_UNRECORDED),
                 other => other,
             };
@@ -662,13 +754,13 @@ impl WorkerSupervisor {
         };
         if let Some(end) = before_gate {
             launched.process.abandon_start_gate();
-            let cleanup = terminate(launched.process, shutdown.cap(limits.termination)).await;
+            let (cleanup, _) = terminate(launched.process, shutdown.cap(limits.termination)).await;
             return ended(end, cleanup, &capture);
         }
         if launched.process.open_start_gate().is_err() {
             note(DiagnosticCategory::LaunchFailed);
             let Launched { process, .. } = launched;
-            let cleanup = terminate(process, shutdown.cap(limits.termination)).await;
+            let (cleanup, _) = terminate(process, shutdown.cap(limits.termination)).await;
             if !matches!(cleanup, AttemptCleanup::Confirmed(_)) {
                 note(DiagnosticCategory::CleanupFault);
             }
@@ -678,8 +770,12 @@ impl WorkerSupervisor {
             process,
             control_from_worker,
             control_to_worker,
-            mut diagnostics,
+            diagnostics,
+            stdout,
         } = launched;
+        let reclamation_window = occupied.as_ref().map_or(Duration::ZERO, |(resources, _)| {
+            Duration::from_millis(resources.policy().reclamation_timeout_ms)
+        });
         let occupied = occupied.and_then(|(resources, anchor)| {
             let grant = dispatch.allocation.as_ref()?;
             grant.physical_id.as_ref()?;
@@ -691,15 +787,9 @@ impl WorkerSupervisor {
         // bytes past the cap are counted and discarded. Aborted after cleanup:
         // a surviving descendant may keep the pipe open.
         let drain_capture = Arc::clone(&capture);
-        #[cfg_attr(not(feature = "test-support"), expect(unused_mut))]
-        let mut drain = tokio::spawn(async move {
-            let mut buffer = [0u8; 8192];
-            while let Ok(read @ 1..) = diagnostics.read(&mut buffer).await {
-                if let Ok(mut capture) = drain_capture.lock() {
-                    capture.capture(&buffer[..read]);
-                }
-            }
-        });
+        let mut drain =
+            tokio::spawn(async move { drain_diagnostics(diagnostics, Some(&drain_capture)).await });
+        let mut stdout = stdout.map(|pipe| tokio::spawn(drain_diagnostics(pipe, None)));
         let mut attempt = Attempt {
             dispatch,
             plan: &plan,
@@ -748,8 +838,9 @@ impl WorkerSupervisor {
         } else {
             attempt.drive().await
         };
+        let verified_hello = attempt.session.phase() != Phase::AwaitHello;
         attempt.phase(AttemptPhase::Stopping);
-        let _cancel_acknowledged = attempt.cooperate(&verdict).await;
+        let cancel_acknowledged = attempt.cooperate(&verdict).await;
         drop(attempt);
         #[cfg(feature = "test-support")]
         let emit = |fact| {
@@ -763,10 +854,46 @@ impl WorkerSupervisor {
             }
         };
         #[cfg(feature = "test-support")]
-        if _cancel_acknowledged {
+        if cancel_acknowledged {
             emit(AttemptFact::CancelAcknowledged);
         }
-        let cleanup = terminate(process, shutdown.cap(limits.termination)).await;
+        let (cleanup, native_cleanup) = terminate(process, shutdown.cap(limits.termination)).await;
+        if let (Some(launch), Some(target), Some(stdout)) = (
+            qualified_launch,
+            plan.qualification.as_deref(),
+            stdout.as_mut(),
+        ) && verified_hello
+        {
+            let drain_end = Instant::now() + EVIDENCE_DRAIN;
+            let drain_end = dispatch
+                .timing
+                .deadline()
+                .map_or(drain_end, |end| drain_end.min(end));
+            let (complete, offline_guard) =
+                finish_qualification_diagnostics(drain_end, shutdown, &mut drain, stdout, &capture)
+                    .await;
+            let native_cleanup = if matches!(&cleanup, AttemptCleanup::Confirmed(evidence) if evidence.identity() != &launch.identity)
+            {
+                NativeCleanupObservation::FAULT
+            } else {
+                native_cleanup
+            };
+            let evidence = CollectedObservation {
+                target: target.clone(),
+                offline_guard,
+                cancel_acknowledged,
+                native_cleanup,
+                complete,
+                reclamation_window,
+            };
+            // Recording is bounded independently from draining. An expired
+            // drain can still leave an explicitly incomplete observation.
+            let deadline = shutdown.cap_deadline(Instant::now() + EVIDENCE_DRAIN);
+            let _ = tokio::task::spawn_blocking(move || {
+                ledger.stage_qualification(launch, evidence, deadline)
+            })
+            .await;
+        }
         #[cfg(feature = "test-support")]
         emit(AttemptFact::NativeCleanup {
             confirmed: matches!(&cleanup, AttemptCleanup::Confirmed(evidence)
@@ -793,6 +920,9 @@ impl WorkerSupervisor {
             emit(AttemptFact::End);
         }
         drain.abort();
+        if let Some(stdout) = stdout {
+            stdout.abort();
+        }
         if matches!(cleanup, AttemptCleanup::Fault(_)) {
             note(DiagnosticCategory::CleanupFault);
         }

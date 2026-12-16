@@ -56,7 +56,6 @@ pub(crate) struct CleanupEvidence {
 
 /// Redacted private evidence key for the native launch, including its creation
 /// marker and session binding. This does not confer any cleanup authority.
-#[cfg(feature = "test-support")]
 pub(crate) fn conformance_launch_id(identity: &dissect3d_platform::WorkerIdentity) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -418,6 +417,9 @@ pub(super) fn record_cleanup(
     if receipt.changed {
         control_commit(deadline)?;
         control_sql(tx.commit())?;
+        if facts.state == "cancel_requested" && basis.status() == "confirmed" {
+            live.qualification.finalize(attempt, false);
+        }
         if basis.status() == "confirmed" {
             // The attempt is over and no publication follows a terminal job.
             live.forget(&attempt.attempt_id);

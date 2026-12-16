@@ -236,6 +236,14 @@ pub(super) fn finalize(
     };
     if result.receipt.changed {
         sql(tx.commit())?;
+        if facts.state == "running"
+            || (facts.state == "cancel_requested" && basis.status() == "confirmed")
+        {
+            live.qualification
+                .finalize(attempt, matches!(basis, CleanupBasis::NeverLaunched));
+        } else if facts.state == "cancel_requested" {
+            live.qualification.awaiting_reclamation(attempt);
+        }
         if basis.status() == "confirmed" {
             // The attempt is over; its live timing record is no longer needed.
             live.forget(&attempt.attempt_id);

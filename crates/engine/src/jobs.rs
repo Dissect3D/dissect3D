@@ -15,6 +15,20 @@ pub(crate) struct JobsService {
 }
 
 impl JobsService {
+    pub(crate) async fn qualification_observation(
+        &self,
+        auth: AuthContext,
+        id: JobId,
+    ) -> Result<Vec<u8>, SubmissionError> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.qualification_observation(auth, id))
+            .await
+            .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
+            .map_err(|problem| match problem {
+                crate::CoreError::NotFound => ErrorCode::NotFound.into(),
+                other => SubmissionError::from(other),
+            })
+    }
     pub(crate) fn new(store: Arc<Store>, root: Arc<OwnedRoot>) -> Self {
         Self {
             store,

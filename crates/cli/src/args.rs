@@ -281,6 +281,8 @@ pub(crate) enum JobsCommand {
     },
     /// Inspect one accepted job.
     Show { job_id: String },
+    /// Inspect the retained launch observation for one accepted job.
+    Observation { job_id: String },
     /// Observe an accepted job until it ends (observation-only; Ctrl+C never cancels).
     Watch {
         job_id: String,

@@ -28,6 +28,7 @@ fn base_info(
         resource_probe_status: None,
         resource_management: None,
         adapter_platform: None,
+        attempt_observations: None,
         preparation: None,
     }
 }

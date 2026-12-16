@@ -64,6 +64,8 @@ pub(crate) struct AttemptPlan {
     pub(crate) limits: SupervisionLimits,
     /// The one accelerator the worker may use, if the attempt holds one.
     pub(crate) device_grant: Option<crate::domain::resources::DeviceGrant>,
+    pub(crate) qualification:
+        Option<Box<crate::domain::qualification_observation::QualificationTarget>>,
     #[cfg(feature = "test-support")]
     pub(crate) evidence: Option<crate::domain::conformance::EvidenceObserver>,
 }

@@ -14,9 +14,14 @@ use crate::domain::resources::PhysicalDeviceId;
 use crate::store::cleanup::CleanupEvidence;
 use crate::store::launch_identity::session_nonce;
 use dissect3d_platform::{
-    CleanupFault, PlatformError, WorkerCommand, WorkerIdentity, WorkerProcess,
+    CleanupFault, PlatformError, WorkerCommand, WorkerDiagnosticPipe, WorkerIdentity, WorkerProcess,
 };
-use std::time::Instant;
+use std::future::Future;
+use std::io::{self, Read};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, ReadBuf};
 
 /// Carries the supervisor-created session ID for the worker's `hello`. It is
 /// an engine-private correlation ID, not a credential.
@@ -70,17 +75,58 @@ impl SupervisedProcess for PlatformProcess {
     }
 }
 
+pub(crate) enum WorkerDiagnostics {
+    Merged(tokio::fs::File),
+    Split(WorkerDiagnosticPipe, Option<Pin<Box<tokio::time::Sleep>>>),
+}
+
+impl WorkerDiagnostics {
+    fn split(pipe: std::fs::File) -> Result<Self, LaunchFailure> {
+        WorkerDiagnosticPipe::new(pipe)
+            .map(|pipe| Self::Split(pipe, None))
+            .map_err(|_| LaunchFailure::Uncertain)
+    }
+}
+
+impl AsyncRead for WorkerDiagnostics {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Merged(file) => Pin::new(file).poll_read(cx, buffer),
+            Self::Split(pipe, delay) => loop {
+                if let Some(timer) = delay.as_mut() {
+                    ready!(timer.as_mut().poll(cx));
+                    *delay = None;
+                }
+                match pipe.read(buffer.initialize_unfilled()) {
+                    Ok(count) => {
+                        buffer.advance(count);
+                        return Poll::Ready(Ok(()));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        *delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(5))));
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+            },
+        }
+    }
+}
+
 impl WorkerLauncher for PlatformLauncher {
     type Process = PlatformProcess;
     type Reader = tokio::fs::File;
     type Writer = tokio::fs::File;
-    type Diagnostics = tokio::fs::File;
+    type Diagnostics = WorkerDiagnostics;
 
     fn launch(
         mut self,
         session: &SessionIdentity,
     ) -> Result<
-        Launched<PlatformProcess, tokio::fs::File, tokio::fs::File, tokio::fs::File>,
+        Launched<PlatformProcess, tokio::fs::File, tokio::fs::File, WorkerDiagnostics>,
         LaunchFailure,
     > {
         // The platform nonce binds the native identity and witness to this
@@ -106,11 +152,23 @@ impl WorkerLauncher for PlatformLauncher {
                 _ => LaunchFailure::Uncertain,
             })?;
         let channels = process.take_channels().ok_or(LaunchFailure::Uncertain)?;
+        let (diagnostics, stdout) = if let Some(stdout) = channels.stdout {
+            (
+                WorkerDiagnostics::split(channels.diagnostics)?,
+                Some(WorkerDiagnostics::split(stdout)?),
+            )
+        } else {
+            (
+                WorkerDiagnostics::Merged(tokio::fs::File::from_std(channels.diagnostics)),
+                None,
+            )
+        };
         Ok(Launched {
             process: PlatformProcess(process),
             control_from_worker: tokio::fs::File::from_std(channels.from_worker),
             control_to_worker: tokio::fs::File::from_std(channels.to_worker),
-            diagnostics: tokio::fs::File::from_std(channels.diagnostics),
+            diagnostics,
+            stdout,
         })
     }
 }

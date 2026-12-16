@@ -32,6 +32,9 @@ mod cli_results;
 #[path = "execution_protocol_client/cli_handoff.rs"]
 mod cli_handoff;
 
+#[path = "execution_protocol_client/attempt_observation.rs"]
+mod attempt_observation;
+
 fn test_tls_acceptor() -> (Vec<u8>, TlsAcceptor) {
     let ca_key = KeyPair::generate().expect("test CA key");
     let mut ca_parameters = CertificateParams::default();
@@ -89,46 +92,56 @@ async fn peer(exchanges: Vec<Exchange>) -> (Client, tokio::task::JoinHandle<()>)
     )
     .unwrap();
     let task = tokio::spawn(async move {
-        for exchange in exchanges {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = acceptor.accept(stream).await.unwrap();
-            let mut bytes = Vec::new();
-            let mut buffer = [0u8; 4096];
-            let end = loop {
-                let n = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(n, 0);
-                bytes.extend_from_slice(&buffer[..n]);
-                assert!(bytes.len() <= 100_000);
-                if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                    break end + 4;
-                }
-            };
-            let headers = String::from_utf8(bytes[..end].to_vec())
-                .unwrap()
-                .to_ascii_lowercase();
-            assert!(headers.starts_with(exchange.path));
-            assert_eq!(
-                headers.contains("dissect3d-job-contract: we-0.1\r\n"),
-                exchange.negotiated
-            );
-            if !exchange.body.is_empty() {
-                assert!(headers.contains("content-type: application/json\r\n"));
-                assert!(headers.contains("idempotency-key: same-key\r\n"));
-                assert!(headers.contains(&format!("content-length: {}\r\n", exchange.body.len())));
-            }
-            while bytes.len() - end < exchange.body.len() {
-                let n = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(n, 0);
-                bytes.extend_from_slice(&buffer[..n]);
-            }
-            assert_eq!(&bytes[end..], exchange.body);
-            if let Some(body) = exchange.response {
-                stream.write_all(format!("HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",exchange.status,body.len()).as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
-            }
-        }
+        serve_exchanges(listener, acceptor, exchanges).await;
     });
     (client, task)
+}
+
+async fn serve_exchanges(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    exchanges: Vec<Exchange>,
+) -> usize {
+    let count = exchanges.len();
+    for exchange in exchanges {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let end = loop {
+            let n = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(n, 0);
+            bytes.extend_from_slice(&buffer[..n]);
+            assert!(bytes.len() <= 100_000);
+            if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let headers = String::from_utf8(bytes[..end].to_vec())
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.starts_with(exchange.path));
+        assert_eq!(
+            headers.contains("dissect3d-job-contract: we-0.1\r\n"),
+            exchange.negotiated
+        );
+        if !exchange.body.is_empty() {
+            assert!(headers.contains("content-type: application/json\r\n"));
+            assert!(headers.contains("idempotency-key: same-key\r\n"));
+            assert!(headers.contains(&format!("content-length: {}\r\n", exchange.body.len())));
+        }
+        while bytes.len() - end < exchange.body.len() {
+            let n = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(n, 0);
+            bytes.extend_from_slice(&buffer[..n]);
+        }
+        assert_eq!(&bytes[end..], exchange.body);
+        if let Some(body) = exchange.response {
+            stream.write_all(format!("HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",exchange.status,body.len()).as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    }
+    count
 }
 
 fn info() -> Exchange {

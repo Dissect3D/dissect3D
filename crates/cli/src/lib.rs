@@ -6,7 +6,11 @@ mod commands;
 mod config;
 mod connection;
 mod output;
+mod qualification_admission;
 mod submissions;
+
+#[doc(hidden)]
+pub use qualification_admission::run_qualification_admission;
 
 #[cfg(test)]
 mod output_fault_tests;
@@ -467,6 +471,23 @@ pub fn run() -> i32 {
             json_output,
         ),
         Some(Command::Jobs {
+            command: JobsCommand::Observation { job_id },
+        }) => {
+            let name = "jobs observation";
+            match commands::jobs::observation(job_id, &config, &config_path, client_limits) {
+                Ok(outcome) => {
+                    if output::render_checked(&outcome, json_output).is_ok() {
+                        0
+                    } else {
+                        19
+                    }
+                }
+                Err(error) => {
+                    run_connected_command::<serde_json::Value>(name, Err(error), json_output)
+                }
+            }
+        }
+        Some(Command::Jobs {
             command: command @ (JobsCommand::List { .. } | JobsCommand::Show { .. }),
         }) => {
             let name = if matches!(&command, JobsCommand::List { .. }) {
@@ -804,6 +825,19 @@ fn preflight_command(
         Some(Command::Jobs {
             command: JobsCommand::List { .. } | JobsCommand::Show { .. },
         }) => None,
+        Some(Command::Jobs {
+            command: JobsCommand::Observation { job_id },
+        }) => {
+            if dissect3d_api::JobId::parse(job_id.clone()).is_err() {
+                return Some(failure(
+                    "jobs observation",
+                    "usage_error",
+                    "Job ID is invalid",
+                    2,
+                ));
+            }
+            None
+        }
         Some(Command::Jobs {
             command:
                 JobsCommand::Watch {

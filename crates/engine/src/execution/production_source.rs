@@ -10,8 +10,13 @@ use super::shutdown::ShutdownClock;
 use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
 use crate::domain::adapter_platform::PartSetPublishContext;
 use crate::domain::adapter_platform::supports_host_python;
-use crate::domain::preparation::{DispatchReadiness, DispatchReadinessWitness};
+use crate::domain::preparation::{
+    DispatchReadiness, DispatchReadinessWitness, StoredReadinessScope,
+};
 use crate::domain::publication_policy::PublicationLimitsMode;
+use crate::domain::qualification_observation::{
+    AdapterIdentity, CandidateIdentity, QualificationTarget,
+};
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::preparation::{PreparationService, PreparedExecution};
 use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
@@ -19,6 +24,7 @@ use crate::store::Store;
 use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::support::Catalog;
+use crate::support::declarations::evidence_attachment::{asset_digests, component_digests};
 use dissect3d_api::{AcceleratorKind, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath, WorkerCommand};
 use sha2::{Digest, Sha256};
@@ -30,7 +36,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HOST_PACKAGE: &str = "dissect3d_adapter_host";
-const HOST_BOOTSTRAP: &str = "import sys\nif sys.path and sys.path[0] == '':\n    del sys.path[0]\nimport runpy\nrunpy.run_module('dissect3d_adapter_host', run_name='__main__', alter_sys=True)";
 const HOST_FILES: [&str; 6] = [
     "__init__.py",
     "__main__.py",
@@ -158,7 +163,7 @@ impl ProductionAttemptSource {
             "-s",
             "-S",
             "-c",
-            HOST_BOOTSTRAP,
+            dissect3d_platform::MANAGED_HOST_BOOTSTRAP,
             "--adapter-module",
             module,
             "--adapter-class",
@@ -473,10 +478,7 @@ impl AttemptSource for ProductionAttemptSource {
                     .as_ref()
                     .is_some_and(|grant| grant.accelerator_kind == AcceleratorKind::Cuda)
             });
-        let launcher = PlatformLauncher::new(command)
-            .with_start_gate(physical)
-            .map_err(|_| ())?;
-        let physical_scope = self
+        let (physical_scope, host_scope) = self
             .preparation
             .launch_physical_scope(device.as_ref().map(|grant| grant.device_id.as_str()))
             .map_err(|_| ())?;
@@ -500,13 +502,49 @@ impl AttemptSource for ProductionAttemptSource {
                 physical_scope,
             )
             .map_err(|_| ())?;
-        let conformance_kit_version = model.declaration["evidence"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|item| item["runtime_ref"] == selected.runtime_ref.as_str())
-            .and_then(|item| item["conformance_kit_version"].as_str())
-            .map(str::to_owned);
+        // The manifest describes the scope that passed this attempt's bind.
+        let conformance_kit_version = match &witness.scope {
+            StoredReadinessScope::V2(scope) => Some(scope.active_kit_version.clone()),
+            StoredReadinessScope::V1(_) => None,
+        };
+        let qualification = conformance_kit_version.as_ref().and_then(|_| {
+            let asset_digests = asset_digests(model).ok()?;
+            let component_digests = component_digests(runtime).ok()?;
+            if asset_digests.len() > 1024 || component_digests.len() > 1024 {
+                return None;
+            }
+            Some(Box::new(QualificationTarget {
+                candidate: CandidateIdentity {
+                    catalog_revision: witness.catalog_revision.clone(),
+                    support_ref: selected.support_ref.clone(),
+                    support_doc_sha256: selected.support_sha256.clone(),
+                    runtime_ref: selected.runtime_ref.clone(),
+                    runtime_doc_sha256: selected.runtime_sha256.clone(),
+                    variant: selected.variant.clone(),
+                    task_id: selected.task.id.clone(),
+                    task_version: selected.task.version.clone(),
+                    adapter: AdapterIdentity {
+                        id: selected.adapter.id.clone(),
+                        revision: selected.adapter.revision.clone(),
+                        sha256: selected.adapter.sha256.clone(),
+                        interface_version: selected.adapter.interface_version.clone(),
+                    },
+                    asset_digests: asset_digests.into_iter().map(str::to_owned).collect(),
+                    runtime_component_digests: component_digests
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    worker_build_sha256: host_digest.clone(),
+                },
+                host_scope,
+            }))
+        });
+        if qualification.is_some() {
+            command.split_diagnostics();
+        }
+        let launcher = PlatformLauncher::new(command)
+            .with_start_gate(physical)
+            .map_err(|_| ())?;
         Ok(PreparedAttempt {
             plan: AttemptPlan {
                 expectation: WorkerExpectation {
@@ -524,6 +562,7 @@ impl AttemptSource for ProductionAttemptSource {
                 publication_mode: PublicationLimitsMode::PartSet10,
                 limits: SupervisionLimits::CONTRACT,
                 device_grant: device,
+                qualification,
                 #[cfg(feature = "test-support")]
                 evidence: None,
             },

@@ -136,6 +136,7 @@ impl Attempt {
             stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             device_grant: None,
+            qualification: None,
             #[cfg(feature = "test-support")]
             evidence: None,
             limits: SupervisionLimits {

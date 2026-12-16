@@ -997,6 +997,7 @@ fn an_undeclared_cpu_fallback_fails_without_retry() {
         .store
         .execution_job_snapshot(f.auth.clone(), job.clone())
         .unwrap();
+    assert!(snapshot.summary.result_ids.is_empty());
     let outcome = snapshot.summary.outcome.unwrap();
     assert_eq!(
         (outcome.code.as_str(), outcome.retryable),

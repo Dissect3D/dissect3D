@@ -1,4 +1,5 @@
 //! Store-owned execution transactions. No scheduler or public activation lives here.
+use super::qualification_observations as qualification;
 use super::*;
 use crate::domain::attempt_outcome::StopIntent;
 use dissect3d_api::JobId;
@@ -103,12 +104,13 @@ pub(crate) struct DeviceReservationFacts {
 }
 
 #[derive(Default)]
-pub(super) struct LiveAttempts(
-    HashMap<String, DispatchRecord>,
+pub(super) struct LiveAttempts {
+    records: HashMap<String, DispatchRecord>,
     /// Test-only stand-in for a slow success COMMIT: entered, then release.
     #[cfg(test)]
-    Option<(SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
-);
+    hold_commit: Option<(SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+    pub(super) qualification: qualification::QualificationObservations,
+}
 
 pub(super) enum ExecutionCommand {
     Dispatch(
@@ -153,6 +155,12 @@ pub(super) enum ExecutionCommand {
         super::launch_identity::LaunchRecord,
         SyncSender<Result<(), CoreError>>,
     ),
+    StageQualification(
+        super::launch_identity::LaunchRecord,
+        Box<crate::domain::qualification_observation::CollectedObservation>,
+        SyncSender<Result<(), CoreError>>,
+    ),
+    ReadQualification(AuthContext, JobId, SyncSender<Result<Vec<u8>, CoreError>>),
     CommitPublication(
         Box<super::results_commit::PublicationCommit>,
         SyncSender<Result<super::results_commit::CommitOutcome, CoreError>>,
@@ -279,26 +287,28 @@ impl Store {
 impl LiveAttempts {
     /// Drop a finished attempt's live record; only confirmed cleanup calls this.
     pub(super) fn forget(&mut self, attempt_id: &str) {
-        self.0.remove(attempt_id);
+        self.records.remove(attempt_id);
     }
     /// Whether this running instance dispatched the attempt and still owns it.
     pub(super) fn contains(&self, attempt_id: &str) -> bool {
-        self.0.contains_key(attempt_id)
+        self.records.contains_key(attempt_id)
     }
     pub(super) fn readiness_witness(
         &self,
         attempt_id: &str,
     ) -> Option<&crate::domain::preparation::DispatchReadinessWitness> {
-        self.0.get(attempt_id)?.readiness_witness.as_deref()
+        self.records.get(attempt_id)?.readiness_witness.as_deref()
     }
     /// The Store-owned clock registered at this attempt's dispatch.
     pub(super) fn timing(&self, attempt_id: &str) -> Option<Arc<AttemptTiming>> {
-        self.0.get(attempt_id).map(|record| record.timing.clone())
+        self.records
+            .get(attempt_id)
+            .map(|record| record.timing.clone())
     }
     /// Test-only: stall here, as a COMMIT that started in time but is slow.
     #[cfg(test)]
     pub(super) fn hold_commit(&mut self) {
-        if let Some((entered, release)) = self.1.take() {
+        if let Some((entered, release)) = self.hold_commit.take() {
             let _ = entered.send(());
             let _ = release.recv_timeout(Duration::from_secs(5));
         }
@@ -313,7 +323,7 @@ impl LiveAttempts {
         match command {
             #[cfg(test)]
             ExecutionCommand::HoldNextCommit(entered, release) => {
-                self.1 = Some((entered, release));
+                self.hold_commit = Some((entered, release));
             }
             ExecutionCommand::Dispatch(request, reply) => {
                 let result = if stopping {
@@ -352,17 +362,25 @@ impl LiveAttempts {
             // Cleanup facts are recorded even while stopping: shutdown and
             // recovery must be able to establish them.
             ExecutionCommand::Cleanup(report, reply) => {
+                let attempt = report.attempt.clone();
                 let result = if stopping && deadline.is_some() {
                     Err(CoreError::Busy)
                 } else {
                     super::cleanup::record_cleanup(connection, self, report, deadline)
                 };
+                if matches!(result, Err(CoreError::StoreUnavailable)) {
+                    self.qualification.discard(&attempt);
+                }
                 let _ = reply.send(result);
             }
             // Shutdown records `interrupted` outcomes, so finalization also
             // runs while stopping.
             ExecutionCommand::Finalize(finalization, reply) => {
+                let attempt = finalization.attempt.clone();
                 let result = super::finalize::finalize(connection, self, finalization);
+                if matches!(result, Err(CoreError::StoreUnavailable)) {
+                    self.qualification.discard(&attempt);
+                }
                 let _ = reply.send(result);
             }
             ExecutionCommand::Observe(observation, reply) => {
@@ -379,11 +397,29 @@ impl LiveAttempts {
                 let result = super::launch_identity::record_launch(connection, self, record);
                 let _ = reply.send(result);
             }
+            ExecutionCommand::StageQualification(launch, observation, reply) => {
+                let _ = reply.send(qualification::stage(
+                    connection,
+                    self,
+                    launch,
+                    *observation,
+                    deadline,
+                ));
+            }
+            ExecutionCommand::ReadQualification(auth, job, reply) => {
+                let result = super::execution_reads::observation_scope(connection, &auth, &job)
+                    .map(|(state, attempt)| self.qualification.read(&state, attempt.as_deref()));
+                let _ = reply.send(result);
+            }
             // The shutdown barrier refuses inside the transaction, so its
             // ordering against publication is decided by the actor.
             ExecutionCommand::CommitPublication(commit, reply) => {
+                let attempt = commit.attempt.clone();
                 let result =
                     super::results_commit::commit_publication(connection, self, *commit, stopping);
+                if matches!(result, Err(CoreError::StoreUnavailable)) {
+                    self.qualification.discard(&attempt);
+                }
                 let _ = reply.send(result);
             }
             ExecutionCommand::Candidates(after, limit, reply) => {
@@ -405,7 +441,7 @@ impl LiveAttempts {
             }
             ExecutionCommand::Timing(id, reply) => {
                 let _ = reply.send(
-                    self.0
+                    self.records
                         .get(&id)
                         .map(|r| r.timing.clone())
                         .ok_or(CoreError::NotFound),
@@ -570,7 +606,7 @@ pub(super) fn dispatch_with(
     // A duplicate command can retrieve only the existing live, uncanceled attempt.
     if state == "running" {
         let record = live
-            .0
+            .records
             .values()
             .find(|r| r.job_id == request.job_id)
             .ok_or(CoreError::Conflict)?;
@@ -594,10 +630,12 @@ pub(super) fn dispatch_with(
     } else if managed {
         return Err(CoreError::Conflict);
     }
-    if live.0.len() >= 128 {
+    if live.records.len() >= 128 {
         return Err(CoreError::LimitReached);
     }
-    live.0.try_reserve(1).map_err(|_| CoreError::LimitReached)?;
+    live.records
+        .try_reserve(1)
+        .map_err(|_| CoreError::LimitReached)?;
     let attempt = random_id("att_")?;
     let session = random_id("ses_")?;
     let grant = random_id("grt_")?;
@@ -672,7 +710,7 @@ pub(super) fn dispatch_with(
         allocation: allocation.grant,
         readiness_witness: witness,
     };
-    live.0.insert(attempt, record.clone());
+    live.records.insert(attempt, record.clone());
     Ok(record)
 }
 

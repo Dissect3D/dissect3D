@@ -10,6 +10,7 @@ mod decode;
 mod discovery;
 mod error;
 mod execution;
+pub use execution::observation::*;
 pub use execution::*;
 mod operations;
 pub use operations::{

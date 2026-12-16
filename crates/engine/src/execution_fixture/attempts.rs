@@ -357,6 +357,7 @@ impl FixtureAttempts {
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::PartSet10,
             limits: self.limits,
             device_grant,
+            qualification: None,
             #[cfg(feature = "test-support")]
             evidence: host.evidence.clone(),
         };
@@ -504,6 +505,7 @@ impl AttemptSource for FixtureAttempts {
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             limits: self.limits,
             device_grant: self.device.as_ref().and_then(DeviceGate::grant),
+            qualification: None,
             #[cfg(feature = "test-support")]
             evidence: None,
         };

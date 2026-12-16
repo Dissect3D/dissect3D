@@ -140,6 +140,36 @@ pub(crate) fn connection_binding(root: &Path) -> String {
     encoded
 }
 
+pub(crate) const QUALIFICATION_PIN_ENV: &str = "DISSECT3D_QUALIFICATION_PIN";
+
+pub(crate) fn qualification_pin(
+    root: &OwnedRoot,
+    discovery: &DiscoveryRecord,
+) -> Result<String, ConnectionError> {
+    let certificate = root
+        .read_file(
+            &RelativePath::parse("tls/installation-ca.der")
+                .map_err(|_| ConnectionError::Invalid)?,
+            dissect3d_api::MAX_TRUST_ANCHOR_DER_BYTES,
+        )
+        .map_err(|_| ConnectionError::Unavailable)?;
+    if certificate != discovery.trust_anchor_der
+        || Sha256::digest(&certificate).as_slice() != discovery.trust_anchor_sha256
+    {
+        return Err(ConnectionError::Incompatible);
+    }
+    let descriptor = serde_json::to_vec(discovery).map_err(|_| ConnectionError::Invalid)?;
+    let mut digest = Sha256::new();
+    digest.update(b"dissect3d-qualification-endpoint-1\n");
+    digest.update(connection_binding(root.path()));
+    digest.update(descriptor);
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 impl Profile {
     pub(crate) fn open_existing(config_path: &Path) -> Result<Self, ConnectionError> {
         let mut path = config_path.as_os_str().to_os_string();
@@ -431,6 +461,11 @@ impl Profile {
                     }
                 }
             })?;
+        if let Some(expected) = std::env::var_os(QUALIFICATION_PIN_ENV)
+            && expected != qualification_pin(&engine_root, &verified.discovery)?.as_str()
+        {
+            return Err(ConnectionError::Incompatible);
+        }
         Ok(DiscoveredEngine {
             discovery: verified.discovery,
             client_limits,

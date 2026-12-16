@@ -804,6 +804,7 @@ async fn engine_info(
         resource_probe_status: None,
         resource_management: None,
         adapter_platform: None,
+        attempt_observations: Some(dissect3d_api::AttemptObservationsAdvertisement::current()),
         preparation: None,
     }
 }

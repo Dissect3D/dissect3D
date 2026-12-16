@@ -59,6 +59,7 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         limits,
         device_grant: None,
+        qualification: None,
         #[cfg(feature = "test-support")]
         evidence: None,
     }

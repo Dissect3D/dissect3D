@@ -196,6 +196,10 @@ impl Command {
             | Command::Snapshot(..)
             | Command::ShowOperation(..)
             | Command::ExecutionRead(_)
+            | Command::Execution(
+                execution::ExecutionCommand::ReadQualification(..)
+                | execution::ExecutionCommand::StageQualification(..),
+            )
             | Command::ResultRead(_)
             | Command::ReadSubmission(..)
             | Command::ReadRetry(..)
