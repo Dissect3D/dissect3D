@@ -478,14 +478,19 @@ class DirectHost:
     Every frame sent and received is kept for schema verification.
     """
 
-    def __init__(self, python_bin, target, session, scratch, fault=None, deadline=None):
-        import importlib.util
-        spec = importlib.util.find_spec(ADAPTER_HOST_MODULE)
-        if spec is None or spec.origin is None:
-            raise HarnessError("dissect3d_adapter_host is not importable")
-        host_root = Path(spec.origin).resolve().parent.parent
+    def __init__(self, python_bin, target, session, scratch, fault=None, deadline=None,
+                 *, installed_site=None, probe_environment=None, diagnostics=None):
+        if installed_site is None:
+            import importlib.util
+            spec = importlib.util.find_spec(ADAPTER_HOST_MODULE)
+            if spec is None or spec.origin is None:
+                raise HarnessError("dissect3d_adapter_host is not importable")
+            host_root = Path(spec.origin).resolve().parent.parent
+            pythonpath = os.pathsep.join([str(host_root), str(target.package_dir)])
+        else:
+            pythonpath = str(installed_site)
         environment = {
-            "PYTHONPATH": os.pathsep.join([str(host_root), str(target.package_dir)]),
+            "PYTHONPATH": pythonpath,
             "PYTHONUTF8": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
             "DISSECT3D_OFFLINE_MODE": "1", "DISSECT3D_NETWORK_DENIED": "1",
             "DISSECT3D_DISALLOW_UNDECLARED_FALLBACK": "1",
@@ -499,6 +504,9 @@ class DirectHost:
             environment["TMPDIR"] = str(scratch)
         if fault is not None:
             environment["DISSECT3D_TEST_ADAPTER_FAULT"] = fault
+        if installed_site is not None:
+            environment["PYTHONHOME"] = str(Path(python_bin).parents[0 if os.name == "nt" else 1])
+        environment.update(probe_environment or {})
         self._deadline = min(time.monotonic() + FRAME_SECONDS,
                              deadline if deadline is not None else float("inf"))
         remaining(self._deadline, FRAME_SECONDS)
@@ -506,7 +514,8 @@ class DirectHost:
         self._lines = queue.Queue(maxsize=32)
         self._stop_reader = threading.Event()
         self._writer = None
-        command = [str(python_bin), "-B", "-s", "-m", ADAPTER_HOST_MODULE,
+        flags = ["-B", "-s", "-S"] if installed_site is not None else ["-B", "-s"]
+        command = [str(python_bin), *flags, "-m", ADAPTER_HOST_MODULE,
              "--adapter-module", target.module, "--adapter-class", target.adapter_class,
              "--adapter-file", str(target.verified_module_path(self._deadline)),
              "--adapter-sha256", target.adapter_sha256]
@@ -527,7 +536,7 @@ class DirectHost:
         self._reader = threading.Thread(target=pump, daemon=True)
         self._scope = DirectProcess(command, self._deadline, cwd=str(scratch), env=environment,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL)
+                                    stderr=diagnostics if diagnostics is not None else subprocess.DEVNULL)
         self.process = self._scope.process
         try:
             self._reader.start()
@@ -606,6 +615,10 @@ class DirectHost:
             self.process.stdin.close()
         except OSError:
             pass
+
+    def close_input(self):
+        """End a direct pipe session that reported a terminal phase failure."""
+        self._close_commands()
 
     def close(self):
         deadline = time.monotonic() + TEARDOWN_SECONDS

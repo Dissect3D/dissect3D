@@ -4,7 +4,7 @@ from dissect3d_conformance import wire_schema
 
 
 class WireSchemaEndAnchorTests(unittest.TestCase):
-    def test_pinned_patterns_are_anchored_without_alternation(self):
+    def test_pinned_patterns_use_whole_string_anchors(self):
         def patterns(node):
             if isinstance(node, dict):
                 if isinstance(node.get("pattern"), str):
@@ -20,7 +20,16 @@ class WireSchemaEndAnchorTests(unittest.TestCase):
                 with self.subTest(name=name, pattern=pattern):
                     self.assertTrue(pattern.startswith("^"))
                     self.assertTrue(pattern.endswith("$"))
-                    self.assertNotIn("|", pattern)
+                    if "|" in pattern:
+                        self.assertEqual(name, wire_schema.ATTEMPT_OBSERVATION)
+                        self.assertEqual(pattern, r"^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$")
+
+    def test_observation_task_version_requires_both_complete_parts(self):
+        version = wire_schema.load(wire_schema.ATTEMPT_OBSERVATION)["$defs"]["MajorMinor"]
+        for value in ("0.0", "1.2", "99999.99999"):
+            self.assertEqual(wire_schema.validate(value, version), [])
+        for value in ("0", "01.1", "x1.2", "1.2\n", "1.\u20282", "100000.1"):
+            self.assertTrue(wire_schema.validate(value, version), value)
 
     def test_unanchored_patterns_can_match_a_substring(self):
         self.assertEqual(wire_schema.validate("prefix-token-suffix", {"pattern": "token"}), [])

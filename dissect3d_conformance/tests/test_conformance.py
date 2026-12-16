@@ -457,13 +457,25 @@ class ArgumentTests(unittest.TestCase):
 
 
 class WireSchemaTests(unittest.TestCase):
+    def test_attempt_observation_schema_matches_rust_vectors(self):
+        root = Path(__file__).resolve().parents[2]
+        vectors = json.loads((root / "crates/api/tests/fixtures/attempt-observation-vectors.json").read_bytes())
+        for outcome, cases in vectors.items():
+            for name, wire in cases.items():
+                with self.subTest(outcome=outcome, name=name):
+                    errors = wire_schema.validate_named(wire, wire_schema.ATTEMPT_OBSERVATION)
+                    self.assertEqual(not errors, outcome == "valid", errors)
+
     def test_vendored_schemas_match_their_pinned_digests(self):
         for name, digest in wire_schema.PINNED.items():
             with self.subTest(name=name):
                 data = (wire_schema.SCHEMA_DIR / name).read_bytes()
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
                 self.assertNotIn(b"\r\n", data)
-        self.assertEqual(len(wire_schema.PINNED), 4)
+        self.assertEqual(set(wire_schema.PINNED), {
+            wire_schema.WORKER, wire_schema.DESCRIPTION, wire_schema.MANIFEST,
+            wire_schema.WIRE, "adapter-platform/attempt-observation.schema.json",
+        })
 
     def test_every_keyword_in_the_vendored_schemas_is_implemented(self):
         used = set()

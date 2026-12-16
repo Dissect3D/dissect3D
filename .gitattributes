@@ -47,7 +47,3 @@
 /crates/platform/tests/native_cancellation.rs text eol=crlf
 /crates/platform/tests/owned_root.rs text eol=crlf
 /crates/platform/tests/process_lifetime.rs text eol=crlf
-
-# Planning documents and evidence have byte-defined identities. The folder is
-# git-ignored today; if it is ever tracked, never convert its line endings.
-/patompong-docs/** -text

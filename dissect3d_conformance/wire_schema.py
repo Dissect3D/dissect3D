@@ -19,15 +19,17 @@ WORKER = "worker-execution/worker.schema.json"
 DESCRIPTION = "adapter-platform/part-set-description.schema.json"
 MANIFEST = "adapter-platform/part-set-manifest.schema.json"
 WIRE = "durable-submission/wire.schema.json"
+ATTEMPT_OBSERVATION = "adapter-platform/attempt-observation.schema.json"
 PINNED = {
     WORKER: "680a5f1e422351559e89b8c195475d7b0ec59ecb036d324e365d734ed33b9517",
     DESCRIPTION: "309844740550d5876cf90b3f7b2906ce1ddc3257d1f5dd4d760fb7f873284309",
     MANIFEST: "5cdcbef2bfd57b14408e0f386bdff220ee9da1e6df4ed73b653d7568b7cc15ed",
     WIRE: "78c884acc765ef933c5769ab2a1ef22e899b89ec201f609b4cb1bcb8b5f2a63c",
+    ATTEMPT_OBSERVATION: "16e9b11ac740aa8b5946a57fcc25018732467dbb9cc347e9804b554bf6652f57",
 }
 ANNOTATIONS = {"$schema", "$id", "$comment", "title", "description", "default"}
 SUPPORTED_KEYWORDS = ANNOTATIONS | {
-    "$ref", "$defs", "type", "const", "enum", "allOf", "anyOf", "oneOf",
+    "$ref", "$defs", "type", "const", "enum", "allOf", "anyOf", "oneOf", "not",
     "properties", "required", "additionalProperties", "propertyNames",
     "minProperties", "maxProperties", "items", "minItems", "maxItems",
     "uniqueItems", "contains", "minLength", "maxLength", "pattern",
@@ -129,6 +131,8 @@ def _check(value, schema, base, root, path, errors):
         errors.append(f"{path}: expected constant {schema['const']!r}")
     if "enum" in schema and not any(_same(value, item) for item in schema["enum"]):
         errors.append(f"{path}: value is not in the enumeration")
+    if "not" in schema and _valid(value, schema["not"], base, root):
+        errors.append(f"{path}: matched a prohibited schema")
     for sub in schema.get("allOf", []):
         _check(value, sub, base, root, path, errors)
     if "anyOf" in schema and not any(_valid(value, s, base, root) for s in schema["anyOf"]):
