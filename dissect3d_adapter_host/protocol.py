@@ -80,9 +80,12 @@ def open_control():
 
         for stream in (commands, reports):
             msvcrt.setmode(stream.fileno(), os.O_BINARY)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.dup2(2, 1)
+    if inherited is None:
+        # Only the stdio transport needs fd 1 redirected after opening reports.
+        # The native launcher already owns both diagnostics streams when control is private.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(2, 1)
     return commands, reports
 
 

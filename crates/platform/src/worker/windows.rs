@@ -119,6 +119,12 @@ impl Worker {
         let (to_worker, worker_commands) = pipe(true)?;
         let (from_worker, worker_reports) = pipe(false)?;
         let (diagnostics, worker_diagnostics) = pipe(false)?;
+        let (stdout, worker_stdout) = if command.split_diagnostics {
+            let (reader, writer) = pipe(false)?;
+            (Some(reader), Some(writer))
+        } else {
+            (None, None)
+        };
         let inputs = command.inputs;
         let mut inherited: Vec<HANDLE> = vec![
             worker_commands.as_raw_handle().cast(),
@@ -144,6 +150,12 @@ impl Worker {
             gate.iter()
                 .map(|gate| gate.as_raw_handle().cast::<std::ffi::c_void>()),
         );
+        let stdout_handle = worker_stdout
+            .as_ref()
+            .map_or(inherited[2], |pipe| pipe.as_raw_handle().cast());
+        if worker_stdout.is_some() {
+            inherited.push(stdout_handle);
+        }
 
         // The attribute list borrows `jobs`. Declare its storage before the
         // list guard so that early returns delete the list first.
@@ -306,10 +318,10 @@ impl Worker {
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of_val(&startup) as u32;
         startup.lpAttributeList = attributes.0;
-        // No stdin; stdout and stderr go only to the diagnostics pipe.
+        // No stdin. Only explicitly inherited diagnostics handles serve stdio.
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = std::ptr::null_mut();
-        startup.StartupInfo.hStdOutput = inherited[2];
+        startup.StartupInfo.hStdOutput = stdout_handle;
         startup.StartupInfo.hStdError = inherited[2];
         let mut process = PROCESS_INFORMATION::default();
         #[cfg(feature = "native-test-hooks")]
@@ -352,6 +364,7 @@ impl Worker {
             worker_commands,
             worker_reports,
             worker_diagnostics,
+            worker_stdout,
             inputs,
             gate,
             adapter_source,
@@ -404,6 +417,7 @@ impl Worker {
             to_worker: File::from(to_worker),
             from_worker: File::from(from_worker),
             diagnostics: File::from(diagnostics),
+            stdout: stdout.map(File::from),
         };
         Ok((worker, identity, None, channels))
     }

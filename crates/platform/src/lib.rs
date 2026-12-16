@@ -53,17 +53,16 @@ pub use probe::{
     detect_native_accelerators, run_probe_process, run_probe_process_cancellable,
 };
 pub use process::{
+    AdapterWorkerCensus, AdapterWorkerSelector, CensusCounts, MANAGED_HOST_BOOTSTRAP,
     ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,
     launch_engine, process_matches, wait_for_process_exit,
 };
 pub use root::{OwnedRoot, PlatformError, RootPurpose};
-#[cfg(unix)]
-pub use worker::child_exit_reaping_unclaimed;
 pub use worker::{
     CleanupConfirmed, CleanupFault, GUARDIAN_VERDICT_ENV, MAX_WORKER_INPUTS, START_GATE_OPEN,
     StartGateOpened, SurvivorsAbsent, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV,
-    WorkerChannels, WorkerCommand, WorkerIdentity, WorkerProcess, reconcile_survivors,
-    worker_control_channels, worker_inherited_input, worker_wait_start_gate,
+    WorkerChannels, WorkerCommand, WorkerDiagnosticPipe, WorkerIdentity, WorkerProcess,
+    reconcile_survivors, worker_control_channels, worker_inherited_input, worker_wait_start_gate,
 };
 #[cfg(target_os = "macos")]
 pub use worker::{
@@ -71,3 +70,5 @@ pub use worker::{
     GuardianVerdictRecord, VerdictRejection, confirm_guardian_verdict, parse_guardian_verdict_env,
     write_guardian_verdict,
 };
+#[cfg(unix)]
+pub use worker::{SPLIT_WORKER_DIAGNOSTICS, child_exit_reaping_unclaimed};

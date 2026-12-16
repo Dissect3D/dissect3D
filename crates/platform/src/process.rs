@@ -11,6 +11,12 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
+#[path = "process/census.rs"]
+mod census;
+pub use census::{
+    AdapterWorkerCensus, AdapterWorkerSelector, CensusCounts, MANAGED_HOST_BOOTSTRAP,
+};
+
 /// Native PID plus the OS creation marker that guards against PID reuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {

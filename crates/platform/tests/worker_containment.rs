@@ -393,8 +393,21 @@ fn echo_command() -> WorkerCommand {
 
 #[test]
 fn private_control_channel_is_separate_from_diagnostics() {
+    check_worker_diagnostics(false);
+}
+
+#[test]
+fn worker_diagnostics_can_separate_stdout_and_stderr() {
+    check_worker_diagnostics(true);
+}
+
+fn check_worker_diagnostics(split: bool) {
     use std::io::{BufRead, Write};
-    let mut worker = WorkerProcess::launch(echo_command(), [14; 16]).unwrap();
+    let mut command = echo_command();
+    if split {
+        command.split_diagnostics();
+    }
+    let mut worker = WorkerProcess::launch(command, [14; 16]).unwrap();
     let channels = worker.take_channels().unwrap();
     assert!(worker.take_channels().is_none());
     let mut to_worker = channels.to_worker;
@@ -426,9 +439,17 @@ fn private_control_channel_is_separate_from_diagnostics() {
         read_to_end_within(channels.diagnostics, Duration::from_secs(5)).unwrap(),
     )
     .unwrap();
-    assert!(diagnostics.contains("noise-out"), "{diagnostics}");
+    assert_eq!(diagnostics.contains("noise-out"), !split, "{diagnostics}");
     assert!(diagnostics.contains("noise-err"), "{diagnostics}");
     assert!(!diagnostics.contains("echo hello"));
+    assert_eq!(channels.stdout.is_some(), split);
+    if let Some(stdout) = channels.stdout {
+        let stdout =
+            String::from_utf8(read_to_end_within(stdout, Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(stdout.contains("noise-out"), "{stdout}");
+        assert!(!stdout.contains("noise-err"), "{stdout}");
+        assert!(!stdout.contains("echo hello"), "{stdout}");
+    }
 }
 
 #[test]

@@ -94,6 +94,13 @@ impl Worker {
         let (worker_commands, to_worker) = pipe()?;
         let (from_worker, worker_reports) = pipe()?;
         let (diagnostics, worker_diagnostics) = pipe()?;
+        let (stdout, worker_stdout) = if command.split_diagnostics {
+            let (reader, writer) = pipe()?;
+            launch.arg(super::SPLIT_WORKER_DIAGNOSTICS);
+            (Some(reader), Some(writer))
+        } else {
+            (None, None)
+        };
         launch
             .arg(&command.executable)
             .args(&command.args)
@@ -107,6 +114,7 @@ impl Worker {
             worker_reports.as_raw_fd(),
             worker_diagnostics.as_raw_fd(),
         ];
+        sources.extend(worker_stdout.iter().map(|pipe| pipe.as_raw_fd()));
         sources.extend(inputs.iter().map(|input| input.as_raw_fd()));
         sources.extend(gate.iter().map(|gate| gate.as_raw_fd()));
         exec_linux::map_descriptor_list(&mut launch, &sources, 3)
@@ -122,6 +130,7 @@ impl Worker {
             worker_commands,
             worker_reports,
             worker_diagnostics,
+            worker_stdout,
             inputs,
             gate,
         ));
@@ -256,6 +265,7 @@ impl Worker {
             to_worker: File::from(to_worker),
             from_worker: File::from(from_worker),
             diagnostics: File::from(diagnostics),
+            stdout: stdout.map(File::from),
         };
         Ok((worker, identity, Some(guardian), channels))
     }

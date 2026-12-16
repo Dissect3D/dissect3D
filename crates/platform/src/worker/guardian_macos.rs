@@ -124,10 +124,15 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
     if unsafe { libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut()) } != 0 {
         return Err(());
     }
-    // The worker's private ends arrive at 3, 4 and 5 and its read-only inputs
-    // at 6.. (listed for the worker as 5.., contiguous): move them clear of
-    // every destination before opening anything else.
-    // Absent means none, as on Linux.
+    let mut args = std::env::args_os().skip(1).peekable();
+    let split = args
+        .next_if(|arg| arg == dissect3d_platform::SPLIT_WORKER_DIAGNOSTICS)
+        .is_some();
+    let binary = std::path::PathBuf::from(args.next().ok_or(())?);
+    if !binary.is_absolute() {
+        return Err(());
+    }
+    // Move inherited channels and inputs clear of every worker target.
     let listed = match std::env::var_os(dissect3d_platform::WORKER_INPUTS_ENV) {
         Some(listed) => listed.into_string().map_err(|_| ())?,
         None => String::new(),
@@ -153,8 +158,10 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
         Some(_) => return Err(()),
     };
     let forwarded = names.len() + gate;
-    let mut channels = Vec::with_capacity(3 + forwarded);
-    for fd in 3..6 + forwarded as i32 {
+    let channel_count = 3 + usize::from(split);
+    let first_input = 3 + channel_count as i32;
+    let mut channels = Vec::with_capacity(channel_count + forwarded);
+    for fd in 3..first_input + forwarded as i32 {
         channels.push(spawn_macos::relocate(fd).map_err(|_| ())?);
         // SAFETY: closes only the inherited original descriptor after relocating a
         // CLOEXEC duplicate into `channels`.
@@ -162,12 +169,12 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
             return Err(());
         }
     }
-    let inputs = channels.split_off(3);
+    let inputs = channels.split_off(channel_count);
     // The verdict directory, when configured, follows the inputs.
     if let Some(value) = std::env::var_os(GUARDIAN_VERDICT_ENV) {
         let value = value.into_string().map_err(|_| ())?;
         let (fd, nonce) = parse_guardian_verdict_env(&value).ok_or(())?;
-        if fd != 6 + forwarded as i32 {
+        if fd != first_input + forwarded as i32 {
             return Err(());
         }
         // SAFETY: all fields of the Darwin C stat record permit zero.
@@ -187,23 +194,18 @@ fn run(observed: &mut Option<ProcessIdentity>, verdict: &mut Option<Verdict>) ->
         }
         *verdict = Some((std::fs::File::from(directory), nonce));
     }
-    let mut args = std::env::args_os().skip(1);
-    let binary = std::path::PathBuf::from(args.next().ok_or(())?);
-    if !binary.is_absolute() {
-        return Err(());
-    }
     let null = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/null")
         .map_err(|_| ())?;
     let null = spawn_macos::relocate(null.as_raw_fd()).map_err(|_| ())?;
-    // Commands at 3, reports at 4, diagnostics as stdout and stderr, inputs
-    // at 5.. in order.
+    let stderr = channels[2].as_raw_fd();
+    let stdout = channels.get(3).map_or(stderr, AsRawFd::as_raw_fd);
     let mut mapping = vec![
         (null.as_raw_fd(), 0),
-        (channels[2].as_raw_fd(), 1),
-        (channels[2].as_raw_fd(), 2),
+        (stdout, 1),
+        (stderr, 2),
         (channels[0].as_raw_fd(), 3),
         (channels[1].as_raw_fd(), 4),
     ];

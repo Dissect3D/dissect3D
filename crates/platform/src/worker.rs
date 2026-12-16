@@ -51,6 +51,10 @@ pub const WORKER_GATE_ENV: &str = "DISSECT3D_WORKER_GATE";
 /// `d3d-worker/1` frame. End-of-file without it means "never start".
 pub const START_GATE_OPEN: &str = "d3d-gate/1 open";
 
+/// Private guardian entry for launches with a dedicated worker stderr pipe.
+#[cfg(unix)]
+pub const SPLIT_WORKER_DIAGNOSTICS: &str = "--split-worker-diagnostics";
+
 /// Bytes of the opaque expected-device token; the whole message stays far
 /// below any pipe buffer, so opening the gate never blocks.
 const START_GATE_DEVICE_MAX: usize = 96;
@@ -61,16 +65,79 @@ const START_GATE_BYTES_MAX: usize = 128;
 /// refused before any process exists.
 pub const MAX_WORKER_INPUTS: usize = 18;
 
-/// Engine ends of one worker's private pipes. Control frames use only the two
-/// control pipes; the worker's stdout and stderr share the separate
-/// diagnostics pipe, so upstream output can never be parsed as protocol.
+/// Engine ends of one worker's private pipes. Diagnostics never carry protocol.
 pub struct WorkerChannels {
     /// Engine writes commands; the worker reads them.
     pub to_worker: File,
     /// The worker writes reports; the engine reads them.
     pub from_worker: File,
-    /// Worker stdout and stderr, for bounded diagnostic capture only.
+    /// Worker stderr, plus stdout when the launch uses merged diagnostics.
     pub diagnostics: File,
+    /// Worker stdout when the launch uses split diagnostics.
+    pub stdout: Option<File>,
+}
+
+/// Single-reader diagnostics pipe that never waits for a worker writer.
+pub struct WorkerDiagnosticPipe(File);
+
+impl WorkerDiagnosticPipe {
+    pub fn new(pipe: File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = pipe.as_raw_fd();
+            // SAFETY: `pipe` owns this read descriptor for the entire call.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            // SAFETY: same owned descriptor; the flags argument is an integer.
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Self(pipe))
+    }
+}
+
+impl std::io::Read for WorkerDiagnosticPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let mut available = 0;
+            // SAFETY: the handle is the live read end; only the count output is used.
+            let ready = unsafe {
+                PeekNamedPipe(
+                    self.0.as_raw_handle().cast(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ready == 0 {
+                let error = std::io::Error::last_os_error();
+                return if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                    Ok(0)
+                } else {
+                    Err(error)
+                };
+            }
+            if available == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            // This pipe has only one reader. Writers cannot consume these bytes.
+            let length = buffer.len().min(available as usize);
+            self.0.read(&mut buffer[..length])
+        }
+        #[cfg(not(windows))]
+        self.0.read(buffer)
+    }
 }
 
 /// Engine-verified executable and finite launch inputs. No shell interpretation.
@@ -81,6 +148,7 @@ pub struct WorkerCommand {
     pub environment: Vec<(OsString, OsString)>,
     /// Explicit packaged guardian on Unix; never searched through PATH.
     pub guardian: Option<PathBuf>,
+    split_diagnostics: bool,
     /// Read-only files the worker inherits, in order; only through
     /// [`WorkerCommand::inherit_read_only`].
     inputs: Vec<File>,
@@ -116,6 +184,7 @@ impl WorkerCommand {
             args: Vec::new(),
             environment: Vec::new(),
             guardian: None,
+            split_diagnostics: false,
             inputs: Vec::new(),
             #[cfg(target_os = "macos")]
             verdict_directory: None,
@@ -124,6 +193,11 @@ impl WorkerCommand {
             #[cfg(windows)]
             adapter_source: None,
         }
+    }
+
+    /// Preserve stderr provenance when collecting a launch observation.
+    pub fn split_diagnostics(&mut self) {
+        self.split_diagnostics = true;
     }
 
     /// Pass the verified entrypoint independently of the protocol input list.
