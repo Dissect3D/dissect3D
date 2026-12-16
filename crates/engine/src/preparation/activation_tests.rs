@@ -13,6 +13,8 @@ mod outside_in_provider;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "physical_verify_regressions.rs"]
 mod physical_verify_regressions;
+#[path = "retry_readiness_regressions.rs"]
+mod retry_readiness_regressions;
 
 const PIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHARD: &str = "declared fixture shard";

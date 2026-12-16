@@ -582,7 +582,7 @@ mod device_gate_tests {
                 assert_eq!(resources, vec![gate.device_id.clone()], "the device itself");
                 None
             }
-            Eligibility::Observed(_) | Eligibility::Stopping => {
+            Eligibility::Observed(_) | Eligibility::Managed { .. } | Eligibility::Stopping => {
                 panic!("expected cached eligibility")
             }
         }

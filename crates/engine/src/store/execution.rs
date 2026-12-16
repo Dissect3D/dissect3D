@@ -79,6 +79,7 @@ pub(crate) struct DispatchRecord {
     pub(crate) timing: Arc<AttemptTiming>,
     /// The evidence-backed grant, when dispatch carried fresh evidence.
     pub(crate) allocation: Option<super::allocations::AllocationGrant>,
+    pub(crate) readiness_witness: Option<Arc<crate::domain::preparation::DispatchReadinessWitness>>,
 }
 /// One queued job as the dispatcher sees it, in acceptance order. Reading it
 /// reserves nothing; the dispatch transaction rechecks everything.
@@ -118,6 +119,12 @@ pub(super) enum ExecutionCommand {
     DispatchWithEvidence(
         DispatchRequest,
         Box<super::allocations::DispatchEvidence>,
+        SyncSender<Result<DispatchRecord, CoreError>>,
+    ),
+    DispatchManaged(
+        DispatchRequest,
+        Option<Box<super::allocations::DispatchEvidence>>,
+        Arc<crate::domain::preparation::DispatchReadinessWitness>,
         SyncSender<Result<DispatchRecord, CoreError>>,
     ),
     Timing(String, SyncSender<Result<Arc<AttemptTiming>, CoreError>>),
@@ -196,6 +203,20 @@ impl Store {
             ))
         })
     }
+
+    pub(crate) fn dispatch_managed_attempt(
+        &self,
+        request: DispatchRequest,
+        evidence: Option<Box<super::allocations::DispatchEvidence>>,
+        witness: Arc<crate::domain::preparation::DispatchReadinessWitness>,
+    ) -> Result<DispatchRecord, CoreError> {
+        request.validate()?;
+        self.request(|reply| {
+            Command::Execution(ExecutionCommand::DispatchManaged(
+                request, evidence, witness, reply,
+            ))
+        })
+    }
     pub(crate) fn cancel_execution_job(
         &self,
         auth: AuthContext,
@@ -264,6 +285,12 @@ impl LiveAttempts {
     pub(super) fn contains(&self, attempt_id: &str) -> bool {
         self.0.contains_key(attempt_id)
     }
+    pub(super) fn readiness_witness(
+        &self,
+        attempt_id: &str,
+    ) -> Option<&crate::domain::preparation::DispatchReadinessWitness> {
+        self.0.get(attempt_id)?.readiness_witness.as_deref()
+    }
     /// The Store-owned clock registered at this attempt's dispatch.
     pub(super) fn timing(&self, attempt_id: &str) -> Option<Arc<AttemptTiming>> {
         self.0.get(attempt_id).map(|record| record.timing.clone())
@@ -298,8 +325,20 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             ExecutionCommand::DispatchWithEvidence(request, evidence, reply) => {
-                let result = dispatch_with(connection, self, request, Some(&evidence), stopping);
+                let result =
+                    dispatch_with(connection, self, request, Some(&evidence), None, stopping);
                 // Receiver loss cannot remove the committed attempt or its clock.
+                let _ = reply.send(result);
+            }
+            ExecutionCommand::DispatchManaged(request, evidence, witness, reply) => {
+                let result = dispatch_with(
+                    connection,
+                    self,
+                    request,
+                    evidence.as_deref(),
+                    Some(witness),
+                    stopping,
+                );
                 let _ = reply.send(result);
             }
             ExecutionCommand::Cancel(auth, job, reply) => {
@@ -479,7 +518,7 @@ pub(super) fn dispatch(
     live: &mut LiveAttempts,
     request: DispatchRequest,
 ) -> Result<DispatchRecord, CoreError> {
-    dispatch_with(db, live, request, None, false)
+    dispatch_with(db, live, request, None, None, false)
 }
 /// One transaction for the attempt, its reservations and any allocation.
 pub(super) fn dispatch_with(
@@ -487,6 +526,7 @@ pub(super) fn dispatch_with(
     live: &mut LiveAttempts,
     mut request: DispatchRequest,
     evidence: Option<&super::allocations::DispatchEvidence>,
+    witness: Option<Arc<crate::domain::preparation::DispatchReadinessWitness>>,
     stopping: bool,
 ) -> Result<DispatchRecord, CoreError> {
     request.validate()?;
@@ -497,17 +537,29 @@ pub(super) fn dispatch_with(
     request.resources.sort();
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let identity = read_identity(&tx)?;
-    type Row = (String, i64, String, Option<i64>, String, String);
+    type Row = (String, i64, String, Option<i64>, String, bool);
     let row: Option<Row> = sql(tx
         .query_row(
-            "SELECT e.state,e.snapshot_revision,j.resolved_json,e.timeout_ms,j.storage_status,j.client_id
+            "SELECT e.state,e.snapshot_revision,j.resolved_json,e.timeout_ms,j.storage_status,
+                    CASE WHEN json_valid(j.resolved_json)
+                         THEN coalesce(json_extract(j.resolved_json,'$.evidence_scope')='input-admission',0)
+                         ELSE 0 END
              FROM job_execution e JOIN jobs j USING(job_id)
              WHERE e.job_id=?1",
             [request.job_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional())?;
-    let (state, revision, resolved, timeout, status, _creator) = row.ok_or(CoreError::NotFound)?;
+    let (state, revision, resolved, timeout, status, managed) = row.ok_or(CoreError::NotFound)?;
     if resolved != request.resolved_json || status != "verified" {
         return Err(CoreError::Conflict);
     }
@@ -533,6 +585,15 @@ pub(super) fn dispatch_with(
     if stopping {
         return Err(CoreError::Busy);
     }
+    if let Some(witness) = &witness {
+        let job = dissect3d_api::decode_submission_json(resolved.as_bytes(), 262_144)
+            .map_err(|_| CoreError::InvalidStore)?;
+        if !super::preparation::matches_dispatch_witness(&tx, &job, witness)? {
+            return Err(CoreError::Conflict);
+        }
+    } else if managed {
+        return Err(CoreError::Conflict);
+    }
     if live.0.len() >= 128 {
         return Err(CoreError::LimitReached);
     }
@@ -556,6 +617,11 @@ pub(super) fn dispatch_with(
     ))?;
     // Allocation checks see every held grant, independent of any projection.
     let allocation = super::allocations::grant_job(&tx, &attempt, &request.resources, evidence)?;
+    if let Some(crate::domain::preparation::StoredReadinessScope::V2(scope)) =
+        witness.as_deref().map(|witness| &witness.scope)
+    {
+        super::preparation::validate_attempt_device(&tx, &attempt, scope)?;
+    }
     for (_, key) in &allocation.keys {
         let held: bool = sql(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)",
@@ -604,6 +670,7 @@ pub(super) fn dispatch_with(
         timeout_ms: timeout,
         timing,
         allocation: allocation.grant,
+        readiness_witness: witness,
     };
     live.0.insert(attempt, record.clone());
     Ok(record)

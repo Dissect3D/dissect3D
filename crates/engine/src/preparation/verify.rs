@@ -9,8 +9,9 @@ use super::gate::{self, AdmissionContext, GateRequest, HostFacts, ProfileFacts};
 use super::hybrid_realizer::check_inventory_binding;
 use super::realizer::{StagingDir, check_cancelled, run_verify_probes};
 use crate::domain::preparation::{
-    PreparedRealizationRecord, ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord,
-    ReadinessStatus, ResolvedPreparationTarget, StoredReadinessScope,
+    DispatchReadinessWitness, PreparedRealizationRecord, ReadinessFreshness,
+    ReadinessInvalidationReason, ReadinessRecord, ReadinessStatus, ResolvedPreparationTarget,
+    StoredReadinessScope,
 };
 use crate::store::{
     Store,
@@ -307,22 +308,11 @@ impl super::PreparationService {
 
     /// Queue polling compares only durable readiness and cached host scope.
     /// The attempt preparation path verifies the sealed files before launch.
-    pub(crate) fn prepared_dispatch_device(
+    pub(crate) fn dispatch_readiness(
         &self,
         admitted: &ResolvedJob,
-    ) -> Result<
-        (
-            Option<String>,
-            crate::domain::preparation::DispatchReadiness,
-        ),
-        ErrorCode,
-    > {
-        let selected = &admitted.selection;
-        let target = ResolvedPreparationTarget::Model {
-            model_id: selected.support_id.clone(),
-            runtime_id: selected.runtime_id.clone(),
-            variant: Some(selected.variant.clone()),
-        };
+    ) -> Result<DispatchReadinessWitness, ErrorCode> {
+        let target = ResolvedPreparationTarget::for_job(admitted);
         let active = self
             .store
             .query_active_readiness(target.clone(), self.catalog.revision.clone())
@@ -348,14 +338,21 @@ impl super::PreparationService {
                     .as_ref()
                     .is_some_and(|prior| scope.invalidations_from(prior).is_empty())
         });
-        let ready = ready.ok_or(ErrorCode::NotPrepared)?;
-        Ok((
-            scope.ordinal().map(str::to_owned),
-            crate::domain::preparation::DispatchReadiness {
-                check_id: ready.check_id,
-                scope,
-            },
-        ))
+        let Some(ready) = ready else {
+            return self.substitute_dispatch_witness(admitted);
+        };
+        Ok(DispatchReadinessWitness {
+            original_check_id: admitted.readiness.check_id.clone(),
+            selected_check_id: ready.check_id,
+            selected_sequence: None,
+            configuration_id: ready.configuration_id,
+            catalog_revision: self.catalog.revision.clone(),
+            realization_id: active.installation.realization_id,
+            realization_digest: active.installation.digest,
+            scope_digest: ready.fingerprint,
+            target,
+            scope: ready.scope.ok_or(ErrorCode::NotPrepared)?,
+        })
     }
 
     pub(crate) fn matches_dispatch_scope(
@@ -388,9 +385,31 @@ impl super::PreparationService {
         }
     }
 
-    pub(crate) fn prepared_execution(
+    pub(crate) fn exact_prepared_execution(
         &self,
         admitted: &ResolvedJob,
+    ) -> Result<PreparedExecution, ErrorCode> {
+        self.prepared_execution_for(admitted, &admitted.readiness)
+    }
+
+    pub(crate) fn prepared_dispatch_execution(
+        &self,
+        admitted: &ResolvedJob,
+        witness: &DispatchReadinessWitness,
+    ) -> Result<PreparedExecution, ErrorCode> {
+        let readiness = dissect3d_api::PreparedReadiness {
+            check_id: witness.selected_check_id.clone(),
+            fingerprint: witness.scope_digest.clone(),
+            runtime_realization: witness.realization_id.clone(),
+            integrity_sha256: witness.realization_digest.clone(),
+        };
+        self.prepared_execution_for(admitted, &readiness)
+    }
+
+    fn prepared_execution_for(
+        &self,
+        admitted: &ResolvedJob,
+        expected: &dissect3d_api::PreparedReadiness,
     ) -> Result<PreparedExecution, ErrorCode> {
         let selected = &admitted.selection;
         let (host, scope) = self.host.observation(&self.store);
@@ -409,9 +428,9 @@ impl super::PreparationService {
         #[cfg(not(test))]
         let profile = &resolved.facts;
         let (readiness, active) = self
-            .verified_job_readiness(&resolved.target, profile)?
+            .exact_current_job_readiness(&resolved.target, profile)?
             .ok_or(ErrorCode::NotPrepared)?;
-        if readiness != admitted.readiness || active.target != resolved.target {
+        if readiness != *expected || active.target != resolved.target {
             return Err(ErrorCode::NotPrepared);
         }
         let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
@@ -462,6 +481,88 @@ impl super::PreparationService {
             asset_files,
             accelerator,
         })
+    }
+
+    /// Dispatch can use a newer explicit verification when the catalog lists
+    /// tested support for the job's exact task. A qualification grant applies
+    /// only to the verification operation.
+    fn substitute_dispatch_witness(
+        &self,
+        admitted: &ResolvedJob,
+    ) -> Result<DispatchReadinessWitness, ErrorCode> {
+        let selected = &admitted.selection;
+        if !self.catalog.matches_snapshot(selected) {
+            return Err(ErrorCode::NotPrepared);
+        }
+        let (host, scope) = self.host.observation(&self.store);
+        let Some(StoredReadinessScope::V2(scope)) = scope else {
+            return Err(ErrorCode::NotPrepared);
+        };
+        let resolved = super::profile::resolve_for_task(
+            &self.catalog,
+            &dissect3d_api::PreparationTarget::Model {
+                selector: selected.support_ref.clone(),
+                runtime_selector: Some(selected.runtime_ref.clone()),
+                variant: Some(selected.variant.clone()),
+            },
+            &host,
+            Some(&selected.task),
+        )
+        .map_err(SubmitError::code)?;
+        ordinary_dispatch_authority(host, &resolved.facts)?;
+        let checks = self
+            .store
+            .query_dispatch_verification(
+                resolved.target.clone(),
+                self.catalog.revision.clone(),
+                admitted.readiness.clone(),
+            )
+            .map_err(store_error)?
+            .ok_or(ErrorCode::NotPrepared)?;
+        let key = self.store.installation_hmac_key().map_err(store_error)?;
+        let scope_digest = scope
+            .fingerprint(&admitted.readiness.integrity_sha256, &key)
+            .map_err(|_| ErrorCode::NotPrepared)?;
+        if scope_digest != admitted.readiness.fingerprint
+            || !checks.original.equivalent_dispatch_check(
+                &checks.selected,
+                &admitted.readiness,
+                &scope,
+            )
+        {
+            return Err(ErrorCode::NotPrepared);
+        }
+        Ok(DispatchReadinessWitness {
+            original_check_id: checks.original.check_id,
+            selected_check_id: checks.selected.check_id,
+            selected_sequence: Some(checks.sequence),
+            configuration_id: checks.selected.configuration_id,
+            catalog_revision: self.catalog.revision.clone(),
+            realization_id: admitted.readiness.runtime_realization.clone(),
+            realization_digest: admitted.readiness.integrity_sha256.clone(),
+            scope_digest,
+            target: resolved.target,
+            scope: StoredReadinessScope::V2(scope),
+        })
+    }
+}
+
+pub(super) fn ordinary_dispatch_authority(
+    host: HostFacts,
+    profile: &ProfileFacts,
+) -> Result<(), ErrorCode> {
+    match gate::evaluate_admission(
+        &AdmissionContext { host },
+        &GateRequest {
+            profile,
+            needs_acquisition: false,
+            acquisition_provider: None,
+            holds_qualify_grant: false,
+            evaluation_consent: false,
+        },
+    ) {
+        Ok(gate::GateDecision::TestedSupport) => Ok(()),
+        _ => Err(ErrorCode::NotPrepared),
     }
 }
 

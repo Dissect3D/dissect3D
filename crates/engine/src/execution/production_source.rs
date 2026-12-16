@@ -10,6 +10,7 @@ use super::shutdown::ShutdownClock;
 use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
 use crate::domain::adapter_platform::PartSetPublishContext;
 use crate::domain::adapter_platform::supports_host_python;
+use crate::domain::preparation::{DispatchReadiness, DispatchReadinessWitness};
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::preparation::{PreparationService, PreparedExecution};
@@ -62,6 +63,17 @@ pub(crate) struct ProductionAttemptSource {
     guardian: Option<PathBuf>,
     #[cfg(test)]
     controlled_cpu: bool,
+    #[cfg(test)]
+    before_bind: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+enum QueueSelection {
+    Device {
+        model_id: String,
+        selection: QueuedDevice,
+        witness: Arc<DispatchReadinessWitness>,
+    },
+    Checked(Eligibility),
 }
 
 impl ProductionAttemptSource {
@@ -90,11 +102,14 @@ impl ProductionAttemptSource {
             guardian,
             #[cfg(test)]
             controlled_cpu: false,
+            #[cfg(test)]
+            before_bind: None,
         }
     }
 
     fn captured(&self, retained: &str) -> Result<ResolvedJob, ()> {
-        let resolved: ResolvedJob = serde_json::from_str(retained).map_err(|_| ())?;
+        let resolved: ResolvedJob =
+            dissect3d_api::decode_submission_json(retained.as_bytes(), 262_144).map_err(|_| ())?;
         let selected = &resolved.selection;
         let model = self.catalog.model(&selected.support_ref).ok_or(())?;
         let runtime = self.catalog.runtime(&selected.runtime_ref).ok_or(())?;
@@ -206,38 +221,61 @@ impl ProductionAttemptSource {
         Ok((file, bytes))
     }
 
-    fn queued_device(
+    // A device replacement during the probe must invalidate the original selection.
+    fn still_ready_after_probe(
         &self,
         candidate: &QueuedCandidate,
-    ) -> Result<(String, QueuedDevice), Eligibility> {
-        let resolved = self
-            .captured(&candidate.resolved_json)
-            .map_err(|_| Eligibility::Blocked("not_prepared"))?;
-        let (device, readiness) = self
-            .preparation
-            .prepared_dispatch_device(&resolved)
-            .map_err(|_| Eligibility::Blocked("not_prepared"))?;
+        witness: &DispatchReadinessWitness,
+        device: &crate::resources::PrivateDeviceSnapshot,
+    ) -> bool {
+        let Ok(resolved) = self.captured(&candidate.resolved_json) else {
+            return false;
+        };
+        let Ok(refreshed) = self.preparation.dispatch_readiness(&resolved) else {
+            return false;
+        };
+        *witness == refreshed
+            && self
+                .preparation
+                .matches_dispatch_scope(&refreshed.scope, device)
+    }
+
+    fn queue_selection(&self, candidate: &QueuedCandidate) -> QueueSelection {
+        let Ok(resolved) = self.captured(&candidate.resolved_json) else {
+            return QueueSelection::Checked(Eligibility::Blocked("not_prepared"));
+        };
+        let Ok(readiness) = self.preparation.dispatch_readiness(&resolved) else {
+            return QueueSelection::Checked(Eligibility::Blocked("not_prepared"));
+        };
+        let witness = Arc::new(readiness);
         #[cfg(test)]
         if self.controlled_cpu {
-            return Err(Eligibility::Ready {
+            return QueueSelection::Checked(Eligibility::Managed {
                 resources: vec!["cpu:controlled-prepared".into()],
+                evidence: None,
+                witness,
             });
         }
-        let device = device.ok_or(Eligibility::Blocked("hardware_unknown"))?;
-        let model = self
-            .catalog
-            .model(&resolved.selection.support_ref)
-            .ok_or(Eligibility::Blocked("not_prepared"))?;
+        let Some(device) = witness.scope.ordinal().map(str::to_owned) else {
+            return QueueSelection::Checked(Eligibility::Blocked("hardware_unknown"));
+        };
+        let Some(model) = self.catalog.model(&resolved.selection.support_ref) else {
+            return QueueSelection::Checked(Eligibility::Blocked("not_prepared"));
+        };
         let required_bytes = discrete_requirement(&model.declaration, &device);
-        Ok((
-            resolved.selection.support_id,
-            QueuedDevice {
+        QueueSelection::Device {
+            model_id: resolved.selection.support_id,
+            selection: QueuedDevice {
                 device_id: device,
                 required_bytes,
                 fixture: false,
-                readiness: Some(Arc::new(readiness)),
+                readiness: Some(Arc::new(DispatchReadiness {
+                    check_id: witness.selected_check_id.clone(),
+                    scope: witness.scope.clone(),
+                })),
             },
-        ))
+            witness,
+        }
     }
 }
 
@@ -245,9 +283,11 @@ impl AttemptSource for ProductionAttemptSource {
     type Launcher = PlatformLauncher;
 
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility {
-        match self.queued_device(candidate) {
-            Ok((_, selection)) => selection.eligibility(&self.resources, &self.loaded),
-            Err(ineligible) => ineligible,
+        match self.queue_selection(candidate) {
+            QueueSelection::Device { selection, .. } => {
+                selection.eligibility(&self.resources, &self.loaded)
+            }
+            QueueSelection::Checked(result) => result,
         }
     }
 
@@ -256,9 +296,9 @@ impl AttemptSource for ProductionAttemptSource {
     }
 
     fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
-        match self.queued_device(candidate) {
-            Ok((_, selection)) => QueueEligibility::Device(selection),
-            Err(ineligible) => ineligible.into(),
+        match self.queue_selection(candidate) {
+            QueueSelection::Device { selection, .. } => QueueEligibility::Device(selection),
+            QueueSelection::Checked(result) => result.into(),
         }
     }
 
@@ -267,9 +307,13 @@ impl AttemptSource for ProductionAttemptSource {
         candidate: &QueuedCandidate,
         shutdown: &ShutdownClock,
     ) -> Eligibility {
-        let (model_id, selection) = match self.queued_device(candidate) {
-            Ok(target) => target,
-            Err(ineligible) => return ineligible,
+        let (model_id, selection, witness) = match self.queue_selection(candidate) {
+            QueueSelection::Device {
+                model_id,
+                selection,
+                witness,
+            } => (model_id, selection, witness),
+            QueueSelection::Checked(result) => return result,
         };
         if let blocked @ Eligibility::Blocked(_) =
             selection.eligibility(&self.resources, &self.loaded)
@@ -279,7 +323,6 @@ impl AttemptSource for ProductionAttemptSource {
         let QueuedDevice {
             device_id: device,
             required_bytes,
-            readiness,
             ..
         } = selection;
         let policy = self.resources.policy();
@@ -305,21 +348,7 @@ impl AttemptSource for ProductionAttemptSource {
             Ok(observation) => observation,
             Err(ineligible) => return ineligible,
         };
-        // The bounded probe may have observed a replacement after cached
-        // eligibility. Check the exact admitted scope before committing.
-        let Ok(resolved) = self.captured(&candidate.resolved_json) else {
-            return Eligibility::Blocked("not_prepared");
-        };
-        let Ok((_, refreshed)) = self.preparation.prepared_dispatch_device(&resolved) else {
-            return Eligibility::Blocked("not_prepared");
-        };
-        if readiness.as_deref() != Some(&refreshed) {
-            return Eligibility::Blocked("not_prepared");
-        }
-        if !self
-            .preparation
-            .matches_dispatch_scope(&refreshed.scope, &private)
-        {
+        if !self.still_ready_after_probe(candidate, &witness, &private) {
             return Eligibility::Blocked("not_prepared");
         }
         let tracked_on_device = self
@@ -344,20 +373,25 @@ impl AttemptSource for ProductionAttemptSource {
             SampledMemory::Unified if device.starts_with("mps:") => {}
             _ => return Eligibility::Blocked("hardware_unknown"),
         }
-        Eligibility::Observed(Box::new(DispatchEvidence {
-            model_id,
-            sample,
-            deadline,
-            required_bytes,
-            tracked_on_device,
-        }))
+        Eligibility::Managed {
+            resources: vec![sample.device_id.clone()],
+            evidence: Some(Box::new(DispatchEvidence {
+                model_id,
+                sample,
+                deadline,
+                required_bytes,
+                tracked_on_device,
+            })),
+            witness,
+        }
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
         let resolved = self.captured(&record.resolved_json)?;
+        let witness = record.readiness_witness.as_deref().ok_or(())?;
         let installation = self
             .preparation
-            .prepared_execution(&resolved)
+            .prepared_dispatch_execution(&resolved, witness)
             .map_err(|_| ())?;
         let selected = &resolved.selection;
         let model = self.catalog.model(&selected.support_ref).ok_or(())?;
@@ -446,12 +480,22 @@ impl AttemptSource for ProductionAttemptSource {
             .preparation
             .launch_physical_scope(device.as_ref().map(|grant| grant.device_id.as_str()))
             .map_err(|_| ())?;
+        for (_, identity, worker, _) in &members {
+            crate::publication::capture::verify_attempt_input(
+                worker,
+                identity,
+                record.timing.deadline(),
+            )
+            .map_err(|_| ())?;
+        }
+        #[cfg(test)]
+        if let Some(before_bind) = &self.before_bind {
+            before_bind();
+        }
         self.store
-            .bind_job_preparation_refs(
-                record.job_id.clone(),
-                record.attempt_id.clone(),
+            .bind_dispatched_preparation_refs(
+                record,
                 installation.target,
-                self.catalog.revision.clone(),
                 resolved.readiness,
                 physical_scope,
             )

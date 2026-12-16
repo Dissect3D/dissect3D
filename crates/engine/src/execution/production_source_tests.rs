@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 use tokio::sync::oneshot;
 
+#[path = "queued_dispatch_scenarios.rs"]
+mod queued_dispatch_scenarios;
 #[path = "production_source_regressions.rs"]
 mod regressions;
 
@@ -181,6 +183,10 @@ fn source_root() -> PathBuf {
 }
 
 fn wheel(case: Case) -> (Vec<u8>, String) {
+    build_wheel(case, None)
+}
+
+fn build_wheel(case: Case, visible_device: Option<&str>) -> (Vec<u8>, String) {
     let repo = source_root();
     let adapter =
         std::fs::read(repo.join("adapters/reference/image-part-count/ref_image_part_count.py"))
@@ -195,9 +201,18 @@ fn wheel(case: Case) -> (Vec<u8>, String) {
     for name in HOST_FILES {
         let file = format!("{HOST_PACKAGE}/{name}");
         writer.start_file(&file, options).unwrap();
-        writer
-            .write_all(&std::fs::read(repo.join(file)).unwrap())
-            .unwrap();
+        let mut bytes = std::fs::read(repo.join(file)).unwrap();
+        if let Some(device) = visible_device.filter(|_| name == "__main__.py") {
+            // Substitute only native CUDA observation. The host still reads
+            // the start gate and compares the observed identity itself.
+            let source = String::from_utf8(bytes).unwrap();
+            let call = "source_handle=args.adapter_source_handle)";
+            assert_eq!(source.matches(call).count(), 1);
+            bytes = source
+                .replace(call, &format!("visible_uuid=lambda: '{device}', {call}"))
+                .into_bytes();
+        }
+        writer.write_all(&bytes).unwrap();
     }
     (
         writer.finish().unwrap().into_inner(),
@@ -494,21 +509,30 @@ fn fixture_interpreter() -> (String, Vec<u8>) {
 }
 
 async fn start_origin(case: Case, (version, interpreter): (String, Vec<u8>)) -> ControlledOrigin {
-    use axum::http::Uri;
     let (wheel, adapter_digest) = wheel(case);
+    start_origin_with(
+        (version, interpreter),
+        wheel,
+        |base, version, archive, wheel| {
+            controlled_catalog(base, version, archive, wheel, &adapter_digest)
+        },
+    )
+    .await
+}
+
+async fn start_origin_with(
+    (version, interpreter): (String, Vec<u8>),
+    wheel: Vec<u8>,
+    catalog: impl FnOnce(&url::Url, &str, &[u8], &[u8]) -> Catalog,
+) -> ControlledOrigin {
+    use axum::http::Uri;
     let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = url::Url::parse(&format!(
         "http://{}/",
         upstream_listener.local_addr().unwrap()
     ))
     .unwrap();
-    let catalog = Arc::new(controlled_catalog(
-        &endpoint,
-        &version,
-        &interpreter,
-        &wheel,
-        &adapter_digest,
-    ));
+    let catalog = Arc::new(catalog(&endpoint, &version, &interpreter, &wheel));
     let server = tokio::spawn(async move {
         let router = axum::Router::new().fallback(move |uri: Uri| {
             let found = match uri.path().strip_prefix('/') {
@@ -554,7 +578,7 @@ async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
     let lease = AuthorityLease::acquire(&owned).unwrap();
     let store = Arc::new(Store::open(owned, lease, &CorePolicy::default()).unwrap());
     let bearer = temp.as_ref().map_or_else(String::new, |_| enroll(&store));
-    let service = start_provider(store, &origin, bearer, None).await;
+    let service = start_provider(store, &origin, bearer, None, None).await;
     Booted {
         _temp: temp,
         data_root: path,
@@ -568,6 +592,7 @@ async fn start_provider(
     origin: &ControlledOrigin,
     bearer: String,
     held: Option<Arc<std::sync::atomic::AtomicBool>>,
+    before_prepare: Option<regressions::PrepareHook>,
 ) -> RunningProvider {
     let catalog = origin.catalog.clone();
     let resources = ResourceMonitor::disabled();
@@ -611,6 +636,7 @@ async fn start_provider(
                 source: Arc::new(regressions::HeldSource {
                     inner: dependencies.source,
                     held,
+                    before_prepare,
                 }),
                 store: dependencies.store,
                 root: dependencies.root,
@@ -621,6 +647,18 @@ async fn start_provider(
         ),
         None => start_prepared(dependencies, loaded, resources.clone()),
     });
+    running_provider(store, catalog, resources, preparation, handle, bearer).await
+}
+
+async fn running_provider(
+    store: Arc<Store>,
+    catalog: Arc<Catalog>,
+    resources: Arc<ResourceMonitor>,
+    preparation: Arc<PreparationService>,
+    handle: Arc<super::super::controller::ExecutionHandle>,
+    bearer: String,
+) -> RunningProvider {
+    let root = store.preparation_root();
     let service = HttpServer::bind_catalog_execution(
         &root,
         store.clone(),

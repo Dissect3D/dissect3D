@@ -11,6 +11,9 @@ mod realizer;
 pub(crate) mod recovery;
 mod verify;
 
+#[cfg(test)]
+mod readiness_equivalence_tests;
+
 use crate::credentials::AuthContext;
 use crate::resources::ResourceMonitor;
 use crate::store::{
@@ -411,7 +414,7 @@ impl PreparationService {
         )
         .map_err(GateError::code)?;
         let Some((readiness, _installation)) =
-            self.verified_job_readiness(&resolved.target, &resolved.facts)?
+            self.exact_current_job_readiness(&resolved.target, &resolved.facts)?
         else {
             return Ok(None);
         };
@@ -427,7 +430,7 @@ impl PreparationService {
         Ok(Some((selection, readiness)))
     }
 
-    pub(crate) fn verified_job_readiness(
+    fn exact_current_job_readiness(
         &self,
         target: &crate::domain::preparation::ResolvedPreparationTarget,
         profile: &gate::ProfileFacts,

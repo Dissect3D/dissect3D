@@ -9,7 +9,8 @@
 
 use super::*;
 use crate::domain::preparation::{
-    PreparedBlobRecord, PreparedRealizationRecord, ReadinessRecord, ResolvedPreparationTarget,
+    DispatchReadinessWitness, PreparedBlobRecord, PreparedRealizationRecord, ReadinessRecord,
+    ReadinessScopeV2, ResolvedPreparationTarget,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dissect3d_api::{
@@ -23,7 +24,10 @@ mod installations;
 use installations::{
     activate, active_readiness, latest_readiness, read_active, record_blob, record_readiness,
 };
-pub(super) use installations::{invalidate_job_readiness_in_tx, matches_installed_job};
+pub(super) use installations::{
+    invalidate_job_readiness_in_tx, matches_dispatch_witness, matches_installed_job,
+    validate_attempt_device,
+};
 
 pub(super) fn add_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     sql(tx.execute_batch(
@@ -90,6 +94,21 @@ pub(crate) struct VerificationSettlement {
 pub(crate) struct ActiveReadiness {
     pub(crate) installation: PreparedRealizationRecord,
     pub(crate) readiness: Option<ReadinessRecord>,
+}
+
+pub(crate) struct DispatchVerification {
+    pub(crate) original: ReadinessRecord,
+    pub(crate) selected: ReadinessRecord,
+    pub(crate) sequence: i64,
+}
+
+pub(super) struct JobPreparationBind {
+    job: dissect3d_api::JobId,
+    attempt: String,
+    target: ResolvedPreparationTarget,
+    revision: String,
+    admitted: dissect3d_api::PreparedReadiness,
+    physical_scope: Option<ReadinessScopeV2>,
 }
 
 pub(crate) struct OperationUpdate {
@@ -194,13 +213,15 @@ pub(super) enum PreparationCommand {
         String,
         Reply<Option<ActiveReadiness>>,
     ),
-    BindJobPreparationRefs(
-        dissect3d_api::JobId,
-        String,
+    QueryDispatchVerification(
         ResolvedPreparationTarget,
         String,
         dissect3d_api::PreparedReadiness,
-        Option<crate::domain::preparation::ReadinessScopeV2>,
+        Reply<Option<DispatchVerification>>,
+    ),
+    BindJobPreparationRefs(
+        Box<JobPreparationBind>,
+        Option<Arc<DispatchReadinessWitness>>,
         Reply<()>,
     ),
     QueryLatestReadiness(String, Reply<Option<ReadinessRecord>>),
@@ -696,7 +717,12 @@ fn has_nonterminal_job_ref(db: &Connection, realization_id: &str) -> Result<bool
     ))
 }
 
-pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping: bool) {
+pub(super) fn handle(
+    db: &mut Connection,
+    command: PreparationCommand,
+    live: &execution::LiveAttempts,
+    stopping: bool,
+) {
     use PreparationCommand::*;
     match command {
         ReadInstallationKey(reply) => {
@@ -754,19 +780,18 @@ pub(super) fn handle(db: &mut Connection, command: PreparationCommand, stopping:
         QueryActiveReadiness(target, revision, reply) => {
             let _ = reply.send(active_readiness(db, &target, &revision));
         }
-        BindJobPreparationRefs(job, attempt, target, revision, admitted, physical_scope, reply) => {
+        QueryDispatchVerification(target, revision, admitted, reply) => {
+            let _ = reply.send(installations::read_dispatch_verification(
+                db, &target, &revision, &admitted,
+            ));
+        }
+        BindJobPreparationRefs(request, witness, reply) => {
             let _ = reply.send(if stopping {
                 Err(CoreError::Busy)
+            } else if live.readiness_witness(&request.attempt) != witness.as_deref() {
+                Err(CoreError::Conflict)
             } else {
-                installations::bind_job_preparation_refs(
-                    db,
-                    &job,
-                    &attempt,
-                    &target,
-                    &revision,
-                    &admitted,
-                    physical_scope.as_ref(),
-                )
+                installations::bind_job_preparation_refs(db, &request, witness.as_deref())
             });
         }
         QueryLatestReadiness(id, reply) => {
@@ -972,6 +997,22 @@ impl Store {
         })
     }
 
+    pub(crate) fn query_dispatch_verification(
+        &self,
+        target: ResolvedPreparationTarget,
+        catalog_revision: String,
+        admitted: dissect3d_api::PreparedReadiness,
+    ) -> Result<Option<DispatchVerification>, CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::QueryDispatchVerification(
+                target,
+                catalog_revision,
+                admitted,
+                reply,
+            ))
+        })
+    }
+
     pub(crate) fn bind_job_preparation_refs(
         &self,
         job: dissect3d_api::JobId,
@@ -979,16 +1020,54 @@ impl Store {
         target: ResolvedPreparationTarget,
         catalog_revision: String,
         admitted: dissect3d_api::PreparedReadiness,
-        physical_scope: Option<crate::domain::preparation::ReadinessScopeV2>,
+        physical_scope: Option<ReadinessScopeV2>,
     ) -> Result<(), CoreError> {
-        self.request(|reply| {
-            Command::Preparation(PreparationCommand::BindJobPreparationRefs(
+        self.bind_preparation(
+            JobPreparationBind {
                 job,
                 attempt,
                 target,
-                catalog_revision,
+                revision: catalog_revision,
                 admitted,
                 physical_scope,
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn bind_dispatched_preparation_refs(
+        &self,
+        dispatch: &execution::DispatchRecord,
+        target: ResolvedPreparationTarget,
+        admitted: dissect3d_api::PreparedReadiness,
+        physical_scope: Option<ReadinessScopeV2>,
+    ) -> Result<(), CoreError> {
+        let witness = dispatch
+            .readiness_witness
+            .clone()
+            .ok_or(CoreError::Conflict)?;
+        self.bind_preparation(
+            JobPreparationBind {
+                job: dispatch.job_id.clone(),
+                attempt: dispatch.attempt_id.clone(),
+                target,
+                revision: witness.catalog_revision.clone(),
+                admitted,
+                physical_scope,
+            },
+            Some(witness),
+        )
+    }
+
+    fn bind_preparation(
+        &self,
+        bind: JobPreparationBind,
+        witness: Option<Arc<DispatchReadinessWitness>>,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::BindJobPreparationRefs(
+                Box::new(bind),
+                witness,
                 reply,
             ))
         })

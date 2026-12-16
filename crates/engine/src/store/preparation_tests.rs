@@ -1303,6 +1303,9 @@ fn unbound_probe_does_not_persist_the_engine_clock() {
 #[path = "retry_tests.rs"]
 mod retry_tests;
 
+#[path = "retry_age_regression.rs"]
+mod retry_age_regression;
+
 #[path = "accounting_tests.rs"]
 mod accounting_tests;
 
@@ -1317,6 +1320,9 @@ mod cleanup_tests;
 
 #[path = "finalize_tests.rs"]
 mod finalize_tests;
+
+#[path = "managed_dispatch_tests.rs"]
+mod managed_dispatch_tests;
 
 #[path = "launch_identity_tests.rs"]
 mod launch_identity_tests;

@@ -6,9 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const HELD: &str = "held_by_test";
 
+#[path = "launch_input_integrity_regressions.rs"]
+mod launch_input_integrity_regressions;
+pub(super) use launch_input_integrity_regressions::change_captured_input;
+
+pub(super) type PrepareHook = fn(&ProductionAttemptSource, &DispatchRecord);
+
 pub(super) struct HeldSource {
     pub(super) inner: Arc<ProductionAttemptSource>,
     pub(super) held: Arc<AtomicBool>,
+    pub(super) before_prepare: Option<PrepareHook>,
 }
 
 impl AttemptSource for HeldSource {
@@ -41,6 +48,9 @@ impl AttemptSource for HeldSource {
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
+        if let Some(before_prepare) = self.before_prepare {
+            before_prepare(&self.inner, record);
+        }
         self.inner.prepare(record)
     }
 }
@@ -105,12 +115,16 @@ async fn readiness(client: &TestClient) -> Value {
 fn set_asset_bytes(path: &Path) {
     assert_eq!(std::fs::read(path).unwrap(), WEIGHTS);
     let damage = vec![b'x'; WEIGHTS.len()];
+    write_asset_bytes(path, &damage);
+}
+
+pub(super) fn write_asset_bytes(path: &Path, bytes: &[u8]) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let original = std::fs::metadata(path).unwrap().permissions();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(path, &damage).unwrap();
+        std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, original).unwrap();
     }
     #[cfg(windows)]
@@ -127,13 +141,13 @@ fn set_asset_bytes(path: &Path) {
             assert!(status.success());
         };
         change("(F)");
-        std::fs::write(path, &damage).unwrap();
+        std::fs::write(path, bytes).unwrap();
         change("(RX,D)");
     }
-    assert_eq!(std::fs::read(path).unwrap(), damage);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 
-async fn open_lease(root: &OwnedRoot) -> AuthorityLease {
+pub(super) async fn open_lease(root: &OwnedRoot) -> AuthorityLease {
     let mut poll = tokio::time::interval(Duration::from_millis(25));
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -185,7 +199,14 @@ async fn run_matrix_arm(arm: Arm) {
     let identity = store.identity().unwrap();
     let bearer = enroll(&store);
     let held = Arc::new(AtomicBool::new(true));
-    let provider = start_provider(store.clone(), &origin, bearer.clone(), Some(held.clone())).await;
+    let provider = start_provider(
+        store.clone(),
+        &origin,
+        bearer.clone(),
+        Some(held.clone()),
+        None,
+    )
+    .await;
     let client = &provider.client;
     let activated = prepare_model(client, "models.prepare", "held-prepare").await;
     assert_eq!(activated["phase"], "activated", "{activated}");
@@ -336,9 +357,8 @@ async fn run_matrix_arm(arm: Arm) {
     provider.handle.wake();
     let released = observe_job(client, &path, |job| match arm {
         Arm::Baseline | Arm::VerifyReplay => job["state"] == "succeeded",
-        // Capture either supported observation until the owners decide equivalence.
-        Arm::FreshUnchanged => job["state"] == "succeeded" || queued_with(job, "not_prepared"),
-        Arm::ChangedAsset => queued_with(job, "not_prepared"),
+        // This fixed host supplies V1 scope. Only complete V2 checks can substitute.
+        Arm::FreshUnchanged | Arm::ChangedAsset => queued_with(job, "not_prepared"),
     })
     .await;
     let dispatched = released["state"] == "succeeded";
@@ -367,7 +387,7 @@ async fn run_matrix_arm(arm: Arm) {
         store.query_active_installation(target).unwrap().unwrap(),
         active
     );
-    let provider = start_provider(store, &origin, bearer, None).await;
+    let provider = start_provider(store, &origin, bearer, None, None).await;
     let reopened = observe_job(&provider.client, &path, |job| {
         job["state"] == released["state"] && job["blockers"] == released["blockers"]
     })

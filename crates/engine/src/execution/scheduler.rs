@@ -23,7 +23,9 @@
 //! a head-of-line scheduler, a blocked oldest job does not hold back eligible
 //! work behind it, and nothing is retried automatically.
 use crate::CoreError;
-use crate::domain::preparation::{DispatchReadiness, StoredReadinessScope};
+use crate::domain::preparation::{
+    DispatchReadiness, DispatchReadinessWitness, StoredReadinessScope,
+};
 use crate::execution::loaded::{DeviceUsage, LoadedWorkers};
 use crate::preparation::HostSource;
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
@@ -48,6 +50,14 @@ pub(crate) trait DispatchStore {
     ) -> Result<DispatchRecord, CoreError> {
         Err(CoreError::Conflict)
     }
+    fn dispatch_managed(
+        &self,
+        _request: DispatchRequest,
+        _evidence: Option<Box<DispatchEvidence>>,
+        _witness: Arc<DispatchReadinessWitness>,
+    ) -> Result<DispatchRecord, CoreError> {
+        Err(CoreError::Conflict)
+    }
 }
 
 impl DispatchStore for crate::Store {
@@ -68,6 +78,14 @@ impl DispatchStore for crate::Store {
     ) -> Result<DispatchRecord, CoreError> {
         self.dispatch_attempt_with_evidence(request, evidence)
     }
+    fn dispatch_managed(
+        &self,
+        request: DispatchRequest,
+        evidence: Option<Box<DispatchEvidence>>,
+        witness: Arc<DispatchReadinessWitness>,
+    ) -> Result<DispatchRecord, CoreError> {
+        self.dispatch_managed_attempt(request, evidence, witness)
+    }
 }
 
 /// The caller's verdict on one queued job, from verified prepared support,
@@ -77,7 +95,13 @@ pub(crate) enum Eligibility {
     /// Executable now, needing exactly this resource set.
     Ready { resources: Vec<String> },
     /// A fresh accelerator observation for this dispatch only.
+    #[cfg(feature = "test-support")]
     Observed(Box<DispatchEvidence>),
+    Managed {
+        resources: Vec<String>,
+        evidence: Option<Box<DispatchEvidence>>,
+        witness: Arc<DispatchReadinessWitness>,
+    },
     /// The shared shutdown barrier ended this turn.
     Stopping,
     /// Not executable now, with a safe blocker code; nothing is reserved.
@@ -127,16 +151,24 @@ pub(crate) fn dispatch_turn(
             if turn.dispatched.len() >= max_dispatch {
                 return turn;
             }
-            let (resources, evidence) = if !candidate.storage_verified {
+            let (resources, evidence, witness) = if !candidate.storage_verified {
                 turn.blocked
                     .push((candidate.job_id, "storage_integrity_fault"));
                 continue;
             } else {
                 match eligibility(&candidate) {
-                    Eligibility::Ready { resources } => (resources, None),
-                    Eligibility::Observed(evidence) => {
-                        (vec![evidence.sample.device_id.clone()], Some(*evidence))
-                    }
+                    Eligibility::Ready { resources } => (resources, None, None),
+                    #[cfg(feature = "test-support")]
+                    Eligibility::Observed(evidence) => (
+                        vec![evidence.sample.device_id.clone()],
+                        Some(evidence),
+                        None,
+                    ),
+                    Eligibility::Managed {
+                        resources,
+                        evidence,
+                        witness,
+                    } => (resources, evidence, Some(witness)),
                     Eligibility::Stopping => return turn,
                     Eligibility::Blocked(code) => {
                         turn.blocked.push((candidate.job_id, code));
@@ -150,9 +182,14 @@ pub(crate) fn dispatch_turn(
                 resolved_json: candidate.resolved_json,
                 resources,
             };
-            let submit = |request| match &evidence {
-                Some(evidence) => store.dispatch_with_evidence(request, evidence.clone()),
-                None => store.dispatch(request),
+            let submit = |request| match (&witness, &evidence) {
+                (Some(witness), _) => {
+                    store.dispatch_managed(request, evidence.clone(), witness.clone())
+                }
+                (None, Some(evidence)) => {
+                    store.dispatch_with_evidence(request, (**evidence).clone())
+                }
+                (None, None) => store.dispatch(request),
             };
             let mut outcome = submit(request.clone());
             if let Err(first) = outcome

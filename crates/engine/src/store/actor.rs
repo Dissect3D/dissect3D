@@ -202,8 +202,10 @@ impl Command {
             | Command::ShowJob(..)
             | Command::ListJobs(..)
             | Command::Preparation(
-                preparation::PreparationCommand::QueryActiveInstallation(..)
-                | preparation::PreparationCommand::QueryActiveReadiness(..),
+                preparation::PreparationCommand::ReadInstallationKey(..)
+                | preparation::PreparationCommand::QueryActiveInstallation(..)
+                | preparation::PreparationCommand::QueryActiveReadiness(..)
+                | preparation::PreparationCommand::QueryDispatchVerification(..),
             )
             | Command::InputFileKnown(..)
             | Command::JobAuditBatch(..) => Keeps,
@@ -310,7 +312,7 @@ pub(super) fn actor(
                 let _ = reply.send(result);
             }
             Command::Preparation(command) => {
-                preparation::handle(&mut connection, command, stopping)
+                preparation::handle(&mut connection, command, &live_attempts, stopping)
             }
             Command::Operations(command) => {
                 operations::handle(&mut connection, command, stopping, deadline.as_ref())

@@ -110,13 +110,15 @@ fn digest(bytes: &[u8], deadline: Instant) -> Result<[u8; 32], PublicationError>
 fn stream_digest(
     mut reader: impl Read,
     length: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<[u8; 32], PublicationError> {
     let mut hash = Sha256::new();
     let mut remaining = length;
     let mut buffer = [0u8; 65_536];
     loop {
-        budget(deadline)?;
+        if let Some(deadline) = deadline {
+            budget(deadline)?;
+        }
         let cap = buffer.len().min(remaining.saturating_add(1) as usize);
         let count = reader
             .read(&mut buffer[..cap])
@@ -132,7 +134,9 @@ fn stream_digest(
             .ok_or(PublicationError::InvalidCandidate)?;
         hash.update(&buffer[..count]);
     }
-    budget(deadline)?;
+    if let Some(deadline) = deadline {
+        budget(deadline)?;
+    }
     Ok(hash.finalize().into())
 }
 fn hex(bytes: [u8; 32]) -> String {

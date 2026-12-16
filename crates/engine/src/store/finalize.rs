@@ -211,6 +211,7 @@ pub(super) fn finalize(
                     attempt.attempt_id.as_str(),
                     ReadinessInvalidationReason::OfflineDependencyMissing,
                     now,
+                    live.readiness_witness(&attempt.attempt_id),
                 )?;
             }
             FinalizationReceipt {

@@ -130,6 +130,26 @@ struct RawDocument {
     value: Value,
 }
 
+#[cfg(test)]
+impl Catalog {
+    /// Attach evidence to a disposable catalog already composed with a local
+    /// acquisition origin. Use the same exact binding validator as intake.
+    pub(crate) fn attach_controlled_evidence(&mut self, bytes: Vec<u8>) {
+        let digest = super::digest(&bytes);
+        let raw = RawDocument {
+            digest: digest.clone(),
+            value: dissect3d_api::decode_json(&bytes).unwrap(),
+            bytes,
+        };
+        let documents =
+            BTreeMap::from([(("evidence_attachment".into(), "controlled@1".into()), raw)]);
+        self.evidence_attachments =
+            evidence_attachment::validate_attachments(&documents, &self.models, &self.runtimes)
+                .expect("fixture evidence binds the exact managed selection");
+        self.revision = super::digest(format!("{}:{digest}", self.revision).as_bytes());
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemaUse {
     Input,

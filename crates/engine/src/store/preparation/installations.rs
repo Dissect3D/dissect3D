@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::domain::preparation::{
-    ReadinessFreshness, ReadinessInvalidationReason, ReadinessStatus,
+    DispatchReadinessWitness, ReadinessFreshness, ReadinessInvalidationReason, ReadinessStatus,
+    StoredReadinessScope,
 };
 
 pub(super) fn record_blob(
@@ -105,6 +106,83 @@ fn read_active_readiness(
     }))
 }
 
+/// Read the original check and the latest committed check together. Choose the
+/// latest row before checking operation provenance so an invalidation cannot
+/// be hidden by an older successful verify.
+pub(in crate::store) fn read_dispatch_verification(
+    db: &Connection,
+    target: &ResolvedPreparationTarget,
+    revision: &str,
+    admitted: &dissect3d_api::PreparedReadiness,
+) -> Result<Option<DispatchVerification>, CoreError> {
+    let (kind, id) = target.key();
+    if kind != "model" {
+        return Ok(None);
+    }
+    let configuration = target.readiness_configuration(&admitted.runtime_realization, revision);
+    let row = sql(db
+        .query_row(
+            "SELECT installation.target_json, p.resolved_target_json,
+                original.record_json, latest.record_json, latest.sequence, latest.check_id
+         FROM active_installations active
+         JOIN prepared_realizations installation USING(realization_id)
+         JOIN readiness_records original ON original.check_id=?6
+              AND original.configuration_id=?5 AND original.realization_id=active.realization_id
+         JOIN readiness_records latest ON latest.sequence=(
+              SELECT sequence FROM readiness_records
+              WHERE configuration_id=?5 ORDER BY sequence DESC LIMIT 1)
+         JOIN core_operations op ON op.operation_id=latest.operation_id
+         JOIN preparation_operations p ON p.operation_id=op.operation_id
+         WHERE active.target_kind=?1 AND active.target_id=?2
+           AND active.realization_id=?3 AND installation.sha256=?4
+           AND latest.realization_id=active.realization_id AND latest.sequence>original.sequence
+           AND op.kind='models.verify' AND op.state='succeeded'
+           AND op.phase='verified' AND op.error_code IS NULL
+           AND p.active_realization_id=active.realization_id",
+            rusqlite::params![
+                kind,
+                id,
+                admitted.runtime_realization,
+                admitted.integrity_sha256.as_str(),
+                configuration,
+                admitted.check_id,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional())?;
+    let Some((installation_target, operation_target, original, selected, sequence, check_id)) = row
+    else {
+        return Ok(None);
+    };
+    if read_json::<ResolvedPreparationTarget>(&installation_target)? != *target
+        || read_json::<ResolvedPreparationTarget>(&operation_target)? != *target
+    {
+        return Ok(None);
+    }
+    let original: ReadinessRecord = read_json(&original)?;
+    let selected: ReadinessRecord = read_json(&selected)?;
+    if original.configuration_id != configuration
+        || selected.configuration_id != configuration
+        || selected.check_id != check_id
+    {
+        return Ok(None);
+    }
+    Ok(Some(DispatchVerification {
+        original,
+        selected,
+        sequence,
+    }))
+}
+
 /// Used inside the final immediate admission and launch transactions. The
 /// potentially long filesystem verification precedes these bounded SQL reads.
 pub(in crate::store) fn matches_installed_job(
@@ -112,11 +190,7 @@ pub(in crate::store) fn matches_installed_job(
     job: &dissect3d_api::ResolvedJob,
     revision: &str,
 ) -> Result<bool, CoreError> {
-    let target = ResolvedPreparationTarget::Model {
-        model_id: job.selection.support_id.clone(),
-        runtime_id: job.selection.runtime_id.clone(),
-        variant: Some(job.selection.variant.clone()),
-    };
+    let target = ResolvedPreparationTarget::for_job(job);
     let Some(active) = read_active_readiness(db, &target, revision)? else {
         return Ok(false);
     };
@@ -132,16 +206,74 @@ pub(in crate::store) fn matches_installed_job(
     )
 }
 
+pub(in crate::store) fn matches_dispatch_witness(
+    db: &Connection,
+    job: &dissect3d_api::ResolvedJob,
+    witness: &DispatchReadinessWitness,
+) -> Result<bool, CoreError> {
+    let admitted = &job.readiness;
+    let target = ResolvedPreparationTarget::for_job(job);
+    if target != witness.target
+        || admitted.check_id != witness.original_check_id
+        || admitted.runtime_realization != witness.realization_id
+        || admitted.integrity_sha256 != witness.realization_digest
+        || admitted.fingerprint != witness.scope_digest
+        || target.readiness_configuration(&witness.realization_id, &witness.catalog_revision)
+            != witness.configuration_id
+    {
+        return Ok(false);
+    }
+    if let Some(sequence) = witness.selected_sequence {
+        let StoredReadinessScope::V2(scope) = &witness.scope else {
+            return Ok(false);
+        };
+        let Some(checks) =
+            read_dispatch_verification(db, &target, &witness.catalog_revision, admitted)?
+        else {
+            return Ok(false);
+        };
+        let key = super::super::schema::read_installation_key(db)?;
+        return Ok(checks.sequence == sequence
+            && checks.selected.check_id == witness.selected_check_id
+            && scope
+                .fingerprint(&witness.realization_digest, &key)
+                .as_ref()
+                == Ok(&witness.scope_digest)
+            && checks
+                .original
+                .equivalent_dispatch_check(&checks.selected, admitted, scope));
+    }
+    let Some(active) = read_active_readiness(db, &target, &witness.catalog_revision)? else {
+        return Ok(false);
+    };
+    Ok(witness.selected_check_id == witness.original_check_id
+        && active.installation.realization_id == witness.realization_id
+        && active.installation.digest == witness.realization_digest
+        && active.readiness.is_some_and(|record| {
+            record.ready_and_fresh()
+                && record.check_id == witness.selected_check_id
+                && record.fingerprint == witness.scope_digest
+                && record
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| witness.scope.invalidations_from(scope).is_empty())
+        }))
+}
+
 /// Pin the immutable tree for the exact running attempt before allowing launch.
 pub(super) fn bind_job_preparation_refs(
     db: &mut Connection,
-    job: &dissect3d_api::JobId,
-    attempt: &str,
-    target: &ResolvedPreparationTarget,
-    revision: &str,
-    admitted: &dissect3d_api::PreparedReadiness,
-    physical_scope: Option<&crate::domain::preparation::ReadinessScopeV2>,
+    request: &JobPreparationBind,
+    witness: Option<&DispatchReadinessWitness>,
 ) -> Result<(), CoreError> {
+    let JobPreparationBind {
+        job,
+        attempt,
+        target,
+        revision,
+        admitted,
+        physical_scope,
+    } = request;
     let tx = transaction(db)?;
     let json: Option<String> = sql(tx
         .query_row(
@@ -153,21 +285,30 @@ pub(super) fn bind_job_preparation_refs(
         )
         .optional())?;
     let job_resolution: dissect3d_api::ResolvedJob = read_json(&json.ok_or(CoreError::Conflict)?)?;
-    let selection = &job_resolution.selection;
     if job_resolution.readiness != *admitted
-        || !matches!(target, ResolvedPreparationTarget::Model {model_id, runtime_id, variant}
-        if model_id == &selection.support_id && runtime_id == &selection.runtime_id && variant.as_ref() == Some(&selection.variant))
+        || *target != ResolvedPreparationTarget::for_job(&job_resolution)
     {
         return Err(CoreError::Conflict);
     }
-    if !matches_installed_job(&tx, &job_resolution, revision)? {
-        return Err(CoreError::Conflict);
-    }
-    let current = read_active_readiness(&tx, target, revision)?
-        .and_then(|active| active.readiness)
-        .ok_or(CoreError::Conflict)?;
-    use crate::domain::preparation::StoredReadinessScope;
-    match (current.scope, physical_scope) {
+    let scope = if let Some(witness) = witness {
+        if witness.catalog_revision != *revision
+            || !matches_dispatch_witness(&tx, &job_resolution, witness)?
+        {
+            return Err(CoreError::Conflict);
+        }
+        Some(witness.scope.clone())
+    } else {
+        if job_resolution.evidence_scope == "input-admission"
+            || !matches_installed_job(&tx, &job_resolution, revision)?
+        {
+            return Err(CoreError::Conflict);
+        }
+        read_active_readiness(&tx, target, revision)?
+            .and_then(|active| active.readiness)
+            .ok_or(CoreError::Conflict)?
+            .scope
+    };
+    match (scope, physical_scope.as_ref()) {
         (Some(StoredReadinessScope::V2(expected)), Some(observed)) if &expected == observed => {
             validate_attempt_device(&tx, attempt, observed)?;
         }
@@ -182,7 +323,7 @@ pub(super) fn bind_job_preparation_refs(
     sql(tx.commit())
 }
 
-fn validate_attempt_device(
+pub(in crate::store) fn validate_attempt_device(
     db: &Connection,
     attempt: &str,
     scope: &crate::domain::preparation::ReadinessScopeV2,
@@ -243,37 +384,44 @@ pub(in crate::store) fn invalidate_job_readiness_in_tx(
     attempt_id: &str,
     reason: ReadinessInvalidationReason,
     now: i64,
+    witness: Option<&DispatchReadinessWitness>,
 ) -> Result<(), CoreError> {
     let admitted = sql(tx
         .query_row(
-            "SELECT admitted.configuration_id, admitted.realization_id,
-                json_extract(j.resolved_json, '$.readiness.fingerprint')
+            "SELECT selected.record_json
          FROM job_preparation_refs refs
          JOIN jobs j ON j.job_id=refs.job_id
          JOIN active_installations active ON active.realization_id=refs.realization_id
-         JOIN readiness_records admitted ON admitted.realization_id=refs.realization_id
-           AND admitted.check_id=json_extract(j.resolved_json, '$.readiness.check_id')
-           AND json_extract(admitted.record_json, '$.fingerprint')=
+         JOIN readiness_records selected ON selected.realization_id=refs.realization_id
+           AND selected.check_id=coalesce(?2,json_extract(j.resolved_json, '$.readiness.check_id'))
+           AND json_extract(selected.record_json, '$.fingerprint')=
                json_extract(j.resolved_json, '$.readiness.fingerprint')
          WHERE refs.job_id=?1",
-            [job_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            rusqlite::params![
+                job_id,
+                witness.map(|proof| proof.selected_check_id.as_str())
+            ],
+            |row| row.get::<_, String>(0),
         )
         .optional())?;
-    let Some((configuration_id, realization_id, fingerprint)) = admitted else {
+    let Some(selected) = admitted
+        .as_deref()
+        .map(read_json::<ReadinessRecord>)
+        .transpose()?
+    else {
         return Ok(());
     };
-    let mut record = latest_readiness(tx, &configuration_id)?.ok_or(CoreError::InvalidStore)?;
-    if record.configuration_id != configuration_id || record.realization_id != realization_id {
+    let mut record =
+        latest_readiness(tx, &selected.configuration_id)?.ok_or(CoreError::InvalidStore)?;
+    if record.configuration_id != selected.configuration_id
+        || record.realization_id != selected.realization_id
+    {
         return Err(CoreError::InvalidStore);
     }
-    if record.fingerprint.as_str() != fingerprint {
+    if record.fingerprint != selected.fingerprint
+        || record.scope != selected.scope
+        || witness.is_some_and(|proof| selected.scope.as_ref() != Some(&proof.scope))
+    {
         return Ok(());
     }
 

@@ -978,7 +978,12 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
         // No process existed: the dispatch-time reservation held nothing.
         loaded.cleaned(&record.attempt_id);
-        return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
+        let end = if record.timing.expired() {
+            AttemptEnd::DeadlineExceeded
+        } else {
+            AttemptEnd::LaunchFailed
+        };
+        return finalize(store, &record, end, cleanup).await;
     };
     let PreparedAttempt {
         plan,

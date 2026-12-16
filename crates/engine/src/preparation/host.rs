@@ -14,6 +14,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) enum HostSource {
     Live(Arc<ResourceMonitor>),
+    /// Use the real monitor and scope derivation with a controlled host tuple.
+    #[cfg(test)]
+    ControlledLive(Arc<ResourceMonitor>, HostOs, HostArch),
     #[cfg(test)]
     Fixed(HostFacts),
     #[cfg(test)]
@@ -21,13 +24,30 @@ pub(crate) enum HostSource {
 }
 
 impl HostSource {
+    fn monitor(&self) -> Option<&Arc<ResourceMonitor>> {
+        match self {
+            Self::Live(resources) => Some(resources),
+            #[cfg(test)]
+            Self::ControlledLive(resources, _, _) => Some(resources),
+            #[cfg(test)]
+            _ => None,
+        }
+    }
+
     pub(super) fn requires_current_physical_scope(&self) -> bool {
-        matches!(self, Self::Live(_))
+        self.monitor().is_some()
     }
 
     pub(crate) fn facts(&self) -> HostFacts {
         match self {
             Self::Live(resources) => live_facts(resources).0,
+            #[cfg(test)]
+            Self::ControlledLive(resources, os, arch) => {
+                let mut facts = live_facts(resources).0;
+                facts.os = *os;
+                facts.arch = *arch;
+                facts
+            }
             #[cfg(test)]
             Self::Fixed(facts) | Self::FixedScope(facts, _) => facts.clone(),
         }
@@ -48,6 +68,17 @@ impl HostSource {
                 (facts, scope)
             }
             #[cfg(test)]
+            Self::ControlledLive(resources, os, arch) => {
+                let (mut facts, selected) = live_facts(resources);
+                facts.os = *os;
+                facts.arch = *arch;
+                let scope = selected
+                    .as_ref()
+                    .and_then(|device| observed_scope(device, store))
+                    .map(StoredReadinessScope::V2);
+                (facts, scope)
+            }
+            #[cfg(test)]
             _ => {
                 let (facts, scope) = self.snapshot();
                 (facts, Some(StoredReadinessScope::V1(scope)))
@@ -61,7 +92,7 @@ impl HostSource {
         &self,
         store: &Store,
     ) -> (HostFacts, Option<StoredReadinessScope>) {
-        if let Self::Live(resources) = self
+        if let Some(resources) = self.monitor()
             && !tokio::runtime::Handle::current().block_on(resources.refresh_for_preparation())
         {
             return (self.facts(), None);
@@ -72,7 +103,7 @@ impl HostSource {
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> (HostFacts, ReadinessScope) {
         match self {
-            Self::Live(resources) => {
+            Self::Live(resources) | Self::ControlledLive(resources, _, _) => {
                 let (facts, selected) = live_facts(resources);
                 let scope = ReadinessScope {
                     accelerator_identity: selected.as_ref().map(|device| device.ordinal.clone()),

@@ -74,6 +74,7 @@ pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
         timeout_ms: timeout.map(|t| t.as_millis() as u64),
         timing: Arc::new(AttemptTiming::for_supervision_test(timeout)),
         allocation: None,
+        readiness_witness: None,
     }
 }
 

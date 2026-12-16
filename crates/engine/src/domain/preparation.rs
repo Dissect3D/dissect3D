@@ -20,6 +20,15 @@ pub(crate) enum ResolvedPreparationTarget {
 }
 
 impl ResolvedPreparationTarget {
+    pub(crate) fn for_job(job: &dissect3d_api::ResolvedJob) -> Self {
+        let selection = &job.selection;
+        Self::Model {
+            model_id: selection.support_id.clone(),
+            runtime_id: selection.runtime_id.clone(),
+            variant: Some(selection.variant.clone()),
+        }
+    }
+
     pub(crate) fn key(&self) -> (&'static str, &str) {
         match self {
             Self::Model { model_id, .. } => ("model", model_id),
@@ -447,6 +456,23 @@ pub(crate) struct DispatchReadiness {
     pub(crate) scope: StoredReadinessScope,
 }
 
+/// The verification selected for one dispatch decision. The captured admission
+/// receipt continues to name its original check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DispatchReadinessWitness {
+    pub(crate) original_check_id: String,
+    pub(crate) selected_check_id: String,
+    /// Explicit verification sequence, present for a substitute check.
+    pub(crate) selected_sequence: Option<i64>,
+    pub(crate) configuration_id: String,
+    pub(crate) catalog_revision: String,
+    pub(crate) realization_id: String,
+    pub(crate) realization_digest: ContentDigest,
+    pub(crate) scope_digest: ContentDigest,
+    pub(crate) target: ResolvedPreparationTarget,
+    pub(crate) scope: StoredReadinessScope,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadinessRecord {
@@ -464,6 +490,40 @@ pub(crate) struct ReadinessRecord {
 }
 
 impl ReadinessRecord {
+    pub(crate) fn equivalent_dispatch_check(
+        &self,
+        latest: &Self,
+        admission: &dissect3d_api::PreparedReadiness,
+        scope: &ReadinessScopeV2,
+    ) -> bool {
+        let driver_known = match scope.accelerator_kind {
+            AcceleratorKind::Cuda => scope.driver_scope.as_ref().is_some_and(|s| !s.is_empty()),
+            AcceleratorKind::Mps => scope.driver_scope.is_none(),
+        };
+        scope.scope_version == 2
+            && driver_known
+            && [
+                &scope.os,
+                &scope.os_build,
+                &scope.arch,
+                &scope.active_kit_version,
+                &scope.selected_ordinal,
+            ]
+            .into_iter()
+            .all(|field| !field.is_empty())
+            && self.ready_and_fresh()
+            && latest.ready_and_fresh()
+            && self.check_id == admission.check_id
+            && latest.check_id != self.check_id
+            && self.configuration_id == latest.configuration_id
+            && self.realization_id == admission.runtime_realization
+            && latest.realization_id == self.realization_id
+            && self.fingerprint == admission.fingerprint
+            && latest.fingerprint == self.fingerprint
+            && matches!(&self.scope, Some(StoredReadinessScope::V2(original)) if original == scope)
+            && latest.scope == self.scope
+    }
+
     pub(crate) fn requires_physical_reverification(&self) -> bool {
         !matches!(self.scope, Some(StoredReadinessScope::V2(_)))
     }

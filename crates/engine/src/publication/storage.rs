@@ -531,7 +531,7 @@ fn prepare_streaming_file(
     let durable = prepared.map_err(storage)?;
     let stored = root.open_immutable_input(&object).map_err(storage)?;
     if durable.length() != file.byte_length
-        || stream_digest(stored, file.byte_length, deadline).map_err(|error| match error {
+        || stream_digest(stored, file.byte_length, Some(deadline)).map_err(|error| match error {
             PublicationError::Deadline => error,
             _ => PublicationError::Storage,
         })? != file.sha256
@@ -700,7 +700,7 @@ fn check_committed(
 ) -> Result<(), ArtifactFault> {
     check_read_deadline(deadline)?;
     let reader = open_committed(root, file, mode)?;
-    match stream_digest(reader, file.byte_length, deadline) {
+    match stream_digest(reader, file.byte_length, Some(deadline)) {
         Ok(digest) if digest == file.sha256 => Ok(()),
         Ok(_) => Err(ArtifactFault::Integrity),
         Err(error) => Err(verification_fault(error)),

@@ -33,6 +33,7 @@ fn record(request: &DispatchRequest) -> DispatchRecord {
         timeout_ms: None,
         timing: Arc::new(AttemptTiming::for_validation_test()),
         allocation: None,
+        readiness_witness: None,
     }
 }
 

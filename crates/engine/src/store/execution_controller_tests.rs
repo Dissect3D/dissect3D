@@ -34,6 +34,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[path = "preparation_deadline_regressions.rs"]
+mod preparation_deadline_regressions;
+
 const TETRAHEDRON: &[u8] = include_bytes!("../../tests/fixtures/submission/tetrahedron.obj");
 
 fn sha256(bytes: &[u8]) -> String {

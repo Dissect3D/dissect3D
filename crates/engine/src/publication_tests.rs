@@ -24,6 +24,7 @@ pub(super) fn fixture() -> (DispatchRecord, ClosedCandidate, VerifiedInputSet) {
         timeout_ms: None,
         timing: Arc::new(crate::store::execution::AttemptTiming::for_validation_test()),
         allocation: None,
+        readiness_witness: None,
     };
     let candidate = ClosedCandidate {
         job_id: dispatch.job_id.clone(),
