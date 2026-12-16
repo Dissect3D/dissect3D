@@ -89,11 +89,12 @@ pub(crate) fn submit_or_stage3(
                 ));
             }
             let result = super::super::submission::submit_with_info(
-                args,
+                &request,
+                key,
                 config,
                 config_path,
                 limits,
-                Some(core_info),
+                core_info,
             )?;
             serde_json::to_value(result).map_err(|_| super::super::invalid_error())
         }

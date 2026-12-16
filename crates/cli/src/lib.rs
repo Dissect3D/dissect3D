@@ -17,11 +17,41 @@ use args::{
     Cli, Command, ConfigCommand, JobsCommand, ModelsCommand, OperationsCommand, ResultsCommand,
     RuntimesCommand, StorageCommand, TasksCommand,
 };
-use clap::{Parser, error::ErrorKind};
+use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
 use config::{ConfigEnvironment, ConfigFile, ConfigProblem, resolve_config};
 use output::{CLI_OUTPUT_VERSION, CommandOutcome, ErrorInfo, render};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn parse_with_input_order<I, T>(raw_args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = Cli::command().try_get_matches_from(raw_args)?;
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    let (definition, definition_matches) = match cli.command.as_mut() {
+        Some(Command::Run(args)) => (&mut args.definition, matches.subcommand_matches("run")),
+        Some(Command::Jobs {
+            command: JobsCommand::Submit(args),
+        }) => (
+            args.as_mut(),
+            matches
+                .subcommand_matches("jobs")
+                .and_then(|jobs| jobs.subcommand_matches("submit")),
+        ),
+        _ => return Ok(cli),
+    };
+    if let Some(matches) = definition_matches {
+        definition.input_positions = matches.indices_of("input").into_iter().flatten().collect();
+        definition.typed_input_positions = matches
+            .indices_of("typed_input")
+            .into_iter()
+            .flatten()
+            .collect();
+    }
+    Ok(cli)
+}
 
 /// Parse process arguments, resolve local configuration, and dispatch a local
 /// or engine-connected command. Write the requested output and return the
@@ -32,7 +62,7 @@ pub fn run() -> i32 {
     let environment = ConfigEnvironment::capture();
     let requested_json = explicit_json || environment.output_is_json();
 
-    let cli = match Cli::try_parse_from(&raw_args) {
+    let cli = match parse_with_input_order(&raw_args) {
         Ok(cli) => cli,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
             print!("{error}");
@@ -621,7 +651,7 @@ pub fn run() -> i32 {
         },
         Some(Command::Run(args)) => {
             match commands::foreground::run_foreground(
-                args,
+                *args,
                 cli.non_interactive,
                 &config,
                 &config_path,

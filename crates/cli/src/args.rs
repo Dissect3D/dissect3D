@@ -88,7 +88,7 @@ pub(crate) enum Command {
         command: OperationsCommand,
     },
     /// Submit a durable job without waiting for execution.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
 }
 
 /// Engine-owned operations. Stopping observation never stops the operation.
@@ -228,7 +228,7 @@ pub(crate) struct RunArgs {
 #[derive(Debug, Args)]
 pub(crate) struct JobDefinitionArgs {
     /// Read the complete local job definition from a JSON file.
-    #[arg(long, conflicts_with_all = ["model", "task", "task_version", "runtime", "variant", "input", "parameters_json"])]
+    #[arg(long, conflicts_with_all = ["model", "task", "task_version", "runtime", "variant", "input", "typed_input", "parameters_json"])]
     pub(crate) request: Option<std::path::PathBuf>,
     /// Select a support reference for the job.
     #[arg(long)]
@@ -248,6 +248,13 @@ pub(crate) struct JobDefinitionArgs {
     /// Capture an input as ROLE=PATH; may be repeated.
     #[arg(long = "input", value_name = "ROLE=PATH", requires = "model")]
     pub(crate) input: Vec<String>,
+    /// Capture an input with a declared bare media type; may be repeated.
+    #[arg(long, value_name = "ROLE=MEDIA_TYPE=PATH", requires = "model")]
+    pub(crate) typed_input: Vec<String>,
+    #[arg(skip)]
+    pub(crate) input_positions: Vec<usize>,
+    #[arg(skip)]
+    pub(crate) typed_input_positions: Vec<usize>,
     /// Supply request parameters as a JSON object.
     #[arg(long = "parameters-json", value_name = "OBJECT", requires = "model")]
     pub(crate) parameters_json: Option<String>,
