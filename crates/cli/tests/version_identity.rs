@@ -1,8 +1,4 @@
 //! Same-build identity reported by the offline CLI and an enrolled engine.
-#![allow(
-    clippy::expect_used,
-    reason = "test prerequisites and responses must be present"
-)]
 
 use dissect3d_connection::{ReadinessError, observe_readiness, verify_engine};
 use dissect3d_platform::{OwnedRoot, RootPurpose};
@@ -116,7 +112,7 @@ fn cli(profile: &Path, args: &[&str]) -> Output {
         .env_remove("DISSECT3D_OUTPUT")
         .args(args)
         .output()
-        .expect("launch the test CLI")
+        .unwrap_or_else(|error| panic!("launch the test CLI: {error}"))
 }
 
 fn cli_json(profile: &Path, args: &[&str]) -> Value {
