@@ -514,6 +514,8 @@ class DirectHost:
         self._lines = queue.Queue(maxsize=32)
         self._stop_reader = threading.Event()
         self._writer = None
+        self._close_error = None
+        self._closed = False
         flags = ["-B", "-s", "-S"] if installed_site is not None else ["-B", "-s"]
         command = [str(python_bin), *flags, "-m", ADAPTER_HOST_MODULE,
              "--adapter-module", target.module, "--adapter-class", target.adapter_class,
@@ -621,9 +623,36 @@ class DirectHost:
         self._close_commands()
 
     def close(self):
+        if self._close_error:
+            raise HarnessError(self._close_error)
+        if self._closed:
+            return
         deadline = time.monotonic() + TEARDOWN_SECONDS
         self._stop_reader.set()
-        self._terminate(deadline)
+        try:
+            try:
+                self._terminate(deadline)
+                self._check_close_deadline(deadline)
+            finally:
+                writer_stuck = self._close_pipes(deadline)
+            self._check_close_deadline(deadline)
+            if writer_stuck:
+                raise HarnessError("direct adapter command pipe did not close")
+            if self._reader.is_alive():
+                raise HarnessError("direct adapter report pipe did not close")
+            self._check_close_deadline(deadline)
+        except HarnessError as error:
+            if os.name == "nt":
+                self._close_error = str(error)
+            raise
+        self._closed = True
+
+    @staticmethod
+    def _check_close_deadline(deadline):
+        if os.name == "nt" and time.monotonic() >= deadline:
+            raise HarnessError("direct adapter process tree cleanup exceeded its deadline")
+
+    def _close_pipes(self, deadline):
         writer_stuck = False
         if self._writer is not None:
             self._writer.join(timeout=_teardown_wait(deadline))
@@ -631,10 +660,7 @@ class DirectHost:
         if not writer_stuck:
             self._close_commands()
         self._reader.join(timeout=_teardown_wait(deadline))
-        if writer_stuck:
-            raise HarnessError("direct adapter command pipe did not close")
-        if self._reader.is_alive():
-            raise HarnessError("direct adapter report pipe did not close")
+        return writer_stuck
 
     def _terminate(self, deadline):
         try:

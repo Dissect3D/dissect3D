@@ -66,11 +66,19 @@ class DirectProcess:
     def terminate(self, deadline):
         process = self.process
         if self.job is not None:
-            self.job.close()
-            self.job = None
-            # This also covers a launch whose job assignment failed.
-            if process.poll() is None:
-                process.kill()
+            job = self.job
+            try:
+                job.terminate(deadline)
+            finally:
+                try:
+                    job.close()
+                    self.job = None
+                finally:
+                    # Also reap a suspended root whose assignment failed.
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+            return process.returncode
         elif os.name != "nt" and process.returncode is None:
             # Signal before reaping, even if the leader has already exited.
             try:
