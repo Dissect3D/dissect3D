@@ -337,7 +337,9 @@ fn receipt(snapshot: PreparationOperationSnapshot, replayed: bool) -> Preparatio
         accepted: true,
         operation_id: snapshot.operation_id,
         target: snapshot.target,
-        state: snapshot.state,
+        // Every preparation binding is committed as queued before execution.
+        // Replay returns that acceptance receipt. GET reports current state.
+        state: OperationState::Queued,
         replayed,
     }
 }

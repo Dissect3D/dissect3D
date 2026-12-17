@@ -31,10 +31,22 @@ pub(crate) const WORKER_SESSION_ENV: &str = "DISSECT3D_WORKER_SESSION";
 /// comes from the engine rather than the client.
 pub(crate) struct PlatformLauncher {
     command: WorkerCommand,
+    prelaunch_check: Option<Box<dyn FnOnce() -> Result<(), ()> + Send>>,
 }
 impl PlatformLauncher {
     pub(crate) fn new(command: WorkerCommand) -> Self {
-        Self { command }
+        Self {
+            command,
+            prelaunch_check: None,
+        }
+    }
+
+    pub(super) fn with_prelaunch_check(
+        mut self,
+        check: impl FnOnce() -> Result<(), ()> + Send + 'static,
+    ) -> Self {
+        self.prelaunch_check = Some(Box::new(check));
+        self
     }
 
     /// Hold the worker at its single-use start gate until the supervisor has
@@ -123,8 +135,32 @@ impl WorkerLauncher for PlatformLauncher {
     type Diagnostics = WorkerDiagnostics;
 
     fn launch(
+        self,
+        session: &SessionIdentity,
+    ) -> Result<
+        Launched<PlatformProcess, tokio::fs::File, tokio::fs::File, WorkerDiagnostics>,
+        LaunchFailure,
+    > {
+        self.launch_native(session, None)
+    }
+
+    fn launch_before(
+        self,
+        session: &SessionIdentity,
+        deadline: Instant,
+    ) -> Result<
+        Launched<PlatformProcess, tokio::fs::File, tokio::fs::File, WorkerDiagnostics>,
+        LaunchFailure,
+    > {
+        self.launch_native(session, Some(deadline))
+    }
+}
+
+impl PlatformLauncher {
+    fn launch_native(
         mut self,
         session: &SessionIdentity,
+        deadline: Option<Instant>,
     ) -> Result<
         Launched<PlatformProcess, tokio::fs::File, tokio::fs::File, WorkerDiagnostics>,
         LaunchFailure,
@@ -143,6 +179,15 @@ impl WorkerLauncher for PlatformLauncher {
         self.command
             .environment
             .push((WORKER_SESSION_ENV.into(), session.session_id.clone().into()));
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(LaunchFailure::NotStarted);
+        }
+        if let Some(check) = self.prelaunch_check.take() {
+            check().map_err(|()| LaunchFailure::NotStarted)?;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(LaunchFailure::NotStarted);
+        }
         let mut process =
             WorkerProcess::launch(self.command, nonce).map_err(|error| match error {
                 // Command validation precedes any native process creation.

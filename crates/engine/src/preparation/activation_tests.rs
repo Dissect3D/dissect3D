@@ -13,6 +13,8 @@ mod outside_in_provider;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "physical_verify_regressions.rs"]
 mod physical_verify_regressions;
+#[path = "profile_compatibility_scenarios.rs"]
+mod profile_compatibility_scenarios;
 #[path = "retry_readiness_regressions.rs"]
 mod retry_readiness_regressions;
 

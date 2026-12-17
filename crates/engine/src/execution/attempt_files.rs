@@ -8,6 +8,9 @@
 //! creation. The worker reports names relative to that folder. Capture lists
 //! and opens files through the retained handle so worker paths cannot
 //! redirect reads.
+use crate::domain::adapter_platform::{
+    EFFECTIVE_PARAMETERS_BYTES_MAX, resolution_byte_ceiling_for_host_digest,
+};
 use crate::worker_protocol::ExecuteInput;
 use dissect3d_platform::{
     AttemptRoot, OwnedRoot, PlatformError, PrivateInputReader, RelativePath, WorkerCommand,
@@ -70,6 +73,7 @@ pub(crate) fn attempt_folder(attempt_id: &str) -> Result<RelativePath, PlatformE
 /// documents and an empty private `staging/` folder, then add every document
 /// and input to `command` as inherited read-only handles. Refuses an existing
 /// attempt folder, so a stale or repeated attempt never reuses staging.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn prepare_attempt_files(
     root: &OwnedRoot,
     attempt_id: &str,
@@ -78,6 +82,29 @@ pub(crate) fn prepare_attempt_files(
     inputs: &[AttemptInput<'_>],
     command: &mut WorkerCommand,
 ) -> Result<AttemptHandles, PlatformError> {
+    prepare_attempt_files_for_host(
+        root,
+        attempt_id,
+        (resolution, ""),
+        parameters,
+        inputs,
+        command,
+    )
+}
+
+pub(crate) fn prepare_attempt_files_for_host(
+    root: &OwnedRoot,
+    attempt_id: &str,
+    (resolution, verified_host_digest): (&[u8], &str),
+    parameters: &[u8],
+    inputs: &[AttemptInput<'_>],
+    command: &mut WorkerCommand,
+) -> Result<AttemptHandles, PlatformError> {
+    if resolution.len() > resolution_byte_ceiling_for_host_digest(verified_host_digest)
+        || parameters.len() > EFFECTIVE_PARAMETERS_BYTES_MAX
+    {
+        return Err(PlatformError::InvalidFile);
+    }
     let folder_path = attempt_folder(attempt_id)?;
     let folder = folder_path.as_str().to_owned();
     if root.path_for_native_vfs(&folder_path).exists() {

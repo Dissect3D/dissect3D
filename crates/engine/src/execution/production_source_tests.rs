@@ -311,6 +311,8 @@ fn controlled_catalog(
         "accelerator_target":target,
         "verify_probes":[{"kind":"python_version","exact":version},{"kind":"adapter_host_handshake"}]
     })).unwrap();
+    runtime.declaration["interpreter"]["version"] = json!(realization.python_spec.version).into();
+    runtime.declaration["interpreter"]["sha256"] = json!(realization.python_spec.sha256).into();
     runtime.realization = Some(realization);
     catalog
 }
@@ -512,11 +514,18 @@ impl RunningProvider {
 }
 
 fn fixture_interpreter() -> (String, Vec<u8>) {
-    let file = std::env::var_os("DISSECT3D_S09_PYTHON_ARCHIVE")
-        .expect("set a private CPython fixture archive");
-    let version =
-        std::env::var("DISSECT3D_S09_PYTHON_VERSION").expect("set the fixture's exact version");
-    (version, std::fs::read(file).unwrap())
+    let (version, archive) = fixture_interpreter_config();
+    (version, std::fs::read(archive).unwrap())
+}
+
+fn fixture_interpreter_config() -> (String, OsString) {
+    let archive = std::env::var_os("DISSECT3D_MANAGED_PYTHON_ARCHIVE")
+        .or_else(|| std::env::var_os("DISSECT3D_S09_PYTHON_ARCHIVE"))
+        .expect("set DISSECT3D_MANAGED_PYTHON_ARCHIVE to a CPython fixture archive");
+    let version = std::env::var("DISSECT3D_MANAGED_PYTHON_VERSION")
+        .or_else(|_| std::env::var("DISSECT3D_S09_PYTHON_VERSION"))
+        .expect("set DISSECT3D_MANAGED_PYTHON_VERSION to the archive's exact CPython version");
+    (version, archive)
 }
 
 async fn start_origin(case: Case, (version, interpreter): (String, Vec<u8>)) -> ControlledOrigin {
@@ -830,31 +839,31 @@ async fn run_case(case: Case) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09a_production_prepared_job_downloads_verified_bytes() {
     run_case(Case::Quiet).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09b_assigned_offline_dependency_invalidates_and_refuses_retry() {
     run_case(Case::Missing).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09c_release_denial_discards_candidate_without_invalidation() {
     run_case(Case::ReleaseDenied).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09_prehello_remains_worker_failed() {
     run_case(Case::PreHello).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09_execute_denial_remains_typed() {
     run_case(Case::ExecuteDenied).await;
 }
@@ -912,3 +921,6 @@ async fn production_prepared_provider() {
     provider.origin.server.abort();
     provider.service.finish().await;
 }
+
+#[path = "managed_resolution_scenarios.rs"]
+mod managed_resolution_scenarios;

@@ -1,4 +1,4 @@
-//! Default-graph companion for S-G02-01.
+//! Catalog evidence attachment checks in the default engine test graph.
 
 use super::*;
 use serde_json::{Value as Json, json};

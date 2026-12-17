@@ -357,7 +357,9 @@ pub(crate) fn merge_dispatch_blocker(
     // a physical change in the same report that lacked usable telemetry.
     if matches!(
         blockers.get(job),
-        Some(QueuedBlocker::Eligibility("not_prepared"))
+        Some(QueuedBlocker::Eligibility(
+            "not_prepared" | "incompatible_profile"
+        ))
     ) {
         return;
     }

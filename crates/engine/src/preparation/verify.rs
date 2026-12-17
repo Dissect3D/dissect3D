@@ -15,7 +15,7 @@ use crate::domain::preparation::{
 };
 use crate::store::{
     Store,
-    preparation::{OperationUpdate, VerificationSettlement},
+    preparation::{ActiveReadiness, OperationUpdate, VerificationSettlement},
 };
 use crate::support::Catalog;
 use dissect3d_api::{
@@ -56,40 +56,22 @@ impl Coordinator {
     ) -> Result<(), ErrorCode> {
         check_cancelled(&self.cancel)?;
         update_phase(&self.store, operation.clone(), Phase::Verifying)?;
-        let (host, scope) = request.host.fresh_observation(&self.store);
         let active = self
             .store
             .query_active_readiness(request.target.clone(), request.catalog.revision.clone())
             .map_err(store_error)?
             .filter(|active| active.installation.target == request.target);
+        if request.incompatible_declaration {
+            return settle_incompatible_profile(&self.store, operation, &request, active);
+        }
+        let (host, scope) = request.host.fresh_observation(&self.store);
         let Some(active) = active else {
             return unprepared(&self.store, operation, host, &request.facts);
         };
         let Some(scope) = scope else {
             let failure =
                 VerifyFailure::scope_changed(ReadinessInvalidationReason::HostEnvironmentChanged);
-            if let Some(previous) = active.readiness {
-                let record = ReadinessRecord {
-                    check_id: format!("check_{}", operation.as_str()),
-                    checked_at_ms: super::coordinator::readiness_timestamp()?,
-                    findings: Vec::new(),
-                    invalidation_reasons: Vec::new(),
-                    ..previous
-                };
-                return settle(&self.store, operation, record, Err(failure));
-            }
-            return self
-                .store
-                .update_preparation_phase(
-                    operation,
-                    OperationUpdate {
-                        phase: Phase::Failed,
-                        findings: vec![failure.finding],
-                        progress: None,
-                        error: Some(failure.code),
-                    },
-                )
-                .map_err(store_error);
+            return settle_failed_check(&self.store, operation, active.readiness, failure);
         };
         let work = self
             .work(
@@ -301,12 +283,122 @@ pub(crate) struct PreparedExecution {
     pub(crate) accelerator: Option<String>,
 }
 
+type AssetPaths = std::collections::BTreeMap<String, Vec<PathBuf>>;
+fn asset_paths(
+    context: &StagingDir<'_>,
+    assets: &[crate::support::declarations::AssetClosure],
+) -> Result<AssetPaths, ErrorCode> {
+    assets
+        .iter()
+        .map(|asset| {
+            let files = asset
+                .files
+                .iter()
+                .map(|file| {
+                    let path = context.child(&format!("assets/{}", file.relative_path.as_str()))?;
+                    Ok(context.root.path_for_native_vfs(&path))
+                })
+                .collect::<Result<Vec<_>, ErrorCode>>()?;
+            Ok((asset.asset_id.clone(), files))
+        })
+        .collect()
+}
+
 impl super::PreparationService {
+    /// A small document requires no capability evidence. Only inspect the
+    /// installed inventory and host when the conservative bound is exceeded.
+    pub(super) fn check_task_resolution(
+        &self,
+        selection: &dissect3d_api::SelectionSnapshot,
+        active: &PreparedRealizationRecord,
+    ) -> Result<(), ErrorCode> {
+        use crate::domain::adapter_platform::{ResolutionError, serialize_prepared_resolution};
+        let model = self
+            .catalog
+            .model(&selection.support_ref)
+            .ok_or(ErrorCode::NotPrepared)?;
+        let runtime = self
+            .catalog
+            .runtime(&selection.runtime_ref)
+            .ok_or(ErrorCode::NotPrepared)?;
+        if super::profile::incompatible_declaration(&self.catalog, runtime, Some(model)) {
+            return Err(ErrorCode::IncompatibleProfile);
+        }
+        let shape = model
+            .tasks
+            .iter()
+            .find(|task| task.id == selection.task_binding_id)
+            .and_then(|task| task.task_shape)
+            .ok_or(ErrorCode::NotPrepared)?;
+        let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
+        let path = installation_path(&active.target, &active.realization_id)?;
+        let context = StagingDir {
+            root: &coordinator.root,
+            path: &path,
+            cancelled: &coordinator.cancel,
+        };
+        let paths = asset_paths(&context, &model.asset_closures)?;
+        match serialize_prepared_resolution(
+            selection,
+            shape,
+            &runtime.declared_cpu_fallbacks,
+            &paths,
+            "",
+        ) {
+            Ok(_) => return Ok(()),
+            Err(ResolutionError::Encoding) => return Err(ErrorCode::IntegrityCheckFailed),
+            Err(ResolutionError::TooLarge) => {}
+        }
+        let scope = self
+            .host
+            .readiness_scope(&self.store)
+            .ok_or(ErrorCode::NotPrepared)?;
+        let installed = self.execution_paths(active, scope)?;
+        self.check_installed_resolution(selection, &installed)
+    }
+
+    pub(crate) fn check_installed_resolution(
+        &self,
+        selection: &dissect3d_api::SelectionSnapshot,
+        installed: &PreparedExecution,
+    ) -> Result<(), ErrorCode> {
+        use crate::domain::adapter_platform::{ResolutionError, serialize_prepared_resolution};
+        let model = self
+            .catalog
+            .model(&selection.support_ref)
+            .ok_or(ErrorCode::NotPrepared)?;
+        let runtime = self
+            .catalog
+            .runtime(&selection.runtime_ref)
+            .ok_or(ErrorCode::NotPrepared)?;
+        let shape = model
+            .tasks
+            .iter()
+            .find(|task| task.id == selection.task_binding_id)
+            .and_then(|task| task.task_shape)
+            .ok_or(ErrorCode::NotPrepared)?;
+        let digest =
+            super::worker_resolution::sealed_host_digest(&self.store.preparation_root(), installed)
+                .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+        serialize_prepared_resolution(
+            selection,
+            shape,
+            &runtime.declared_cpu_fallbacks,
+            &installed.asset_files,
+            &digest,
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            ResolutionError::TooLarge => ErrorCode::IncompatibleProfile,
+            ResolutionError::Encoding => ErrorCode::IntegrityCheckFailed,
+        })
+    }
+
     pub(crate) fn dispatch_host(&self) -> super::HostSource {
         self.host.clone()
     }
 
-    /// Queue polling compares only durable readiness and cached host scope.
+    /// Polling uses cached scope and checks the sealed host only when the task needs the larger cap.
     /// The attempt preparation path verifies the sealed files before launch.
     pub(crate) fn dispatch_readiness(
         &self,
@@ -323,6 +415,7 @@ impl super::PreparationService {
                     && active.installation.digest == admitted.readiness.integrity_sha256
             })
             .ok_or(ErrorCode::NotPrepared)?;
+        self.check_task_resolution(&admitted.selection, &active.installation)?;
         let scope = self
             .host
             .readiness_scope(&self.store)
@@ -399,6 +492,43 @@ impl super::PreparationService {
         self.prepared_execution_for(admitted, &admitted.readiness)
     }
 
+    /// The bind freezes the selected check. A later verification can rotate
+    /// readiness without changing the installation backing this attempt.
+    pub(crate) fn recheck_bound_installation(
+        &self,
+        witness: &DispatchReadinessWitness,
+    ) -> Result<(), ErrorCode> {
+        let active = self
+            .store
+            .query_active_readiness(witness.target.clone(), witness.catalog_revision.clone())
+            .map_err(store_error)?
+            .ok_or(ErrorCode::NotPrepared)?
+            .installation;
+        let scope = self
+            .host
+            .readiness_scope(&self.store)
+            .ok_or(ErrorCode::NotPrepared)?;
+        if active.target != witness.target
+            || active.realization_id != witness.realization_id
+            || active.digest != witness.realization_digest
+            || scope != witness.scope
+        {
+            return Err(ErrorCode::NotPrepared);
+        }
+        let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
+        let work = coordinator
+            .work(
+                &self.catalog,
+                active.target.clone(),
+                dissect3d_api::PreparationOperationKind::ModelsPrepare,
+                scope,
+            )
+            .map_err(SubmitError::code)?;
+        coordinator
+            .check_existing_installation(&work, &active)
+            .map_err(|_| ErrorCode::IntegrityCheckFailed)
+    }
+
     pub(crate) fn prepared_dispatch_execution(
         &self,
         admitted: &ResolvedJob,
@@ -430,6 +560,9 @@ impl super::PreparationService {
             &host,
         )
         .map_err(SubmitError::code)?;
+        if resolved.incompatible_declaration {
+            return Err(ErrorCode::IncompatibleProfile);
+        }
         #[cfg(test)]
         let profile = self.profile_override.as_ref().unwrap_or(&resolved.facts);
         #[cfg(not(test))]
@@ -440,15 +573,22 @@ impl super::PreparationService {
         if readiness != *expected || active.target != resolved.target {
             return Err(ErrorCode::NotPrepared);
         }
+        self.execution_paths(&active, scope.ok_or(ErrorCode::NotPrepared)?)
+    }
+
+    fn execution_paths(
+        &self,
+        active: &PreparedRealizationRecord,
+        scope: StoredReadinessScope,
+    ) -> Result<PreparedExecution, ErrorCode> {
         let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
         let kind = dissect3d_api::PreparationOperationKind::ModelsPrepare;
-        let scope = scope.ok_or(ErrorCode::NotPrepared)?;
         let accelerator = scope.ordinal().map(str::to_owned);
         let work = coordinator
-            .work(&self.catalog, resolved.target.clone(), kind, scope)
+            .work(&self.catalog, active.target.clone(), kind, scope)
             .map_err(SubmitError::code)?;
         let installed = coordinator
-            .installed_files(&work, &active)
+            .installed_files(&work, active)
             .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
         let context = StagingDir {
             root: &coordinator.root,
@@ -459,24 +599,9 @@ impl super::PreparationService {
             "runtime/{}",
             super::hybrid_realizer::site_packages(&work.runtime)
         ))?;
-        let asset_files = work
-            .assets
-            .iter()
-            .map(|asset| {
-                let files = asset
-                    .files
-                    .iter()
-                    .map(|file| {
-                        let path =
-                            context.child(&format!("assets/{}", file.relative_path.as_str()))?;
-                        Ok(coordinator.root.path_for_native_vfs(&path))
-                    })
-                    .collect::<Result<Vec<_>, ErrorCode>>()?;
-                Ok((asset.asset_id.clone(), files))
-            })
-            .collect::<Result<_, ErrorCode>>()?;
+        let asset_files = asset_paths(&context, &work.assets)?;
         Ok(PreparedExecution {
-            target: resolved.target,
+            target: active.target.clone(),
             interpreter: coordinator
                 .root
                 .path_for_native_vfs(&installed.runtime.interpreter),
@@ -579,6 +704,7 @@ pub(super) struct Verification {
     pub(super) kind: dissect3d_api::PreparationOperationKind,
     pub(super) host: super::HostSource,
     pub(super) facts: super::gate::ProfileFacts,
+    pub(super) incompatible_declaration: bool,
 }
 
 pub(super) fn compatibility(
@@ -598,6 +724,72 @@ pub(super) fn compatibility(
         },
     )?;
     Ok(())
+}
+
+fn settle_incompatible_profile(
+    store: &Store,
+    operation: OperationId,
+    request: &Verification,
+    active: Option<ActiveReadiness>,
+) -> Result<(), ErrorCode> {
+    let previous = active.map(|active| {
+        active.readiness.unwrap_or_else(|| {
+            let installation = active.installation;
+            // There is no observation for this catalog revision. Bind the
+            // failed check to the installation without claiming a host scope.
+            ReadinessRecord {
+                check_id: String::new(),
+                configuration_id: request.target.readiness_configuration(
+                    &installation.realization_id,
+                    &request.catalog.revision,
+                ),
+                realization_id: installation.realization_id,
+                fingerprint: installation.digest,
+                scope: None,
+                checked_at_ms: 0,
+                status: ReadinessStatus::Invalid,
+                freshness: ReadinessFreshness::Fresh,
+                findings: Vec::new(),
+                invalidation_reasons: Vec::new(),
+            }
+        })
+    });
+    let error = gate::GateError::IncompatibleProfile;
+    let failure = VerifyFailure {
+        code: error.code(),
+        finding: compatibility_finding(error),
+        invalidation: None,
+    };
+    settle_failed_check(store, operation, previous, failure)
+}
+
+fn settle_failed_check(
+    store: &Store,
+    operation: OperationId,
+    previous: Option<ReadinessRecord>,
+    failure: VerifyFailure,
+) -> Result<(), ErrorCode> {
+    if let Some(previous) = previous {
+        let record = ReadinessRecord {
+            check_id: format!("check_{}", operation.as_str()),
+            checked_at_ms: super::coordinator::readiness_timestamp()?,
+            findings: Vec::new(),
+            invalidation_reasons: Vec::new(),
+            ..previous
+        };
+        return settle(store, operation, record, Err(failure));
+    }
+    store
+        .update_preparation_phase(
+            operation,
+            OperationUpdate {
+                phase: Phase::Failed,
+                findings: vec![failure.finding],
+                progress: None,
+                error: Some(failure.code),
+            },
+        )
+        .map_err(store_error)
 }
 
 pub(super) fn unprepared(
@@ -745,7 +937,7 @@ impl crate::support::ObservationSource for PreparationFacts {
         use dissect3d_api::PreparationTarget;
         let mut facts = self.base.facts(scope);
         let service = &self.service;
-        let target = match scope {
+        let (target, observes_installation) = match scope {
             InspectionScope::Runtime { runtime_ref, .. } => {
                 if !service
                     .catalog
@@ -754,9 +946,12 @@ impl crate::support::ObservationSource for PreparationFacts {
                 {
                     return facts;
                 }
-                PreparationTarget::Runtime {
-                    selector: runtime_ref.clone(),
-                }
+                (
+                    PreparationTarget::Runtime {
+                        selector: runtime_ref.clone(),
+                    },
+                    true,
+                )
             }
             InspectionScope::Selection(selection) => {
                 let Some(model) = service.catalog.model(&selection.support_ref) else {
@@ -786,15 +981,13 @@ impl crate::support::ObservationSource for PreparationFacts {
                         Some(&task),
                     ) {
                         facts.project_execution_authorization(
-                            compatibility(host, &profile.facts).is_ok(),
+                            !profile.incompatible_declaration
+                                && compatibility(host, &profile.facts).is_ok(),
                             profile.facts.tested_support,
                         );
                     }
                 }
-                if model.asset_closures.is_empty() {
-                    return facts;
-                }
-                target
+                (target, !model.asset_closures.is_empty())
             }
             InspectionScope::Binding { .. } => return facts,
         };
@@ -802,6 +995,14 @@ impl crate::support::ObservationSource for PreparationFacts {
         let Ok(resolved) = super::profile::resolve(&service.catalog, &target, &host) else {
             return facts;
         };
+        if resolved.incompatible_declaration {
+            facts
+                .blockers
+                .push(compatibility_finding(gate::GateError::IncompatibleProfile));
+        }
+        if !observes_installation {
+            return facts;
+        }
         let selection = match service
             .store
             .query_active_readiness(resolved.target.clone(), service.catalog.revision.clone())

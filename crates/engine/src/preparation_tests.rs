@@ -841,3 +841,6 @@ mod activation_tests;
 
 #[path = "preparation/discovery_authority_regressions.rs"]
 mod discovery_authority_regressions;
+
+#[path = "preparation/evidence_and_readiness_scenarios.rs"]
+mod evidence_and_readiness_scenarios;

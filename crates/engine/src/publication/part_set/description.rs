@@ -197,3 +197,7 @@ fn optional_non_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
+
+#[cfg(test)]
+#[path = "fallback_policy_tests.rs"]
+mod fallback_policy_tests;

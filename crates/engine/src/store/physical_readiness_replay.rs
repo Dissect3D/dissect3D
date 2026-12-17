@@ -1,4 +1,4 @@
-//! S-G03-03(c) through durable verification settlement and exact replay.
+//! Physical readiness through durable verification settlement and exact replay.
 
 use super::finalize_tests::install_model_check;
 use super::retry_tests::{authorize, db};
@@ -29,7 +29,7 @@ fn s_g03_03_reverification_keeps_the_original_job_and_exact_replay() {
         .unwrap();
     let verify_auth = f.store.authenticate(client, token_digest).unwrap();
     let request = f.request(&f.capture());
-    let key = IdempotencyKey::parse("s-g03-03-job").unwrap();
+    let key = IdempotencyKey::parse("physical-readiness-job").unwrap();
     let revision = &f.prepared.catalog.revision;
     let legacy_scope = ReadinessScope {
         host_os_build: Some("24G830".into()),
@@ -77,7 +77,7 @@ fn s_g03_03_reverification_keeps_the_original_job_and_exact_replay() {
         .store
         .accept_preparation_operation(
             verify_auth,
-            IdempotencyKey::parse("s-g03-03-reverify").unwrap(),
+            IdempotencyKey::parse("physical-readiness-reverify").unwrap(),
             PreparationOperationKind::ModelsVerify,
             target.clone(),
             None,

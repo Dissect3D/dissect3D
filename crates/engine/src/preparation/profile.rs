@@ -12,6 +12,7 @@ use dissect3d_api::{DeclarationValue as Value, PreparationTarget};
 pub(super) struct ResolvedProfile {
     pub(super) target: ResolvedPreparationTarget,
     pub(super) facts: ProfileFacts,
+    pub(super) incompatible_declaration: bool,
 }
 
 pub(super) fn resolve(
@@ -36,6 +37,7 @@ pub(super) fn resolve_for_task(
                     runtime_id: runtime.id.clone(),
                 },
                 facts: runtime_facts(runtime, None),
+                incompatible_declaration: incompatible_declaration(catalog, runtime, None),
             })
         }
         PreparationTarget::Model {
@@ -71,9 +73,33 @@ pub(super) fn resolve_for_task(
                         }),
                     ..runtime_facts(runtime, Some(model))
                 },
+                incompatible_declaration: incompatible_declaration(catalog, runtime, Some(model)),
             })
         }
     }
+}
+
+pub(super) fn incompatible_declaration(
+    catalog: &Catalog,
+    runtime: &RuntimeRecord,
+    model: Option<&ModelRecord>,
+) -> bool {
+    if runtime.realization.is_none() || runtime.declaration["execution_kind"] != "managed_python" {
+        return false;
+    }
+    if !runtime.realized_interpreter_matches_declaration() {
+        return true;
+    }
+    let has_part_set =
+        |model: &ModelRecord| model.tasks.iter().any(|task| task.output_policy.is_some());
+    !runtime.has_part_set_fallback_lengths()
+        && match model {
+            Some(model) => has_part_set(model),
+            None => catalog.models.values().any(|model| {
+                has_part_set(model)
+                    && declared_runtime_refs(model).contains(&runtime.runtime_ref.as_str())
+            }),
+        }
 }
 
 fn declared_runtime_refs(model: &ModelRecord) -> Vec<&str> {

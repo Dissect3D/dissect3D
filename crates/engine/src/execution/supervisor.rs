@@ -97,6 +97,21 @@ pub(crate) trait WorkerLauncher: Send + 'static {
         self,
         session: &SessionIdentity,
     ) -> Result<Launched<Self::Process, Self::Reader, Self::Writer, Self::Diagnostics>, LaunchFailure>;
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "associated launcher types parameterize the returned Launched struct"
+    )]
+    fn launch_before(
+        self,
+        session: &SessionIdentity,
+        _deadline: Instant,
+    ) -> Result<Launched<Self::Process, Self::Reader, Self::Writer, Self::Diagnostics>, LaunchFailure>
+    where
+        Self: Sized,
+    {
+        self.launch(session)
+    }
 }
 
 /// Durable record of a launched worker's identity (blocking; Store-backed in
@@ -688,7 +703,9 @@ impl WorkerSupervisor {
         };
         let launch_identity = identity.clone();
         let launch_deadline = tokio::time::Instant::now() + limits.launch;
-        let launch = tokio::task::spawn_blocking(move || launcher.launch(&launch_identity));
+        let launch = tokio::task::spawn_blocking(move || {
+            launcher.launch_before(&launch_identity, launch_deadline.into_std())
+        });
         let launched = match tokio::time::timeout_at(launch_deadline, launch).await {
             Ok(Ok(Ok(launched))) => launched,
             Ok(Ok(Err(LaunchFailure::NotStarted))) => {

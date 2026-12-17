@@ -10,6 +10,7 @@ mod profile;
 mod realizer;
 pub(crate) mod recovery;
 mod verify;
+pub(crate) mod worker_resolution;
 
 #[cfg(test)]
 mod readiness_equivalence_tests;
@@ -264,16 +265,21 @@ impl PreparationService {
                 .granted_operations()
                 .iter()
                 .any(|g| g == "evaluation.qualify");
-            if let Err(gate) = gate::evaluate_admission(
-                &AdmissionContext { host: host.clone() },
-                &GateRequest {
-                    profile: &resolved.facts,
-                    needs_acquisition,
-                    acquisition_provider: acquisition.as_ref().map(|a| a.provider_id.as_str()),
-                    holds_qualify_grant,
-                    evaluation_consent: consent == Some(true),
-                },
-            ) {
+            let admission = if resolved.incompatible_declaration {
+                Err(GateError::IncompatibleProfile)
+            } else {
+                gate::evaluate_admission(
+                    &AdmissionContext { host: host.clone() },
+                    &GateRequest {
+                        profile: &resolved.facts,
+                        needs_acquisition,
+                        acquisition_provider: acquisition.as_ref().map(|a| a.provider_id.as_str()),
+                        holds_qualify_grant,
+                        evaluation_consent: consent == Some(true),
+                    },
+                )
+            };
+            if let Err(gate) = admission {
                 // Live host facts gate new work. The Store still checks the
                 // exact retained binding and current credential for a replay.
                 let replay = tokio::task::spawn_blocking(move || {
@@ -317,6 +323,7 @@ impl PreparationService {
                                 kind,
                                 host: verification_host,
                                 facts: resolved.facts,
+                                incompatible_declaration: resolved.incompatible_declaration,
                             },
                             permit,
                         ));
@@ -399,6 +406,9 @@ impl PreparationService {
         if let Some(facts) = &self.profile_override {
             resolved.facts = facts.clone();
         }
+        if resolved.incompatible_declaration {
+            return Err(ErrorCode::IncompatibleProfile);
+        }
         gate::evaluate_admission(
             &AdmissionContext { host },
             &GateRequest {
@@ -413,7 +423,7 @@ impl PreparationService {
             },
         )
         .map_err(GateError::code)?;
-        let Some((readiness, _installation)) =
+        let Some((readiness, installation)) =
             self.exact_current_job_readiness(&resolved.target, &resolved.facts)?
         else {
             return Ok(None);
@@ -427,6 +437,7 @@ impl PreparationService {
                 }
                 _ => ErrorCode::IncompatibleProfile,
             })?;
+        self.check_task_resolution(&selection.snapshot(), &installation)?;
         Ok(Some((selection, readiness)))
     }
 

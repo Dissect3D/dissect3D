@@ -1,4 +1,4 @@
-//! S-G02-02 through the authenticated model discovery routes.
+//! Execution authority exposed by authenticated model discovery.
 
 use super::*;
 use crate::preparation::profile::evidence_tests::load_profiles_with_receipt;
@@ -39,6 +39,9 @@ async fn s_g02_02_discovery_uses_an_exact_receipt_without_changing_catalog_or_re
         let runtime = catalog.runtimes.get_mut(RUNTIME).unwrap();
         runtime.test_only = false;
         runtime.declaration["execution_kind"] = json!("managed_python").into();
+        let python = &runtime.realization.as_ref().unwrap().python_spec;
+        runtime.declaration["interpreter"] =
+            json!({"version": python.version, "sha256": python.sha256}).into();
         let mut host = windows_host();
         let mut hardware = hardware.clone();
         if let HardwareClass::NvidiaCuda {

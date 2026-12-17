@@ -24,8 +24,8 @@ from .context import (
     UndeclaredFallbackError, deny_network, diagnostic_environment,
 )
 from .protocol import (
-    BUFFERED_FRAMES, FRAME_BYTES, VERSION, Reporter, adopt, decode, is_id, open_control,
-    read_frame,
+    BUFFERED_FRAMES, FRAME_BYTES, RESOLUTION_BYTES, VERSION, Reporter, adopt, decode,
+    is_id, open_control, read_frame,
 )
 
 # Apply the submission size limit again at the worker boundary.
@@ -296,7 +296,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
             elif kind == "load" and context is None and resolution_handle is not None:
                 if payload["resolution_handle"] != resolution_handle or not is_id(payload["grant_id"], "grt_"):
                     raise ValueError("invalid load")
-                raw = inputs.read(resolution_handle, FRAME_BYTES)
+                raw = inputs.read(resolution_handle, RESOLUTION_BYTES, read_ahead=False)
                 resolution = decode(raw)
                 context = AdapterContext(scratch, resolution.get("declared_cpu_fallbacks", []), inputs)
                 context.device_grant = payload.get("device_grant")

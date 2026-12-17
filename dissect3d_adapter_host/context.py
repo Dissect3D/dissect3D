@@ -113,7 +113,7 @@ class AttemptInputs:
             _, source = self.sources.popitem()
             source.close()
 
-    def read(self, handle, limit):
+    def read(self, handle, limit, *, read_ahead=True):
         if self.inherited:
             if handle not in self.sources:
                 raise ValueError("input handle is not available")
@@ -121,7 +121,19 @@ class AttemptInputs:
         else:
             source = Path(handle).open("rb")
         with source:
-            data = source.read(limit + 1)
+            if read_ahead:
+                data = source.read(limit + 1)
+            else:
+                # Buffered read() can consume more bytes than it returns.
+                chunks = []
+                remaining = limit + 1
+                while remaining:
+                    chunk = source.read1(remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
         if len(data) > limit:
             raise ValueError("input exceeds its bound")
         return data

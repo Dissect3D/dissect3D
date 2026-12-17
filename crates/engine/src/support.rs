@@ -123,6 +123,22 @@ pub(crate) struct RuntimeRecord {
     pub(crate) unresolved_paths: Vec<String>,
 }
 
+impl RuntimeRecord {
+    pub(crate) fn realized_interpreter_matches_declaration(&self) -> bool {
+        self.realization.as_ref().is_none_or(|realization| {
+            let interpreter = &self.declaration["interpreter"];
+            interpreter["version"].as_str() == Some(realization.python_spec.version.as_str())
+                && interpreter["sha256"].as_str() == Some(realization.python_spec.sha256.as_str())
+        })
+    }
+
+    pub(crate) fn has_part_set_fallback_lengths(&self) -> bool {
+        self.declared_cpu_fallbacks
+            .iter()
+            .all(|fallback| (1..=128).contains(&fallback.chars().take(129).count()))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SchemaRecord {
     pub(crate) sha256: String,

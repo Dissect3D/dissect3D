@@ -174,6 +174,30 @@ fn contradictory_interpreter_fields_remain_structurally_inspectable_while_hybrid
 }
 
 #[test]
+fn managed_interpreter_without_realization_remains_inspectable() {
+    let sha = "1".repeat(64);
+    let mut documents = fixture_documents();
+    mutate_runtime(&mut documents, |runtime| {
+        set_managed_python_base(runtime, "3.11.9", &sha);
+    });
+    let packages = check_controlled_packages(build_package(&documents))
+        .expect("legacy managed interpreter remains inspectable");
+    assert!(packages.runtimes.iter().any(|runtime| {
+        runtime.runtime_ref == RUNTIME_REF && runtime.realization_kind.is_none()
+    }));
+
+    mutate_runtime(&mut documents, |runtime| {
+        runtime["interpreter"]
+            .as_object_mut()
+            .expect("interpreter")
+            .remove("sha256");
+    });
+    let error = check_controlled_packages(build_package(&documents))
+        .expect_err("missing required interpreter digest must fail structural intake");
+    assert_eq!(error, CatalogCheckError::InvalidPackage);
+}
+
+#[test]
 fn conflicting_nonempty_declared_cpu_fallbacks_reject_at_intake() {
     let sha = "1".repeat(64);
     let mut conflicting = fixture_documents();
@@ -228,22 +252,66 @@ fn part_set_schemas_enforce_128_scalar_and_64_entry_fallback_bounds() {
     }
 }
 
-#[test]
-#[ignore = "Requires engine and worker builds that can exercise both resolution limits"]
-fn rust_producer_pair_matrix_and_exact_byte_bounds() {}
+#[path = "fixtures/worker_resolution/provider.rs"]
+mod provider;
 
 #[test]
-#[ignore = "Requires discovery and preparation to report incompatible interpreter metadata"]
-fn incompatible_profile_discovery_prepare_verify_and_replay() {}
+#[ignore = "requires DISSECT3D_RESOLUTION_TEST_HOST and controlled resolution fixtures"]
+fn rust_producer_pair_matrix_and_exact_byte_bounds() {
+    provider::run("rust_producer_pair_matrix_and_exact_byte_bounds");
+}
 
 #[test]
-#[ignore = "Requires a managed part-set fixture to check fallback bounds and manifest order"]
-fn effective_fallback_129_scalar_admission_refusal_and_publication() {}
+#[ignore = "requires DISSECT3D_PROFILE_COMPATIBILITY_TEST_HOST (default engine library test binary)"]
+fn incompatible_profile_discovery_prepare_verify_and_replay() {
+    run_profile_scenario("interpreter");
+}
 
 #[test]
-#[ignore = "Requires task-scoped resolution limits that preserve standalone verification"]
-fn task_scoped_resolution_refusal_preserves_task_free_readiness() {}
+#[ignore = "requires DISSECT3D_PROFILE_COMPATIBILITY_TEST_HOST (default engine library test binary)"]
+fn profile_fallback_scalar_limits_in_discovery_and_operations() {
+    run_profile_scenario("fallback");
+}
+
+fn run_profile_scenario(scenario: &str) {
+    let provider = std::env::var_os("DISSECT3D_PROFILE_COMPATIBILITY_TEST_HOST").expect(
+        "set DISSECT3D_PROFILE_COMPATIBILITY_TEST_HOST to the default engine library test binary",
+    );
+    let output = std::process::Command::new(provider)
+        .args([
+            "--ignored",
+            "--exact",
+            "preparation::tests::activation_tests::profile_compatibility_scenarios::run_profile_compatibility_scenario",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("DISSECT3D_PROFILE_COMPATIBILITY_SCENARIO", scenario)
+        .output()
+        .expect("start the profile compatibility provider");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains(&format!("{scenario} completed")),
+        "{scenario}: {}\n{stdout}\n{stderr}",
+        output.status,
+    );
+    print!("{stdout}");
+}
 
 #[test]
-#[ignore = "Requires queued incompatibility handling across restart and cancellation"]
-fn legacy_queued_incompatible_job_restart_cancel_replay_and_launch_race() {}
+#[ignore = "requires DISSECT3D_RESOLUTION_TEST_HOST and controlled resolution fixtures"]
+fn effective_fallback_129_scalar_admission_refusal_and_publication() {
+    provider::run("effective_fallback_129_scalar_admission_refusal_and_publication");
+}
+
+#[test]
+#[ignore = "requires DISSECT3D_RESOLUTION_TEST_HOST and controlled resolution fixtures"]
+fn task_scoped_resolution_refusal_preserves_task_free_readiness() {
+    provider::run("task_scoped_resolution_refusal_preserves_task_free_readiness");
+}
+
+#[test]
+#[ignore = "requires DISSECT3D_RESOLUTION_TEST_HOST and controlled resolution fixtures"]
+fn legacy_queued_incompatible_job_restart_cancel_replay_and_launch_race() {
+    provider::run("legacy_queued_incompatible_job_restart_cancel_replay_and_launch_race");
+}

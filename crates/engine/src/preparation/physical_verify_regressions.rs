@@ -1,4 +1,4 @@
-//! S-G03-02 connected verification through the platform-report boundary.
+//! Managed readiness verification through platform device reports.
 
 use super::*;
 use crate::domain::resources::ResourcePolicy;
@@ -67,7 +67,7 @@ async fn s_g03_02_verify_refuses_physical_replacement_during_its_probe() {
     let (status, prepared) = host
         .prepare(
             0x41,
-            "s-g03-02-prepare",
+            "physical-prepare",
             "models.prepare",
             model(),
             json!({}),
@@ -77,12 +77,12 @@ async fn s_g03_02_verify_refuses_physical_replacement_during_its_probe() {
     assert_eq!(status, 201, "{prepared}");
     assert_eq!(settled(&host, &prepared).await["phase"], "activated");
     let verify = |key| host.prepare(0x41, key, "models.verify", model(), json!({}), None);
-    let (status, control) = verify("s-g03-02-control").await;
+    let (status, control) = verify("physical-control").await;
     assert_eq!(status, 201, "{control}");
     let control = settled(&host, &control).await;
     assert_eq!(control["phase"], "verified", "{control}");
     stage.store(1, Ordering::SeqCst);
-    let (status, swapped) = verify("s-g03-02-swap").await;
+    let (status, swapped) = verify("physical-swap").await;
     assert_eq!(status, 201, "{swapped}");
     let swapped = settled(&host, &swapped).await;
     assert_eq!(swapped["state"], "failed", "{swapped}");
@@ -97,7 +97,7 @@ async fn s_g03_02_verify_refuses_physical_replacement_during_its_probe() {
     assert!(!swapped.to_string().contains(ORIGINAL));
     assert!(!swapped.to_string().contains(REPLACEMENT));
     stage.store(3, Ordering::SeqCst);
-    let (status, unknown) = verify("s-g03-02-missing").await;
+    let (status, unknown) = verify("physical-missing").await;
     assert_eq!(status, 201, "{unknown}");
     let unknown = settled(&host, &unknown).await;
     assert_eq!(unknown["state"], "failed", "{unknown}");

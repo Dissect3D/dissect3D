@@ -1,4 +1,4 @@
-//! S-G03-02 through the real Store dispatch and launch-bind transactions.
+//! Physical device scope at the Store dispatch and launch-bind transactions.
 
 use super::finalize_tests::install_model_check;
 use super::retry_tests::{accept, db};
@@ -153,17 +153,33 @@ async fn s_g03_02_fresh_probe_after_cached_eligibility_blocks_dispatch_without_a
         .unwrap();
     let mut resolved: ResolvedJob = serde_json::from_str(&original).unwrap();
     let mut catalog = f.prepared.catalog.clone();
-    catalog
+    let model = catalog
         .models
         .get_mut(&resolved.selection.support_ref)
+        .unwrap();
+    model.test_only = false;
+    // Supply the managed binding and interpreter missing from the mesh-copy
+    // seed so eligibility reaches the physical-device probe under test.
+    model.adapter_entrypoint = Some(crate::domain::adapter_platform::AdapterEntrypoint {
+        module: "controlled_mesh".into(),
+        class_name: "MeshAdapter".into(),
+    });
+    model
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == resolved.selection.task_binding_id)
         .unwrap()
-        .test_only = false;
+        .task_shape = Some(crate::domain::adapter_platform::TaskShape::MeshPartSegmentation);
     let runtime = catalog
         .runtimes
         .get_mut(&resolved.selection.runtime_ref)
         .unwrap();
     runtime.test_only = false;
     runtime.declaration["execution_kind"] = json!("managed_python").into();
+    runtime.declaration["interpreter"] = json!({
+        "version":"3.11.9", "sha256":"3".repeat(64)
+    })
+    .into();
     runtime.realization = Some(serde_json::from_value(json!({
         "kind":"curated_bundle",
         "python_spec":{"version":"3.11.9","abi":"cp311","architecture":"x86_64-pc-windows-msvc","sha256":"3".repeat(64)},
@@ -206,6 +222,8 @@ async fn s_g03_02_fresh_probe_after_cached_eligibility_blocks_dispatch_without_a
     assert_eq!(monitor.refresh().await.probe_status, ProbeStatus::Ok);
     let host = HostSource::Live(monitor.clone());
     let scope = host.readiness_scope(&f.store).unwrap();
+    // The native seed's colon-delimited receipt is not a managed directory name.
+    resolved.readiness.runtime_realization = "controlled_managed_realization".into();
     let key = f.store.installation_hmac_key().unwrap();
     resolved.readiness.fingerprint = scope
         .fingerprint(&resolved.readiness.integrity_sha256, Some(&key))
@@ -235,10 +253,10 @@ async fn s_g03_02_fresh_probe_after_cached_eligibility_blocks_dispatch_without_a
     .unwrap();
     let store = Arc::new(f.store);
     let catalog = Arc::new(catalog);
-    let preparation = Arc::new(PreparationService::new(
+    let preparation = Arc::new(PreparationService::live(
         store.clone(),
         catalog.clone(),
-        host,
+        monitor.clone(),
     ));
     let source = ProductionAttemptSource::new(
         store.clone(),

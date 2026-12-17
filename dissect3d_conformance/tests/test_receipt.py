@@ -1,4 +1,4 @@
-"""Receipt shape and refusal controls for S-G02-01 and S-G02-04."""
+"""Qualification receipt shape and refusal checks."""
 
 import copy
 import json

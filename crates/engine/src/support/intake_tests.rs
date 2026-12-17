@@ -433,7 +433,7 @@ fn rejects_test_only_models_and_runtimes_that_the_controlled_loader_accepts() {
 
 #[test]
 fn selected_catalog_checks_the_entire_receipt_closure_before_returning() {
-    // S-G02-01 through the same pinned deployment loader as normal startup.
+    // Exercise evidence intake through the pinned deployment loader used at startup.
     let directory = tempfile::tempdir().unwrap();
     for (test_only, version, accepted) in [
         (false, "1.0", true),

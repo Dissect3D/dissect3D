@@ -54,6 +54,26 @@ use the existing `out_of_memory` and `device_lost` codes. Package adapters
 that import them with a host that exports them. [Pipe tests](../dissect3d_adapter_host/tests/test_adapter_failures.py)
 cover the failure phases and redaction.
 
+## Worker resolution limits
+
+The `d3d-worker/1` control frame limit is 65,536 bytes including the LF.
+The inherited effective parameters document has a separate 65,536-byte
+limit. Old or unknown engine–host pairs support up to 65,536 bytes in the
+inherited `ap-prepared-1.0` resolution document. Historical engines could
+write larger documents. Their Python readers refused files above 65,536
+bytes. Upgraded Python readers accept historical documents up to 1,048,576
+bytes. The supported limit for the historical pairing stays at 65,536 bytes.
+
+An upgraded engine allows up to 1,048,576 resolution bytes for a host whose
+sealed six-file closure SHA-256 matches its compatibility allowlist. The
+[file writer](../crates/engine/src/execution/attempt_files.rs) counts the
+serialized bytes before writing. Immediately before launch, the engine
+rechecks the selected installation, host closure and applicable limit.
+The [host load path](../dissect3d_adapter_host/host.py) uses the bounded
+[inherited file reader](../dissect3d_adapter_host/context.py). See the
+[engine recheck](../crates/engine/src/execution/production_source.rs) and
+[pair compatibility tests](../crates/engine/tests/worker_resolution_compatibility.rs).
+
 ## Local catalog selection
 
 At startup the engine looks for `catalog-pin.json` beside its executable.

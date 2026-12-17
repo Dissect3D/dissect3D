@@ -10,6 +10,7 @@ from uuid import uuid4
 
 VERSION = "d3d-worker/1"
 FRAME_BYTES = 65536
+RESOLUTION_BYTES = 1_048_576
 BUFFERED_FRAMES = 32
 
 

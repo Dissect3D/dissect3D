@@ -41,7 +41,12 @@ fn reference_restart_catalog(fixture: &Catalog) -> Catalog {
     model.declaration["assets"] = fixture.models[MODEL].declaration["assets"].clone();
     let runtime = catalog.runtimes.get_mut(REFERENCE_RUNTIME).unwrap();
     runtime.test_only = false;
-    runtime.realization = fixture.runtimes[RUNTIME].realization.clone();
+    let realization = fixture.runtimes[RUNTIME].realization.clone().unwrap();
+    runtime.declaration["interpreter"]["version"] =
+        dissect3d_api::DeclarationValue::String(realization.python_spec.version.clone());
+    runtime.declaration["interpreter"]["sha256"] =
+        dissect3d_api::DeclarationValue::String(realization.python_spec.sha256.clone());
+    runtime.realization = Some(realization);
     catalog
 }
 

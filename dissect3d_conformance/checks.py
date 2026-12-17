@@ -151,7 +151,7 @@ def _fallback_list(entries, max_bytes, *, allow_controls):
 
 
 def _effective_fallbacks(runtime):
-    """Mirror the catalog's source-specific validation and ordered fallback policy."""
+    """Select the ordered catalog policy and check part-set publishability."""
     realization = runtime.get("realization", {})
     if not isinstance(realization, dict):
         raise TargetError("invalid runtime realization")
@@ -160,7 +160,10 @@ def _effective_fallbacks(runtime):
                             allow_controls=False)
     if top and nested and top != nested:
         raise TargetError("conflicting declared CPU fallback lists")
-    return top or nested
+    effective = top or nested
+    if any(len(entry) > 128 for entry in effective):
+        raise TargetError("declared CPU fallback name exceeds 128 Unicode scalar values")
+    return effective
 
 
 def run_checks(run, selected):

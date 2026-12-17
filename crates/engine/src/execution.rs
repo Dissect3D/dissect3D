@@ -48,3 +48,6 @@ mod scheduler_tests;
 #[cfg(test)]
 #[path = "execution/supervisor_tests.rs"]
 pub(crate) mod supervisor_tests;
+#[cfg(test)]
+#[path = "execution/worker_resolution_pair_tests.rs"]
+mod worker_resolution_pair_tests;

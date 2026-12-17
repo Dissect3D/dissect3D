@@ -116,14 +116,10 @@ class FallbackPolicyTests(unittest.TestCase):
                 problems, _ = checks.inspect_declaration(self.target)
                 self.assertTrue(problems)
 
-    def test_preflight_preserves_source_specific_bounds(self):
+    def test_structural_fallback_bounds_remain_source_specific(self):
         legacy = ["\u00e9" * 2047 + "\r\n"] + ["another"] * 63
         nested = ["\u00e9" * 128] + ["another"] * 63
-        for fields in ({"declared_cpu_fallbacks": legacy},
-                       {"realization": {"declared_cpu_fallbacks": nested}}):
-            with self.subTest(source=next(iter(fields))):
-                self.target.runtime.update(fields)
-                problems, _ = checks.inspect_declaration(self.target)
-                self.assertEqual(problems, [])
-                for field in fields:
-                    self.target.runtime.pop(field)
+        self.assertEqual(checks._fallback_list(legacy, 4096, allow_controls=True), legacy)
+        self.target.runtime = {"realization": {"declared_cpu_fallbacks": nested}}
+        problems, _ = checks.inspect_declaration(self.target)
+        self.assertEqual(problems, [])

@@ -81,6 +81,35 @@ fn realization(target: Value) -> Value {
     })
 }
 
+#[test]
+fn compatibility_preserves_verbatim_identity_and_unicode_scalar_bounds() {
+    let catalog = catalog(
+        |runtime| {
+            runtime["realization"] = realization(json!({
+                "kind": "nvidia_cuda", "os": "windows", "arch": "x86_64"
+            }));
+        },
+        |_| {},
+    );
+    let mut runtime = catalog.runtimes.values().next().unwrap().clone();
+    runtime.declaration["interpreter"] = json!({"version": "3.11.9", "sha256": DIGEST}).into();
+    assert!(runtime.realized_interpreter_matches_declaration());
+    runtime.declaration["interpreter"]["version"] = json!("3.11.9 ").into();
+    assert!(!runtime.realized_interpreter_matches_declaration());
+    runtime.declaration["interpreter"]["version"] = json!("3.11.9").into();
+    runtime.declaration["interpreter"]["sha256"] = json!("0".repeat(64)).into();
+    assert!(!runtime.realized_interpreter_matches_declaration());
+    runtime.realization = None;
+    assert!(runtime.realized_interpreter_matches_declaration());
+
+    for character in ["a", "🙂"] {
+        for (count, valid) in [(0, false), (1, true), (128, true), (129, false)] {
+            runtime.declared_cpu_fallbacks = vec![character.repeat(count)];
+            assert_eq!(runtime.has_part_set_fallback_lengths(), valid);
+        }
+    }
+}
+
 fn closures(providers: &[(&str, &str)]) -> impl FnOnce(&mut Value) {
     let providers: Vec<(String, String)> = providers
         .iter()
