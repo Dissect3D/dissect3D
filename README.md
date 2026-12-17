@@ -64,7 +64,7 @@ On Linux (including WSL2) and macOS:
 scripts/verify-unix.sh
 ```
 
-On Windows, run the verifier from an independent PowerShell terminal outside a
+On Windows, run the full verifier from an independent PowerShell terminal outside a
 launcher Job Object. The verifier builds with Cargo and runs the test binaries
 directly so the detached engine can start with its required lifetime.
 
@@ -78,8 +78,11 @@ graphs. They also run the Python adapter-host, conformance and verifier suites.
 They fail on missing or empty suites and check for leftover files and processes.
 A surviving worker fixture whose ownership is uncertain fails the cleanup check.
 For isolated verification, use an absolute `CARGO_TARGET_DIR`
-on the host's native filesystem. A hosted Windows runner subject to a Job
-Object has the same limitation as a local launcher subject to one.
+on the host's native filesystem. The GitHub-hosted Windows job runs
+[`verify-windows-hosted.ps1`](scripts/verify-windows-hosted.ps1) for protected
+inputs, formatting, the workspace build, all three Clippy graphs, and API tests.
+Run the full verifier separately for native lifecycle, cleanup, and the other
+test suites.
 
 Run `python -B scripts/verify_protected_inputs.py` to check the protected bytes
 separately. The verifier scripts contain the commands and environment settings
