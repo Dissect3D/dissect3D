@@ -1,6 +1,5 @@
 //! Accelerator grants, resource policy and conservative memory arithmetic
-//! shared by the store and the resource services (FEAT-07a, Behaviour rules
-//! 2 and 3). Depends only on `dissect3d-api` and `std`.
+//! shared by the Store and resource services.
 use dissect3d_api::{AcceleratorKind, MemoryModel};
 use std::time::Instant;
 
@@ -13,9 +12,9 @@ pub(crate) struct DeviceGrant {
     pub(crate) memory_budget_bytes: Option<u64>,
 }
 
-/// A private, stable whole-GPU identity: `GPU-` and a lowercase UUID, as
-/// NVML reports it for a whole (non-MIG) device (FEAT-07b, CR-RM-01). It
-/// never reaches a client, diagnostic or worker message, so `Debug` redacts.
+/// Stable NVML identity of a whole GPU, encoded as `GPU-` and a lowercase
+/// UUID. `Debug` redacts it. The supervisor passes the expected CUDA device
+/// to the worker through its private start gate.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PhysicalDeviceId(String);
 
@@ -38,6 +37,14 @@ impl PhysicalDeviceId {
         Some(Self(format!("GPU-{}", uuid.to_ascii_lowercase())))
     }
 
+    pub(crate) fn parse_mps(raw: &str) -> Option<Self> {
+        let uuid = raw.strip_prefix("MPS-")?;
+        (uuid.len() == 32
+            && uuid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && uuid.bytes().any(|byte| byte != b'0'))
+        .then(|| Self(format!("MPS-{}", uuid.to_ascii_lowercase())))
+    }
+
     /// The canonical text, for the Store's private physical key only.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
@@ -50,8 +57,7 @@ impl std::fmt::Debug for PhysicalDeviceId {
     }
 }
 
-/// One validated observation of one device, read by its own probe child
-/// (FEAT-07b AC-01/02). Private evidence, never served.
+/// Private evidence from a dedicated probe child for one device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeviceSample {
     /// The device's current enumeration ordinal, such as `cuda:0`.
@@ -174,7 +180,7 @@ mod tests {
 
     #[test]
     fn effective_free_is_the_smaller_of_driver_free_and_untracked_total() {
-        // Contract example: total - tracked < driver_free.
+        // The reservation estimate is lower than the driver's free-memory reading.
         assert_eq!(
             effective_free_bytes(Some(25_757_220_864), Some(20_000_000_000), 8_000_000_000),
             Some(17_757_220_864)
@@ -223,7 +229,7 @@ mod tests {
             baseline - 60 * 1024 * 1024,
             4_000_000_000
         ));
-        // Stuck low (S-05 b) or only partly recovered.
+        // Stuck low or only partly recovered.
         assert!(!reclamation_converged(
             total,
             baseline,

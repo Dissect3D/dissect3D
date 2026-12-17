@@ -32,11 +32,15 @@ pub(super) const FIRST_INPUT_FD: u64 = 5;
 /// worker will see. A writable or non-regular descriptor is refused.
 pub(super) fn read_only_view(file: &File, index: usize) -> Result<(File, u64), PlatformError> {
     let fd = file.as_raw_fd();
-    // SAFETY: fcntl/fstat on a live descriptor borrowed from `file`.
+    // SAFETY: F_GETFL needs only the live descriptor borrowed from `file`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: A zero bit pattern is valid for every field of Linux libc::stat.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if flags < 0
         || flags & libc::O_ACCMODE != libc::O_RDONLY
+        // SAFETY: `file` owns the descriptor throughout the call and `stat`
+        // is live, aligned and writable. The next condition reads it only
+        // after fstat succeeds.
         || unsafe { libc::fstat(fd, &mut stat) } != 0
         || stat.st_mode & libc::S_IFMT != libc::S_IFREG
     {
@@ -90,6 +94,13 @@ impl Worker {
         let (worker_commands, to_worker) = pipe()?;
         let (from_worker, worker_reports) = pipe()?;
         let (diagnostics, worker_diagnostics) = pipe()?;
+        let (stdout, worker_stdout) = if command.split_diagnostics {
+            let (reader, writer) = pipe()?;
+            launch.arg(super::SPLIT_WORKER_DIAGNOSTICS);
+            (Some(reader), Some(writer))
+        } else {
+            (None, None)
+        };
         launch
             .arg(&command.executable)
             .args(&command.args)
@@ -103,6 +114,7 @@ impl Worker {
             worker_reports.as_raw_fd(),
             worker_diagnostics.as_raw_fd(),
         ];
+        sources.extend(worker_stdout.iter().map(|pipe| pipe.as_raw_fd()));
         sources.extend(inputs.iter().map(|input| input.as_raw_fd()));
         sources.extend(gate.iter().map(|gate| gate.as_raw_fd()));
         exec_linux::map_descriptor_list(&mut launch, &sources, 3)
@@ -118,6 +130,7 @@ impl Worker {
             worker_commands,
             worker_reports,
             worker_diagnostics,
+            worker_stdout,
             inputs,
             gate,
         ));
@@ -252,6 +265,7 @@ impl Worker {
             to_worker: File::from(to_worker),
             from_worker: File::from(from_worker),
             diagnostics: File::from(diagnostics),
+            stdout: stdout.map(File::from),
         };
         Ok((worker, identity, Some(guardian), channels))
     }

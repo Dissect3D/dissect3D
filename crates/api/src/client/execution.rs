@@ -1,24 +1,25 @@
 //! Negotiated execution client. Runtime route activation is engine-owned.
 use super::*;
 use crate::{
+    ATTEMPT_OBSERVATION_MAX_BYTES, AttemptObservation, AttemptObservationsAdvertisement,
     CancelResponse, ExecutionAcceptance, ExecutionCapability, ExecutionEngineInfo,
     ExecutionJobPage, ExecutionJobSnapshot, ExecutionRecord, ExecutionSubmissionBody, JOB_CONTRACT,
     JOB_CONTRACT_HEADER, decode_execution_json,
 };
 
 impl Client {
-    /// Non-failing `/v1/info` probe returning `ExecutionEngineInfo`.
+    /// Probe `/v1/info` before choosing a submission mode.
     ///
-    /// When `job_execution` is absent, returns `Ok(info)` with `job_execution: None`
-    /// so callers can select Stage 3 vs negotiated `we-0.1` mode without failing.
-    /// When `job_execution` is present, validates its contract and `dispatch_enabled`
-    /// consistency once.
+    /// If `job_execution` is absent, callers must still check for a compatible
+    /// `submission` capability before using queued-only mode. When present,
+    /// `we-0.1` must agree with `submission` on whether dispatch is enabled.
     pub async fn execution_info(&self) -> Result<ExecutionEngineInfo, ClientError> {
         let info: ExecutionEngineInfo = self.get_submission("/v1/info").await?;
         if info.core.api_version != API_VERSION
             || !info.core.required_features.is_empty()
             || info.core.installation_id != self.installation_id
             || info.core.instance_id != self.instance_id
+            || (info.core.resource_probe_status.is_some() && info.core.resources.is_some())
         {
             return Err(ClientError::Incompatible);
         }
@@ -114,6 +115,38 @@ impl Client {
     pub async fn execution_job(&self, id: &JobId) -> Result<ExecutionJobSnapshot, ClientError> {
         let cap = self.require_execution_capability("jobs.show").await?;
         self.execution_job_with(&cap, id).await
+    }
+
+    /// Read the creator-private wire object after negotiating observation support.
+    pub async fn execution_job_observation(
+        &self,
+        id: &JobId,
+    ) -> Result<Box<serde_json::value::RawValue>, ClientError> {
+        let info = self.info().await?;
+        if !info
+            .attempt_observations
+            .as_ref()
+            .is_some_and(AttemptObservationsAdvertisement::is_supported)
+        {
+            return Err(ClientError::Rejected(ErrorCode::OperationUnavailable));
+        }
+        let limit = self
+            .limits
+            .max_response_bytes
+            .min(ATTEMPT_OBSERVATION_MAX_BYTES);
+        let body = self
+            .get_execution_body(&format!("/v1/jobs/{}/observation", id.as_str()), limit)
+            .await?;
+        let decoded: AttemptObservation =
+            decode_execution_json(&body, limit).map_err(|_| ClientError::InvalidResponse)?;
+        if decoded.observation.as_ref().is_some_and(|launch| {
+            launch.job_id != *id
+                || launch.installation_id != self.installation_id
+                || launch.instance_id != self.instance_id
+        }) {
+            return Err(ClientError::InvalidResponse);
+        }
+        serde_json::from_slice(&body).map_err(|_| ClientError::InvalidResponse)
     }
 
     pub async fn execution_job_with(
@@ -233,6 +266,14 @@ impl Client {
     }
 
     async fn get_execution<T: ExecutionRecord>(&self, path: &str) -> Result<T, ClientError> {
+        let body = self
+            .get_execution_body(path, self.limits.max_response_bytes)
+            .await?;
+        decode_execution_json(&body, self.limits.max_response_bytes)
+            .map_err(|_| ClientError::InvalidResponse)
+    }
+
+    async fn get_execution_body(&self, path: &str, maximum: usize) -> Result<Vec<u8>, ClientError> {
         retry_safe_read(
             self.limits.read_attempts,
             self.limits.request_timeout,
@@ -246,7 +287,7 @@ impl Client {
                     .await
                     .map_err(|_| ClientError::Transport)?;
                 let status = response.status();
-                let body = read_bounded(response, self.limits.max_response_bytes).await?;
+                let body = read_bounded(response, maximum).await?;
                 if status != reqwest::StatusCode::OK {
                     let error: ApiError =
                         decode_json(&body).map_err(|_| ClientError::InvalidResponse)?;
@@ -255,8 +296,7 @@ impl Client {
                     }
                     return Err(ClientError::Rejected(error.error.code));
                 }
-                decode_execution_json(&body, self.limits.max_response_bytes)
-                    .map_err(|_| ClientError::InvalidResponse)
+                Ok(body)
             },
         )
         .await

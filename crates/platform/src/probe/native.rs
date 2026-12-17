@@ -53,7 +53,7 @@ impl Library {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
-        (!module.is_null()).then_some(Self(module))
+        (!module.is_null()).then(|| Self(module))
     }
 
     fn symbol(&self, name: &CStr) -> Option<*const c_void> {
@@ -67,6 +67,12 @@ impl Library {
 #[cfg(windows)]
 impl Drop for Library {
     fn drop(&mut self) {
+        // Catch a violated ownership invariant before calling the native API.
+        #[cfg(test)]
+        assert!(
+            !self.0.is_null(),
+            "driver library wrapper owns a null handle"
+        );
         // SAFETY: `self.0` came from a successful LoadLibraryExW and no
         // resolved symbol is used after the library is dropped.
         unsafe {
@@ -84,7 +90,7 @@ impl Library {
     fn open(path: &CStr) -> Option<Self> {
         // SAFETY: `path` is NUL-terminated; dlopen returns a handle or null.
         let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        (!handle.is_null()).then_some(Self(handle))
+        (!handle.is_null()).then(|| Self(handle))
     }
 
     fn symbol(&self, name: &CStr) -> Option<*const c_void> {
@@ -97,6 +103,12 @@ impl Library {
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl Drop for Library {
     fn drop(&mut self) {
+        // Catch a violated ownership invariant before calling the native API.
+        #[cfg(test)]
+        assert!(
+            !self.0.is_null(),
+            "driver library wrapper owns a null handle"
+        );
         // SAFETY: `self.0` came from a successful dlopen and no resolved
         // symbol is used after the library is dropped.
         unsafe {
@@ -140,6 +152,22 @@ mod nvml {
     type GetMemory = unsafe extern "C" fn(Device, *mut Memory) -> c_int;
     type GetUuid = unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int;
 
+    #[cfg(windows)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct PciInfo {
+        bus_id_legacy: [c_char; 16],
+        domain: c_uint,
+        bus: c_uint,
+        device: c_uint,
+        pci_device_id: c_uint,
+        pci_subsystem_id: c_uint,
+        bus_id: [c_char; 32],
+    }
+
+    #[cfg(windows)]
+    type GetPciInfo = unsafe extern "C" fn(Device, *mut PciInfo) -> c_int;
+
     const SUCCESS: c_int = 0;
     /// `NVML_DEVICE_NAME_V2_BUFFER_SIZE`.
     const NAME_BUFFER: usize = 96;
@@ -161,6 +189,8 @@ mod nvml {
         memory: GetMemory,
         /// Optional: a driver without it reports no physical identity.
         uuid: Option<GetUuid>,
+        #[cfg(windows)]
+        pci: Option<GetPciInfo>,
         _library: &'library Library,
     }
 
@@ -192,6 +222,9 @@ mod nvml {
                     ),
                     memory: std::mem::transmute::<*const c_void, GetMemory>(memory),
                     uuid: uuid.map(|uuid| std::mem::transmute::<*const c_void, GetUuid>(uuid)),
+                    #[cfg(windows)]
+                    pci: symbol(c"nvmlDeviceGetPciInfo_v3")
+                        .map(|pci| std::mem::transmute::<*const c_void, GetPciInfo>(pci)),
                     _library: library,
                 })
             }
@@ -240,6 +273,8 @@ mod nvml {
             return failed;
         }
         let driver = buffer_text(&driver);
+        #[cfg(windows)]
+        let os_build = windows_build();
         let mut devices = Vec::new();
         for index in 0..count.min(MAX_DEVICES) {
             let mut device: Device = std::ptr::null_mut();
@@ -260,6 +295,12 @@ mod nvml {
             }
             devices.push(NativeDeviceSnapshot {
                 physical_id: uuid(api, device),
+                #[cfg(windows)]
+                hardware_class: os_build
+                    .as_deref()
+                    .and_then(|build| hardware_class(api, device, build)),
+                #[cfg(not(windows))]
+                hardware_class: None,
                 device_id: format!("cuda:{index}"),
                 accelerator_kind: "cuda",
                 name: buffer_text(&name),
@@ -288,6 +329,78 @@ mod nvml {
             return None;
         }
         Some(buffer_text(&text)).filter(|text| !text.is_empty())
+    }
+
+    #[cfg(windows)]
+    fn hardware_class(
+        api: &Api<'_>,
+        device: Device,
+        os_build: &str,
+    ) -> Option<crate::probe::NativeHardwareClass> {
+        let read = api.pci?;
+        let mut pci = PciInfo::default();
+        // SAFETY: device is live under the caller's NVML initialization and
+        // pci has the layout and size expected by nvmlDeviceGetPciInfo_v3.
+        if unsafe { read(device, &mut pci) } != SUCCESS {
+            return None;
+        }
+        let vendor = pci.pci_device_id as u16;
+        let model = (pci.pci_device_id >> 16) as u16;
+        (vendor != 0 && model != 0 && pci.pci_subsystem_id != 0).then(|| {
+            crate::probe::NativeHardwareClass::Cuda {
+                os_build: os_build.to_owned(),
+                pci_vendor_id: vendor,
+                pci_device_id: model,
+                pci_subsystem_id: pci.pci_subsystem_id,
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn windows_build() -> Option<String> {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+            RegGetValueW,
+        };
+        use windows_sys::core::w;
+        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        let mut build = [0u16; 16];
+        let mut build_size = size_of_val(&build) as u32;
+        let mut revision = 0u32;
+        let mut revision_size = size_of_val(&revision) as u32;
+        // SAFETY: Both calls use predefined HKLM, NUL-terminated names and
+        // writable buffers of the passed byte sizes. No handle is retained.
+        let (build_result, revision_result) = unsafe {
+            (
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key,
+                    w!("CurrentBuildNumber"),
+                    RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                    std::ptr::null_mut(),
+                    build.as_mut_ptr().cast(),
+                    &mut build_size,
+                ),
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key,
+                    w!("UBR"),
+                    RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                    std::ptr::null_mut(),
+                    (&mut revision as *mut u32).cast(),
+                    &mut revision_size,
+                ),
+            )
+        };
+        if build_result != 0 || revision_result != 0 || revision_size != 4 {
+            return None;
+        }
+        let end = build.iter().position(|&unit| unit == 0)?;
+        let build = String::from_utf16(&build[..end])
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+        Some(format!("{build}.{revision}"))
     }
 }
 
@@ -343,6 +456,26 @@ mod metal {
         }
         let text = CStr::from_bytes_until_nul(&buffer[..length.min(buffer.len())]).ok()?;
         Some(text.to_string_lossy().trim().to_owned())
+    }
+
+    fn integrated_gpu_identity() -> Option<String> {
+        use std::fmt::Write;
+        let mut uuid = [0u8; 16];
+        let timeout = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        // SAFETY: gethostuuid writes exactly one UUID into uuid, and reads
+        // the valid relative timeout. Only called for the built-in GPU.
+        let result = unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &timeout) };
+        if result != 0 || uuid == [0; 16] {
+            return None;
+        }
+        let mut identity = String::from("MPS-");
+        for byte in uuid {
+            write!(identity, "{byte:02x}").ok()?;
+        }
+        Some(identity)
     }
 
     pub(super) fn detect() -> NativeProbeSnapshot {
@@ -417,7 +550,17 @@ mod metal {
             pop(pool);
         }
         NativeProbeSnapshot::Ok(vec![NativeDeviceSnapshot {
-            physical_id: None,
+            // On Apple Silicon the system default GPU is integrated in the
+            // SoC. Its host hardware UUID is stable across engine restarts.
+            physical_id: integrated_gpu_identity(),
+            hardware_class: sysctl_text(c"kern.osversion")
+                .zip(sysctl_text(c"machdep.cpu.brand_string"))
+                .map(
+                    |(os_build, soc_model)| super::super::NativeHardwareClass::Mps {
+                        os_build,
+                        soc_model,
+                    },
+                ),
             device_id: "mps:0".into(),
             accelerator_kind: "mps",
             name,
@@ -431,3 +574,18 @@ mod metal {
         }])
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+#[path = "native_loader_regressions.rs"]
+mod tests;
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[path = "native_mps_regressions.rs"]
+mod mps_regressions;

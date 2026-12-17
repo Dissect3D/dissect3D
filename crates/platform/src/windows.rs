@@ -415,7 +415,7 @@ pub(crate) fn open_directory_chain(path: &Path, create: bool) -> Result<Vec<File
     let mut current = PathBuf::new();
     let mut directories = Vec::new();
     // Only a directory created by this call is engine-owned; every
-    // pre-existing ancestor above the root is external (DS-G04 step 4).
+    // pre-existing ancestor above the root is external.
     let mut parent_owned = false;
     for component in path.components() {
         match component {
@@ -580,7 +580,7 @@ fn validate_regular_file(file: &File) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Open a user-selected secret file (FEAT-08a C-06) without following a
+/// Open a user-selected acquisition secret file without following a
 /// final reparse point. A reparse point or directory is `InvalidPath`; extra
 /// links or anything but the owner-only DACL is `InvalidFile`.
 pub(crate) fn open_private_secret(path: &Path) -> Result<File, PlatformError> {
@@ -761,7 +761,7 @@ pub(crate) fn validate_filesystem(path: &Path) -> Result<(), PlatformError> {
     refuse_cloud_sync_root(path)
 }
 
-/// DS-G04 step 5: only local fixed NTFS is a supported durable root. ReFS,
+/// Only local fixed NTFS is a supported durable root. ReFS,
 /// FAT, exFAT and every other reported name are refused.
 fn supported_filesystem_name(name: &[u16]) -> bool {
     let length = name
@@ -828,7 +828,7 @@ fn refuse_cloud_sync_root(path: &Path) -> Result<(), PlatformError> {
 }
 
 /// The only `CfGetSyncRootInfoByPath` failures that mean "not a sync root",
-/// as recorded in the DS-G04 decision (observed 2026-11-23):
+/// observed on Windows on 2026-11-23.
 /// ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT for an ordinary folder and
 /// ERROR_INVALID_FUNCTION on a volume with no cloud filter attached.
 const NOT_A_SYNC_ROOT: [u32; 2] = [
@@ -1010,7 +1010,7 @@ pub(crate) fn write_atomic(
 }
 
 // ---------------------------------------------------------------------------
-// Namespace durability protocol (DS-G04 decision, 2026-11-23).
+// Namespace durability protocol for engine-owned roots.
 //
 // 1. File data: FlushFileBuffers on the file before it becomes visible.
 // 2. Publication: MoveFileExW(MOVEFILE_WRITE_THROUGH) without
@@ -1456,8 +1456,9 @@ pub(crate) fn open_installation_directory(
     let depth =
         crate::preparation_files::installation_depth(&parts).ok_or(PlatformError::InvalidPath)?;
     let realization = RelativePath::parse(parts[..depth].join("/"))?;
-    let (mut path, name) = open_relative_parent(root, &realization, false)?;
-    path.push(name);
+    let (parent, name) = open_relative_parent(root, &realization, false)?;
+    // Publishing under the model identity can put sealed descendants beyond MAX_PATH.
+    let mut path = verbatim(&parent.join(name))?;
     let (realization, _) = open_directory(&path, false, true)?;
     validate_owner_acl(&realization, true, OwnerAclAccess::Sealed)?;
     let mut held = vec![realization];
@@ -1697,7 +1698,7 @@ fn validate_replace_target(path: &Path) -> Result<(), PlatformError> {
 
 /// Verbatim (`\\?\` prefixed) form of a checked drive-letter path, so the final names are
 /// used exactly as listed. Other prefixes are refused.
-fn verbatim(path: &Path) -> Result<PathBuf, PlatformError> {
+pub(crate) fn verbatim(path: &Path) -> Result<PathBuf, PlatformError> {
     use std::path::Prefix;
     let mut result = std::ffi::OsString::new();
     for component in path.components() {
@@ -1889,8 +1890,8 @@ pub(crate) fn open_attempt_file(path: &Path) -> Result<(File, u64, u64, u64), Pl
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_TYPE_DISK, GetFileType, SECURITY_IDENTIFICATION,
     };
-    // SECURITY_IDENTIFICATION and the disk-type check: a planted pipe cannot
-    // impersonate or stall (reference: codex exec-server regular_file.rs).
+    // SECURITY_IDENTIFICATION limits impersonation if the name is a pipe.
+    // Check the disk file type before reading so a pipe cannot stall capture.
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)

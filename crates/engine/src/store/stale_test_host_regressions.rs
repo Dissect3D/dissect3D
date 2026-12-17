@@ -1,7 +1,7 @@
-//! WE-P11.3 (2026-12-02): `execution_restart_tests` failed with "host exited
+//! `execution_restart_tests` failed with "host exited
 //! at startup" when `execution_test_host` was older than the lib test binary.
 //! `cargo test --lib` rebuilds the test binary but never the examples, and
-//! `build.rs` binds every engine file into the r2 build closure, so the stale
+//! `build.rs` binds every engine file into the fixture worker build closure, so the stale
 //! host refused the freshly prepared package (`fixture_integrity_failed`,
 //! reproduced on Darwin arm64). The harness now detects the stale host before
 //! launch and reports it as BLOCKED with the rebuild command.

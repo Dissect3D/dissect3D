@@ -62,8 +62,8 @@ fn authorization_record_survives_reload_and_success_without_touching_credentials
         .unwrap();
     assert_eq!(complete.state, "complete");
     assert_eq!(complete.authorization_id, pending.authorization_id);
-    // 2026-11-17 confirmed rule D: only a non-active credential for another
-    // client is refused; an active one supersedes (see recovery tests).
+    // A non-active credential for a different client cannot recover this
+    // record. The recovery tests cover supersession by an active credential.
     let wrong = ClientId::parse("cli_33333333333333333333333333333333").unwrap();
     for state in ["pending", "revoked"] {
         assert!(matches!(

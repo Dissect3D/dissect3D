@@ -154,8 +154,8 @@ pub(super) fn authorize(
     })
 }
 
-/// Persist `resource-management-v1` for a proven same-client credential
-/// (C-03). Its `authorization_id` namespace is shared with `execution-v1`,
+/// Persist `resource-management-v1` for a proven same-client credential.
+/// Its `authorization_id` namespace is shared with `execution-v1`,
 /// and a replay must match both the client and the policy.
 pub(super) fn authorize_resource_management(
     db: &mut Connection,
@@ -303,7 +303,7 @@ impl Store {
         self.request(|reply| Command::AuthorizeExecution(request, reply))
     }
 
-    /// Native `authorize_resource_management` (C-03): adds `models.unload`.
+    /// Add the `models.unload` grant through native reauthorization.
     pub(crate) fn authorize_resource_management(
         &self,
         request: VerifiedAuthorization,

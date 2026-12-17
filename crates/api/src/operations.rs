@@ -1,8 +1,7 @@
-//! `models.unload` maintenance operation records (FEAT-07a C-03, CR-OP-01).
+//! `models.unload` maintenance operation records.
 //!
-//! The existing `OperationTarget`, `OperationReceipt` and `OperationSnapshot`
-//! stay unchanged for `engine.shutdown`; these records share the same JSON
-//! envelope with a closed, internally tagged target.
+//! Maintenance and `engine.shutdown` records share a JSON envelope. The
+//! maintenance target accepts only its declared variants and fields.
 use serde::{Deserialize, Serialize};
 
 use crate::{OperationId, OperationState, TimestampMs};

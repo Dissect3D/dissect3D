@@ -1,6 +1,5 @@
-//! Barrier-order tests for the Windows namespace-durability protocol
-//! (DS-G04 decision 2026-11-23). Each assertion names the exact barriers so
-//! disabling one barrier, or adding an external-ancestor flush, fails a test.
+//! Tests for the order of Windows namespace-durability barriers. Each check
+//! requires the exact barriers and rejects a flush above the retained root.
 use super::*;
 use crate::RootPurpose;
 use std::path::{Path, PathBuf};
@@ -140,8 +139,8 @@ fn root_creation_flushes_its_writable_external_parent_exactly_once() {
 
 #[test]
 fn a_protected_external_parent_is_skipped_rather_than_failing_the_root() {
-    // Standard users receive ERROR_ACCESS_DENIED opening `C:\` for writing
-    // (the 2026-11-06 full-chain finding). That is not a failed barrier.
+    // Standard users receive ERROR_ACCESS_DENIED opening `C:\` for writing.
+    // The mutation does not require a flush outside the retained root.
     take_barriers();
     assert_eq!(flush_external_parent_if_writable(Path::new(r"C:\")), Ok(()));
     let barriers = take_barriers();
@@ -276,8 +275,8 @@ fn only_ntfs_is_a_supported_filesystem_name() {
 
 #[test]
 fn sync_root_status_fails_closed_except_for_the_recorded_codes() {
-    // DS-G04 (2026-11-23) records exactly these "not a sync root" results:
-    // ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT and ERROR_INVALID_FUNCTION.
+    // Treat only ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT and
+    // ERROR_INVALID_FUNCTION as evidence that the path is outside a sync root.
     assert_eq!(NOT_A_SYNC_ROOT, [390, 1]);
     for status in [0x8007_0186_u32 as i32, 0x8007_0001_u32 as i32] {
         assert_eq!(classify_sync_root_status(status), Ok(()), "{status:#x}");

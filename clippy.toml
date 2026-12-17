@@ -1,5 +1,4 @@
-# Clippy configuration for the codex-derived lint guardrails denied in the
-# root Cargo.toml [workspace.lints.clippy] table.
+# Configuration for lints denied by [workspace.lints.clippy] in Cargo.toml.
 
 allow-expect-in-tests = true
 allow-unwrap-in-tests = true

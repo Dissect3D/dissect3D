@@ -1,4 +1,4 @@
-//! Test-support receipt and worker gates for the FEAT-06a S-17 native
+//! Test-support receipt and worker gates for the native
 //! witness driver (`execution_test_host --native-witness-gates`).
 //!
 //! The receipt gate holds the HTTP reply of a successful `POST /v1/jobs`
@@ -127,6 +127,17 @@ impl<A: AttemptSource> AttemptSource for WorkerGated<A> {
 
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility {
         self.inner.eligibility(candidate)
+    }
+
+    fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
+        self.inner.dispatch_host()
+    }
+
+    fn queued_eligibility(
+        &self,
+        candidate: &QueuedCandidate,
+    ) -> crate::execution::scheduler::QueueEligibility {
+        self.inner.queued_eligibility(candidate)
     }
 
     fn dispatch_eligibility(

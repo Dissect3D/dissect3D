@@ -1,4 +1,4 @@
-//! Guard (2026-11-26, Stage B F3): production engine startup must leave
+//! Production engine startup must leave
 //! child-exit reaping to direct `waitpid` callers. A process-wide SIGCHLD
 //! reaper (tokio's process driver is one) makes the Darwin guardian launch
 //! refuse every worker, so a future production use would silently disable

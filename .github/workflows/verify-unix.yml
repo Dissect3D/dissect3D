@@ -1,0 +1,61 @@
+name: Unix verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-unix:
+    name: Hosted ${{ matrix.host }}
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-15]
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Select the native interpreter for the macOS census fixture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          # A CPython framework launcher can replace itself and argv[0]
+          # while retaining the launcher path in sys.executable.
+          argv0 = Path(sys.orig_argv[0])
+          executable = (argv0 if argv0.is_absolute() else Path(sys.executable)).resolve(strict=True)
+          reported = subprocess.check_output(
+              [str(executable), "-B", "-s", "-S", "-c",
+               "import sys; print(sys.orig_argv[0]); print(sys.executable)"],
+              text=True, timeout=10,
+          ).splitlines()
+          if reported != [str(executable), str(executable)]:
+              raise SystemExit("macOS census fixture requires a direct Python executable")
+          print(f"Using macOS census interpreter {executable}", file=sys.stderr)
+          print(f"DISSECT3D_CENSUS_PYTHON={executable}")
+          PY
+
+      - name: Run Dissect3D verifier
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/d3d-target"
+          scripts/verify-unix.sh 2>&1 | tee "$RUNNER_TEMP/verification.log"
+
+      - name: Upload verification receipt
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: ${{ matrix.host }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verification.log
+          if-no-files-found: error

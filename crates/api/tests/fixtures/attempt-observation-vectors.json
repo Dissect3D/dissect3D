@@ -1,0 +1,1353 @@
+{
+  "valid": {
+    "cuda": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "mps": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "apple_mps",
+          "os": "macos",
+          "os_build": "24G830",
+          "arch": "aarch64",
+          "soc_model": "Apple M1"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "without_host_scope": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": null,
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "not_launched": {
+      "observation_version": "1.0",
+      "available": false,
+      "unavailable_reason": "not_launched",
+      "observation": null
+    },
+    "in_progress": {
+      "observation_version": "1.0",
+      "available": false,
+      "unavailable_reason": "in_progress",
+      "observation": null
+    },
+    "not_retained": {
+      "observation_version": "1.0",
+      "available": false,
+      "unavailable_reason": "not_retained",
+      "observation": null
+    },
+    "fault": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": null,
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": false,
+          "evidence_kind": "fault"
+        },
+        "complete": false
+      }
+    },
+    "pending": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": null,
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": false,
+          "evidence_kind": "pending"
+        },
+        "complete": false
+      }
+    }
+  },
+  "invalid": {
+    "unsupported_version": {
+      "observation_version": "2.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "exclusive_shape": {
+      "observation_version": "1.0",
+      "available": false,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "native_proof_mismatch": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": false,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "private_pid": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true,
+        "pid": 123
+      }
+    },
+    "private_path": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true,
+        "path": "engine/private"
+      }
+    },
+    "private_gpu_uuid": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de",
+          "physical_uuid": "GPU-1"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "wrong_arch": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "aarch64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "driver_whitespace": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0\n",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "bad_pci_word": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x1680"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "empty_driver": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "duplicate_assets": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "1111111111111111111111111111111111111111111111111111111111111111"
+          ],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "dot_name": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "..",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "invalid_task_version": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "01.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "bad_reference": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test/cpu@1.0",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "private_environment": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true,
+            "HF_TOKEN": "secret"
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "overflow_connection_count": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 4294967296
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "uppercase_digest": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "offline_guard": {
+          "guard_scope": "in_process_python_socket_connect",
+          "environment": {
+            "HF_HUB_OFFLINE": true,
+            "TRANSFORMERS_OFFLINE": true,
+            "DISSECT3D_OFFLINE_MODE": true,
+            "DISSECT3D_NETWORK_DENIED": true
+          },
+          "intercepted_python_connections": 0
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "missing_required_nullable_guard": {
+      "observation_version": "1.0",
+      "available": true,
+      "unavailable_reason": null,
+      "observation": {
+        "installation_id": "ins_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "instance_id": "eng_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "job_id": "job_cccccccccccccccccccccccccccccccc",
+        "attempt_id": "att_dddddddddddddddddddddddddddddddd",
+        "launch_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "candidate_identity": {
+          "catalog_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+          "support_ref": "test.mesh-copy@fixture-r1",
+          "support_doc_sha256": "059e35f8e72bf155f2114524f18afc2e0882a12359f7472510aa8ec8a2ead2c1",
+          "runtime_ref": "test.cpu@fixture-r1",
+          "runtime_doc_sha256": "dfe6fe1953b2ba8d79e3b578252504b68e146f6b772e9661359ef7b556929443",
+          "variant": "fixture",
+          "task_id": "dissect3d.test.mesh-copy",
+          "task_version": "1.0",
+          "adapter": {
+            "id": "test.adapter",
+            "revision": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "interface_version": "1.0"
+          },
+          "asset_digests": [],
+          "runtime_component_digests": [
+            "3333333333333333333333333333333333333333333333333333333333333333"
+          ],
+          "worker_build_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "host_scope": {
+          "accelerator_kind": "nvidia_cuda",
+          "os": "windows",
+          "os_build": "19045",
+          "arch": "x86_64",
+          "driver_version": "552.0",
+          "pci_vendor_id": "0x10de",
+          "pci_device_id": "0x2684",
+          "pci_subsystem_id": "0x168010de"
+        },
+        "cancel_acknowledged": false,
+        "native_cleanup": {
+          "confirmed": true,
+          "evidence_kind": "live_termination"
+        },
+        "complete": true
+      }
+    },
+    "missing_required_nullable_reason": {
+      "observation_version": "1.0",
+      "available": false,
+      "observation": null
+    }
+  }
+}

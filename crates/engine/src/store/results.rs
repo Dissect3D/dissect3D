@@ -1,9 +1,8 @@
-//! Store-owned result metadata and accounting (RP-P02/1, /5, /6).
+//! Store-owned result metadata and accounting.
 //!
-//! Private seams only: no public read, no commit and no dispatch use them yet
-//! (RP-P03/RP-P04/WE-P06). Every charge is taken in the same transaction that
-//! records the identities and exact file rows, before any byte is written, and
-//! is released only when the caller reports durable deletion of every file.
+//! Publication charges space in the same transaction that records identities
+//! and file rows, before staging files. The Store releases the charge after
+//! the caller reports durable deletion of every file.
 //! A reference lookup that fails is reported as an error, never as absence.
 use super::*;
 use crate::domain::publication_policy::{
@@ -43,7 +42,7 @@ pub(crate) struct PublicationReservation {
     pub(crate) publication_id: String,
     pub(crate) job_id: String,
     pub(crate) attempt_id: String,
-    /// Which publication's caps this allocation is held to (`CR-SM-02`).
+    /// Which publication's caps this allocation uses.
     pub(crate) limits_mode: PublicationLimitsMode,
     pub(crate) files: Vec<ReservedFile>,
     /// Observed by the caller just before the request, as for input uploads.
@@ -58,7 +57,7 @@ pub(crate) struct ReclaimBatch {
     pub(crate) released_bytes: u64,
 }
 
-/// Truthful, store-wide publication usage (RP-005 storage reads build on it).
+/// Store-wide publication usage for storage reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResultUsage {
     /// Charged until published or durably reclaimed (includes orphans).
@@ -249,7 +248,7 @@ pub(crate) fn reserve(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| CoreError::StoreUnavailable)?;
     // Only the attempt that currently runs this job may allocate: a canceled,
-    // finished or interrupted attempt can never publish (RP-003).
+    // finished or interrupted attempt can never publish.
     let running: i64 = tx
         .query_row(
             "SELECT count(*) FROM job_attempts a JOIN job_execution e USING(job_id)

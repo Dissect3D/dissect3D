@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dissect3d:adapter-platform:attempt-observation:1.0",
+  "title": "Dissect3D Production Attempt Launch Observation (observation_version 1.0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "observation_version",
+    "available",
+    "unavailable_reason",
+    "observation"
+  ],
+  "properties": {
+    "observation_version": {
+      "const": "1.0"
+    },
+    "available": {
+      "type": "boolean"
+    },
+    "unavailable_reason": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "enum": ["not_launched", "in_progress", "not_retained"]
+        }
+      ]
+    },
+    "observation": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/LaunchObservation" }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "available": { "const": true },
+        "unavailable_reason": { "type": "null" },
+        "observation": { "$ref": "#/$defs/LaunchObservation" }
+      }
+    },
+    {
+      "properties": {
+        "available": { "const": false },
+        "unavailable_reason": {
+          "type": "string",
+          "enum": ["not_launched", "in_progress", "not_retained"]
+        },
+        "observation": { "type": "null" }
+      }
+    }
+  ],
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "BoundedName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "not": { "enum": [".", ".."] }
+    },
+    "ReleaseRef": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 257,
+      "pattern": "^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$"
+    },
+    "MajorMinor": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})$"
+    },
+    "AdapterIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "revision", "sha256", "interface_version"],
+      "properties": {
+        "id": { "$ref": "#/$defs/BoundedName" },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "interface_version": { "$ref": "#/$defs/BoundedName" }
+      }
+    },
+    "CandidateIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "catalog_revision",
+        "support_ref",
+        "support_doc_sha256",
+        "runtime_ref",
+        "runtime_doc_sha256",
+        "variant",
+        "task_id",
+        "task_version",
+        "adapter",
+        "asset_digests",
+        "runtime_component_digests",
+        "worker_build_sha256"
+      ],
+      "properties": {
+        "catalog_revision": { "$ref": "#/$defs/Sha256Hex" },
+        "support_ref": { "$ref": "#/$defs/ReleaseRef" },
+        "support_doc_sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "runtime_ref": { "$ref": "#/$defs/ReleaseRef" },
+        "runtime_doc_sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "variant": { "$ref": "#/$defs/BoundedName" },
+        "task_id": { "$ref": "#/$defs/BoundedName" },
+        "task_version": { "$ref": "#/$defs/MajorMinor" },
+        "adapter": { "$ref": "#/$defs/AdapterIdentity" },
+        "asset_digests": {
+          "type": "array",
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/Sha256Hex" }
+        },
+        "runtime_component_digests": {
+          "type": "array",
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/Sha256Hex" }
+        },
+        "worker_build_sha256": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "HostScopeNvidiaCuda": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accelerator_kind",
+        "os",
+        "os_build",
+        "arch",
+        "driver_version",
+        "pci_vendor_id",
+        "pci_device_id",
+        "pci_subsystem_id"
+      ],
+      "properties": {
+        "accelerator_kind": { "const": "nvidia_cuda" },
+        "os": { "const": "windows" },
+        "os_build": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "arch": { "const": "x86_64" },
+        "driver_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[0-9]+(?:\\.[0-9]+)*$"
+        },
+        "pci_vendor_id": { "type": "string", "pattern": "^0x[0-9a-fA-F]{4}$" },
+        "pci_device_id": { "type": "string", "pattern": "^0x[0-9a-fA-F]{4}$" },
+        "pci_subsystem_id": { "type": "string", "pattern": "^0x[0-9a-fA-F]{8}$" }
+      }
+    },
+    "HostScopeAppleMps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accelerator_kind",
+        "os",
+        "os_build",
+        "arch",
+        "soc_model"
+      ],
+      "properties": {
+        "accelerator_kind": { "const": "apple_mps" },
+        "os": { "const": "macos" },
+        "os_build": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "arch": { "const": "aarch64" },
+        "soc_model": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "OfflineGuardEnvironment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "DISSECT3D_OFFLINE_MODE",
+        "DISSECT3D_NETWORK_DENIED"
+      ],
+      "properties": {
+        "HF_HUB_OFFLINE": { "type": "boolean" },
+        "TRANSFORMERS_OFFLINE": { "type": "boolean" },
+        "DISSECT3D_OFFLINE_MODE": { "type": "boolean" },
+        "DISSECT3D_NETWORK_DENIED": { "type": "boolean" }
+      }
+    },
+    "OfflineGuardObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "guard_scope",
+        "environment",
+        "intercepted_python_connections"
+      ],
+      "properties": {
+        "guard_scope": { "const": "in_process_python_socket_connect" },
+        "environment": { "$ref": "#/$defs/OfflineGuardEnvironment" },
+        "intercepted_python_connections": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "NativeCleanupObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["confirmed", "evidence_kind"],
+      "properties": {
+        "confirmed": { "type": "boolean" },
+        "evidence_kind": {
+          "type": "string",
+          "enum": ["live_termination", "fault", "pending"]
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "confirmed": { "const": true },
+            "evidence_kind": { "const": "live_termination" }
+          }
+        },
+        {
+          "properties": {
+            "confirmed": { "const": false },
+            "evidence_kind": { "enum": ["fault", "pending"] }
+          }
+        }
+      ]
+    },
+    "LaunchObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "installation_id",
+        "instance_id",
+        "job_id",
+        "attempt_id",
+        "launch_id",
+        "candidate_identity",
+        "host_scope",
+        "offline_guard",
+        "cancel_acknowledged",
+        "native_cleanup",
+        "complete"
+      ],
+      "properties": {
+        "installation_id": {
+          "type": "string",
+          "pattern": "^ins_[0-9a-f]{32}$"
+        },
+        "instance_id": {
+          "type": "string",
+          "pattern": "^eng_[0-9a-f]{32}$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[0-9a-f]{32}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^att_[0-9a-f]{32}$"
+        },
+        "launch_id": { "$ref": "#/$defs/Sha256Hex" },
+        "candidate_identity": { "$ref": "#/$defs/CandidateIdentity" },
+        "host_scope": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/HostScopeNvidiaCuda" },
+            { "$ref": "#/$defs/HostScopeAppleMps" }
+          ]
+        },
+        "offline_guard": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/OfflineGuardObservation" }
+          ]
+        },
+        "cancel_acknowledged": { "type": "boolean" },
+        "native_cleanup": { "$ref": "#/$defs/NativeCleanupObservation" },
+        "complete": { "type": "boolean" }
+      }
+    }
+  }
+}

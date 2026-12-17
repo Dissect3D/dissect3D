@@ -1,23 +1,22 @@
-//! WE-P07/4: engine death at named execution points, then restart.
+//! Restart after abrupt engine exit at named execution boundaries.
 //!
 //! The child is this test executable hosting the engine's execution side: the
-//! real Store, the real controller and real contained r2 workers (guardian on
+//! real Store, the controller and contained fixture workers (guardian on
 //! Linux). It stops at one named point, the parent SIGKILLs it, then reopens
 //! the Store exactly as restart does and runs restart reconciliation before
 //! any dispatch. The explicit host binary covers death during execution and
-//! signal shutdown (`execution_restart_tests`). Evidence is the host it ran on
-//! (WSL2/ext4 here); it is not native acceptance on another platform.
+//! signal shutdown (`execution_restart_tests`).
 //!
-//! RP-P07 (`RP-S06` real-engine host repeat): the same host also dies at each
+//! The same host also dies at each
 //! durable publication boundary of `publication_crash_tests`, with publication
 //! driven by the real controller after a real worker's candidate. They live
 //! here, not in their own module, because they reuse this harness's compiled
-//! controller: the r2 worker is this test executable, and keeping it compact
+//! controller: the worker is this test executable, and keeping it compact
 //! avoids bloating the fixture's self-verified worker binary.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,
@@ -563,7 +562,7 @@ fn death_during_shutdown_records_the_shutdown_and_settles_the_worker() {
     assert!(restarted.waiting_dispatched);
 }
 
-/// RP-S06 after a death at publication `point`: restart settles the dead
+/// Restart after a death at publication `point` settles the dead
 /// tree, only a committed success survives as success (exact identity and
 /// bytes), nothing else is salvaged or published, and reclamation takes only
 /// orphans of terminal work without a result.

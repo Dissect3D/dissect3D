@@ -1,5 +1,5 @@
-//! Public HTTP + typed Client integration tests for `RP-P04` result/storage
-//! capability advertisement, grant enforcement, and transport hardening.
+//! Public HTTP and typed client tests for result and storage capabilities,
+//! grant enforcement and transport hardening.
 
 use dissect3d_api::{
     Client, ClientError, ClientId, ClientLimits, ConnectionMaterial, EnrollmentId, ErrorCode,

@@ -1,9 +1,9 @@
-//! Supplementary WE-P02 regressions; these do not activate engine dispatch.
+//! Native worker containment tests that launch workers directly.
 #![cfg_attr(
     any(windows, target_os = "linux"),
     expect(
         clippy::unwrap_used,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+        reason = "invalid fixtures or failed setup must fail the integration test"
     )
 )]
 #![cfg(any(windows, target_os = "linux"))]
@@ -77,12 +77,11 @@ fn worker_child() {
     if let Ok(handle) = std::env::var("D3D_FORBIDDEN_HANDLE") {
         let handle = handle.parse::<usize>().unwrap() as *mut std::ffi::c_void;
         let leaked = windows_file_identity(handle) == std::env::var("D3D_FORBIDDEN_FILE_ID").ok();
-        let root = std::env::var_os("D3D_HANDLE_CHECK_ROOT").unwrap();
-        std::fs::write(
-            std::path::Path::new(&root).join("handle-check"),
-            if leaked { b"leaked" } else { b"sealed" },
-        )
-        .unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("D3D_HANDLE_CHECK_ROOT").unwrap());
+        let marker = root.join("handle-check.tmp");
+        std::fs::write(&marker, if leaked { b"leaked" } else { b"sealed" }).unwrap();
+        // Publish only after the write has finished and closed the file.
+        std::fs::rename(marker, root.join("handle-check")).unwrap();
     }
     if let Some(root) = std::env::var_os("D3D_WORKER_TREE") {
         let root = std::path::PathBuf::from(root);
@@ -212,8 +211,8 @@ fn input_worker(root: std::path::PathBuf) -> ! {
     }
 }
 
-/// Worker side of the start-gate checks (FEAT-07b T-02): wait at the gate
-/// before any other work, then report what it delivered.
+/// The test worker waits at the start gate before doing other work, then
+/// reports the value it received.
 fn gate_worker(root: std::path::PathBuf) -> ! {
     let outcome = match dissect3d_platform::worker_wait_start_gate() {
         Ok(Some(opened)) => format!("opened device={}", opened.expected_device().unwrap_or("-")),
@@ -394,8 +393,21 @@ fn echo_command() -> WorkerCommand {
 
 #[test]
 fn private_control_channel_is_separate_from_diagnostics() {
+    check_worker_diagnostics(false);
+}
+
+#[test]
+fn worker_diagnostics_can_separate_stdout_and_stderr() {
+    check_worker_diagnostics(true);
+}
+
+fn check_worker_diagnostics(split: bool) {
     use std::io::{BufRead, Write};
-    let mut worker = WorkerProcess::launch(echo_command(), [14; 16]).unwrap();
+    let mut command = echo_command();
+    if split {
+        command.split_diagnostics();
+    }
+    let mut worker = WorkerProcess::launch(command, [14; 16]).unwrap();
     let channels = worker.take_channels().unwrap();
     assert!(worker.take_channels().is_none());
     let mut to_worker = channels.to_worker;
@@ -427,9 +439,17 @@ fn private_control_channel_is_separate_from_diagnostics() {
         read_to_end_within(channels.diagnostics, Duration::from_secs(5)).unwrap(),
     )
     .unwrap();
-    assert!(diagnostics.contains("noise-out"), "{diagnostics}");
+    assert_eq!(diagnostics.contains("noise-out"), !split, "{diagnostics}");
     assert!(diagnostics.contains("noise-err"), "{diagnostics}");
     assert!(!diagnostics.contains("echo hello"));
+    assert_eq!(channels.stdout.is_some(), split);
+    if let Some(stdout) = channels.stdout {
+        let stdout =
+            String::from_utf8(read_to_end_within(stdout, Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(stdout.contains("noise-out"), "{stdout}");
+        assert!(!stdout.contains("noise-err"), "{stdout}");
+        assert!(!stdout.contains("echo hello"), "{stdout}");
+    }
 }
 
 #[test]

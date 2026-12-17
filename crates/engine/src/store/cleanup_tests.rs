@@ -1,9 +1,8 @@
-//! WE-P03 cleanup-witness transitions at the Store seam (2026-11-18). Dispatch
-//! stays inactive; confirmed evidence comes only from the test-only constructor.
+//! Store cleanup transitions exercised with constructed cleanup evidence.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::{AttemptRef, CleanupOutcome, CleanupReceipt, CleanupReport};
 use super::execution_page_tests::reopen;
@@ -341,8 +340,8 @@ fn restart_keeps_pending_cancellation_held_until_confirmed_cleanup_cancels_it() 
             .unwrap(),
     );
     let f = reopen(f);
-    // Durable cancellation intent is authoritative across restart (WE-005,
-    // ENG-031): no restart revision, the hold stays, and it awaits evidence.
+    // Restart preserves committed cancellation, its revision and its hold.
+    // Releasing the hold still requires cleanup evidence.
     assert_eq!(
         facts(&f, &canceling),
         (

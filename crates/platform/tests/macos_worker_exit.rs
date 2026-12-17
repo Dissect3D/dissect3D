@@ -1,14 +1,13 @@
-//! 2026-11-26 regression (Stage B F2): a worker that exits on its own before
-//! the lifeline closes is an unreaped zombie leader when the Darwin guardian
-//! signals its group. Darwin reports EPERM, not ESRCH, for a zombie-only group,
-//! and the guardian reported FAULT even though nothing forked. These cases end
-//! with the worker already exited; a fork still forbids a closure witness.
-//! Native-only: cross-checking compiles this target empty.
+//! A worker that exits before its lifeline closes can still be a zombie
+//! leader when the macOS guardian signals its group. The kernel reports
+//! EPERM for a zombie-only group. The guardian previously reported FAULT
+//! even for a worker that never forked. This test exercises the no-fork
+//! case on macOS. Forking still prevents confirmation of group cleanup.
 #![cfg_attr(
     target_os = "macos",
     expect(
         clippy::unwrap_used,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+        reason = "invalid fixtures or failed setup must fail the integration test"
     )
 )]
 #![cfg(target_os = "macos")]

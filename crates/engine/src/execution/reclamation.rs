@@ -1,4 +1,4 @@
-//! Post-exit accelerator reclamation gate (FEAT-07a AC-06, Behaviour rule 3).
+//! Post-exit accelerator reclamation gate.
 //!
 //! After whole-tree termination is confirmed for an attempt that held a
 //! discrete-VRAM device, the driver may still be releasing its memory. The
@@ -12,11 +12,12 @@
 use super::loaded::Reservation;
 use super::progress::{AttemptPhase, ObservationUpdate};
 use super::shutdown::ShutdownClock;
-use super::types::{AttemptCleanup, AttemptEnd, AttemptExit};
+use super::types::{AttemptEnd, AttemptExit};
 use crate::domain::resources::{DeviceSample, SampledMemory, memory_has_reclaimed};
 use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::allocations::AllocationGrant;
 use crate::store::cleanup::CleanupEvidence;
+use crate::store::finalize::AttemptCleanup;
 use dissect3d_api::MemoryModel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -187,8 +188,8 @@ impl Drop for IdleOccupancy {
 
 /// Gate a confirmed exit of an evidence-backed grant on convergence of its
 /// own GPU. On a reclamation fault the exit keeps every hold, and the
-/// established native verdict is returned with it so engine-owned recovery
-/// (FEAT-07b T-05) can later attach a qualifying sample to it.
+/// established native verdict is returned so engine-owned recovery can later
+/// attach a qualifying sample.
 pub(crate) async fn gate_evidenced_cleanup(
     resources: &Arc<ResourceMonitor>,
     grant: &AllocationGrant,
@@ -286,8 +287,8 @@ async fn reclaim_grant(
     }
 }
 
-/// Mark the granted device unhealthy for a declared accelerator failure
-/// (AC-07). Runs after the reclamation gate, whose successful probe would
+/// Mark the granted device unhealthy for a declared accelerator failure.
+/// Runs after the reclamation gate, whose successful probe would
 /// otherwise restore health, and before the outcome is written.
 pub(crate) fn mark_device_fault(
     resources: &ResourceMonitor,
@@ -388,11 +389,10 @@ fn hold(exit: AttemptExit, reason: &'static str) -> AttemptExit {
     }
 }
 
-/// Reclamation of a standalone idle grant after its native whole-tree
-/// evidence (FEAT-07b T-06): the same rule and bound as an attempt, from
-/// `native`'s confirmation, capped by shutdown. On success the qualifying
-/// sample is attached to the evidence; on a fault the device is marked
-/// unhealthy and the safe reason returned with the evidence unchanged.
+/// Idle grants use the same reclamation deadline as attempts, measured
+/// from native cleanup confirmation and capped by shutdown. Success adds
+/// the qualifying sample to the evidence. A fault marks the device unhealthy
+/// and returns a safe reason with the original evidence.
 pub(crate) async fn reclaim_standalone(
     resources: &Arc<ResourceMonitor>,
     grant: &AllocationGrant,
@@ -425,8 +425,9 @@ pub(crate) async fn reclaim_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleanup_proof::NeverLaunched;
+    use crate::domain::attempt_outcome::StopIntent;
     use crate::domain::resources::ResourcePolicy;
-    use crate::execution::types::{NeverLaunched, StopIntent};
     use crate::resources::ProbeConfig;
     use crate::store::cleanup::{CleanupEvidence, test_identity};
     use crate::worker_protocol::{CandidateReport, DiagnosticCapture};
@@ -726,7 +727,7 @@ mod tests {
         let (monitor, calls) = scripted(vec![Some(1_000_000_000)]);
         let never = AttemptExit::Ended {
             end: AttemptEnd::LaunchFailed,
-            cleanup: AttemptCleanup::NeverLaunched(NeverLaunched::for_test()),
+            cleanup: AttemptCleanup::NeverLaunched(NeverLaunched::for_test("fixture-attempt")),
             diagnostics: DiagnosticCapture::default().summary(),
         };
         let exit = gate_cleanup(&monitor, &gpu(Some(BASELINE)), WAIT, never).await;

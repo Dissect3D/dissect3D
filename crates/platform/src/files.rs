@@ -35,6 +35,19 @@ pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
     )?);
     #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+
+        // SAFETY: the file keeps its handle live for GetFileType.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a disk file",
+            ));
+        }
+    }
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -42,6 +55,18 @@ pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
         ));
     }
     Ok(file)
+}
+
+/// Read-only config open from an absolute path. On Windows, open only a
+/// local disk volume and reject filesystem reparse points.
+pub fn open_absolute_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if !path.is_absolute() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    return crate::deployment_files::open_local_file(path);
+    #[cfg(not(windows))]
+    return open_regular_file(path);
 }
 
 /// Open a persistent configuration lock without following links or waiting on FIFOs.

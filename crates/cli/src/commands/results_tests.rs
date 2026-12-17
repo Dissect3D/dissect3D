@@ -1,6 +1,6 @@
 //! Unit tests for CLI result ID validation, storage reclamation-block warnings,
 //! exit-16 failure context mapping, and end-to-end `download_result_with`
-//! staging/verification/no-replace behavior (`RP-P05`, `RP-S13`–`RP-S15`).
+//! staging, verification, and atomic installation without replacement.
 
 use super::*;
 use dissect3d_api::{

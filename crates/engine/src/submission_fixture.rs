@@ -20,7 +20,7 @@ const ACTIVE_MANIFEST: &str = "submission-fixture/prepared.json";
 const PROBE_BINARY: &str = "submission-fixture/realization/probe.bin";
 const REPORT_LIMIT: usize = 1_048_576;
 // Also bounds the copied debug probe binary (this tool itself): a Linux debug
-// build reached ~136 MB in RP-P02 (2026-11-20), so 128 MiB no longer fit.
+// build reached about 136 MB, exceeding the previous 128 MiB bound.
 const FIXTURE_FILE_LIMIT: usize = 268_435_456;
 
 const SUPPORT_REF: &str = "test.mesh-copy@fixture-r1";

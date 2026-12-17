@@ -1,11 +1,8 @@
-//! FEAT-06a S-16 consumer comparison controls for the separate
-//! `polling_conflict_host` example. This is not the accepted
-//! byte-protected `polling_fixture`: it accepts only `pass`, `capture`,
-//! `duplicate` and two deliberately conflicting equal-revision replays of a
-//! captured authorized reply. Every scripted reply is produced after the real
-//! route has checked negotiation and creator ownership, and only for the job
-//! whose reply was captured. The trace uses the same `polling-contract`
-//! record format so the accepted runner's trace fence applies unchanged.
+//! Comparison controls for the `polling_conflict_host` example. The fixture
+//! accepts `pass`, `capture`, `duplicate` and two deliberately conflicting
+//! equal-revision replays of a captured reply. The route checks negotiation
+//! and creator ownership before replaying a reply for the captured job.
+//! The trace uses the same `polling-contract` records as the polling runner.
 use super::access::{error_response, route_label};
 use axum::Json;
 use axum::body::to_bytes;
@@ -139,7 +136,7 @@ impl PollingConflictFixture {
         let Some(fields) = snapshot.as_object_mut() else {
             return self.fixture_error();
         };
-        // The same fixed protocol inputs as the accepted polling fixture, so
+        // Use the same fixed protocol inputs as `polling_fixture` so
         // the oracle is independent of progress coalescing and dispatch timing.
         fields.insert("snapshot_revision".into(), json!(10));
         fields.insert("progress".into(), Value::Null);

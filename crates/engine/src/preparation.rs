@@ -1,4 +1,4 @@
-//! FEAT-08a engine-owned preparation: admission, durable operations and
+//! Engine-owned preparation handles admission, durable operations,
 //! acquisition, realization and bounded shutdown.
 
 pub(crate) mod acquisition;
@@ -10,6 +10,10 @@ mod profile;
 mod realizer;
 pub(crate) mod recovery;
 mod verify;
+pub(crate) mod worker_resolution;
+
+#[cfg(test)]
+mod readiness_equivalence_tests;
 
 use crate::credentials::AuthContext;
 use crate::resources::ResourceMonitor;
@@ -38,7 +42,7 @@ pub(crate) const SUPPORTED_KINDS: [PreparationOperationKind; 4] = [
     PreparationOperationKind::RuntimesVerify,
 ];
 
-/// `FEAT-08b` lifecycle kinds, refused with `operation_unavailable`.
+/// Reserved replacement, repair and removal kinds return `operation_unavailable`.
 pub(crate) const DEFERRED_KINDS: [&str; 6] = [
     "models.update",
     "models.repair",
@@ -105,7 +109,7 @@ pub(crate) struct PreparationService {
     catalog: Arc<Catalog>,
     host: HostSource,
     coordinator: Option<Arc<coordinator::Coordinator>>,
-    /// Route tests fix declaration facts before T-05 declarations exist.
+    /// Route tests supply declaration facts directly.
     #[cfg(test)]
     profile_override: Option<gate::ProfileFacts>,
 }
@@ -200,7 +204,7 @@ impl PreparationService {
         self.host.facts()
     }
 
-    /// The additive `GET /v1/info` preparation block (C-02).
+    /// The additive `GET /v1/info` preparation block.
     pub(crate) fn capability(&self) -> PreparationCapability {
         PreparationCapability {
             contract_version: PREPARATION_CONTRACT_VERSION.to_owned(),
@@ -244,7 +248,7 @@ impl PreparationService {
         if acquisition.is_some() && !needs_acquisition {
             return Err(SubmitError::InvalidRequest);
         }
-        let (host, scope) = self.host.snapshot();
+        let host = self.host.facts();
         #[cfg_attr(
             not(test),
             expect(unused_mut, reason = "route tests fix profile facts")
@@ -261,16 +265,21 @@ impl PreparationService {
                 .granted_operations()
                 .iter()
                 .any(|g| g == "evaluation.qualify");
-            if let Err(gate) = gate::evaluate_admission(
-                &AdmissionContext { host: host.clone() },
-                &GateRequest {
-                    profile: &resolved.facts,
-                    needs_acquisition,
-                    acquisition_provider: acquisition.as_ref().map(|a| a.provider_id.as_str()),
-                    holds_qualify_grant,
-                    evaluation_consent: consent == Some(true),
-                },
-            ) {
+            let admission = if resolved.incompatible_declaration {
+                Err(GateError::IncompatibleProfile)
+            } else {
+                gate::evaluate_admission(
+                    &AdmissionContext { host: host.clone() },
+                    &GateRequest {
+                        profile: &resolved.facts,
+                        needs_acquisition,
+                        acquisition_provider: acquisition.as_ref().map(|a| a.provider_id.as_str()),
+                        holds_qualify_grant,
+                        evaluation_consent: consent == Some(true),
+                    },
+                )
+            };
+            if let Err(gate) = admission {
                 // Live host facts gate new work. The Store still checks the
                 // exact retained binding and current credential for a replay.
                 let replay = tokio::task::spawn_blocking(move || {
@@ -314,13 +323,23 @@ impl PreparationService {
                                 kind,
                                 host: verification_host,
                                 facts: resolved.facts,
+                                incompatible_declaration: resolved.incompatible_declaration,
                             },
                             permit,
                         ));
                     }
                     return Ok(receipt);
                 }
-                let work = coordinator.work(&catalog, resolved.target.clone(), kind, scope)?;
+                let (current, scope) = verification_host.observation(&store);
+                let scope = scope
+                    .filter(|_| current == host)
+                    .ok_or(SubmitError::Gate(GateError::IncompatibleProfile))?;
+                let mut work = coordinator.work(&catalog, resolved.target.clone(), kind, scope)?;
+                work.requires_current_physical_scope =
+                    verification_host.requires_current_physical_scope();
+                if work.requires_current_physical_scope {
+                    work.live_host = Some(verification_host);
+                }
                 let permit = coordinator.reserve()?;
                 let receipt = match store.accept_managed_preparation_operation(
                     context,
@@ -387,6 +406,9 @@ impl PreparationService {
         if let Some(facts) = &self.profile_override {
             resolved.facts = facts.clone();
         }
+        if resolved.incompatible_declaration {
+            return Err(ErrorCode::IncompatibleProfile);
+        }
         gate::evaluate_admission(
             &AdmissionContext { host },
             &GateRequest {
@@ -401,8 +423,8 @@ impl PreparationService {
             },
         )
         .map_err(GateError::code)?;
-        let Some((readiness, _installation)) =
-            self.verified_job_readiness(&resolved.target, &resolved.facts)?
+        let Some((readiness, installation)) =
+            self.exact_current_job_readiness(&resolved.target, &resolved.facts)?
         else {
             return Ok(None);
         };
@@ -415,10 +437,11 @@ impl PreparationService {
                 }
                 _ => ErrorCode::IncompatibleProfile,
             })?;
+        self.check_task_resolution(&selection.snapshot(), &installation)?;
         Ok(Some((selection, readiness)))
     }
 
-    pub(crate) fn verified_job_readiness(
+    fn exact_current_job_readiness(
         &self,
         target: &crate::domain::preparation::ResolvedPreparationTarget,
         profile: &gate::ProfileFacts,
@@ -442,7 +465,11 @@ impl PreparationService {
         let Some(record) = active.readiness.as_ref().filter(|r| r.ready_and_fresh()) else {
             return Ok(None);
         };
-        let (host, scope) = self.host.snapshot();
+        if self.host.requires_current_physical_scope() && record.requires_physical_reverification()
+        {
+            return Ok(None);
+        }
+        let (host, scope) = self.host.observation(&self.store);
         if !coordinator
             .current_invalidations(
                 &self.catalog,

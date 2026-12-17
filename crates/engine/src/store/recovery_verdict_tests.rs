@@ -1,4 +1,4 @@
-//! WE-P02.2 (WE-005, CR-WK-01) at store level on macOS: restart confirms an
+//! Store reconciliation on macOS. Restart confirms an
 //! earlier worker's cleanup only from its guardian's durable `CLEAN` verdict
 //! bound to the attempt's session nonce and worker identity. Records are
 //! planted at `execution/attempts/<attempt>/guardian-verdict`; the recorded
@@ -7,7 +7,7 @@
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::{AttemptRef, test_identity};
 use super::execution_page_tests::reopen;

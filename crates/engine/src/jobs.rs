@@ -15,6 +15,20 @@ pub(crate) struct JobsService {
 }
 
 impl JobsService {
+    pub(crate) async fn qualification_observation(
+        &self,
+        auth: AuthContext,
+        id: JobId,
+    ) -> Result<Vec<u8>, SubmissionError> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.qualification_observation(auth, id))
+            .await
+            .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
+            .map_err(|problem| match problem {
+                crate::CoreError::NotFound => ErrorCode::NotFound.into(),
+                other => SubmissionError::from(other),
+            })
+    }
     pub(crate) fn new(store: Arc<Store>, root: Arc<OwnedRoot>) -> Self {
         Self {
             store,
@@ -41,7 +55,7 @@ impl JobsService {
         }
         Ok(snapshot)
     }
-    /// Execution-aware snapshot (WE-001/WE-002), creator-scoped. Another
+    /// Execution-aware snapshot, creator-scoped. Another
     /// creator's job is indistinguishable from a missing one. A queued job's
     /// blocker is the controller's, never a static answer.
     pub(crate) async fn execution_show(
@@ -52,7 +66,7 @@ impl JobsService {
     ) -> Result<dissect3d_api::ExecutionJobSnapshot, SubmissionError> {
         let store = self.store.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            let blocker = |job: &JobId| controller.blocker(job);
+            let blocker = |jobs: &[JobId]| controller.blockers(&store, jobs);
             store.execution_job_snapshot_with(auth, id, Some(&blocker))
         })
         .await
@@ -77,7 +91,7 @@ impl JobsService {
     ) -> Result<dissect3d_api::ExecutionJobPage, SubmissionError> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            let blocker = |job: &JobId| controller.blocker(job);
+            let blocker = |jobs: &[JobId]| controller.blockers(&store, jobs);
             store.execution_job_page_with(auth, query, Some(&blocker))
         })
         .await

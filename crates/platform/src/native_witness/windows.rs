@@ -1,5 +1,5 @@
-//! S-17 driver terminal on Windows: a dedicated hidden Console allocated for
-//! the driver process, whose `CONIN$` handle becomes the witness CLI's
+//! On Windows, the polling test driver allocates a dedicated hidden console.
+//! Its `CONIN$` handle becomes the witness CLI's
 //! standard input. `Esc` is injected with `WriteConsoleInputW` and witnessed
 //! nondestructively with `PeekConsoleInputW`.
 

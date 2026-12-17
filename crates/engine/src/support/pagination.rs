@@ -55,7 +55,7 @@ struct PageContext<'a> {
 }
 
 impl Catalog {
-    /// A page with the Phase 2 facts.
+    /// A page with the default unavailable or absent facts.
     #[cfg(test)]
     pub(crate) fn list(
         &self,

@@ -1,4 +1,4 @@
-"""The eight mandatory conformance checks (FEAT-15 AC-07) and the report.
+"""The eight mandatory conformance checks and the report.
 
 One *nominal* host (network denied, undeclared CPU fallback disabled, plus the
 optional ``--inject-adapter-fault``) carries the declaration, admission,
@@ -15,11 +15,13 @@ corresponding check rather than passing silently.
 """
 
 import hashlib
+from copy import deepcopy
 import json
 import platform
 import secrets
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 from dissect3d_adapter_host.protocol import decode
@@ -130,6 +132,38 @@ def _request(target, available):
 def _selected_constraints(target):
     variant = next(v for v in target.support["variants"] if v["id"] == target.variant)
     return target.binding.get("constraints", []) + variant.get("constraints", [])
+
+
+def _fallback_list(entries, max_bytes, *, allow_controls):
+    if not isinstance(entries, list) or len(entries) > 64:
+        raise TargetError("invalid declared CPU fallback list")
+    for entry in entries:
+        if not isinstance(entry, str) or not entry:
+            raise TargetError("invalid declared CPU fallback name")
+        try:
+            size = len(entry.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise TargetError("invalid declared CPU fallback name") from None
+        if size > max_bytes or (not allow_controls and any(
+                unicodedata.category(character) == "Cc" for character in entry)):
+            raise TargetError("invalid declared CPU fallback name")
+    return entries
+
+
+def _effective_fallbacks(runtime):
+    """Select the ordered catalog policy and check part-set publishability."""
+    realization = runtime.get("realization", {})
+    if not isinstance(realization, dict):
+        raise TargetError("invalid runtime realization")
+    top = _fallback_list(runtime.get("declared_cpu_fallbacks", []), 4096, allow_controls=True)
+    nested = _fallback_list(realization.get("declared_cpu_fallbacks", []), 256,
+                            allow_controls=False)
+    if top and nested and top != nested:
+        raise TargetError("conflicting declared CPU fallback lists")
+    effective = top or nested
+    if any(len(entry) > 128 for entry in effective):
+        raise TargetError("declared CPU fallback name exceeds 128 Unicode scalar values")
+    return effective
 
 
 def run_checks(run, selected):
@@ -266,7 +300,7 @@ def _direct_session(run, problems, cancel=False, fault=None):
             "task": {"id": target.task_id, "version": target.task_version},
             "task_shape": target.task_shape, "runtime_ref": target.runtime_ref,
             "variant": target.variant,
-            "declared_cpu_fallbacks": target.runtime.get("declared_cpu_fallbacks", []),
+            "declared_cpu_fallbacks": _effective_fallbacks(target.runtime),
         }).encode()
         resolution.write_bytes(resolution_bytes)
         parameters = root / "parameters.json"
@@ -414,6 +448,224 @@ def _guarded_direct(run):
     return run.direct
 
 
+# This adapter exercises the installed host's protocol and guards without a
+# GPU grant or a mutation to the ordinary engine's catalog.
+QUALIFICATION_PROBE = """\
+import hashlib
+import os
+import pathlib
+import socket
+import time
+from dissect3d_adapter_host.context import OfflineDependencyMissingError
+
+class QualificationProbe:
+    def describe(self):
+        return {"adapter_id": "dissect3d.qualification-probe", "adapter_revision": "1",
+                "interface_version": "1.0", "features": ["cooperative_cancel"]}
+
+    def validate(self, request, context):
+        return []
+
+    def trigger(self, phase, context):
+        if os.environ["D3D_PROBE_PHASE"] != phase:
+            return
+        fault = os.environ["D3D_PROBE_FAULT"]
+        if fault == "network_denied":
+            socket.create_connection(("127.0.0.1", 9), timeout=1)
+        if fault == "offline_dependency_missing":
+            raise OfflineDependencyMissingError("controlled missing dependency")
+        if fault == "undeclared_cpu_fallback":
+            context.record_fallback("aten::unsupported", "qualification probe")
+
+    def load(self, resolution, resources, context):
+        self.trigger("load", context)
+        return {"loaded": True}
+
+    def execute(self, attempt, context):
+        self.trigger("execute", context)
+        if os.environ["D3D_PROBE_PHASE"] == "cancel":
+            context.report_progress("waiting", 0.25)
+            while not context.is_canceled():
+                time.sleep(0.01)
+            return None
+        mesh = b"v 0 0 0\\nv 1 0 0\\nv 0 1 0\\nf 1 2 3\\n"
+        (context.staging_dir / "part.obj").write_bytes(mesh)
+        return {"description": {"description_version": "1.0", "task_shape": "image_part_count",
+                "parts": [{"component_id": "part_0", "part_index": 0, "filename": "part.obj",
+                "format": "obj", "role": "part_mesh", "status": "valid", "failure_reason": None,
+                "parent_id": None, "local_transform": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],
+                "coordinates": {"axes": "unknown", "handedness": "unknown", "units": "unknown",
+                "scale_assumption": "unknown"}, "materials": {"status": "none", "filenames": []},
+                "provenance_notes": {"preprocessing_path": "none", "effective_seed": None,
+                "declared_cpu_fallbacks": [], "transformations": [], "reproducibility_limits": []}},
+                "files": [{"relative_name": "part.obj", "byte_length": len(mesh),
+                "sha256": hashlib.sha256(mesh).hexdigest()}]}
+
+    def release(self, context):
+        self.trigger("release", context)
+        pathlib.Path(os.environ["D3D_PROBE_RELEASE"]).write_bytes(b"released")
+        return {"released": True}
+"""
+
+
+def qualification_direct_controls(interpreter, site, worker_digest, root, deadline):
+    """Run the eight deterministic phase controls through the installed host."""
+    from types import SimpleNamespace
+
+    probe = root / "qualification_probe.py"
+    probe.write_bytes(QUALIFICATION_PROBE.encode("utf-8"))
+    probe_target = SimpleNamespace(
+        module="qualification_probe", adapter_class="QualificationProbe",
+        adapter_sha256=sha256(QUALIFICATION_PROBE.encode("utf-8")),
+        verified_module_path=lambda _: probe,
+    )
+    phases = [(phase, code) for code in (*OFFLINE_OUTCOMES, "undeclared_cpu_fallback")
+              for phase in ("load", "execute")]
+    phases.extend((("release", "network_denied"), ("cancel", None)))
+    resolution = root / "resolution.json"
+    resolution_bytes = b'{"schema":"ap-prepared-1.0","declared_cpu_fallbacks":[]}'
+    resolution.write_bytes(resolution_bytes)
+    parameters = root / "parameters.json"
+    parameters.write_bytes(b"{}")
+    input_file = root / "input.bin"
+    input_file.write_bytes(b"probe")
+    results = []
+    description = None
+    for index, (phase, code) in enumerate(phases):
+        staging = root / f"staging-{index}"
+        staging.mkdir()
+        released = root / f"release-{index}"
+        session, job, attempt, grant = (_new_id(prefix) for prefix in ("ses_", "job_", "att_", "grt_"))
+        environment = {"D3D_PROBE_PHASE": phase, "D3D_PROBE_FAULT": code or "",
+                       "D3D_PROBE_RELEASE": str(released)}
+        with tempfile.TemporaryFile(dir=root) as diagnostics:
+            host = harness.DirectHost(interpreter, probe_target, session, root, deadline=deadline,
+                                      installed_site=site, probe_environment=environment,
+                                      diagnostics=diagnostics)
+
+            def expect(kind, reply=None):
+                frame = host.read()
+                if (frame is None or frame["kind"] != kind or frame["session_id"] != session
+                        or (reply is not None and frame.get("in_reply_to") != reply)
+                        or wire_schema.validate_named(frame, wire_schema.WORKER)):
+                    raise harness.HarnessError(f"direct qualification control expected {kind}")
+                return frame["payload"]
+
+            def send(kind, payload, assigned=True):
+                command_id = _new_id("cmd_")
+                frame = {"protocol_version": "d3d-worker/1", "session_id": session, "kind": kind,
+                         "message_id": _new_id("msg_"), "command_id": command_id, "payload": payload}
+                if assigned:
+                    frame.update(job_id=job, attempt_id=attempt)
+                if wire_schema.validate_named(frame, wire_schema.WORKER):
+                    raise harness.HarnessError("direct qualification command violates the pinned schema")
+                host.send(frame)
+                return command_id
+
+            try:
+                hello = expect("hello")
+                if (hello.get("worker_build_sha256") != worker_digest
+                        or hello.get("adapter_id") != "dissect3d.qualification-probe"
+                        or not {"cooperative_cancel", "release_outcome"}.issubset(hello.get("features", []))):
+                    raise harness.HarnessError("direct qualification host identity mismatch")
+                expect("configured", send("configure", {
+                    "resolution_handle": str(resolution), "features": ["cooperative_cancel", "release_outcome"],
+                    "limits": {"frame_bytes": harness.FRAME_BYTES, "buffered_frames": 32},
+                }, False))
+                load = send("load", {"resolution_handle": str(resolution), "grant_id": grant})
+                if phase == "load":
+                    outcome = expect("load_failed", load)
+                    host.close_input()
+                else:
+                    if expect("loaded", load) != {"grant_id": grant, "resolution_sha256": sha256(resolution_bytes)}:
+                        raise harness.HarnessError("direct load did not echo the bound grant and digest")
+                    send("execute", {
+                        "grant_id": grant, "inputs": [{"role": "image", "handle": str(input_file),
+                                                       "byte_length": 5, "sha256": sha256(b"probe")}],
+                        "output_staging_handle": str(staging), "effective_parameters_handle": str(parameters),
+                    })
+                    if phase == "execute":
+                        outcome = expect("execution_failed")
+                        host.close_input()
+                    elif phase == "release":
+                        candidate = expect("candidate")
+                        problems = []
+                        _check_candidate(SimpleNamespace(task_shape="image_part_count"),
+                                         staging, candidate, problems, host.deadline)
+                        if problems:
+                            raise harness.HarnessError(problems[0])
+                        description = decode(_read_bounded(staging / candidate["description_handle"],
+                                                           harness.FRAME_BYTES, host.deadline))
+                        outcome = expect("release_failed", send("shutdown", {"reason": "attempt_complete"}, False))
+                    else:
+                        expect("progress")
+                        if released.exists():
+                            raise harness.HarnessError("direct control released before the cancel request")
+                        outcome = expect("cancel_ack", send("cancel", {"reason": "user_cancel"}))
+                        if outcome != {"observed": True} or released.read_bytes() != b"released":
+                            raise harness.HarnessError("direct cancel acknowledgement preceded release")
+                if code is not None and outcome.get("code") != code:
+                    raise harness.HarnessError("direct control returned a different typed failure")
+                if host.read() is not None or (phase != "release" and any(staging.iterdir())):
+                    raise harness.HarnessError("direct control produced an unexpected candidate or report")
+                status = host.finish()
+                if phase == "cancel" and status != 0:
+                    raise harness.HarnessError("direct cooperative cancel did not exit cleanly")
+            finally:
+                host.close()
+            diagnostics.seek(0)
+            raw = diagnostics.read(65_537)
+            marker = b"dissect3d-offline-guard "
+            facts = [decode(line[len(marker):]) for line in raw.splitlines() if line.startswith(marker)]
+            if (len(raw) > 65_536 or len(facts) != 1
+                    or type(facts[0].get("intercepted")) is not int
+                    or (facts[0]["intercepted"] >= 1 if code == "network_denied"
+                        else facts[0]["intercepted"] == 0) is not True):
+                raise harness.HarnessError("direct control has invalid offline guard diagnostics")
+        results.append({"phase": phase, "outcome": code or "cancel_ack"})
+    return results, qualification_description_controls(description)
+
+
+def qualification_description_controls(base):
+    """Exercise the closed wire boundary for the seven publication defects."""
+    if not isinstance(base, dict) or wire_schema.validate_named(base, wire_schema.DESCRIPTION):
+        raise harness.HarnessError("description controls need a valid direct-host candidate")
+    vectors = []
+
+    def check(name, description, *, expects_wire_rejection, mesh_bytes=None):
+        failures = wire_schema.validate_named(description, wire_schema.DESCRIPTION)
+        if bool(failures) != expects_wire_rejection:
+            raise harness.HarnessError(f"unexpected wire result for part-set control {name}")
+        observations = {"id": name, "wire_rejected": expects_wire_rejection}
+        if mesh_bytes is not None:
+            observations["candidate_geometry_sha256"] = sha256(mesh_bytes)
+        vectors.append(observations)
+
+    missing = dict(base, parts=[])
+    check("missing_part", missing, expects_wire_rejection=True)
+    check("placeholder_single_vertex", base, expects_wire_rejection=False, mesh_bytes=b"v 0 0 0\n")
+    check("zero_area_triangle", base, expects_wire_rejection=False,
+          mesh_bytes=b"v 0 0 0\nv 1 0 0\nv 2 0 0\nf 1 2 3\n")
+    failed = deepcopy(base)
+    failed["parts"][0].update(status="failed", filename=None, format=None, failure_reason="worker failed")
+    check("worker_failed_part", failed, expects_wire_rejection=False)
+
+    # The wire records face indices, while the committed source mesh
+    # determines which indices exist and whether every face has coverage.
+    segmentation = deepcopy(base)
+    segmentation["task_shape"] = SEGMENTATION
+    first = dict(segmentation["parts"][0], source_face_indices=[0])
+    second = dict(first, component_id="part_1", part_index=1, filename="part_1.obj")
+    source = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3\nf 2 4 3\n"
+    check("segmentation_overlap", dict(segmentation, parts=[first, second]),
+          expects_wire_rejection=False, mesh_bytes=source)
+    check("segmentation_oob_face", dict(segmentation, parts=[first, dict(second, source_face_indices=[2])]),
+          expects_wire_rejection=False, mesh_bytes=source)
+    check("segmentation_omitted_face", dict(segmentation, parts=[first]),
+          expects_wire_rejection=False, mesh_bytes=source)
+    return vectors
+
+
 def protocol_legality(run):
     check = "protocol_legality_and_wire_fixtures"
     direct_problems, sent, received = _guarded_direct(run)
@@ -537,6 +789,10 @@ def _check_schema_bodies(target, problems):
 
 def _check_selection(target, problems):
     support, runtime = target.support, target.runtime
+    try:
+        _effective_fallbacks(runtime)
+    except TargetError as error:
+        problems.append(str(error))
     if target.runtime_ref not in support.get("runtime_refs", []):
         problems.append("support does not list the runtime_ref")
     variant = next(v for v in support["variants"] if v["id"] == target.variant)
@@ -774,7 +1030,7 @@ def undeclared_fallback_disabled(run):
     if failure:
         return failure
     outcome = _outcome(snapshot)
-    declared = run.target.runtime.get("declared_cpu_fallbacks", [])
+    declared = _effective_fallbacks(run.target.runtime)
     if outcome["outcome"] == "undeclared_cpu_fallback":
         problems = ["adapter attempted an undeclared CPU fallback"]
     elif outcome["state"] != "succeeded" or _manifest(run) is None:
@@ -942,8 +1198,7 @@ def provenance_completeness(run):
     if not isinstance(provenance.get("preprocessing_path"), str) or not provenance.get(
             "preprocessing_path"):
         problems.append("preprocessing path is not recorded")
-    if provenance.get("declared_cpu_fallbacks") != target.runtime.get(
-            "declared_cpu_fallbacks", []):
+    if provenance.get("declared_cpu_fallbacks") != _effective_fallbacks(target.runtime):
         problems.append("declared CPU fallbacks are not recorded exactly")
     patches = {f"patch:{p['id']}" for p in target.support.get("code", {}).get("patches", [])}
     modifications = provenance.get("intentional_modifications")

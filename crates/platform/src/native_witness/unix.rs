@@ -1,4 +1,4 @@
-//! S-17 driver terminal on Unix: the driver owns a dedicated controlling
+//! On Unix, the polling test driver owns a dedicated controlling
 //! PTY and the witness CLI inherits its foreground process group. The session
 //! survives the CLI so the driver can inspect the restored mode after exit.
 //! `Esc` is one `0x1b` byte written to the master and witnessed by `FIONREAD`.

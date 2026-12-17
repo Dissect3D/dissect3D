@@ -1,10 +1,8 @@
 //! Admission rules over the selected task's closed schema and inspected inputs.
 
-use super::{
-    SubmissionError,
-    admission::METADATA_BYTES_MAX,
-    media::{AlphaAssessment, ChannelLayout, InspectedMedia},
-};
+use super::METADATA_BYTES_MAX;
+use crate::domain::SubmissionError;
+use crate::submission::media::{AlphaAssessment, ChannelLayout, InspectedMedia};
 use crate::support::schema_values::value_matches;
 use dissect3d_api::{DeclarationValue as Value, ErrorCode, InputIdentity, SubmissionValue};
 use std::{cmp::Ordering, collections::BTreeMap};

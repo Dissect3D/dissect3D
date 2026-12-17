@@ -1,5 +1,5 @@
-//! CR-CS-01 recovery-save and control-error regressions for `jobs retry`,
-//! `jobs recover` on retry records, and `jobs cancel` (`WE-P08.4`).
+//! Recovery-save and control-error regressions for `jobs retry`,
+//! `jobs recover` on retry records, and `jobs cancel`.
 
 use crate::commands::execution::submit::{
     persist_fresh_execution_record, preserve_execution_recovery_status,

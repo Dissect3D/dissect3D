@@ -1,13 +1,13 @@
-//! Supervisor-owned execution types (WE-P04; coordination "Shared internal
-//! interface proposal"). Nothing here is serialized or public API.
+//! Internal execution types owned by the supervisor.
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::store::cleanup::CleanupEvidence;
+use crate::store::finalize::AttemptCleanup;
 use crate::worker_protocol::{CandidateReport, DiagnosticSummary, ExecuteInput};
 use std::time::Duration;
 
 pub(crate) use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 
-/// Separate finite supervision bounds (WE-004). They are never the attempt
+/// Separate finite supervision bounds. They are never the attempt
 /// deadline, never renewed by a pong, and no bound proves termination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SupervisionLimits {
@@ -25,7 +25,7 @@ pub(crate) struct SupervisionLimits {
     pub(crate) progress_interval: Duration,
 }
 impl SupervisionLimits {
-    /// The accepted initial ceilings for the CPU fixture profile (WE-004).
+    /// The supervision ceilings for the CPU fixture profile.
     pub(crate) const CONTRACT: Self = Self {
         launch: Duration::from_secs(10),
         handshake: Duration::from_secs(10),
@@ -49,8 +49,8 @@ impl SupervisionLimits {
     }
 }
 
-/// Engine-verified inputs for one attempt's private messages (WE-P05 supplies
-/// the scoped handles and exact identities from prepared support).
+/// Engine-verified inputs for one attempt's private messages, with scoped
+/// handles and exact identities from prepared support.
 #[derive(Clone, Debug)]
 pub(crate) struct AttemptPlan {
     pub(crate) expectation: super::legality::WorkerExpectation,
@@ -64,6 +64,8 @@ pub(crate) struct AttemptPlan {
     pub(crate) limits: SupervisionLimits,
     /// The one accelerator the worker may use, if the attempt holds one.
     pub(crate) device_grant: Option<crate::domain::resources::DeviceGrant>,
+    pub(crate) qualification:
+        Option<Box<crate::domain::qualification_observation::QualificationTarget>>,
     #[cfg(feature = "test-support")]
     pub(crate) evidence: Option<crate::domain::conformance::EvidenceObserver>,
 }
@@ -73,55 +75,11 @@ pub(crate) use crate::publication::capture::VerifiedAttemptInput;
 
 const _: () = assert!(PART_SET_ATTEMPT_INPUTS_MAX + 2 == dissect3d_platform::MAX_WORKER_INPUTS);
 
-pub(super) fn attempt_inputs_max(mode: PublicationLimitsMode) -> usize {
+pub(crate) fn attempt_inputs_max(mode: PublicationLimitsMode) -> usize {
     match mode {
         PublicationLimitsMode::Rp01 => 1,
         PublicationLimitsMode::PartSet10 => PART_SET_ATTEMPT_INPUTS_MAX,
     }
-}
-
-pub(super) fn valid_attempt_inputs(
-    inputs: &[VerifiedAttemptInput],
-    worker: &[ExecuteInput],
-    mode: PublicationLimitsMode,
-) -> bool {
-    let limit = attempt_inputs_max(mode);
-    (1..=limit).contains(&inputs.len())
-        && inputs.len() == worker.len()
-        && inputs.iter().zip(worker).all(|(input, sent)| {
-            input.role == sent.role
-                && input.identity.sha256.as_str() == sent.sha256
-                && input.identity.byte_length == sent.byte_length
-        })
-}
-
-/// Proof that the supervisor never started a process for this attempt.
-/// Only the execution module mints it.
-#[derive(Debug)]
-pub(crate) struct NeverLaunched {
-    _private: (),
-}
-impl NeverLaunched {
-    pub(super) fn new() -> Self {
-        Self { _private: () }
-    }
-    /// Store-seam tests only: what the supervisor reports for a launch that
-    /// created no process.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self::new()
-    }
-}
-
-/// Established cleanup facts for a finished attempt.
-#[derive(Debug)]
-pub(crate) enum AttemptCleanup {
-    /// Whole-tree termination established by native evidence.
-    Confirmed(CleanupEvidence),
-    /// No process was ever started; nothing can survive.
-    NeverLaunched(NeverLaunched),
-    /// Termination or ownership is uncertain: holds stay (safe code).
-    Fault(&'static str),
 }
 
 impl AttemptEnd {
@@ -151,7 +109,7 @@ impl AttemptEnd {
 #[derive(Debug)]
 pub(crate) enum AttemptExit {
     /// Untrusted candidate description after confirmed whole-tree cleanup.
-    /// RP-P02 capture turns it into a `ClosedCandidate`; it is never success.
+    /// Capture turns it into a `ClosedCandidate`. Success requires a Store commit.
     Candidate {
         report: CandidateReport,
         cleanup: CleanupEvidence,

@@ -1,5 +1,5 @@
-//! Real loopback HTTPS + SQLite Store + OwnedRoot tests for `RP-P04`
-//! (`RP-S09`, `RP-S10`, `RP-S11`, `RP-S12`, `RP-S16`, `RP-S18`).
+//! Committed result and artifact tests using loopback HTTPS, SQLite and
+//! `OwnedRoot`.
 #![expect(
     clippy::disallowed_methods,
     reason = "Fault and migration tests open the SQLite file directly to plant or inspect states \
@@ -933,7 +933,7 @@ async fn historical_manifest_bytes_are_served_verbatim_and_unknown_features_fail
         },
     );
 
-    // Engine serves exact retained bytes verbatim (RP-S18).
+    // Engine serves exact retained bytes verbatim.
     let raw = host.raw_http();
     let resp = raw
         .get(format!(

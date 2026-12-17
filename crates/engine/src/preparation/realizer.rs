@@ -3,7 +3,9 @@
 use crate::resources::probe::probe_environment;
 use crate::support::declarations::{RealizationDescriptor, RealizationKind, VerifyProbe};
 use dissect3d_api::ErrorCode;
-use dissect3d_platform::preparation_files::{StagedPreparationFile, VerifiedBlobFile};
+use dissect3d_platform::preparation_files::{
+    StagedPreparationFile, VerifiedBlobFile, preparation_probe_executable,
+};
 use dissect3d_platform::{
     OwnedRoot, ProbeCommand, ProbeError, ProbeExitStatus, RelativePath,
     run_probe_process_cancellable,
@@ -70,6 +72,32 @@ pub(super) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+// The serialized list is a member of the validated runtime detail, whose
+// encoded size is capped at 192 KiB. The native probe bounds the input
+// writer to the same size and gives only this child the read end.
+const FALLBACK_GUARD_SCRIPT: &str = r#"import json, os, sys
+from dissect3d_adapter_host.context import AdapterContext, UndeclaredFallbackError
+
+if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") != "0":
+    sys.exit(1)
+max_input_bytes = 192 * 1024
+payload = sys.stdin.buffer.read(max_input_bytes + 1)
+if len(payload) > max_input_bytes:
+    sys.exit(1)
+declared = json.loads(payload)
+context = AdapterContext(None, declared, None)
+for op in declared:
+    context.record_fallback(op, "verification")
+unknown = "verification_undeclared"
+while unknown in declared:
+    unknown += "_"
+try:
+    context.record_fallback(unknown, "verification")
+except UndeclaredFallbackError:
+    sys.exit(0)
+sys.exit(1)
+"#;
+
 pub(super) fn run_verify_probes(
     staging: &StagingDir<'_>,
     runtime: &StagedRuntime,
@@ -80,6 +108,7 @@ pub(super) fn run_verify_probes(
     for probe in probes {
         check_cancelled(staging.cancelled)?;
         let mut args: Vec<OsString> = ["-I", "-B", "-c"].into_iter().map(Into::into).collect();
+        let mut input = None;
         let (script, argument) = match probe {
             VerifyProbe::PythonVersion { exact } => (
                 "import platform,sys; sys.exit(platform.python_version()!=sys.argv[1])",
@@ -111,18 +140,19 @@ pub(super) fn run_verify_probes(
                 "import io,sys; from dissect3d_adapter_host import protocol; frame=b'{\"protocol\":\"d3d-worker/1\"}\\n'; sys.exit(protocol.read_frame(io.BytesIO(frame)).get('protocol')!=protocol.VERSION)",
                 None,
             ),
-            VerifyProbe::FallbackGuardCheck {} => (
-                "import json,os,sys\nfrom dissect3d_adapter_host.context import AdapterContext,UndeclaredFallbackError\nif os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK')!='0': sys.exit(1)\ndeclared=json.loads(sys.argv[1])\ncontext=AdapterContext(None,declared,None)\nfor op in declared: context.record_fallback(op,'verification')\nunknown='verification_undeclared'\nwhile unknown in declared: unknown += '_'\ntry: context.record_fallback(unknown,'verification')\nexcept UndeclaredFallbackError: sys.exit(0)\nsys.exit(1)",
-                Some(OsString::from(
-                    serde_json::to_string(declared_cpu_fallbacks)
+            VerifyProbe::FallbackGuardCheck {} => {
+                input = Some(
+                    serde_json::to_vec(declared_cpu_fallbacks)
                         .map_err(|_| ErrorCode::IntegrityCheckFailed)?,
-                )),
-            ),
+                );
+                (FALLBACK_GUARD_SCRIPT, None)
+            }
         };
         args.push(script.into());
         args.extend(argument);
         let command = ProbeCommand {
-            executable: staging.root.path_for_native_vfs(&runtime.interpreter),
+            executable: preparation_probe_executable(staging.root, &runtime.interpreter)
+                .map_err(super::coordinator::platform_error)?,
             args,
             env: [
                 ("PYTORCH_ENABLE_MPS_FALLBACK", "0"),
@@ -138,17 +168,21 @@ pub(super) fn run_verify_probes(
             max_stdout_bytes: 4096,
             max_stderr_bytes: 0,
         };
-        let output =
-            run_probe_process_cancellable(&command, staging.cancelled).map_err(|error| {
-                if staging.cancelled.load(Ordering::Acquire) {
-                    ErrorCode::EngineStopping
-                } else {
-                    match error {
-                        ProbeError::ContainmentFailed(_) => ErrorCode::CleanupUnconfirmed,
-                        _ => ErrorCode::IntegrityCheckFailed,
-                    }
+        let result = if let Some(input) = input {
+            command.run_cancellable_with_input(input, staging.cancelled)
+        } else {
+            run_probe_process_cancellable(&command, staging.cancelled)
+        };
+        let output = result.map_err(|error| {
+            if staging.cancelled.load(Ordering::Acquire) {
+                ErrorCode::EngineStopping
+            } else {
+                match error {
+                    ProbeError::ContainmentFailed(_) => ErrorCode::CleanupUnconfirmed,
+                    _ => ErrorCode::IntegrityCheckFailed,
                 }
-            })?;
+            }
+        })?;
         if !output.cleanup_confirmed {
             return Err(ErrorCode::CleanupUnconfirmed);
         }

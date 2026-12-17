@@ -1,4 +1,4 @@
-//! Job execution, attempt and authorization tables in consolidated format v1.
+//! Job execution, attempt and authorization tables initialized by the Store.
 use super::*;
 
 pub(super) fn add_execution_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {

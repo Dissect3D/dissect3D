@@ -1,4 +1,4 @@
-//! PNG container, filters, Adam7 and PartCrafter's bounded alpha test.
+//! PNG container, filters, Adam7 and bounded alpha validation.
 
 use super::{
     AlphaAssessment, ChannelLayout, InspectedMedia, MediaError, check_deadline, deflate,
@@ -334,8 +334,10 @@ pub(super) fn alpha_histogram<T: Copy>(
 where
     u64: From<T>,
 {
-    // PartCrafter first uses area interpolation along the longest edge and
-    // then requires each extreme bin of a 20-bin alpha histogram to hold 1%.
+    // The thresholds follow PartCrafter's load_image in src/utils/image_utils.py
+    // (local source inspected 2026-12-13). Cap the longest edge at 2,000 pixels
+    // with area resampling and require at least 1% of pixels in each extreme
+    // bin of a 20-bin histogram to distinguish foreground and background.
     let scale = width.max(height).max(2000);
     let (cols, rows) = (width * 2000 / scale, height * 2000 / scale);
     if cols == 0 || rows == 0 {

@@ -1,4 +1,4 @@
-//! FEAT-08a preparation, verification and operation listing records.
+//! Managed preparation, verification and operation listing records.
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{fmt, marker::PhantomData};
@@ -207,7 +207,7 @@ wire_struct! {
         pub findings: Vec<ObservationReason>,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         pub active_realization_id: Option<String>,
-        /// Compact JSON is bounded by CT-OPERATIONS §3.
+        /// Both encoding and decoding enforce a 16 KiB limit on compact JSON.
         #[serde(
             serialize_with = "serialize_progress",
             deserialize_with = "deserialize_progress"

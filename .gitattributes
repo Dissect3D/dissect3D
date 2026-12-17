@@ -5,10 +5,12 @@
 # Default: detect text files and normalize them to LF in the repository.
 * text=auto
 
+/scripts/verify-unix.sh text eol=lf
+
 # Test fixtures are hashed or embedded byte for byte (include_bytes!, digests,
 # support-discovery vectors), so they stay LF even under Windows autocrlf.
 /crates/*/tests/fixtures/** text eol=lf
-# FEAT-15 reference adapter packages pin each document and adapter module by
+# Reference adapter packages pin each document and adapter module by
 # SHA-256 (index.json, adapter.sha256), so their bytes stay LF everywhere.
 /adapters/reference/** text eol=lf
 # Conformance validates these schema copies against byte-exact SHA-256 pins.
@@ -45,7 +47,3 @@
 /crates/platform/tests/native_cancellation.rs text eol=crlf
 /crates/platform/tests/owned_root.rs text eol=crlf
 /crates/platform/tests/process_lifetime.rs text eol=crlf
-
-# Planning documents and evidence have byte-defined identities. The folder is
-# git-ignored today; if it is ever tracked, never convert its line endings.
-/patompong-docs/** -text

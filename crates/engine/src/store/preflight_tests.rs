@@ -3,7 +3,7 @@
     reason = "Preflight tests build real SQLite stores and crash-left WAL images directly; \
               production opens only via store/schema.rs"
 )]
-//! The read-only pre-open format check (CR-SM-04) against real SQLite files:
+//! The read-only pre-open format check against real SQLite files:
 //! clean stores, crash-left WAL images copied while a connection still holds
 //! committed but uncheckpointed frames, and forged WAL tails. Every case also
 //! proves the check left every file in the root byte- and time-identical.
@@ -619,7 +619,7 @@ fn malformed_wal_headers_are_refused() {
     let corruptions: [fn(&mut Wal); 7] = [
         |wal| wal.bytes[0] ^= 0xff,
         // Each field alone, with every checksum valid: removing its check
-        // would expose the committed v1 page and accept the store.
+        // would expose the committed page instead of rejecting the malformed WAL.
         |wal| {
             wal.bytes[7] ^= 0x01;
             wal.reseal();

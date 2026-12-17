@@ -1,9 +1,9 @@
-//! WE-003 job control over the controller (WE-P06/4). Cancellation commits
-//! durable intent in the Store first, then delivers it to the registered
+//! Job cancellation commits durable intent in the Store first, then delivers
+//! it to the registered
 //! attempt; the response is the current snapshot, never a promise that
 //! termination has happened. A queued job is canceled without launch; a
 //! terminal job is never reopened. Retry acceptance stays with the submission
-//! service; the route slice (WE-P06/5-/7) wakes the controller after it.
+//! service. The HTTP route wakes the controller after acceptance.
 use super::controller::ExecutionHandle;
 use super::types::StopIntent;
 use crate::submission::SubmissionError;
@@ -79,9 +79,8 @@ pub(crate) async fn cancel<S: ControlStore>(
     // error. `Busy` only means the snapshot kept changing while it was read
     // (a running attempt reporting progress), so read again, boundedly, and
     // then answer from one consistent read that skips the currency check. A
-    // remaining failure (revocation in between, accepted 2026-11-24; a store
-    // fault or a saturated queue) is reported truthfully; cancellation is
-    // repeat-safe (WE-003).
+    // remaining failure (revocation, a Store fault or a saturated queue) is
+    // reported truthfully. Cancellation is repeat-safe.
     let job_snapshot = tokio::task::spawn_blocking(move || {
         let mut read = store.snapshot(auth.clone(), job.clone());
         for _ in 0..SNAPSHOT_REREADS {
@@ -105,7 +104,7 @@ pub(crate) async fn cancel<S: ControlStore>(
     })
 }
 
-/// The `job_execution` capability an execution host advertises (WE-001),
+/// The `job_execution` capability an execution host advertises,
 /// with the effective values this engine enforces; none is raised silently.
 pub(crate) fn capability() -> dissect3d_api::ExecutionCapability {
     use super::types::SupervisionLimits;

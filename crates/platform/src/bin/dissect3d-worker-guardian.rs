@@ -38,24 +38,23 @@ fn main() {
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
         std::process::exit(1);
     }
-    // The worker's private pipe ends arrive at 3, 4 and 5 and its read-only
-    // inputs at 6.. (listed for the worker as 5..), then the start gate if
-    // any. Move them above every target as CLOEXEC copies before anything
-    // else opens.
-    let Some(input_count) = input_count().and_then(|inputs| Some(inputs + gate_count(inputs)?))
-    else {
-        std::process::exit(1);
-    };
-    let Some((channels, inputs)) = relocate_channels(input_count) else {
-        std::process::exit(1);
-    };
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let split = args
+        .next_if(|arg| arg == dissect3d_platform::SPLIT_WORKER_DIAGNOSTICS)
+        .is_some();
     let Some(binary) = args.next() else {
         std::process::exit(1);
     };
     if !std::path::Path::new(&binary).is_absolute() {
         std::process::exit(1);
     }
+    let Some(input_count) = input_count().and_then(|inputs| Some(inputs + gate_count(inputs)?))
+    else {
+        std::process::exit(1);
+    };
+    let Some((channels, inputs)) = relocate_channels(input_count, split) else {
+        std::process::exit(1);
+    };
     if !checkpoint("before_worker") {
         return;
     }
@@ -94,10 +93,11 @@ fn main() {
         use std::os::fd::AsRawFd;
         // After the checkpoint hook (its bridge may occupy 3 or 4): commands
         // at 3, reports at 4, then diagnostics over stdout and stderr.
-        let [commands, reports, diagnostics] = &channels;
+        let stderr = channels[2].as_raw_fd();
+        let stdout = channels.get(3).map_or(stderr, AsRawFd::as_raw_fd);
         let mapped = [
-            ([commands.as_raw_fd(), reports.as_raw_fd()], 3),
-            ([diagnostics.as_raw_fd(), diagnostics.as_raw_fd()], 1),
+            ([channels[0].as_raw_fd(), channels[1].as_raw_fd()], 3),
+            ([stdout, stderr], 1),
         ];
         for (sources, first) in mapped {
             if exec_linux::map_descriptor_list(&mut command, &sources, first).is_err() {
@@ -207,15 +207,16 @@ fn gate_count(inputs: usize) -> Option<usize> {
     }
 }
 
-/// Move the three channel ends (3, 4, 5) and `inputs` input descriptors
-/// (6..) clear of every worker target.
+/// Move inherited channels and inputs clear of every worker target.
 #[cfg(target_os = "linux")]
 fn relocate_channels(
     inputs: usize,
-) -> Option<([std::os::fd::OwnedFd; 3], Vec<std::os::fd::OwnedFd>)> {
+    split: bool,
+) -> Option<(Vec<std::os::fd::OwnedFd>, Vec<std::os::fd::OwnedFd>)> {
     use std::os::fd::FromRawFd;
-    let mut moved = Vec::with_capacity(3 + inputs);
-    for fd in 3..6 + inputs as i32 {
+    let channels = 3 + usize::from(split);
+    let mut moved = Vec::with_capacity(channels + inputs);
+    for fd in 3..3 + (channels + inputs) as i32 {
         // SAFETY: fcntl/close on fixed descriptor numbers this process was
         // launched with; an absent descriptor fails F_DUPFD_CLOEXEC.
         let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 64) };
@@ -225,8 +226,8 @@ fn relocate_channels(
         // SAFETY: F_DUPFD_CLOEXEC returned a new descriptor owned here.
         moved.push(unsafe { std::os::fd::OwnedFd::from_raw_fd(copy) });
     }
-    let inputs = moved.split_off(3);
-    Some((moved.try_into().ok()?, inputs))
+    let inputs = moved.split_off(channels);
+    Some((moved, inputs))
 }
 
 #[cfg(target_os = "linux")]

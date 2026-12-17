@@ -1,7 +1,7 @@
-"""Unit tests for the Dissect3D model conformance kit (FEAT-15 T-09).
+"""Unit tests for the Dissect3D model conformance kit.
 
-These run without an engine build. The outside-in runs over the real engine are
-the FEAT-15 acceptance scenarios S-06..S-08.
+These tests run without an engine build. They check the kit in isolation
+and do not establish that an adapter works with a running engine.
 """
 
 import hashlib
@@ -39,6 +39,7 @@ class EvidenceTests(unittest.TestCase):
             ("1.0", "1.1"): "revalidation_required",
             ("1.0", KIT_VERSION): "revalidation_required",
             ("1.1", KIT_VERSION): "revalidation_required",
+            ("1.2", KIT_VERSION): "revalidation_required",
             (KIT_VERSION, KIT_VERSION): "valid",
             (KIT_VERSION, "2.0"): "invalidated",
             ("1.3", "1.0"): "revalidation_required",
@@ -93,7 +94,7 @@ class ReportTests(unittest.TestCase):
         report = checks.build_report(self.TARGET, results)
         self.assertEqual(report["conformance_report_version"], REPORT_VERSION)
         self.assertEqual(report["conformance_kit_version"], KIT_VERSION)
-        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.2", "1.0"))
+        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.3", "1.0"))
         for key, value in self.TARGET.items():
             self.assertEqual(report[key], value)
         self.assertEqual([c["id"] for c in report["checks"]], list(CHECK_IDS))
@@ -456,13 +457,25 @@ class ArgumentTests(unittest.TestCase):
 
 
 class WireSchemaTests(unittest.TestCase):
+    def test_attempt_observation_schema_matches_rust_vectors(self):
+        root = Path(__file__).resolve().parents[2]
+        vectors = json.loads((root / "crates/api/tests/fixtures/attempt-observation-vectors.json").read_bytes())
+        for outcome, cases in vectors.items():
+            for name, wire in cases.items():
+                with self.subTest(outcome=outcome, name=name):
+                    errors = wire_schema.validate_named(wire, wire_schema.ATTEMPT_OBSERVATION)
+                    self.assertEqual(not errors, outcome == "valid", errors)
+
     def test_vendored_schemas_match_their_pinned_digests(self):
         for name, digest in wire_schema.PINNED.items():
             with self.subTest(name=name):
                 data = (wire_schema.SCHEMA_DIR / name).read_bytes()
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
                 self.assertNotIn(b"\r\n", data)
-        self.assertEqual(len(wire_schema.PINNED), 4)
+        self.assertEqual(set(wire_schema.PINNED), {
+            wire_schema.WORKER, wire_schema.DESCRIPTION, wire_schema.MANIFEST,
+            wire_schema.WIRE, "adapter-platform/attempt-observation.schema.json",
+        })
 
     def test_every_keyword_in_the_vendored_schemas_is_implemented(self):
         used = set()

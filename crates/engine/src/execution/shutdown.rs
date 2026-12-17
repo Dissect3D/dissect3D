@@ -1,9 +1,6 @@
-//! The engine's absolute shutdown deadline as the execution side sees it
-//! (WE-P07/3, WE-005). Core shutdown owns one 5,000-ms deadline; once it is
-//! set, every stop phase of every attempt (cooperative cancel, then external
-//! tree termination) is capped by the time remaining before it, never by its
-//! own full bound. Running out of time is reported as unconfirmed cleanup,
-//! never as a clean stop and never by extending the deadline.
+//! Cooperative cancellation and native tree termination share the remaining
+//! time in the engine's 5,000 ms shutdown budget. Expiry leaves cleanup
+//! unconfirmed and never extends the deadline.
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 

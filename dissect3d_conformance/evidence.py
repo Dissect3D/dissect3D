@@ -1,4 +1,4 @@
-"""Kit-versioned evidence validity (FEAT-15 AC-08, MI-008).
+"""Kit-versioned evidence validity.
 
 Evidence keeps the kit version it was recorded under. Against another active
 kit version its effect is explicit, never silently upgraded or erased:

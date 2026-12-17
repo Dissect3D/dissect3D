@@ -10,6 +10,7 @@ mod decode;
 mod discovery;
 mod error;
 mod execution;
+pub use execution::observation::*;
 pub use execution::*;
 mod operations;
 pub use operations::{
@@ -26,7 +27,7 @@ pub use resources::{
     ProbeDeviceDescriptor, ProbeMemoryObservation, ProbeProvenance, ProbeReport, ProbeStatus,
     ProbeVersion, RESOURCE_MANAGEMENT_CAPABILITY_VERSION, RESOURCE_MANAGEMENT_CONTRACT,
     RESOURCE_MANAGEMENT_GRANT, ResourceInventory, ResourceManagementAuthorizationReceipt,
-    ResourceManagementCapability, ResourceManagementLimits,
+    ResourceManagementCapability, ResourceManagementLimits, ResourceProbeStatus,
 };
 mod results;
 pub use results::*;

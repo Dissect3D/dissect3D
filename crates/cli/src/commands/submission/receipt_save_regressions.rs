@@ -1,7 +1,6 @@
-// CR-CS-01 (`CT-CLI-SURFACE §4` row 19, `CSD-04`/`CSD-05`): when the engine
-// accepted a job but `send_record` cannot save the local receipt, FEAT-03
-// reports the same `recovery_storage_failed` shape as FEAT-01, through the
-// shared `CommandError::recovery_save_failure` rule.
+// If the engine accepted a job and `send_record` cannot save the receipt,
+// `CommandError::recovery_save_failure` reports `recovery_storage_failed` and
+// preserves the known acceptance.
 
 fn unsaved_receipt_fixture() -> super::super::SubmissionSuccess {
     super::super::SubmissionSuccess {

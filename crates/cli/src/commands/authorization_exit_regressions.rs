@@ -1,5 +1,5 @@
-//! `CR-CS-01` exit regressions for `auth authorize --execution-access` and
-//! `auth setup --execution-access` (`WE-P08.1`).
+//! Exit-code regressions for `auth authorize --execution-access` and
+//! `auth setup --execution-access`.
 
 use super::*;
 use crate::connection::execution::AuthorizationFailure;

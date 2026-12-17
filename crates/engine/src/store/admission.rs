@@ -9,6 +9,21 @@ use super::*;
 use crate::domain::SubmissionError;
 use dissect3d_api::ErrorCode;
 
+impl From<CoreError> for SubmissionError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Unauthorized => ErrorCode::Unauthorized.into(),
+            CoreError::NotFound => ErrorCode::InputUnavailable.into(),
+            CoreError::Busy => ErrorCode::Busy.into(),
+            CoreError::CapacityExceeded(limit) => Self {
+                code: ErrorCode::CapacityExceeded,
+                limit: Some(limit),
+            },
+            _ => ErrorCode::StoreUnavailable.into(),
+        }
+    }
+}
+
 pub(super) type Result<T> = std::result::Result<T, SubmissionError>;
 
 pub(super) fn invalid_store() -> SubmissionError {
@@ -215,7 +230,7 @@ pub(super) fn check_growth_capacity<'i>(
         |row| row.get(0),
     ))?;
     // Lifetime job bindings: submission and retry bindings share one cap
-    // (2026-11-17 user-confirmed E2); neither is ever evicted.
+    // and both are retained for replay.
     let bindings: i64 = sql(transaction.query_row(
         "SELECT (SELECT count(*) FROM submission_bindings)+(SELECT count(*) FROM retry_bindings)",
         [],

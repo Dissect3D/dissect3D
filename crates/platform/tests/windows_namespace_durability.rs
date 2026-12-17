@@ -1,4 +1,4 @@
-//! Windows namespace-durability protocol (DS-G04 decision 2026-11-23).
+//! Windows namespace durability across process exit and handle reopen.
 //!
 //! Process exit and handle reopen are exercised here; physical power loss is a
 //! separate open gate and is never implied by these tests.
@@ -7,7 +7,7 @@
     expect(
         clippy::unwrap_used,
         clippy::expect_used,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+        reason = "invalid fixtures or failed setup must fail the integration test"
     )
 )]
 #![cfg(windows)]

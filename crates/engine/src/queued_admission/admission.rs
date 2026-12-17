@@ -1,29 +1,34 @@
 //! Bounded fresh-request admission facts retained through atomic acceptance.
 
-use super::constraints::{
-    evaluate_constraints, validate_and_resolve_parameters, validate_input_representations,
-    validate_inputs_against_schema,
-};
+mod constraints;
+mod schema;
+
+use super::verified::{AdmissionFacts, VerifiedCandidate};
 #[cfg(all(test, feature = "test-support"))]
-use super::equivalence::CanonicalizationVersion;
-use super::equivalence::{CanonicalSubmission, VerifiedInputMap};
-use super::media::{InspectedMedia, inspect_input_bytes};
-use super::obj::{
+use crate::domain::equivalence::CanonicalizationVersion;
+use crate::domain::equivalence::{SubmittedJobRequest, VerifiedInputMap};
+use crate::domain::media::MediaError;
+pub(crate) use crate::store::submission::AdmissionCandidate;
+use crate::store::{inputs::PinnedInputSet, retry::PreparedRetrySelection};
+use crate::submission::media::{InspectedMedia, inspect_input_bytes};
+use crate::submission::obj::{
     ObjError, ObjSummary, VALIDATION_WALL_BUDGET, ValidationPermit, check_deadline, validate_obj_in,
 };
-use super::schema::{
-    fixture_schema_for_binding, resolve_parameters, schema_for_binding, validate_fixture_inputs,
-    validate_known_schemas,
-};
-use crate::domain::media::MediaError;
-use crate::store::{inputs::PinnedInputSet, retry::PreparedRetrySelection};
 #[cfg(feature = "test-support")]
 use crate::submission_fixture::PreparedReadiness as FixtureReadiness;
 use crate::support::{Catalog, DiscoveryError, ResolvedSelection};
+use constraints::{
+    evaluate_constraints, validate_and_resolve_parameters, validate_input_representations,
+    validate_inputs_against_schema,
+};
 use dissect3d_api::{
     AcceptanceReceipt, ErrorCode, InputIdentity, JobId, JobRequest, JobSnapshot, JobState,
     JobSummary, PART_SET_VALIDATOR_ID, PART_SET_VALIDATOR_REVISION, PreparedReadiness, ResolvedJob,
     StorageStatus, TimestampMs, ValidationEvidence,
+};
+use schema::{
+    fixture_schema_for_binding, resolve_parameters, schema_for_binding, validate_fixture_inputs,
+    validate_known_schemas,
 };
 use serde::Serialize;
 #[cfg(all(test, feature = "test-support"))]
@@ -35,7 +40,7 @@ use std::time::Instant;
 
 const REQUEST_BYTES_MAX: usize = 65_536;
 const CANONICAL_BYTES_MAX: usize = 262_144;
-pub(super) const METADATA_BYTES_MAX: usize = 262_144;
+const METADATA_BYTES_MAX: usize = 262_144;
 const BINDING_BYTES_MAX: usize = 16_384;
 use crate::domain::input_policy::{MAX_INPUT_BYTES, PART_SET_ATTEMPT_INPUTS_MAX};
 const JOB_INPUT_BYTES_MAX: u64 = 1_073_741_824;
@@ -55,33 +60,6 @@ pub(crate) enum AdmissionError {
     NotPrepared,
     StorageIntegrityFault,
     CapacityExceeded,
-}
-
-pub(crate) struct AdmissionCandidate {
-    pub(crate) installed_catalog_revision: Option<String>,
-    pub(crate) canonical: CanonicalSubmission,
-    pub(crate) resolved: ResolvedJob,
-    pub(crate) original_inputs: BTreeMap<String, InputIdentity>,
-    pub(crate) request_bytes: usize,
-    pub(crate) binding_bytes: usize,
-    pub(crate) metadata_bytes: usize,
-    pub(crate) response_bytes: usize,
-    validated: ValidatedInputs,
-    _pinned_inputs: PinnedInputSet,
-}
-
-enum ValidatedInputs {
-    Fixture(BTreeMap<String, ObjSummary>),
-    Typed(BTreeMap<String, InspectedMedia>),
-}
-
-impl AdmissionCandidate {
-    pub(crate) fn has_complete_input_validation(&self) -> bool {
-        match &self.validated {
-            ValidatedInputs::Fixture(values) => values.keys().eq(self.original_inputs.keys()),
-            ValidatedInputs::Typed(values) => values.keys().eq(self.original_inputs.keys()),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -139,7 +117,7 @@ impl FromIterator<PreparedAdmission> for PreparedAdmissionSet {
 }
 
 impl PreparedAdmissionSet {
-    pub(super) fn for_request(
+    pub(crate) fn for_request(
         &self,
         catalog: &Catalog,
         request: &JobRequest,
@@ -156,7 +134,7 @@ impl PreparedAdmissionSet {
             .ok_or(AdmissionError::NotPrepared)
     }
 
-    pub(super) fn retry_selections(&self) -> Vec<PreparedRetrySelection> {
+    pub(crate) fn retry_selections(&self) -> Vec<PreparedRetrySelection> {
         self.0
             .iter()
             .map(PreparedAdmission::retry_selection)
@@ -332,7 +310,7 @@ fn build_candidate_inner(
         .collect::<Result<BTreeMap<_, _>, AdmissionError>>()?;
     check_input_sizes(&resolved_inputs, part_set)?;
 
-    let validated = if part_set {
+    let validated_input_ids = if part_set {
         let schema = schema_for_binding(task_binding, "input_schema")?;
         validate_inputs_against_schema(schema, &resolved_inputs).map_err(map_constraint_error)?;
         let inspected = validate_typed_inputs(&identities, input_readers)?;
@@ -368,19 +346,19 @@ fn build_candidate_inner(
             evaluate_constraints(constraints, &inspected_roles, &effective_parameters)
                 .map_err(map_constraint_error)?;
         }
-        ValidatedInputs::Typed(inspected)
+        inspected.into_keys().collect()
     } else {
-        ValidatedInputs::Fixture(validate_fixture_media(&identities, input_readers)?)
+        validate_fixture_media(&identities, input_readers)?
+            .into_keys()
+            .collect()
     };
 
     let submitted = match execution {
-        Some(policy) => {
-            super::equivalence::SubmittedJobRequest::Execution(dissect3d_api::ExecutionJobRequest {
-                request: request.clone(),
-                execution: policy.clone(),
-            })
-        }
-        None => super::equivalence::SubmittedJobRequest::Legacy(request.clone()),
+        Some(policy) => SubmittedJobRequest::Execution(dissect3d_api::ExecutionJobRequest {
+            request: request.clone(),
+            execution: policy.clone(),
+        }),
+        None => SubmittedJobRequest::Legacy(request.clone()),
     };
     let canonical = submitted
         .canonicalize(&identities)
@@ -444,18 +422,20 @@ fn build_candidate_inner(
         return Err(AdmissionError::CapacityExceeded);
     }
 
-    Ok(AdmissionCandidate {
-        installed_catalog_revision: prepared.installed_catalog_revision.clone(),
-        canonical,
-        resolved,
-        original_inputs,
-        request_bytes,
-        binding_bytes,
-        metadata_bytes,
-        response_bytes,
-        validated,
-        _pinned_inputs: pinned_inputs,
-    })
+    Ok(VerifiedCandidate::new(
+        AdmissionFacts {
+            installed_catalog_revision: prepared.installed_catalog_revision.clone(),
+            canonical,
+            resolved,
+            original_inputs,
+            request_bytes,
+            binding_bytes,
+            metadata_bytes,
+            response_bytes,
+        },
+        validated_input_ids,
+        pinned_inputs,
+    ))
 }
 
 type InputReaders = BTreeMap<String, Box<dyn Read + Send>>;
@@ -470,7 +450,7 @@ fn check_input_sizes(
             || (typed && identity.byte_length == 0)
             || (!typed
                 && (identity.media_type != "application/octet-stream"
-                    || identity.byte_length > super::obj::MAX_BYTES as u64))
+                    || identity.byte_length > crate::submission::obj::MAX_BYTES as u64))
         {
             return Err(AdmissionError::InvalidInput);
         }
@@ -568,7 +548,7 @@ fn verify_integrity(
     Ok(())
 }
 
-fn map_constraint_error(error: super::SubmissionError) -> AdmissionError {
+fn map_constraint_error(error: crate::domain::SubmissionError) -> AdmissionError {
     match error.code {
         ErrorCode::UnsupportedParameter => AdmissionError::UnsupportedParameter,
         ErrorCode::RequiredFeatureUnsupported => AdmissionError::RequiredFeatureUnsupported,

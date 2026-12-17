@@ -1,4 +1,4 @@
-//! `WorkerSupervisor` (WE-P04, WC-003, ENG-033/035): owns one worker process,
+//! `WorkerSupervisor` owns one worker process,
 //! its control channel, diagnostics drain and phase timers for one attempt.
 //!
 //! The attempt budget is the Store-created `Arc<AttemptTiming>` carried by the
@@ -10,20 +10,24 @@
 //! `LaunchLedger` right after a confirmed spawn and before any command; an
 //! unrecorded worker is terminated without receiving one.
 //! The result is a typed `AttemptExit`; nothing here commits an outcome.
-use super::legality::{Observation, Phase, Session, SessionIdentity};
+use super::cleanup_proof::NeverLaunched;
 use super::progress::{AttemptPhase, ObservationUpdate, ProgressClass, ProgressCoalescer};
-use super::shutdown::ShutdownClock;
-use super::types::{
-    AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
-};
+use crate::domain::conformance::OfflineGuard;
 #[cfg(feature = "test-support")]
-use crate::domain::conformance::{AttemptEvidence, AttemptFact, OfflineGuard};
+use crate::domain::conformance::{AttemptEvidence, AttemptFact};
+use crate::domain::qualification_observation::{
+    CollectedObservation, GuardObservation, NativeCleanupObservation,
+};
 use crate::domain::resources::DeviceSample;
+use crate::execution::legality::{Observation, Phase, Session, SessionIdentity};
+use crate::execution::shutdown::ShutdownClock;
+use crate::execution::types::{AttemptEnd, AttemptExit, AttemptPlan, StopIntent};
 use crate::resources::ResourceMonitor;
 #[cfg(feature = "test-support")]
 use crate::store::cleanup::conformance_launch_id;
 use crate::store::cleanup::{AttemptRef, CleanupEvidence, fault_code};
 use crate::store::execution::DispatchRecord;
+use crate::store::finalize::AttemptCleanup;
 use crate::store::launch_identity::LaunchRecord;
 use crate::store::{CoreError, Store};
 use crate::worker_protocol::{
@@ -36,6 +40,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
+#[cfg(test)]
+#[path = "qualification_observation_tests.rs"]
+mod qualification_observation_tests;
+
 /// External termination of the whole worker tree. Only native closure
 /// evidence (`CleanupEvidence`) confirms it.
 pub(crate) trait SupervisedProcess: Send + 'static {
@@ -43,7 +51,7 @@ pub(crate) trait SupervisedProcess: Send + 'static {
     fn identity(&self) -> WorkerIdentity;
     fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupEvidence, CleanupFault>;
     /// Let a gated worker start, once, after its identity is durably
-    /// recorded (FEAT-07b T-02). An ungated process has nothing to open.
+    /// recorded. An ungated process has nothing to open.
     fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
         Ok(())
     }
@@ -70,6 +78,7 @@ pub(crate) struct Launched<P, R, W, D> {
     pub(crate) control_from_worker: R,
     pub(crate) control_to_worker: W,
     pub(crate) diagnostics: D,
+    pub(crate) stdout: Option<D>,
 }
 
 /// Blocking native launch of exactly one worker; runs off the runtime under
@@ -80,6 +89,14 @@ pub(crate) trait WorkerLauncher: Send + 'static {
     type Reader: AsyncRead + Unpin + Send + 'static;
     type Writer: AsyncWrite + Unpin + Send + 'static;
     type Diagnostics: AsyncRead + Unpin + Send + 'static;
+    /// Dropping this future must revoke launch. Only a returned launcher
+    /// may enter native process creation.
+    fn preflight(self) -> impl Future<Output = Result<Self, ()>> + Send
+    where
+        Self: Sized,
+    {
+        std::future::ready(Ok(self))
+    }
     #[expect(
         clippy::type_complexity,
         reason = "associated launcher types parameterize the returned Launched struct"
@@ -88,6 +105,21 @@ pub(crate) trait WorkerLauncher: Send + 'static {
         self,
         session: &SessionIdentity,
     ) -> Result<Launched<Self::Process, Self::Reader, Self::Writer, Self::Diagnostics>, LaunchFailure>;
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "associated launcher types parameterize the returned Launched struct"
+    )]
+    fn launch_before(
+        self,
+        session: &SessionIdentity,
+        _deadline: Instant,
+    ) -> Result<Launched<Self::Process, Self::Reader, Self::Writer, Self::Diagnostics>, LaunchFailure>
+    where
+        Self: Sized,
+    {
+        self.launch(session)
+    }
 }
 
 /// Durable record of a launched worker's identity (blocking; Store-backed in
@@ -95,20 +127,86 @@ pub(crate) trait WorkerLauncher: Send + 'static {
 /// restart recovery and the release check can bind cleanup to this worker.
 pub(crate) trait LaunchLedger: Send + Sync + 'static {
     fn record_launch(&self, record: LaunchRecord) -> Result<(), CoreError>;
+
+    fn stage_qualification(
+        &self,
+        _launch: LaunchRecord,
+        _observation: CollectedObservation,
+        _deadline: Instant,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Conflict)
+    }
 }
 impl LaunchLedger for Store {
     fn record_launch(&self, record: LaunchRecord) -> Result<(), CoreError> {
         self.record_launch_identity(record)
     }
+
+    fn stage_qualification(
+        &self,
+        launch: LaunchRecord,
+        observation: CollectedObservation,
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        self.stage_qualification_observation(launch, observation, deadline)
+    }
 }
 
 /// Safe cleanup code when the launch identity could not be durably recorded:
-/// the Store would refuse a release, so holds stay until recovery (WE-P07).
-pub(super) const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
+/// the Store would refuse a release, so holds stay until recovery.
+const IDENTITY_UNRECORDED: &str = "cleanup_identity_unrecorded";
 
 /// How long the evidence host waits for an ended worker's diagnostics to close.
-#[cfg(feature = "test-support")]
 const EVIDENCE_DRAIN: Duration = Duration::from_millis(500);
+
+async fn drain_diagnostics(
+    mut reader: impl AsyncRead + Unpin,
+    capture: Option<&Mutex<DiagnosticCapture>>,
+) -> bool {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => return true,
+            Ok(read) => {
+                if let Some(capture) = capture {
+                    let Ok(mut capture) = capture.lock() else {
+                        return false;
+                    };
+                    capture.capture(&buffer[..read]);
+                }
+                tokio::task::consume_budget().await;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+async fn finish_qualification_diagnostics(
+    deadline: Instant,
+    shutdown: &ShutdownClock,
+    stderr: &mut tokio::task::JoinHandle<bool>,
+    stdout: &mut tokio::task::JoinHandle<bool>,
+    capture: &Mutex<DiagnosticCapture>,
+) -> (bool, Option<GuardObservation>) {
+    let drained = shutdown
+        .within(deadline, async {
+            let (stderr, stdout) = tokio::join!(stderr, stdout);
+            matches!((stderr, stdout), (Ok(true), Ok(true)))
+        })
+        .await
+        == Some(true);
+    let Ok(capture) = capture.lock() else {
+        return (false, None);
+    };
+    if !drained || capture.summary().truncated {
+        return (false, None);
+    }
+    (
+        true,
+        OfflineGuard::from_diagnostics(capture.retained()).map(Into::into),
+    )
+}
 
 /// Control-channel reader/writer around the pure frame codec.
 struct Control<R, W> {
@@ -206,7 +304,7 @@ struct Attempt<'a, R, W> {
     capture: Arc<Mutex<DiagnosticCapture>>,
     stop: watch::Receiver<StopIntent>,
     observations: &'a watch::Sender<Option<ObservationUpdate>>,
-    /// Caps every stop phase once engine shutdown began (WE-P07/3).
+    /// Caps every stop phase once engine shutdown began.
     shutdown: &'a ShutdownClock,
 }
 
@@ -249,7 +347,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                     Some(self.session.load(self.plan.resolution_handle.clone()))
                 }
                 Phase::Loaded => {
-                    // The original budget, rechecked before permission (AD-01).
+                    // The original budget, rechecked before permission.
                     if timing.expired() {
                         self.note(DiagnosticCategory::DeadlineExceeded);
                         return Verdict::End(AttemptEnd::DeadlineExceeded);
@@ -485,16 +583,31 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
     }
 }
 
-async fn terminate<P: SupervisedProcess>(mut process: P, bound: Duration) -> AttemptCleanup {
+async fn terminate<P: SupervisedProcess>(
+    mut process: P,
+    bound: Duration,
+) -> (AttemptCleanup, NativeCleanupObservation) {
     let deadline = Instant::now() + bound;
     let task = tokio::task::spawn_blocking(move || process.terminate_tree(deadline));
     // The blocking call keeps ownership if it outlives this bound; the
-    // uncertainty is reported and holds stay (WE-004: no bound proves cleanup).
+    // uncertainty is reported and holds stay. A timeout cannot establish cleanup.
     match tokio::time::timeout(bound, task).await {
-        Ok(Ok(Ok(evidence))) => AttemptCleanup::Confirmed(evidence),
-        Ok(Ok(Err(fault))) => AttemptCleanup::Fault(fault_code(fault)),
-        Ok(Err(_)) => AttemptCleanup::Fault(fault_code(CleanupFault::NativeFailure)),
-        Err(_) => AttemptCleanup::Fault(fault_code(CleanupFault::Deadline)),
+        Ok(Ok(Ok(evidence))) => (
+            AttemptCleanup::Confirmed(evidence),
+            NativeCleanupObservation::LIVE,
+        ),
+        Ok(Ok(Err(fault))) => (
+            AttemptCleanup::Fault(fault_code(fault)),
+            NativeCleanupObservation::FAULT,
+        ),
+        Ok(Err(_)) => (
+            AttemptCleanup::Fault(fault_code(CleanupFault::NativeFailure)),
+            NativeCleanupObservation::FAULT,
+        ),
+        Err(_) => (
+            AttemptCleanup::Fault(fault_code(CleanupFault::Deadline)),
+            NativeCleanupObservation::PENDING,
+        ),
     }
 }
 
@@ -534,7 +647,7 @@ impl WorkerSupervisor {
     }
 
     /// `run`, with every stop phase capped by the engine's shared shutdown
-    /// deadline once `shutdown` has one (WE-P07/3).
+    /// deadline once `shutdown` has one.
     pub(crate) async fn run_until<L: WorkerLauncher, K: LaunchLedger>(
         dispatch: &DispatchRecord,
         plan: AttemptPlan,
@@ -566,16 +679,16 @@ impl WorkerSupervisor {
         if intent != StopIntent::Continue {
             return ended(
                 AttemptEnd::Stopped(intent),
-                AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                 &capture,
             );
         }
-        // The Store's original budget; a late start gets no new one (AD-01).
+        // The Store's original budget; a late start gets no new one.
         if dispatch.timing.expired() {
             note(DiagnosticCategory::DeadlineExceeded);
             return ended(
                 AttemptEnd::DeadlineExceeded,
-                AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                 &capture,
             );
         }
@@ -584,7 +697,7 @@ impl WorkerSupervisor {
             note(DiagnosticCategory::LaunchFailed);
             return ended(
                 AttemptEnd::LaunchFailed,
-                AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                 &capture,
             );
         }
@@ -598,14 +711,51 @@ impl WorkerSupervisor {
         };
         let launch_identity = identity.clone();
         let launch_deadline = tokio::time::Instant::now() + limits.launch;
-        let launch = tokio::task::spawn_blocking(move || launcher.launch(&launch_identity));
+        // Until preflight completes we alone own the launcher. Revoking it
+        // establishes non-start even if an in-flight file read finishes late.
+        let mut interrupt = stop.clone();
+        let checked = tokio::select! {
+            biased;
+            _ = interrupt.wait_for(|intent| *intent != StopIntent::Continue) => Err(()),
+            _ = shutdown.started() => Err(()),
+            () = sleep_until(dispatch.timing.deadline()) => Err(()),
+            () = tokio::time::sleep_until(launch_deadline) => Err(()),
+            result = launcher.preflight() => result,
+        };
+        let intent = *stop.borrow();
+        let interrupted = if intent != StopIntent::Continue {
+            Some(AttemptEnd::Stopped(intent))
+        } else if shutdown.deadline().is_some() || stop.has_changed().is_err() {
+            Some(AttemptEnd::Stopped(StopIntent::EngineShutdown))
+        } else if dispatch.timing.expired() {
+            note(DiagnosticCategory::DeadlineExceeded);
+            Some(AttemptEnd::DeadlineExceeded)
+        } else {
+            None
+        };
+        let Some(launcher) = checked
+            .ok()
+            .filter(|_| interrupted.is_none() && tokio::time::Instant::now() < launch_deadline)
+        else {
+            return ended(
+                interrupted.unwrap_or_else(|| {
+                    note(DiagnosticCategory::LaunchFailed);
+                    AttemptEnd::LaunchFailed
+                }),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
+                &capture,
+            );
+        };
+        let launch = tokio::task::spawn_blocking(move || {
+            launcher.launch_before(&launch_identity, launch_deadline.into_std())
+        });
         let launched = match tokio::time::timeout_at(launch_deadline, launch).await {
             Ok(Ok(Ok(launched))) => launched,
             Ok(Ok(Err(LaunchFailure::NotStarted))) => {
                 note(DiagnosticCategory::LaunchFailed);
                 return ended(
                     AttemptEnd::LaunchFailed,
-                    AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+                    AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
                     &capture,
                 );
             }
@@ -630,7 +780,9 @@ impl WorkerSupervisor {
         };
         #[cfg(feature = "test-support")]
         let observed_identity = plan.evidence.as_ref().map(|_| record.identity.clone());
-        let write = tokio::task::spawn_blocking(move || ledger.record_launch(record));
+        let qualified_launch = plan.qualification.as_ref().map(|_| record.clone());
+        let launch_ledger = Arc::clone(&ledger);
+        let write = tokio::task::spawn_blocking(move || launch_ledger.record_launch(record));
         if !matches!(
             tokio::time::timeout_at(launch_deadline, write).await,
             Ok(Ok(Ok(())))
@@ -640,7 +792,7 @@ impl WorkerSupervisor {
             let Launched { mut process, .. } = launched;
             // The worker never starts work; it exits at end-of-file.
             process.abandon_start_gate();
-            let cleanup = match terminate(process, shutdown.cap(limits.termination)).await {
+            let cleanup = match terminate(process, shutdown.cap(limits.termination)).await.0 {
                 AttemptCleanup::Confirmed(_) => AttemptCleanup::Fault(IDENTITY_UNRECORDED),
                 other => other,
             };
@@ -662,13 +814,13 @@ impl WorkerSupervisor {
         };
         if let Some(end) = before_gate {
             launched.process.abandon_start_gate();
-            let cleanup = terminate(launched.process, shutdown.cap(limits.termination)).await;
+            let (cleanup, _) = terminate(launched.process, shutdown.cap(limits.termination)).await;
             return ended(end, cleanup, &capture);
         }
         if launched.process.open_start_gate().is_err() {
             note(DiagnosticCategory::LaunchFailed);
             let Launched { process, .. } = launched;
-            let cleanup = terminate(process, shutdown.cap(limits.termination)).await;
+            let (cleanup, _) = terminate(process, shutdown.cap(limits.termination)).await;
             if !matches!(cleanup, AttemptCleanup::Confirmed(_)) {
                 note(DiagnosticCategory::CleanupFault);
             }
@@ -678,8 +830,12 @@ impl WorkerSupervisor {
             process,
             control_from_worker,
             control_to_worker,
-            mut diagnostics,
+            diagnostics,
+            stdout,
         } = launched;
+        let reclamation_window = occupied.as_ref().map_or(Duration::ZERO, |(resources, _)| {
+            Duration::from_millis(resources.policy().reclamation_timeout_ms)
+        });
         let occupied = occupied.and_then(|(resources, anchor)| {
             let grant = dispatch.allocation.as_ref()?;
             grant.physical_id.as_ref()?;
@@ -691,15 +847,9 @@ impl WorkerSupervisor {
         // bytes past the cap are counted and discarded. Aborted after cleanup:
         // a surviving descendant may keep the pipe open.
         let drain_capture = Arc::clone(&capture);
-        #[cfg_attr(not(feature = "test-support"), expect(unused_mut))]
-        let mut drain = tokio::spawn(async move {
-            let mut buffer = [0u8; 8192];
-            while let Ok(read @ 1..) = diagnostics.read(&mut buffer).await {
-                if let Ok(mut capture) = drain_capture.lock() {
-                    capture.capture(&buffer[..read]);
-                }
-            }
-        });
+        let mut drain =
+            tokio::spawn(async move { drain_diagnostics(diagnostics, Some(&drain_capture)).await });
+        let mut stdout = stdout.map(|pipe| tokio::spawn(drain_diagnostics(pipe, None)));
         let mut attempt = Attempt {
             dispatch,
             plan: &plan,
@@ -734,7 +884,7 @@ impl WorkerSupervisor {
                             _ = stop_observation.wait_for(|intent| *intent != StopIntent::Continue) => {
                                 boundary = Some(Instant::now());
                             }
-                            exit_observed = super::reclamation::observe_occupied(
+                            exit_observed = crate::execution::reclamation::observe_occupied(
                                 resources, grant, root, observations.subscribe(), anchor,
                             ) => boundary = exit_observed,
                         }
@@ -743,13 +893,14 @@ impl WorkerSupervisor {
             };
             let boundary = boundary.unwrap_or_else(Instant::now);
             let window = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-            super::reclamation::freeze_occupied(anchor, boundary, window);
+            crate::execution::reclamation::freeze_occupied(anchor, boundary, window);
             verdict
         } else {
             attempt.drive().await
         };
+        let verified_hello = attempt.session.phase() != Phase::AwaitHello;
         attempt.phase(AttemptPhase::Stopping);
-        let _cancel_acknowledged = attempt.cooperate(&verdict).await;
+        let cancel_acknowledged = attempt.cooperate(&verdict).await;
         drop(attempt);
         #[cfg(feature = "test-support")]
         let emit = |fact| {
@@ -763,10 +914,46 @@ impl WorkerSupervisor {
             }
         };
         #[cfg(feature = "test-support")]
-        if _cancel_acknowledged {
+        if cancel_acknowledged {
             emit(AttemptFact::CancelAcknowledged);
         }
-        let cleanup = terminate(process, shutdown.cap(limits.termination)).await;
+        let (cleanup, native_cleanup) = terminate(process, shutdown.cap(limits.termination)).await;
+        if let (Some(launch), Some(target), Some(stdout)) = (
+            qualified_launch,
+            plan.qualification.as_deref(),
+            stdout.as_mut(),
+        ) && verified_hello
+        {
+            let drain_end = Instant::now() + EVIDENCE_DRAIN;
+            let drain_end = dispatch
+                .timing
+                .deadline()
+                .map_or(drain_end, |end| drain_end.min(end));
+            let (complete, offline_guard) =
+                finish_qualification_diagnostics(drain_end, shutdown, &mut drain, stdout, &capture)
+                    .await;
+            let native_cleanup = if matches!(&cleanup, AttemptCleanup::Confirmed(evidence) if evidence.identity() != &launch.identity)
+            {
+                NativeCleanupObservation::FAULT
+            } else {
+                native_cleanup
+            };
+            let evidence = CollectedObservation {
+                target: target.clone(),
+                offline_guard,
+                cancel_acknowledged,
+                native_cleanup,
+                complete,
+                reclamation_window,
+            };
+            // Recording is bounded independently from draining. An expired
+            // drain can still leave an explicitly incomplete observation.
+            let deadline = shutdown.cap_deadline(Instant::now() + EVIDENCE_DRAIN);
+            let _ = tokio::task::spawn_blocking(move || {
+                ledger.stage_qualification(launch, evidence, deadline)
+            })
+            .await;
+        }
         #[cfg(feature = "test-support")]
         emit(AttemptFact::NativeCleanup {
             confirmed: matches!(&cleanup, AttemptCleanup::Confirmed(evidence)
@@ -793,6 +980,9 @@ impl WorkerSupervisor {
             emit(AttemptFact::End);
         }
         drain.abort();
+        if let Some(stdout) = stdout {
+            stdout.abort();
+        }
         if matches!(cleanup, AttemptCleanup::Fault(_)) {
             note(DiagnosticCategory::CleanupFault);
         }

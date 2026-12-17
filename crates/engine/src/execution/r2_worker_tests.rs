@@ -1,4 +1,4 @@
-//! WE-P05/4 real supervisor tests with the r2 controlled CPU worker
+//! Supervisor tests with the r2 controlled CPU worker
 //! (`execution_fixture`): the test binary re-executes itself as that worker
 //! through `PlatformLauncher`, with the resolution, effective parameters and
 //! input passed as inherited read-only handles and one private staging folder
@@ -21,6 +21,7 @@ use crate::execution_fixture::{
     OUTPUT_NAME, STAGES, sha256_hex,
 };
 use crate::store::execution::DispatchRecord;
+use crate::store::finalize::AttemptCleanup;
 use dissect3d_platform::{OwnedRoot, RelativePath, RootPurpose, WorkerCommand};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -135,11 +136,12 @@ impl Attempt {
             stage_policy: crate::execution::progress::StagePolicy::Fixed(STAGES),
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             device_grant: None,
+            qualification: None,
             #[cfg(feature = "test-support")]
             evidence: None,
             limits: SupervisionLimits {
                 // The worker hashes its own executable before `hello`; a large
-                // unoptimized test binary needs the contract's handshake bound.
+                // unoptimized test binary needs the full worker handshake bound.
                 handshake: SupervisionLimits::CONTRACT.handshake,
                 load: SupervisionLimits::CONTRACT.load,
                 ..process_limits()

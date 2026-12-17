@@ -1,6 +1,6 @@
 use super::*;
 
-/// The protected FEAT-08a vectors (`test_managed_preparation_mvp.py`).
+/// Manifest paths that escape the installation root or use ambiguous syntax.
 const PROHIBITED_MANIFEST_PATHS: [&str; 8] = [
     "../escape.safetensors",
     "transformer/../../escape.safetensors",

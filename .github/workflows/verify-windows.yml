@@ -10,18 +10,27 @@ permissions:
 jobs:
   verify-windows:
     runs-on: windows-2025
+    timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
 
-      - name: Check toolchain
+      - name: Run hosted Windows build, lint and API tests
         shell: powershell
         run: |
-          cargo --version
-          python --version
+          $ErrorActionPreference = 'Continue'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'd3d-target'
+          $receipt = Join-Path $env:RUNNER_TEMP 'verification.log'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows-hosted.ps1 2>&1 |
+            Tee-Object -FilePath $receipt
+          exit $LASTEXITCODE
 
-      - name: Run Dissect3D verifier
-        shell: powershell
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows.ps1
+      - name: Upload verification receipt
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-2025-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verification.log
+          if-no-files-found: error

@@ -1,14 +1,13 @@
-//! `WE-S15` (E level, `WE-P11.1`): a lost `authorize_execution`
-//! acknowledgement after commit is recovered by repeating
-//! `auth authorize --execution-access`. The `test-support` execution host
-//! withholds exactly one committed authorization reply.
+//! Repeating `auth authorize --execution-access` recovers a committed
+//! reauthorization when its acknowledgment was lost. The `test-support`
+//! execution host withholds exactly one committed authorization reply.
 //!
 //! Requires `DISSECT3D_TEST_EXECUTION_ENGINE` (`execution_test_host`) and
 //! `DISSECT3D_TEST_EXECUTION_TOOL` (`execution_fixture_tool`); the test fails,
 //! never skips, when either is missing.
 #![expect(
     clippy::unwrap_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 
 use dissect3d_platform::{OwnedRoot, RelativePath, RootPurpose};

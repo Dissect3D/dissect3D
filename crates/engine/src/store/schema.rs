@@ -1,4 +1,4 @@
-//! Open the database after preflight and initialize or reopen preparation format v2.
+//! Open the database after preflight and initialize or reopen preparation format v3.
 
 use super::*;
 
@@ -212,9 +212,9 @@ pub(super) fn initialize_schema_with_hook(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|_| CoreError::StoreUnavailable)?;
     if app_id == APPLICATION_ID && version == SCHEMA_VERSION {
-        // A new actor owns the exclusive lease, so prior active sessions cannot
-        // still be serving requests. Record their loss and interrupt accepted
-        // work in the same transaction that creates this session.
+        let _key = read_installation_key(connection)?;
+        // Reconcile prior active sessions under the exclusive lease in the
+        // same transaction that creates the new session.
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CoreError::StoreUnavailable)?;
@@ -272,6 +272,10 @@ pub(super) fn initialize_schema_with_hook(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 installation_id TEXT UNIQUE NOT NULL,
                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE installation_secrets (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                hmac_key BLOB NOT NULL CHECK(typeof(hmac_key)='blob' AND length(hmac_key)=32)
              );
              CREATE TABLE service_sessions (
                 instance_id TEXT PRIMARY KEY,
@@ -373,6 +377,15 @@ pub(super) fn initialize_schema_with_hook(
             rusqlite::params![instance.as_str(), now_ms()?],
         )
         .map_err(|_| CoreError::StoreUnavailable)?;
+    let mut hmac_key = [0u8; 32];
+    getrandom::fill(&mut hmac_key).map_err(|_| CoreError::StoreUnavailable)?;
+    let hmac_key = crate::domain::preparation::InstallationHmacKey::new(hmac_key);
+    transaction
+        .execute(
+            "INSERT INTO installation_secrets(singleton,hmac_key) VALUES(1,?1)",
+            [hmac_key.as_bytes()],
+        )
+        .map_err(|_| CoreError::StoreUnavailable)?;
     transaction
         .pragma_update(None, "application_id", APPLICATION_ID)
         .map_err(|_| CoreError::StoreUnavailable)?;
@@ -384,6 +397,19 @@ pub(super) fn initialize_schema_with_hook(
         .commit()
         .map_err(|_| CoreError::StoreUnavailable)?;
     Ok(())
+}
+
+pub(super) fn read_installation_key(
+    connection: &Connection,
+) -> Result<crate::domain::preparation::InstallationHmacKey, CoreError> {
+    let bytes: [u8; 32] = connection
+        .query_row(
+            "SELECT hmac_key FROM installation_secrets WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| CoreError::StoreIncompatible)?;
+    Ok(crate::domain::preparation::InstallationHmacKey::new(bytes))
 }
 
 pub(super) fn verify_pragmas(connection: &Connection) -> Result<(), CoreError> {

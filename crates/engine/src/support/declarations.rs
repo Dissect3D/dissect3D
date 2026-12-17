@@ -3,7 +3,7 @@
 use super::{
     Catalog, CatalogError, ControlledPackage, DiscoveryLimits, ModelRecord,
     PART_SET_OUTPUT_VALIDATOR_ID, PART_SET_OUTPUT_VALIDATOR_REVISION, RuntimeRecord, SchemaRecord,
-    TaskBindingRecord,
+    TaskBindingRecord, catalog_revision,
 };
 use super::{ObservationFacts, for_model_binding, for_runtime, observe};
 use crate::domain::adapter_platform::{
@@ -11,15 +11,18 @@ use crate::domain::adapter_platform::{
 };
 use dissect3d_api::DeclarationValue as Value;
 use dissect3d_api::{
-    ModelDetail, ModelSummary, RuntimeDetail, RuntimeSummary, SchemaAttachment, TaskBindingDetail,
-    TaskKey, decode_json,
+    ContentDigest, ModelDetail, ModelSummary, RuntimeDetail, RuntimeSummary, SchemaAttachment,
+    TaskBindingDetail, TaskKey, decode_json,
 };
 use serde::Deserialize;
 use serde::Serialize;
 type Map<K, V> = BTreeMap<K, V>;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod evidence_attachment;
+pub(crate) use evidence_attachment::EvidenceAttachment;
+#[cfg(test)]
+mod evidence_attachment_tests;
 mod preparation_validation;
 mod runtime_validation;
 mod schema_validation;
@@ -56,21 +59,61 @@ fn part_set_validator(validator: &Value) -> bool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Index {
+pub(super) struct Index {
     schema_version: String,
     required_features: Vec<String>,
-    documents: Vec<Document>,
+    pub(super) documents: Vec<Document>,
     aliases: Vec<Alias>,
+}
+
+impl Index {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
+        let index: Self = decode_json(bytes).map_err(|_| CatalogError::InvalidPackage)?;
+        if index.schema_version != "1.0"
+            || !index.required_features.is_empty()
+            || index.documents.len() > 1024
+            || index.aliases.len() > 1024
+        {
+            return Err(CatalogError::InvalidPackage);
+        }
+        Ok(index)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
-    kind: String,
+pub(super) struct Document {
+    kind: IndexDocumentKind,
     #[serde(rename = "ref")]
     reference: String,
-    sha256: String,
-    byte_length: u64,
+    pub(super) sha256: ContentDigest,
+    pub(super) byte_length: u64,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum IndexDocumentKind {
+    Support,
+    Runtime,
+    Schema,
+    EvidenceAttachment,
+}
+
+impl IndexDocumentKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Support => "support",
+            Self::Runtime => "runtime",
+            Self::Schema => "schema",
+            Self::EvidenceAttachment => "evidence_attachment",
+        }
+    }
+}
+
+impl Document {
+    pub(super) fn identity(&self) -> (&str, &str) {
+        (self.kind.as_str(), &self.reference)
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,6 +130,26 @@ struct RawDocument {
     value: Value,
 }
 
+#[cfg(test)]
+impl Catalog {
+    /// Attach evidence to a disposable catalog already composed with a local
+    /// acquisition origin. Use the same exact binding validator as intake.
+    pub(crate) fn attach_controlled_evidence(&mut self, bytes: Vec<u8>) {
+        let digest = super::digest(&bytes);
+        let raw = RawDocument {
+            digest: digest.clone(),
+            value: dissect3d_api::decode_json(&bytes).unwrap(),
+            bytes,
+        };
+        let documents =
+            BTreeMap::from([(("evidence_attachment".into(), "controlled@1".into()), raw)]);
+        self.evidence_attachments =
+            evidence_attachment::validate_attachments(&documents, &self.models, &self.runtimes)
+                .expect("fixture evidence binds the exact managed selection");
+        self.revision = super::digest(format!("{}:{digest}", self.revision).as_bytes());
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemaUse {
     Input,
@@ -94,6 +157,7 @@ enum SchemaUse {
     Output,
 }
 
+/// Validates the complete package set before returning a discoverable catalog.
 pub(super) fn build_catalog(
     packages: Vec<ControlledPackage>,
     limits: DiscoveryLimits,
@@ -109,29 +173,21 @@ pub(super) fn build_catalog(
         aggregate_bytes = aggregate_bytes
             .checked_add(package.index_bytes.len())
             .ok_or(CatalogError::LimitExceeded)?;
-        let index: Index =
-            decode_json(&package.index_bytes).map_err(|_| CatalogError::InvalidPackage)?;
-        if index.schema_version != "1.0"
-            || !index.required_features.is_empty()
-            || index.documents.len() != package.document_bytes.len()
-            || index.documents.len() > 1024
-            || index.aliases.len() > 1024
-        {
+        let index = Index::decode(&package.index_bytes)?;
+        if index.documents.len() != package.document_bytes.len() {
             return Err(CatalogError::InvalidPackage);
         }
         for (entry, bytes) in index.documents.into_iter().zip(package.document_bytes) {
+            let sha256 = entry.sha256.as_str();
             aggregate_bytes = aggregate_bytes
                 .checked_add(bytes.len())
                 .ok_or(CatalogError::LimitExceeded)?;
             if aggregate_bytes > limits.catalog_bytes_max {
                 return Err(CatalogError::LimitExceeded);
             }
-            if !matches!(entry.kind.as_str(), "support" | "runtime" | "schema")
-                || !valid_reference(&entry.reference, entry.kind == "schema")
-                || entry.sha256.len() != 64
-                || !is_digest(&entry.sha256)
+            if !valid_reference(&entry.reference, entry.kind == IndexDocumentKind::Schema)
                 || usize::try_from(entry.byte_length).ok() != Some(bytes.len())
-                || digest(&bytes) != entry.sha256
+                || super::digest(&bytes) != sha256
             {
                 return Err(CatalogError::InvalidPackage);
             }
@@ -139,20 +195,25 @@ pub(super) fn build_catalog(
             if !bounded_value(&value, 0) {
                 return Err(CatalogError::LimitExceeded);
             }
-            let key = (entry.kind.clone(), entry.reference.clone());
+            let key = (entry.kind.as_str().to_owned(), entry.reference.clone());
             if let Some(existing) = documents.get(&key) {
-                if existing.digest != entry.sha256 || existing.bytes != bytes {
+                if entry.kind == IndexDocumentKind::EvidenceAttachment
+                    || existing.digest != sha256
+                    || existing.bytes != bytes
+                {
                     return Err(CatalogError::ConflictingIdentity);
                 }
             } else {
                 document_rows.insert(format!(
                     "D\t{}\t{}\t{}\n",
-                    entry.kind, entry.reference, entry.sha256
+                    entry.kind.as_str(),
+                    entry.reference,
+                    sha256
                 ));
                 documents.insert(
                     key,
                     RawDocument {
-                        digest: entry.sha256,
+                        digest: sha256.to_owned(),
                         bytes,
                         value,
                     },
@@ -190,13 +251,12 @@ pub(super) fn build_catalog(
         return Err(CatalogError::LimitExceeded);
     }
 
-    for ((kind, _), raw) in &documents {
-        if kind == "support" || kind == "runtime" {
+    for (kind, _) in documents.keys() {
+        if matches!(kind.as_str(), "support" | "runtime" | "evidence_attachment") {
             record_count = record_count
                 .checked_add(1)
                 .ok_or(CatalogError::LimitExceeded)?;
         }
-        let _ = raw;
     }
     if record_count > limits.records_max {
         return Err(CatalogError::LimitExceeded);
@@ -302,12 +362,11 @@ pub(super) fn build_catalog(
             return Err(CatalogError::ConflictingIdentity);
         }
     }
-    let mut preimage = String::from("dissect3d-catalog-v1\n");
-    for row in document_rows.into_iter().chain(alias_rows) {
-        preimage.push_str(&row);
-    }
+    let evidence_attachments =
+        evidence_attachment::validate_attachments(&documents, &models, &runtimes)?;
     let catalog = Catalog {
-        revision: digest(preimage.as_bytes()),
+        evidence_attachments,
+        revision: catalog_revision(document_rows.into_iter().chain(alias_rows)),
         models,
         runtimes,
         tasks,

@@ -2,7 +2,10 @@
 
 mod compatibility;
 pub(crate) mod declarations;
-// The explicit execution host's engine-owned discovery facts (WE-P06/6).
+pub(crate) mod evidence;
+pub(crate) use declarations::EvidenceAttachment;
+pub(crate) mod intake;
+// The explicit execution host's engine-owned discovery facts.
 #[cfg(feature = "test-support")]
 pub(crate) mod live_facts;
 mod observations;
@@ -75,6 +78,7 @@ impl Default for DiscoveryLimits {
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     pub(crate) revision: String,
+    evidence_attachments: Vec<EvidenceAttachment>,
     pub(crate) models: BTreeMap<String, ModelRecord>,
     pub(crate) runtimes: BTreeMap<String, RuntimeRecord>,
     pub(crate) tasks: BTreeMap<String, TaskBindingRecord>,
@@ -92,9 +96,9 @@ pub(crate) struct ModelRecord {
     pub(crate) test_only: bool,
     pub(crate) declaration: dissect3d_api::DeclarationValue,
     pub(crate) adapter_entrypoint: Option<crate::domain::adapter_platform::AdapterEntrypoint>,
-    /// FEAT-08a: released (immutable pins) or development declaration.
+    /// Released (immutable pins) or development declaration.
     pub(crate) release_stage: declarations::ReleaseStage,
-    /// FEAT-08a acquisition closures of this support's assets (CR-CAT-04).
+    /// Acquisition closures of this support's assets.
     pub(crate) asset_closures: Vec<declarations::AssetClosure>,
     pub(crate) schemas: Vec<SchemaAttachment>,
     pub(crate) tasks: Vec<TaskBindingRecord>,
@@ -112,11 +116,27 @@ pub(crate) struct RuntimeRecord {
     pub(crate) test_only: bool,
     pub(crate) declaration: dissect3d_api::DeclarationValue,
     pub(crate) declared_cpu_fallbacks: Vec<String>,
-    /// FEAT-08a: released (immutable pins) or development declaration.
+    /// Released (immutable pins) or development declaration.
     pub(crate) release_stage: declarations::ReleaseStage,
-    /// FEAT-08a managed realization descriptor (CR-CAT-04), when declared.
+    /// Managed realization descriptor, when declared.
     pub(crate) realization: Option<declarations::RealizationDescriptor>,
     pub(crate) unresolved_paths: Vec<String>,
+}
+
+impl RuntimeRecord {
+    pub(crate) fn realized_interpreter_matches_declaration(&self) -> bool {
+        self.realization.as_ref().is_none_or(|realization| {
+            let interpreter = &self.declaration["interpreter"];
+            interpreter["version"].as_str() == Some(realization.python_spec.version.as_str())
+                && interpreter["sha256"].as_str() == Some(realization.python_spec.sha256.as_str())
+        })
+    }
+
+    pub(crate) fn has_part_set_fallback_lengths(&self) -> bool {
+        self.declared_cpu_fallbacks
+            .iter()
+            .all(|fallback| (1..=128).contains(&fallback.chars().take(129).count()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +266,7 @@ impl Catalog {
     pub(crate) fn empty() -> Self {
         Self {
             revision: empty_revision(),
+            evidence_attachments: Vec::new(),
             models: BTreeMap::new(),
             runtimes: BTreeMap::new(),
             tasks: BTreeMap::new(),
@@ -255,9 +276,11 @@ impl Catalog {
         }
     }
 
+    pub(crate) fn evidence_attachments(&self) -> &[EvidenceAttachment] {
+        &self.evidence_attachments
+    }
+
     /// Load controlled catalog packages with the full declaration checks.
-    /// Available in production builds; normal startup still passes
-    /// [`Catalog::empty`] until curated production packages ship.
     pub(crate) fn load_controlled_packages(
         packages: Vec<ControlledPackage>,
         limits: DiscoveryLimits,
@@ -339,9 +362,18 @@ fn index_revision(index_bytes: &[u8], documents: &[Vec<u8>]) -> Result<String, (
     .map_err(|_| ())
 }
 
-/// The revision of an empty catalog is the hash of the catalog header.
 fn empty_revision() -> String {
-    digest(b"dissect3d-catalog-v1\n")
+    catalog_revision(std::iter::empty())
+}
+
+/// Hashes the catalog header and canonical declaration rows for discovery cursors.
+/// The declaration loader supplies sorted document rows followed by sorted alias rows.
+fn catalog_revision(rows: impl IntoIterator<Item = String>) -> String {
+    let mut preimage = String::from("dissect3d-catalog-v1\n");
+    for row in rows {
+        preimage.push_str(&row);
+    }
+    digest(preimage.as_bytes())
 }
 
 #[cfg(test)]
@@ -353,8 +385,8 @@ pub(crate) fn fixture_catalog() -> Catalog {
 #[path = "support_tests.rs"]
 mod tests;
 
-/// The outcome of [`check_controlled_packages`]: what a validated catalog
-/// declares for managed preparation (FEAT-08a `CR-CAT-04`).
+/// Managed preparation declarations returned by [`check_controlled_packages`]
+/// after catalog validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogCheck {
     pub revision: String,

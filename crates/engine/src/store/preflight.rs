@@ -1,4 +1,4 @@
-//! Read-only store format preflight (CT-STORAGE-META §2, CR-SM-04).
+//! Read-only Store format check before opening SQLite.
 //!
 //! Runs before SQLite sees an existing store. SQLite's read-only open still
 //! can create sidecars for a WAL database. `immutable=1` disables locking and

@@ -1,8 +1,8 @@
-//! CLI surface, argument validation, offline error handling, and exit-code
-//! contract tests for `results` and `storage` commands (`RP-P05`, `CT-CLI-SURFACE`).
+//! Command-line validation, offline failures, and exit codes for `results`
+//! and `storage`.
 #![expect(
     clippy::expect_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
 
 use serde_json::Value;

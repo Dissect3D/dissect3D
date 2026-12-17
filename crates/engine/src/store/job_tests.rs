@@ -1,4 +1,4 @@
-//! Consolidated v1 recovery namespace regression.
+//! Reopening a Store preserves an existing recovery image.
 use super::*;
 
 #[test]

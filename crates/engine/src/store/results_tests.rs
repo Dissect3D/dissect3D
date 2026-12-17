@@ -1,4 +1,4 @@
-//! RP-P02/1, /5, /6 Store regressions on real SQLite (every OS).
+//! Result metadata and storage accounting on SQLite.
 #![expect(
     clippy::disallowed_methods,
     reason = "Fault and migration tests open the SQLite file directly to plant or inspect states \

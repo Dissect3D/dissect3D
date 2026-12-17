@@ -1,6 +1,5 @@
-//! T-03 preparation routes over real loopback HTTPS: durable acceptance,
-//! idempotent replay, creator-private listing, the C-07 gate and the
-//! acquisition-credential edge.
+//! Preparation routes over loopback HTTPS cover durable acceptance, idempotent
+//! replay, creator-private listing, admission and acquisition credentials.
 use super::gate::{
     AccessPrerequisite, HostAccelerator, HostArch, HostFacts, HostOs, ProfileFacts, ProfileTarget,
     TargetAccelerator,
@@ -25,6 +24,7 @@ const CANARY: &str = "d3d_canary_upstream_secret_987654";
 
 fn windows_host() -> HostFacts {
     HostFacts {
+        hardware_class: None,
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
@@ -141,6 +141,15 @@ impl Host {
         catalog: Catalog,
         provider: Option<url::Url>,
     ) -> Self {
+        Self::start_composed_source(HostSource::Fixed(host), profile, catalog, provider).await
+    }
+
+    async fn start_composed_source(
+        host: HostSource,
+        profile: Option<ProfileFacts>,
+        catalog: Catalog,
+        provider: Option<url::Url>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine");
         let root = OwnedRoot::create_private(&path, RootPurpose::EngineData).unwrap();
@@ -170,27 +179,28 @@ impl Host {
         let root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
         let lease = AuthorityLease::acquire(&root).unwrap();
         let store = Arc::new(Store::open(root, lease, &CorePolicy::default()).unwrap());
-        Self::serve(dir, store, host, profile, catalog, provider).await
-    }
-
-    async fn serve(
-        dir: tempfile::TempDir,
-        store: Arc<Store>,
-        host: HostFacts,
-        profile: Option<ProfileFacts>,
-        catalog: Catalog,
-        provider: Option<url::Url>,
-    ) -> Self {
-        let path = dir.path().join("engine");
-        let server = bind_preparation_host(
-            &path,
-            store.clone(),
+        Self::serve(
+            dir,
+            store,
             HostSource::Fixed(host),
             profile,
             catalog,
             provider,
         )
-        .await;
+        .await
+    }
+
+    async fn serve(
+        dir: tempfile::TempDir,
+        store: Arc<Store>,
+        host: HostSource,
+        profile: Option<ProfileFacts>,
+        catalog: Catalog,
+        provider: Option<url::Url>,
+    ) -> Self {
+        let path = dir.path().join("engine");
+        let server =
+            bind_preparation_host(&path, store.clone(), host, profile, catalog, provider).await;
         let base_url = server.base_url();
         let ca_der = server.trust_anchor().0.to_vec();
         let (stop, stopped) = oneshot::channel();
@@ -367,7 +377,7 @@ async fn info_advertises_preparation_and_durable_prepare_replays_by_key() {
     assert_eq!(first["target"]["kind"], "model");
     let id = first["operation_id"].as_str().unwrap().to_owned();
 
-    // Review focus #3: a rotated credential replays; changed consent conflicts.
+    // Credential rotation preserves exact replay. Changed consent conflicts.
     let (status, replay) = host
         .prepare(
             0x41,
@@ -598,7 +608,7 @@ async fn request_shapes_grants_deferred_kinds_and_credential_edge_fail_closed() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
-    // S-08: untested profile on an eligible target.
+    // Untested profile on an eligible target.
     let host = Host::start(
         windows_host(),
         Some(cuda_profile(false, AccessPrerequisite::None)),
@@ -634,9 +644,10 @@ async fn gate_tiers_reach_the_route_before_any_durable_acceptance() {
     assert_eq!(status, 201, "{body}");
     drop(host);
 
-    // S-07: an out-of-scope host refuses even with consent and the grant.
+    // An out-of-scope host refuses even with consent and the grant.
     let linux = Host::start(
         HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_host()
         },
@@ -695,6 +706,7 @@ fn job_admission_gates_only_production_selections() {
         store.clone(),
         Arc::new(catalog.clone()),
         HostSource::Fixed(HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_host()
         }),
@@ -709,6 +721,7 @@ fn job_admission_gates_only_production_selections() {
         store.clone(),
         catalog.clone(),
         HostSource::Fixed(HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             ..windows_host()
         }),
@@ -796,6 +809,7 @@ async fn preparation_replay_uses_durable_binding_after_host_eligibility_changes(
 async fn verify_admission_accepts_unprepared_profiles_for_compatibility_findings() {
     let host = Host::start(
         HostFacts {
+            hardware_class: None,
             os: HostOs::Linux,
             arch: HostArch::X86_64,
             accelerator: HostAccelerator::CpuOnly,
@@ -824,3 +838,9 @@ async fn verify_admission_accepts_unprepared_profiles_for_compatibility_findings
 
 #[path = "preparation/activation_tests.rs"]
 mod activation_tests;
+
+#[path = "preparation/discovery_authority_regressions.rs"]
+mod discovery_authority_regressions;
+
+#[path = "preparation/evidence_and_readiness_scenarios.rs"]
+mod evidence_and_readiness_scenarios;

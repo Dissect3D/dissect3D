@@ -1,7 +1,6 @@
-//! Durable Darwin guardian cleanup verdict (WE-005, CT-WORKER §3 as amended
-//! by CR-WK-01; plan WE-P02.1). macOS has no tested owner-death subtree
-//! containment, so restart may confirm an earlier worker's cleanup only from
-//! the record its guardian wrote after it reaped the worker's group.
+//! Durable macOS guardian cleanup verdict. macOS has no tested owner-death
+//! subtree containment, so restart may confirm an earlier worker's cleanup
+//! only from the record its guardian wrote after reaping the worker's group.
 //!
 //! The guardian writes the record durably (temporary file, `fsync`, rename,
 //! directory `fsync`) through a directory descriptor the launch hands it,

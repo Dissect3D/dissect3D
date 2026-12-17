@@ -1,18 +1,19 @@
-//! WE-P06/1 dispatch turns against the real Store: FIFO among eligible jobs,
+//! Scheduler dispatch turns against the real Store: FIFO among eligible jobs,
 //! a blocked first job, atomic coordinated reservation, cancellation before
 //! dispatch and concurrent duplicate requests.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::AttemptRef;
+use super::finalize::AttemptCleanup;
 use super::finalize::AttemptFinalization;
 use super::launch_identity_tests::{evidence, record_launch};
 use super::retry_tests::{accept, authorize, db};
 use super::*;
+use crate::domain::attempt_outcome::AttemptEnd;
 use crate::execution::scheduler::{Eligibility, dispatch_turn};
-use crate::execution::types::{AttemptCleanup, AttemptEnd};
 use execution::QueuedCandidate;
 
 fn on(resources: &[&str]) -> Eligibility {

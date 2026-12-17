@@ -1,4 +1,4 @@
-//! Durable `models.unload` operations (FEAT-07a C-03, Behaviour rule 6).
+//! Durable `models.unload` operations.
 //!
 //! An unload shares `core_operations` with `engine.shutdown`: the same
 //! creator-private idempotency `(client_id, kind, idempotency_key)`, the same
@@ -25,8 +25,7 @@ pub(crate) enum UnloadCreateOutcome {
 
 /// Store commands for `models.unload` operations.
 pub(super) enum OperationCommand {
-    /// FEAT-07a exact find: live acceptance (`Accept`) replaced the
-    /// single-step commands; the tests keep the shared rules pinned.
+    /// Read an exact replay in Store tests. `Accept` handles live requests.
     #[cfg(all(test, feature = "test-support"))]
     Find {
         context: AuthContext,
@@ -39,7 +38,7 @@ pub(super) enum OperationCommand {
         operation_id: OperationId,
         reply: SyncSender<Result<StoredOperation, CoreError>>,
     },
-    /// FEAT-07b T-06: accept a live unload with its original members.
+    /// Accept a live unload with its original members.
     Accept {
         context: AuthContext,
         key: IdempotencyKey,
@@ -504,7 +503,7 @@ impl Store {
         })
     }
 
-    /// Accept a live unload atomically with its original members (T-06).
+    /// Accept a live unload atomically with its original members.
     pub(crate) fn accept_unload_operation(
         &self,
         context: &AuthContext,

@@ -1,6 +1,6 @@
 //! Schema attachment lookup and the legacy fixture's exact contract checks.
 
-use super::admission::AdmissionError;
+use super::AdmissionError;
 use dissect3d_api::DeclarationValue as Value;
 use dissect3d_api::{JobRequest, SubmissionValue};
 use std::collections::BTreeMap;
@@ -121,15 +121,15 @@ mod tests {
     #[test]
     fn rejects_unimplemented_constraints_in_otherwise_known_schemas() {
         let input: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/submission/input-schema.json"
+            "../../../tests/fixtures/submission/input-schema.json"
         ))
         .unwrap();
         let parameters: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/submission/parameters-schema.json"
+            "../../../tests/fixtures/submission/parameters-schema.json"
         ))
         .unwrap();
         let output: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/submission/output-schema.json"
+            "../../../tests/fixtures/submission/output-schema.json"
         ))
         .unwrap();
         let (input, parameters, output) =

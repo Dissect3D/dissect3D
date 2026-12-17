@@ -75,19 +75,17 @@ struct ServiceState {
     result_read_slots: Arc<Semaphore>,
     inputs: Arc<crate::inputs::InputService>,
     catalog: Arc<Catalog>,
-    /// The facts discovery observations explain: Phase 2 values, or the
-    /// explicit execution host's engine-owned facts (WE-P06/6).
+    /// Discovery facts from the host's observation source.
     observations: Arc<dyn crate::support::ObservationSource>,
     submissions: Arc<crate::submission::service::SubmissionService>,
     jobs: Arc<crate::jobs::JobsService>,
-    /// Present only in an explicitly composed execution host (WE-001): the
-    /// controller that negotiated execution routes drive.
+    /// Controller for negotiated execution routes when the host enables dispatch.
     execution: Option<Arc<crate::execution::controller::ExecutionHandle>>,
-    /// Accelerator inventory served on `GET /v1/info` (FEAT-07a C-02).
+    /// Accelerator inventory served on `GET /v1/info`.
     resources: Arc<ResourceMonitor>,
     /// `models.unload`, present only where resource management is active.
     unload: Option<Arc<crate::execution::unload::UnloadService>>,
-    /// FEAT-08a preparation admission and durable operation records.
+    /// Preparation admission and durable operation records.
     preparation: Arc<crate::preparation::PreparationService>,
     discovery_reads: Arc<Semaphore>,
 }
@@ -103,7 +101,7 @@ pub(crate) type PreparationFactory = Box<
         + Send,
 >;
 
-/// The host's first prepared profile and any further FEAT-15 profiles.
+/// The host's first prepared profile and any additional Python adapter profiles.
 #[cfg(feature = "test-support")]
 type PreparedReadinessOption = Option<(PreparedReadiness, Vec<PreparedReadiness>)>;
 /// A fixture profile's required device and optional required memory bytes.
@@ -286,9 +284,9 @@ impl HttpServer {
         .await
     }
 
-    /// [`Self::bind_with_execution`] with the host's accelerator inventory;
-    /// resource-management operations are active on this host. `device`
-    /// names the accelerator (and optional memory) the prepared profile needs.
+    /// Bind the execution host with its prepared profiles, dispatch controller
+    /// and accelerator inventory. `device` specifies the accelerator and
+    /// optional memory budget required by the fixture.
     #[cfg(feature = "test-support")]
     #[expect(
         clippy::too_many_arguments,
@@ -487,7 +485,7 @@ impl HttpServer {
         self
     }
 
-    /// Attach the separate FEAT-06a S-16 comparison-control fixture.
+    /// Attach the polling comparison fixture.
     #[cfg(feature = "test-support")]
     pub(crate) fn with_polling_conflict_fixture(
         mut self,
@@ -499,7 +497,7 @@ impl HttpServer {
         self
     }
 
-    /// Attach the FEAT-06a S-17 receipt gate for successful submissions.
+    /// Attach the native witness receipt gate for committed submissions.
     #[cfg(feature = "test-support")]
     pub(crate) fn with_receipt_gate(
         mut self,
@@ -803,8 +801,10 @@ async fn engine_info(
         submission,
         result_publication: None,
         resources: None,
+        resource_probe_status: None,
         resource_management: None,
         adapter_platform: None,
+        attempt_observations: Some(dissect3d_api::AttemptObservationsAdvertisement::current()),
         preparation: None,
     }
 }

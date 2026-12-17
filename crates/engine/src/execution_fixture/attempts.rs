@@ -1,6 +1,6 @@
-//! WE-P06/3 attempt source for the explicitly prepared r2 package: the
-//! controller's eligibility and attempt preparation from verified prepared
-//! support, its readiness facts and the job's exact captured resolution.
+//! The controller's attempt source for the prepared r2 package checks
+//! eligibility and prepares each attempt using verified support, readiness
+//! facts and the job's exact captured resolution.
 //!
 //! Only the captured `ResolvedJob` bytes from the Store are read; nothing is
 //! re-resolved, remapped or re-read from a source. A job whose captured
@@ -11,7 +11,7 @@
 //! folder. The worker is launched only through the contained platform launcher.
 //!
 //! A host started with `--fixture-require-device` gates the legacy r2
-//! fixture on that accelerator (FEAT-07a). The job reserves the device and
+//! fixture on that accelerator. The job reserves the device and
 //! its worker receives a device grant. Python profiles continue to use CPU.
 use super::packages::{HostLaunch, PythonProfile};
 use super::preparation::PreparedExecutionFixture;
@@ -22,7 +22,7 @@ use crate::execution::controller::{AttemptSource, PreparedAttempt};
 use crate::execution::launcher::PlatformLauncher;
 use crate::execution::legality::WorkerExpectation;
 use crate::execution::loaded::LoadedWorkers;
-use crate::execution::scheduler::Eligibility;
+use crate::execution::scheduler::{Eligibility, QueueEligibility, QueuedDevice};
 use crate::execution::shutdown::ShutdownClock;
 use crate::execution::types::{AttemptPlan, SupervisionLimits};
 use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The one resource the CPU fixture profile reserves (WE-002).
+/// The one resource the CPU fixture profile reserves.
 pub(crate) const CPU_RESOURCE: &str = "cpu:fixture";
 /// The fixture's single input role.
 const MESH_ROLE: &str = "mesh";
@@ -54,7 +54,7 @@ enum Profile<'a> {
     Python(&'a PythonProfile, Box<ResolvedJob>),
 }
 
-/// FEAT-15 Python adapter profiles of this host and their launch options.
+/// Python adapter profiles of this host and their launch options.
 pub(crate) struct PythonHost {
     pub(crate) profiles: Vec<PythonProfile>,
     pub(crate) launch: HostLaunch,
@@ -129,41 +129,19 @@ impl DeviceGate {
         }))
     }
 
+    fn queued_device(&self) -> QueuedDevice {
+        QueuedDevice {
+            device_id: self.device_id.clone(),
+            required_bytes: self.required_vram_bytes,
+            fixture: true,
+            readiness: None,
+        }
+    }
+
     /// Whether the device can take this attempt now, from live facts.
     fn eligibility(&self) -> Eligibility {
-        let tracked = self
-            .loaded
-            .tracked_by_device()
-            .get(&self.device_id)
-            .copied()
-            .unwrap_or(0);
-        match self.resources.device_state(&self.device_id, tracked) {
-            DeviceDispatchState::Unavailable => Eligibility::Blocked("device_unavailable"),
-            // An escaped or uncertain process may still hold the device. This
-            // precedes the health check, so a recovery probe that restores
-            // health never lets work dispatch while the hold remains.
-            _ if self.loaded.unconfirmed_on(&self.device_id) => {
-                Eligibility::Blocked("cleanup_unconfirmed")
-            }
-            DeviceDispatchState::Unhealthy(_) => Eligibility::Blocked("device_unhealthy"),
-            DeviceDispatchState::ProbeFailed => Eligibility::Blocked("hardware_unknown"),
-            // An idle allocation being unloaded still occupies the device.
-            _ if self.loaded.is_unloading_for_device(&self.device_id) => {
-                Eligibility::Blocked("insufficient_memory")
-            }
-            DeviceDispatchState::Available {
-                effective_free_bytes,
-                ..
-            } => match (self.required_vram_bytes, effective_free_bytes) {
-                (Some(required), Some(free)) if free < required => {
-                    Eligibility::Blocked("insufficient_memory")
-                }
-                // An unknown fit dispatches without a memory-fit claim.
-                _ => Eligibility::Ready {
-                    resources: vec![self.device_id.clone()],
-                },
-            },
-        }
+        self.queued_device()
+            .eligibility(&self.resources, &self.loaded)
     }
 
     fn grant(&self) -> Option<DeviceGrant> {
@@ -208,7 +186,7 @@ impl FixtureAttempts {
         }
     }
 
-    /// Also execute the FEAT-15 Python adapter profiles (`C-06`).
+    /// Also execute the Python adapter profiles.
     pub(crate) fn with_python(mut self, host: Option<PythonHost>) -> Self {
         self.python = host.map(|host| {
             let admissions = host
@@ -221,7 +199,7 @@ impl FixtureAttempts {
         self
     }
 
-    /// The next `fail_execution` attempt declares `code` (FEAT-07a S-06).
+    /// The next `fail_execution` attempt declares `code`.
     pub(crate) fn with_fail_code_once(self, code: Option<String>) -> Self {
         *self
             .fail_code_once
@@ -236,7 +214,7 @@ impl FixtureAttempts {
         self
     }
 
-    /// Test-only: tighter supervision bounds, never above the contract.
+    /// Test-only supervision bounds capped by `SupervisionLimits::CONTRACT`.
     #[cfg(test)]
     pub(crate) fn with_limits(mut self, limits: SupervisionLimits) -> Self {
         assert!(limits.within_contract(), "test limits above the contract");
@@ -379,6 +357,7 @@ impl FixtureAttempts {
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::PartSet10,
             limits: self.limits,
             device_grant,
+            qualification: None,
             #[cfg(feature = "test-support")]
             evidence: host.evidence.clone(),
         };
@@ -415,6 +394,22 @@ impl AttemptSource for FixtureAttempts {
             (Some(_), _) => Eligibility::Ready {
                 resources: vec![CPU_RESOURCE.to_owned()],
             },
+        }
+    }
+
+    fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
+        match (self.profile(&candidate.resolved_json), &self.device) {
+            (Some(Profile::Fixture(_)), Some(device)) => {
+                QueueEligibility::Device(device.queued_device())
+            }
+            (Some(Profile::Python(..)), Some(device)) if self.python_cuda_mismatch() => {
+                QueueEligibility::Device(device.queued_device())
+            }
+            (None, _) => Eligibility::Blocked(NOT_EXECUTABLE).into(),
+            (Some(_), _) => Eligibility::Ready {
+                resources: vec![CPU_RESOURCE.to_owned()],
+            }
+            .into(),
         }
     }
 
@@ -510,6 +505,7 @@ impl AttemptSource for FixtureAttempts {
             publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
             limits: self.limits,
             device_grant: self.device.as_ref().and_then(DeviceGate::grant),
+            qualification: None,
             #[cfg(feature = "test-support")]
             evidence: None,
         };
@@ -588,7 +584,7 @@ mod device_gate_tests {
                 assert_eq!(resources, vec![gate.device_id.clone()], "the device itself");
                 None
             }
-            Eligibility::Observed(_) | Eligibility::Stopping => {
+            Eligibility::Observed(_) | Eligibility::Managed { .. } | Eligibility::Stopping => {
                 panic!("expected cached eligibility")
             }
         }

@@ -1,4 +1,4 @@
-//! `WE-S18` I-level durable-write fault harness (`WE-P11.2`, F1–F4).
+//! Local write-failure tests for execution recovery records and receipts.
 //!
 //! Real profiles on temporary roots; the `#[cfg(test)]` write seam injects a
 //! failed file `fsync` (`BeforeRename`) or a failed directory `fsync` after a

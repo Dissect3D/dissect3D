@@ -1,23 +1,23 @@
-//! WE-P04 Store finalization and observation writers (2026-11-18). Dispatch
-//! stays inactive; confirmed evidence comes only from the test constructor.
+//! Store finalization and observation with constructed cleanup evidence.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::{AttemptRef, CleanupOutcome, CleanupReport};
 use super::execution_page_tests::reopen;
+use super::finalize::AttemptCleanup;
 use super::finalize::{AttemptFinalization, AttemptObservation, FinalizationPath};
 use super::launch_identity_tests::{evidence, launched};
 use super::retry_tests::{accept, authorize, db, dispatch};
 use super::*;
 use crate::domain::adapter_platform::ValidationFindings;
 use crate::domain::attempt_observation::{AttemptPhase, KnownProgress, ObservationUpdate};
+use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::preparation::{
-    ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord, ReadinessStatus,
-    ResolvedPreparationTarget,
+    ReadinessFreshness, ReadinessInvalidationReason, ReadinessRecord, ReadinessScope,
+    ReadinessStatus, ResolvedPreparationTarget,
 };
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent};
 
 /// (state, phase, outcome, job cleanup, reason, attempt cleanup, revision)
 type Facts = (
@@ -157,11 +157,12 @@ fn readiness_history(f: &Fixture, record: &ReadinessRecord) -> Vec<String> {
         .collect()
 }
 
-fn install_model_check(
+pub(super) fn install_model_check(
     f: &Fixture,
     selection: &dissect3d_api::SelectionSnapshot,
     admitted: &dissect3d_api::PreparedReadiness,
     revision: &str,
+    scope: Option<ReadinessScope>,
 ) -> (ResolvedPreparationTarget, ReadinessRecord) {
     let db = db(f);
     let model = selection.support_id.clone();
@@ -175,7 +176,7 @@ fn install_model_check(
         check_id: admitted.check_id.clone(),
         realization_id: admitted.runtime_realization.clone(),
         fingerprint: admitted.fingerprint.clone(),
-        scope: None,
+        scope: scope.map(crate::domain::preparation::StoredReadinessScope::V1),
         checked_at_ms: 1,
         status: ReadinessStatus::Ready,
         freshness: ReadinessFreshness::Fresh,
@@ -210,17 +211,22 @@ fn final_admission_rechecks_installation_after_input_validation_and_preserves_ex
     let key = dissect3d_api::IdempotencyKey::parse("admission-race").unwrap();
     let revision = &f.prepared.catalog.revision;
     let candidate = |check: &str| {
-        let mut result = f.candidate(&request);
-        result.resolved.readiness.check_id = check.to_owned();
-        result.installed_catalog_revision = Some(revision.clone());
-        result
+        let mut readiness = f.prepared.readiness.snapshot.clone();
+        readiness.check_id = check.to_owned();
+        let prepared = crate::submission::admission::PreparedAdmission::from_verified_profile(
+            f.prepared.readiness.resolved.clone(),
+            readiness,
+            revision,
+        );
+        f.candidate_with_prepared(&request, &prepared)
     };
     let before = candidate("admitted_check");
     let (_, ready) = install_model_check(
         &f,
-        &before.resolved.selection,
-        &before.resolved.readiness,
+        &before.facts().resolved.selection,
+        &before.facts().resolved.readiness,
         revision,
+        None,
     );
     let mut invalid = ready.clone();
     invalid.check_id = "concurrent_invalid".into();
@@ -273,7 +279,7 @@ fn preparation_ref_binds_only_the_running_attempt_and_its_current_admitted_check
     db.execute("UPDATE jobs SET resolved_json=json_set(resolved_json,'$.readiness.check_id',?2) WHERE job_id=?1",
         rusqlite::params![job.as_str(), admitted.check_id]).unwrap();
     let revision = "catalog-for-preparation-bind";
-    let (target, record) = install_model_check(&f, &resolved.selection, &admitted, revision);
+    let (target, record) = install_model_check(&f, &resolved.selection, &admitted, revision, None);
     let bind = |attempt_id: &str, rev: &str, snapshot: &dissect3d_api::PreparedReadiness| {
         f.store.bind_job_preparation_refs(
             job.clone(),
@@ -281,6 +287,7 @@ fn preparation_ref_binds_only_the_running_attempt_and_its_current_admitted_check
             target.clone(),
             rev.into(),
             snapshot.clone(),
+            None,
         )
     };
     let count = || {
@@ -537,7 +544,7 @@ fn each_typed_end_finalizes_running_work_with_its_safe_outcome_and_releases_on_c
             "interrupted",
             "engine_shutdown",
         ),
-        // Publication refusals after confirmed cleanup (decision 2026-11-23).
+        // Publication refusals after confirmed cleanup.
         (
             AttemptEnd::ResultValidationFailed,
             "failed",
@@ -930,7 +937,7 @@ fn invalid_validation_findings_leave_attempt_and_store_untouched() {
     assert_eq!(event_count(&f, &job), before_events);
 }
 
-/// `CR-JL-04`: both offline outcomes are terminal, not retryable and publish
+/// Both offline failure codes are terminal, forbid linked retries and publish
 /// nothing.
 #[test]
 fn offline_failures_fail_without_retry_or_publication() {
@@ -990,6 +997,7 @@ fn an_undeclared_cpu_fallback_fails_without_retry() {
         .store
         .execution_job_snapshot(f.auth.clone(), job.clone())
         .unwrap();
+    assert!(snapshot.summary.result_ids.is_empty());
     let outcome = snapshot.summary.outcome.unwrap();
     assert_eq!(
         (outcome.code.as_str(), outcome.retryable),

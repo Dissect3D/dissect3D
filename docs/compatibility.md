@@ -1,0 +1,120 @@
+# Compatibility
+
+The Dissect3D package version, protocol versions, storage formats, and evidence
+versions advance independently. The [README](../README.md) records the
+platforms and configurations exercised so far.
+
+## Package and format versions
+
+[Cargo.toml](../Cargo.toml) owns the product version for all five Rust crates.
+The current version is `0.1.0-dev`. Use [SemVer](https://semver.org/spec/v2.0.0.html)
+with a pre-release suffix for candidates. A release tag and its version require
+a release decision. Build with the [lockfile](../Cargo.lock) and the
+[pinned toolchain](../rust-toolchain.toml), following the
+[host verification commands](../README.md#getting-started-today).
+
+| Surface and owner | Readers and compatibility rule | Verification and change trigger |
+| --- | --- | --- |
+| **Product version.** The Cargo workspace supplies the version reported by the [CLI](../crates/cli/src/lib.rs) and [engine](../crates/engine/src/http.rs). | Users and release tooling read `dissect3d --version`, `dissect3d --json --version`, and authenticated `dissect3d --json engine info`. Versions reported by binaries from one build agree with the workspace version. Running clients rely on API compatibility checks. | The [version identity test](../crates/cli/tests/version_identity.rs) compares the binaries from the same build. A mismatched expectation fails the test comparison. Update the product version when selecting a new release or candidate. |
+| **Local API and access.** The [engine](../crates/engine/src/http.rs) serves loopback HTTPS under `/v1`. The [API client](../crates/api/src/client.rs) reads API version `1.0`. The [connection crate](../crates/connection/src/lib.rs) reads discovery and bootstrap version `1.0`. | Local clients verify installation and process identity, establish trust, and use scoped credentials. API clients check the API version and required capabilities independently of the engine package version. | Exercise compatible older responses and rejection of incompatible versions and capabilities. Recheck enrollment, scope, and revocation on access changes. Review negotiation when a change requires clients to interpret new semantics. [API types](../crates/api/tests/types.rs) and [access tests](../crates/engine/tests/access_http.rs) cover these boundaries. |
+| **CLI output envelope.** The [CLI renderer](../crates/cli/src/output.rs) emits `cli_output_version` `1.0`. The JSON [version command](../crates/cli/src/lib.rs) also reports that version in `data`. Offline version output honors `--json`, then the environment, then the [selected local configuration](../crates/cli/tests/version_file_preferences.rs). Missing or invalid files fall back to plain output. On Windows, offline version reads require a direct local disk path. Mapped drives, junctions and drive aliases use the same fallback. | Scripts consume the envelope, typed errors, and exit codes. Preserve existing fields and their meanings. | Check successful output, errors, and exit codes with the [offline tests](../crates/cli/tests/offline.rs) and [version identity test](../crates/cli/tests/version_identity.rs). When an envelope change requires a new interpretation, review its version and how consumers identify unsupported output. |
+| **Store.** The engine [Store](../crates/engine/src/store.rs) owns SQLite metadata and references to external files. It uses `application_id=0x44334442` and `user_version=3`. | The Store reads and writes the database. [Schema opening](../crates/engine/src/store/schema.rs) calls [preflight](../crates/engine/src/store/preflight.rs) to check the main file and committed WAL before writes. It refuses earlier (including v2), malformed, foreign, and unsupported future stores. The current format stores an installation-private key and reads both historical and version 2 readiness JSON. | The [database baseline tests](../crates/engine/tests/database_baseline.rs) check current initialization and reopen, and byte-preserving refusal for incompatible files and committed WAL. The [Store tests](../crates/engine/tests/store.rs) also check refusal without modifying database bytes. See the [data-root recovery procedure](../ARCHITECTURE.md#earlier-development-stores). Changes that affect the persisted format require a separate compatibility decision. An approved migration needs restart and recovery checks before retiring its earlier reader. |
+| **Worker protocol.** The [engine codec](../crates/engine/src/worker_protocol.rs) and [Python host codec](../dissect3d_adapter_host/protocol.py) use `d3d-worker/1`. | The engine and supervised workers exchange bounded private frames. They check message shapes, attempt and grant identity, worker build, and required features. | Exercise unsupported frames and features with the [Rust codec](../crates/engine/src/worker_protocol.rs) and [Python host tests](../dissect3d_adapter_host/tests/test_host.py). Check native cleanup and reclamation separately. Review the protocol version or feature negotiation when changing required fields or behavior. |
+| **Adapter interface.** The [Python adapter host](../dissect3d_adapter_host/host.py) owns interface `1.0`. | The host reads each adapter's description and rejects an explicitly incompatible interface version before sending the worker handshake. It checks adapter identity and features. | Run the [adapter host tests](../dissect3d_adapter_host/tests/test_host.py) for the lifecycle. Exercise refusal before the handshake when changing accepted interface versions. Review the interface version when required hooks or their semantics change. |
+| **Conformance kit and report.** The [conformance package](../dissect3d_conformance/__init__.py) owns kit `1.3` and report format `1.0`. Kit 1.3 uses the effective runtime fallback list for worker and result checks. Revalidate evidence from 1.2. | Evidence readers use the report format and [kit version rules](../dissect3d_conformance/evidence.py). The same kit version retains validity. A different minor version requires revalidation. A different major version invalidates evidence for the active kit. | The [conformance tests](../dissect3d_conformance/tests/test_conformance.py) cover malformed versions and evidence classification. Advance the kit version when checks change. Review the report version when the shape or meaning of its fields changes. |
+
+## Other versioned project surfaces
+
+| Surface and owner | Readers and compatibility rule | Verification and change trigger |
+| --- | --- | --- |
+| **Catalog and preparation.** The engine owns [catalog declarations](../crates/engine/src/support/declarations.rs) and the catalog revision. The [preparation API](../crates/api/src/preparation.rs) uses `prep-1.0`. | Discovery and preparation resolve declared identities and installed content. An absent [deployment pin](#local-catalog-selection) selects the empty catalog. Preserve readable sealed legacy v2 paths and readiness fingerprints. | Pin the exact declarations, realization, and assets used for qualification. Check invalid declarations and [prior readiness records](../crates/engine/src/preparation/activation_tests.rs). Changes to declaration bytes affect content identities. Changes to their interpretation or to the preparation API require compatibility review. |
+| **Submission, execution, and resources.** The shared API owns [submission](../crates/api/src/submission.rs) `ds-0.1`, [execution](../crates/api/src/execution.rs) `we-0.1`, and [resources](../crates/api/src/resources.rs) `rm-0.1`. The engine owns [canonicalization](../crates/engine/src/domain/equivalence.rs) versions 1 and 2. | API clients use negotiated capabilities. The Store preserves exact request meaning for same-key replay. | Check unknown fields and capabilities, ambiguous acknowledgement recovery, bounded observations, cancellation, and retry linkage. Review the affected capability or canonicalization version when request semantics change. [Submission protocol](../crates/api/tests/submission_protocol.rs) and [execution client tests](../crates/engine/tests/execution_protocol_client.rs) give entry points. |
+| **CLI request files.** The [shared request reader](../crates/cli/src/commands/execution/request.rs) accepts `cli_request_version` `1.0`, `1.1` and `1.2` for `jobs submit` and `run`. | Version `1.2` adds optional bare `media_type` on each input. Omitted media types and `--input` default to `application/octet-stream`. Direct `--typed-input ROLE=MEDIA_TYPE=PATH` and `--input ROLE=PATH` entries retain argument order within each role. Versions `1.0` and `1.1` reject per-input media types. Version `1.1` and requests with an `execution` policy require `we-0.1`. Queued commands can use `1.0` and `1.2` without a policy on `ds-0.1`. Foreground execution requires `we-0.1`. | Exercise version, media and policy rules through the [CLI request tests](../crates/cli/tests/submission_definition.rs) and [typed input tests](../crates/cli/tests/typed_input_boundary.rs). Review the affected request version when fields or their interpretation change. |
+| **CLI recovery records.** The [pending record dispatcher](../crates/cli/src/submissions.rs) selects the queued reader for `record_version` `1.0` and the [execution reader](../crates/cli/src/submissions/execution.rs) for `1.1`. | The CLI rejects unknown record versions. The execution reader also requires `job_contract` `we-0.1`. Supported records preserve the exact pending request and its recovery identity. | Check recovery for both supported versions and refusal of unsupported versions. The reader modules contain focused validation and round-trip tests. Review the affected record version when fields or replay semantics change. |
+| **Results and adapter outputs.** The engine publishes [results](../crates/api/src/results.rs) under `rp-0.1` with manifest `1.0`. The [adapter platform capability](../crates/api/src/types.rs) uses `ap-1.0`. Part-set descriptions and results use `part-set-description/1.0` and `part-set-1.0`. | Publication validates worker descriptions and candidate artifacts. Result clients read the committed manifest and artifacts with their required features and digests. | Check historical manifests, unsupported features, and artifact integrity using the [result protocol tests](../crates/api/tests/result_protocol.rs) and [pinned schemas](../dissect3d_conformance/schemas/PROVENANCE.md). Review the affected version when required features, file roles, or artifact interpretation change. |
+
+## Reading engine and worker state
+
+An authenticated [engine info response](../crates/api/src/types.rs) can carry
+`resource_probe_status: "pending"` while the first device probe runs. The
+engine omits `resources` until it has a result. Older clients can ignore the
+optional indicator. Missing inventory never establishes device availability.
+The [probe report](../crates/api/src/resources.rs) still accepts only completed
+outcomes. Engine readiness and accelerator availability are separate.
+
+For a queued job, `device_reserved` means the engine verified an exclusive
+reservation on the selected device. [Queue observations](../crates/engine/src/execution/scheduler.rs)
+can change when that reservation clears, even at the same job revision. The
+reason reveals no information about the holder.
+
+An adapter can import `AdapterOutOfMemoryError` and `AdapterDeviceLostError`
+from [dissect3d_adapter_host](../dissect3d_adapter_host/__init__.py) to report
+an accelerator failure during `load` or `execute`. These optional exceptions
+use the existing `out_of_memory` and `device_lost` codes. Package adapters
+that import them with a host that exports them. [Pipe tests](../dissect3d_adapter_host/tests/test_adapter_failures.py)
+cover the failure phases and redaction.
+
+## Worker resolution limits
+
+The `d3d-worker/1` control frame limit is 65,536 bytes including the LF.
+The inherited effective parameters document has a separate 65,536-byte
+limit. Old or unknown engine–host pairs support up to 65,536 bytes in the
+inherited `ap-prepared-1.0` resolution document. Historical engines could
+write larger documents. Their Python readers refused files above 65,536
+bytes. Upgraded Python readers accept historical documents up to 1,048,576
+bytes. The supported limit for the historical pairing stays at 65,536 bytes.
+
+An upgraded engine allows up to 1,048,576 resolution bytes for a host whose
+sealed six-file closure SHA-256 matches its compatibility allowlist. The
+[file writer](../crates/engine/src/execution/attempt_files.rs) counts the
+serialized bytes before writing. Immediately before launch, the engine
+rechecks the selected installation, host closure and applicable limit.
+The [host load path](../dissect3d_adapter_host/host.py) uses the bounded
+[inherited file reader](../dissect3d_adapter_host/context.py). See the
+[engine recheck](../crates/engine/src/execution/production_source.rs) and
+[pair compatibility tests](../crates/engine/tests/worker_resolution_compatibility.rs).
+
+## Local catalog selection
+
+At startup the engine looks for `catalog-pin.json` beside its executable.
+Obtain the pin from an authenticated deployment artifact supplied by the
+maintainer independently of the package being checked. Only the deployment
+owner should be able to change that directory and the pin. The
+[loader](../crates/engine/src/support/intake.rs) checks the selected local
+`index.json` against the pin and verifies each content-addressed declaration
+against the index. These checks establish consistency with the local pin.
+They do not authenticate a publisher or fetch a remote feed.
+
+Only a missing pin selects the empty default. An unreadable or invalid
+selection stops startup before the engine opens SQLite or publishes an
+endpoint. Check `run/diagnostics.json` for `discovery_unavailable`. Correct
+the deployment and restart the engine to load a new selection. Listing a
+declaration does not establish hardware support or preparation readiness.
+
+## Model and runtime identities
+
+An exact [catalog selection](../crates/engine/src/support.rs) records the model
+code revision, asset revisions and SHA-256 digests, adapter ID and revision,
+adapter interface version, task ID and version, and runtime profile reference
+and digest. The adapter's code revision and digest identify the implementation
+of its interface. The task and runtime profile identify the requested work and
+its execution environment. Use the exact combination when recording
+qualification. Re-evaluate affected evidence when any binding changes, and
+exercise the [catalog validation tests](../crates/engine/tests/preparation_catalog.rs)
+when changing the binding rules.
+
+## Change records
+
+Review each changed format with its readers and tests. Add optional fields
+only where existing readers allow them. Exercise supported prior inputs and
+refusal of unsupported inputs. For an approved migration, expand readers first,
+verify restart and recovery, and remove earlier support after its compatibility
+window.
+
+Identify each candidate by source revision, a source digest that includes local
+changes, lockfile, toolchain, target, feature graph, and binary SHA-256 digests.
+For verification results, also record the host, tested input profile, command,
+and outcome. Fixture-host and controlled-catalog results apply to the tested
+configuration. Record source revision, version, digest, and line-ending rule
+for copied inputs. Keep accepted bytes and pins until the owning review approves
+a new revision.

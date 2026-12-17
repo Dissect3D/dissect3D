@@ -6,12 +6,17 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use dissect3d_api::decode_json;
 use serde::{Deserialize, Serialize};
 
 const MAX_CONFIG_BYTES: u64 = 65_536;
+const CONNECT_TIMEOUT_BOUNDS: RangeInclusive<u64> = 100..=30_000;
+const READ_TIMEOUT_BOUNDS: RangeInclusive<u64> = 100..=60_000;
+const READ_ATTEMPTS_BOUNDS: RangeInclusive<u64> = 1..=3;
+const ENGINE_TIMEOUT_BOUNDS: RangeInclusive<u64> = 1_000..=60_000;
 
 #[derive(Debug)]
 pub(crate) enum ConfigProblem {
@@ -62,6 +67,20 @@ struct Preferences {
     stop_timeout_ms: Option<u64>,
 }
 
+impl Preferences {
+    fn has_valid_numeric_values(&self) -> bool {
+        [
+            (self.connect_timeout_ms, CONNECT_TIMEOUT_BOUNDS),
+            (self.read_timeout_ms, READ_TIMEOUT_BOUNDS),
+            (self.read_attempts, READ_ATTEMPTS_BOUNDS),
+            (self.start_timeout_ms, ENGINE_TIMEOUT_BOUNDS),
+            (self.stop_timeout_ms, ENGINE_TIMEOUT_BOUNDS),
+        ]
+        .into_iter()
+        .all(|(value, bounds)| value.is_none_or(|value| validate_bound(value, bounds).is_ok()))
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Connection {
@@ -107,7 +126,7 @@ pub(crate) struct EffectivePreferences {
 
 /// Snapshot of the only environment variables allowed to affect CLI preferences.
 pub(crate) struct ConfigEnvironment {
-    pub(crate) config_file: Option<std::path::PathBuf>,
+    config_file: Option<std::path::PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     home: Option<std::path::PathBuf>,
     #[cfg(target_os = "linux")]
@@ -144,6 +163,29 @@ impl ConfigEnvironment {
     pub(crate) fn output_is_json(&self) -> bool {
         self.output.as_deref() == Some("json")
     }
+
+    pub(crate) fn version_output_is_json(&self, explicit_json: bool) -> bool {
+        if explicit_json || self.output.is_some() {
+            return explicit_json || self.output_is_json();
+        }
+
+        let (path, _) = self.selected_config_path();
+        dissect3d_platform::open_absolute_regular_file(&path)
+            .ok()
+            .and_then(|file| ConfigFile::read(file).ok())
+            .and_then(|config| config.preferences)
+            .is_some_and(|preferences| {
+                preferences.output.as_deref() == Some("json")
+                    && preferences.has_valid_numeric_values()
+            })
+    }
+
+    pub(crate) fn selected_config_path(&self) -> (std::path::PathBuf, bool) {
+        if let Some(path) = &self.config_file {
+            return (path.clone(), true);
+        }
+        (default_config_path(self), false)
+    }
 }
 
 impl EffectivePreferences {
@@ -175,7 +217,7 @@ impl ConfigFile {
         explicitly_selected: bool,
         allow_create: bool,
     ) -> Result<Self, ConfigProblem> {
-        let mut file = match dissect3d_platform::open_regular_file(path) {
+        let file = match dissect3d_platform::open_regular_file(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if allow_create || !explicitly_selected {
@@ -185,17 +227,24 @@ impl ConfigFile {
             }
             Err(_) => return Err(ConfigProblem::Io),
         };
+        Self::read(file)
+    }
+
+    fn read(file: fs::File) -> Result<Self, ConfigProblem> {
         // Bound bytes before parsing so malformed or unexpectedly large local
         // files cannot cause unbounded allocation during CLI startup.
         let mut bytes = Vec::new();
-        Read::by_ref(&mut file)
-            .take(MAX_CONFIG_BYTES + 1)
+        file.take(MAX_CONFIG_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| ConfigProblem::Io)?;
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
             return Err(ConfigProblem::Invalid);
         }
         decode_json(&bytes).map_err(|_| ConfigProblem::Invalid)
+    }
+
+    fn stored_output(&self) -> Option<&str> {
+        self.preferences.as_ref()?.output.as_deref()
     }
 
     pub(crate) fn connection_json(&self) -> serde_json::Value {
@@ -290,23 +339,23 @@ impl ConfigFile {
                 updated.preferences_mut().output = Some(raw.to_owned());
             }
             "connect_timeout_ms" => {
-                let value = bounded(raw, 100, 30_000)?;
+                let value = bounded(raw, CONNECT_TIMEOUT_BOUNDS)?;
                 updated.preferences_mut().connect_timeout_ms = Some(value);
             }
             "read_timeout_ms" => {
-                let value = bounded(raw, 100, 60_000)?;
+                let value = bounded(raw, READ_TIMEOUT_BOUNDS)?;
                 updated.preferences_mut().read_timeout_ms = Some(value);
             }
             "read_attempts" => {
-                let value = bounded(raw, 1, 3)?;
+                let value = bounded(raw, READ_ATTEMPTS_BOUNDS)?;
                 updated.preferences_mut().read_attempts = Some(value);
             }
             "start_timeout_ms" => {
-                let value = bounded(raw, 1_000, 60_000)?;
+                let value = bounded(raw, ENGINE_TIMEOUT_BOUNDS)?;
                 updated.preferences_mut().start_timeout_ms = Some(value);
             }
             "stop_timeout_ms" => {
-                let value = bounded(raw, 1_000, 60_000)?;
+                let value = bounded(raw, ENGINE_TIMEOUT_BOUNDS)?;
                 updated.preferences_mut().stop_timeout_ms = Some(value);
             }
             "connection.data_root" => {
@@ -428,11 +477,15 @@ fn unique_temporary_path(path: &Path) -> Result<std::path::PathBuf, ConfigProble
     Ok(path.with_file_name(staged_name))
 }
 
-fn bounded(raw: &str, minimum: u64, maximum: u64) -> Result<u64, ConfigProblem> {
+fn bounded(raw: &str, bounds: RangeInclusive<u64>) -> Result<u64, ConfigProblem> {
     let value = raw
         .parse::<u64>()
         .map_err(|_| ConfigProblem::InvalidValue)?;
-    if !(minimum..=maximum).contains(&value) {
+    validate_bound(value, bounds)
+}
+
+fn validate_bound(value: u64, bounds: RangeInclusive<u64>) -> Result<u64, ConfigProblem> {
+    if !bounds.contains(&value) {
         return Err(ConfigProblem::InvalidValue);
     }
     Ok(value)
@@ -453,7 +506,7 @@ pub(crate) fn resolve_config(
     } else {
         resolve_string(
             "human",
-            stored.and_then(|p| p.output.as_deref()),
+            config.stored_output(),
             environment.output.as_deref(),
         )?
     };
@@ -463,15 +516,14 @@ pub(crate) fn resolve_config(
     };
     values.insert("output".to_owned(), output.clone());
 
-    for (name, env_name, stored_value, argument, default, min, max) in [
+    for (name, env_name, stored_value, argument, default, bounds) in [
         (
             "connect_timeout_ms",
             "DISSECT3D_CONNECT_TIMEOUT_MS",
             stored.and_then(|p| p.connect_timeout_ms),
             cli.connect_timeout_ms,
             dissect3d_api::DEFAULT_CONNECT_TIMEOUT_MS,
-            100,
-            30_000,
+            CONNECT_TIMEOUT_BOUNDS,
         ),
         (
             "read_timeout_ms",
@@ -479,8 +531,7 @@ pub(crate) fn resolve_config(
             stored.and_then(|p| p.read_timeout_ms),
             cli.read_timeout_ms,
             dissect3d_api::DEFAULT_READ_TIMEOUT_MS,
-            100,
-            60_000,
+            READ_TIMEOUT_BOUNDS,
         ),
         (
             "read_attempts",
@@ -488,8 +539,7 @@ pub(crate) fn resolve_config(
             stored.and_then(|p| p.read_attempts),
             cli.read_attempts,
             1,
-            1,
-            3,
+            READ_ATTEMPTS_BOUNDS,
         ),
         (
             "start_timeout_ms",
@@ -497,8 +547,7 @@ pub(crate) fn resolve_config(
             stored.and_then(|p| p.start_timeout_ms),
             cli.start_timeout_ms,
             15_000,
-            1_000,
-            60_000,
+            ENGINE_TIMEOUT_BOUNDS,
         ),
         (
             "stop_timeout_ms",
@@ -506,8 +555,7 @@ pub(crate) fn resolve_config(
             stored.and_then(|p| p.stop_timeout_ms),
             cli.stop_timeout_ms,
             15_000,
-            1_000,
-            60_000,
+            ENGINE_TIMEOUT_BOUNDS,
         ),
     ] {
         let env_value = match env_name {
@@ -519,17 +567,11 @@ pub(crate) fn resolve_config(
             _ => None,
         };
         let (value, source) = if let Some(value) = argument {
-            if !(min..=max).contains(&value) {
-                return Err(ConfigProblem::InvalidValue);
-            }
-            (value, Source::Arguments)
+            (validate_bound(value, bounds)?, Source::Arguments)
         } else if let Some(value) = env_value {
-            (bounded(value, min, max)?, Source::Environment)
+            (bounded(value, bounds)?, Source::Environment)
         } else if let Some(value) = stored_value {
-            if !(min..=max).contains(&value) {
-                return Err(ConfigProblem::InvalidValue);
-            }
-            (value, Source::Configuration)
+            (validate_bound(value, bounds)?, Source::Configuration)
         } else {
             (default, Source::Default)
         };
@@ -544,7 +586,7 @@ pub(crate) fn resolve_config(
     Ok(EffectivePreferences { output, values })
 }
 
-pub(crate) fn default_config_path(environment: &ConfigEnvironment) -> std::path::PathBuf {
+fn default_config_path(environment: &ConfigEnvironment) -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     let path = environment
         .home

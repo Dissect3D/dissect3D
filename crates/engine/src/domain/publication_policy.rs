@@ -1,7 +1,5 @@
-//! One source for enforced (and later advertised) publication storage policy
-//! (RP-P02/5). Finite engineering defaults for plan review, not measured
-//! capacity or performance claims, and not user retention settings. Original
-//! input caps are unchanged and retained work is never evicted to make room.
+//! Enforced publication storage limits. Reservations use fixed caps and
+//! preserve retained work when space runs out.
 
 /// Artifact bytes one attempt may prepare: one 1-MiB OBJ for mesh-copy.
 pub(crate) const ARTIFACT_BYTES_PER_ATTEMPT_MAX: u64 = 1_048_576;
@@ -25,8 +23,8 @@ pub(crate) const RECLAIM_ENTRIES_PER_TURN: usize = 64;
 pub(crate) const RECLAIM_BYTES_PER_TURN: u64 = 1_048_576;
 
 /// Which publication's caps one allocation is held to. `Rp01` keeps the exact
-/// mesh-copy limits above; `PartSet10` uses the `part-set-1.0` caps below
-/// (`CR-SM-02`). Each reservation is checked against its own mode's caps.
+/// mesh-copy limits. `PartSet10` uses the `part-set-1.0` caps. Each reservation
+/// is checked against its own mode's caps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PublicationLimitsMode {
     Rp01,

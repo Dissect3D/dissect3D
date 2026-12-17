@@ -1,10 +1,11 @@
-//! Execution-aware local request (`cli_request_version: "1.0"` and `"1.1"`),
+//! Local job definitions, per-occurrence input media types,
 //! `--execution-timeout-ms` merge/conflict checks, and canonical revision-2
 //! request body construction.
 
 use super::usage_error;
 use crate::args::JobDefinitionArgs;
 use crate::commands::CommandError;
+use crate::commands::input_size::{SizeError, checked_total};
 use dissect3d_api::{
     EXECUTION_FEATURE, ExecutionJobRequest, ExecutionPolicy, ExecutionRecord,
     ExecutionSubmissionBody, InputId, InputRef, JobRequest, SubmissionValue, SubmittedTask,
@@ -16,16 +17,36 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_DEFINITION_BYTES: usize = 65_536;
+const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
+
+#[cfg(test)]
+#[path = "request_typed_input_tests.rs"]
+mod request_typed_input_tests;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct LocalInput {
     path: PathBuf,
+    #[serde(default = "default_media_type")]
+    media_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntypedLocalInput {
+    path: PathBuf,
+}
+
+struct OrderedInputArg {
+    position: usize,
+    role: String,
+    media_type: String,
+    path: PathBuf,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct RawRequestFile {
+struct RawRequestFile<Input> {
     cli_request_version: String,
     model: String,
     #[serde(default)]
@@ -34,12 +55,88 @@ struct RawRequestFile {
     runtime: Option<String>,
     #[serde(default)]
     variant: Option<String>,
-    inputs: BTreeMap<String, Vec<LocalInput>>,
+    inputs: BTreeMap<String, Vec<Input>>,
     parameters: BTreeMap<String, SubmissionValue>,
     required_features: Vec<String>,
     evaluation_consent: bool,
     #[serde(default)]
     execution: Option<ExecutionPolicy>,
+}
+
+impl<Input: Into<LocalInput>> From<RawRequestFile<Input>> for ExecutionRequest {
+    fn from(raw: RawRequestFile<Input>) -> Self {
+        Self {
+            cli_request_version: raw.cli_request_version,
+            model: raw.model,
+            task: raw.task,
+            runtime: raw.runtime,
+            variant: raw.variant,
+            inputs: raw
+                .inputs
+                .into_iter()
+                .map(|(role, inputs)| (role, inputs.into_iter().map(Into::into).collect()))
+                .collect(),
+            parameters: raw.parameters,
+            required_features: raw.required_features,
+            evaluation_consent: raw.evaluation_consent,
+            execution: raw.execution,
+        }
+    }
+}
+
+impl From<UntypedLocalInput> for LocalInput {
+    fn from(input: UntypedLocalInput) -> Self {
+        Self {
+            path: input.path,
+            media_type: default_media_type(),
+        }
+    }
+}
+
+fn default_media_type() -> String {
+    DEFAULT_MEDIA_TYPE.to_owned()
+}
+
+fn validate_bare_media_type(value: &str) -> Result<(), CommandError> {
+    let valid_token = |token: &str| {
+        !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+    };
+    if value.len() <= 128
+        && let Some((kind, subtype)) = value.split_once('/')
+        && valid_token(kind)
+        && valid_token(subtype)
+    {
+        return Ok(());
+    }
+    Err(usage_error("Input media type must be a bare type/subtype"))
+}
+
+impl OrderedInputArg {
+    fn parse(position: usize, expression: &str, typed: bool) -> Result<Self, CommandError> {
+        let (role, value) = expression.split_once('=').ok_or_else(|| {
+            usage_error(if typed {
+                "Typed input must be formatted as ROLE=MEDIA_TYPE=PATH"
+            } else {
+                "Input must be formatted as ROLE=PATH"
+            })
+        })?;
+        let (media_type, path) = if typed {
+            value.split_once('=').ok_or_else(|| {
+                usage_error("Typed input must be formatted as ROLE=MEDIA_TYPE=PATH")
+            })?
+        } else {
+            (DEFAULT_MEDIA_TYPE, value)
+        };
+        Ok(Self {
+            position,
+            role: role.to_owned(),
+            media_type: media_type.to_owned(),
+            path: path.into(),
+        })
+    }
 }
 
 pub(crate) struct ExecutionRequest {
@@ -55,11 +152,11 @@ pub(crate) struct ExecutionRequest {
     pub(crate) execution: Option<ExecutionPolicy>,
 }
 
-pub(crate) struct OpenExecutionInput {
+pub(crate) struct OpenExecutionInput<'a> {
     pub(crate) role: String,
     pub(crate) file: std::fs::File,
     pub(crate) length: u64,
-    pub(crate) media_type: &'static str,
+    pub(crate) media_type: &'a str,
 }
 
 /// Parse `--execution-timeout-ms` as an integer in `1..=86,400,000`.
@@ -108,29 +205,11 @@ pub(crate) fn merge_timeout(
     }
 }
 
-/// Pre-config validation run in `stage3_preflight`. Never opens input files.
+/// Validate the submission definition before loading config or opening input files.
 pub(crate) fn preflight_args(args: &JobDefinitionArgs) -> Result<(), CommandError> {
-    if args.model.is_some() && args.input.is_empty() {
-        return Err(usage_error("Pass --input with --model"));
-    }
-    let cli_timeout = parse_execution_timeout(args.execution_timeout_ms.as_deref())?;
-    if let (Some(request_path), Some(timeout_ms)) = (&args.request, cli_timeout) {
-        let cwd = std::env::current_dir()
-            .map_err(|_| usage_error("Current working directory is unavailable"))?;
-        let full = cwd.join(request_path);
-        let file = dissect3d_platform::open_regular_file(&full)
-            .map_err(|_| usage_error("Request file could not be opened"))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_DEFINITION_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| usage_error("Request file could not be read"))?;
-        let base = full
-            .parent()
-            .ok_or_else(|| usage_error("Request file path is invalid"))?;
-        let decoded = ExecutionRequest::decode(&bytes, base)?;
-        let _ = merge_timeout(decoded.execution, Some(timeout_ms))?;
-    }
-    Ok(())
+    let cwd = std::env::current_dir()
+        .map_err(|_| usage_error("Current working directory is unavailable"))?;
+    ExecutionRequest::from_args(args, &cwd).map(|_| ())
 }
 
 impl ExecutionRequest {
@@ -143,33 +222,33 @@ impl ExecutionRequest {
                 return Err(usage_error("Optional request fields cannot be null"));
             }
         }
-        let raw: RawRequestFile = decode_submission_json(bytes, MAX_DEFINITION_BYTES)
-            .map_err(|_| usage_error("Local job request file is invalid"))?;
-        if raw.cli_request_version == "1.0" && raw.execution.is_some() {
+        let invalid = |_| usage_error("Local job request file is invalid");
+        let mut req = match fields.get("cli_request_version") {
+            Some(SubmissionValue::String(version)) if matches!(version.as_str(), "1.0" | "1.1") => {
+                decode_submission_json::<RawRequestFile<UntypedLocalInput>>(
+                    bytes,
+                    MAX_DEFINITION_BYTES,
+                )
+                .map(Self::from)
+                .map_err(invalid)?
+            }
+            Some(SubmissionValue::String(version)) if version == "1.2" => {
+                decode_submission_json::<RawRequestFile<LocalInput>>(bytes, MAX_DEFINITION_BYTES)
+                    .map(Self::from)
+                    .map_err(invalid)?
+            }
+            _ => return Err(usage_error("Unsupported cli_request_version")),
+        };
+        if req.cli_request_version == "1.0" && req.execution.is_some() {
             return Err(usage_error(
                 "cli_request_version 1.0 does not allow an execution policy; use 1.1",
             ));
         }
-        if !matches!(raw.cli_request_version.as_str(), "1.0" | "1.1") {
-            return Err(usage_error("Unsupported cli_request_version"));
-        }
-        if let Some(policy) = &raw.execution {
+        if let Some(policy) = &req.execution {
             policy
                 .validate()
                 .map_err(|_| usage_error("execution.timeout_ms must be in 1..=86400000"))?;
         }
-        let mut req = Self {
-            cli_request_version: raw.cli_request_version,
-            model: raw.model,
-            task: raw.task,
-            runtime: raw.runtime,
-            variant: raw.variant,
-            inputs: raw.inputs,
-            parameters: raw.parameters,
-            required_features: raw.required_features,
-            evaluation_consent: raw.evaluation_consent,
-            execution: raw.execution,
-        };
         req.validate_and_resolve_paths(base)?;
         Ok(req)
     }
@@ -194,15 +273,30 @@ impl ExecutionRequest {
             let policy = merge_timeout(decoded.execution.clone(), cli_timeout)?;
             return Ok((decoded, policy));
         }
+        if args.model.is_some() && args.input.is_empty() && args.typed_input.is_empty() {
+            return Err(usage_error("Pass --input or --typed-input with --model"));
+        }
+        let mut ordered = args
+            .input_positions
+            .iter()
+            .zip(&args.input)
+            .map(|(&position, expression)| OrderedInputArg::parse(position, expression, false))
+            .chain(
+                args.typed_input_positions
+                    .iter()
+                    .zip(&args.typed_input)
+                    .map(|(&position, expression)| {
+                        OrderedInputArg::parse(position, expression, true)
+                    }),
+            )
+            .collect::<Result<Vec<_>, _>>()?;
+        ordered.sort_unstable_by_key(|input| input.position);
         let mut inputs: BTreeMap<String, Vec<LocalInput>> = BTreeMap::new();
-        for input in &args.input {
-            let (role, path) = input
-                .split_once('=')
-                .ok_or_else(|| usage_error("Input must be formatted as ROLE=PATH"))?;
-            inputs
-                .entry(role.into())
-                .or_default()
-                .push(LocalInput { path: path.into() });
+        for input in ordered {
+            inputs.entry(input.role).or_default().push(LocalInput {
+                path: input.path,
+                media_type: input.media_type,
+            });
         }
         let task = match (&args.task, &args.task_version) {
             (Some(id), Some(version)) => Some(SubmittedTask {
@@ -277,17 +371,7 @@ impl ExecutionRequest {
                 )
             })
             .collect();
-        let request = JobRequest {
-            api_version: "1.0".into(),
-            support_ref: self.model.clone(),
-            task,
-            runtime_ref: self.runtime.clone(),
-            variant: self.variant.clone(),
-            inputs,
-            parameters: self.parameters.clone(),
-            required_features: self.required_features.clone(),
-            evaluation_consent: self.evaluation_consent,
-        };
+        let request = self.to_job_request(task, inputs);
         encode_job_request(&request).map_err(|_| usage_error("Invalid job request"))?;
         Ok(())
     }
@@ -304,7 +388,7 @@ impl ExecutionRequest {
         }
     }
 
-    pub(crate) fn open_inputs(&self) -> Result<Vec<OpenExecutionInput>, CommandError> {
+    pub(crate) fn open_inputs(&self) -> Result<Vec<OpenExecutionInput<'_>>, CommandError> {
         let mut opened = Vec::new();
         let mut total = 0u64;
         for (role, inputs) in &self.inputs {
@@ -315,21 +399,37 @@ impl ExecutionRequest {
                     .metadata()
                     .map_err(|_| usage_error("Input file metadata is unavailable"))?
                     .len();
-                total = total
-                    .checked_add(length)
-                    .ok_or_else(|| usage_error("Input size exceeds limit"))?;
-                if !(1..=268_435_456).contains(&length) || total > 1_073_741_824 {
-                    return Err(usage_error("Input size is outside allowed bounds"));
-                }
+                total = checked_total(total, length).map_err(|error| match error {
+                    SizeError::Overflow => usage_error("Input size exceeds limit"),
+                    SizeError::OutOfBounds => usage_error("Input size is outside allowed bounds"),
+                })?;
                 opened.push(OpenExecutionInput {
                     role: role.clone(),
                     file,
                     length,
-                    media_type: "application/octet-stream",
+                    media_type: &input.media_type,
                 });
             }
         }
         Ok(opened)
+    }
+
+    pub(crate) fn to_job_request(
+        &self,
+        task: SubmittedTask,
+        inputs: BTreeMap<String, Vec<InputRef>>,
+    ) -> JobRequest {
+        JobRequest {
+            api_version: "1.0".into(),
+            support_ref: self.model.clone(),
+            task,
+            runtime_ref: self.runtime.clone(),
+            variant: self.variant.clone(),
+            inputs,
+            parameters: self.parameters.clone(),
+            required_features: self.required_features.clone(),
+            evaluation_consent: self.evaluation_consent,
+        }
     }
 
     pub(crate) fn to_execution_body(
@@ -338,27 +438,12 @@ impl ExecutionRequest {
         inputs: BTreeMap<String, Vec<InputRef>>,
         execution: ExecutionPolicy,
     ) -> Result<ExecutionSubmissionBody, CommandError> {
-        let mut features = self.required_features.clone();
-        if features.is_empty() {
-            features.push(EXECUTION_FEATURE.to_owned());
-        } else if features.as_slice() != [EXECUTION_FEATURE] {
-            return Err(usage_error("Unsupported required_features for we-0.1"));
+        self.validate_execution_features()?;
+        let mut request = self.to_job_request(task, inputs);
+        if request.required_features.is_empty() {
+            request.required_features.push(EXECUTION_FEATURE.to_owned());
         }
-        let request = ExecutionJobRequest {
-            request: JobRequest {
-                api_version: "1.0".into(),
-                support_ref: self.model.clone(),
-                task,
-                runtime_ref: self.runtime.clone(),
-                variant: self.variant.clone(),
-                inputs,
-                parameters: self.parameters.clone(),
-                required_features: features,
-                evaluation_consent: self.evaluation_consent,
-            },
-            execution,
-        };
-        ExecutionSubmissionBody::fresh(&request)
+        ExecutionSubmissionBody::fresh(&ExecutionJobRequest { request, execution })
             .map_err(|_| usage_error("Execution job request is invalid"))
     }
 
@@ -371,6 +456,7 @@ impl ExecutionRequest {
             version: "1.0".into(),
         }))?;
         for input in self.inputs.values_mut().flatten() {
+            validate_bare_media_type(&input.media_type)?;
             let text = input
                 .path
                 .to_str()
@@ -387,6 +473,164 @@ impl ExecutionRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::args::{Command, JobsCommand};
+
+    fn arguments(values: &[&str]) -> crate::args::JobDefinitionArgs {
+        let cli = crate::parse_with_input_order(values).unwrap();
+        match cli.command.unwrap() {
+            Command::Jobs {
+                command: JobsCommand::Submit(args),
+            } => *args,
+            Command::Run(args) => args.definition,
+            _ => panic!("submission arguments"),
+        }
+    }
+
+    #[test]
+    fn argument_and_file_definitions_preserve_decimal_tokens_and_path_bases() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("request.json");
+        std::fs::write(&file, br#"{"cli_request_version":"1.0","model":"test.mesh-copy@fixture-r1","task":{"id":"mesh.copy","version":"1.0"},"inputs":{"mesh":[{"path":"shape.obj"}]},"parameters":{"scale":1.000000000000000000000000001},"required_features":[],"evaluation_consent":false}"#).unwrap();
+        let (definition, _) = ExecutionRequest::from_args(
+            &arguments(&[
+                "dissect3d",
+                "jobs",
+                "submit",
+                "--request",
+                file.to_str().unwrap(),
+            ]),
+            temp.path(),
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let (direct, _) = ExecutionRequest::from_args(
+            &arguments(&[
+                "dissect3d",
+                "run",
+                "--detach",
+                "--model",
+                "test.mesh-copy@fixture-r1",
+                "--task",
+                "mesh.copy",
+                "--task-version",
+                "1.0",
+                "--input",
+                "mesh=shape.obj",
+                "--parameters-json",
+                r#"{"scale":1.000000000000000000000000001}"#,
+            ]),
+            temp.path(),
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(definition.inputs, direct.inputs);
+        let task = definition.task.clone().unwrap();
+        assert_eq!(
+            definition.to_job_request(task.clone(), BTreeMap::new()),
+            direct.to_job_request(task, BTreeMap::new())
+        );
+        assert_eq!(
+            definition.inputs["mesh"][0].path,
+            temp.path().join("shape.obj")
+        );
+        let text = serde_json::to_string(&definition.parameters).unwrap();
+        assert!(text.contains("1.000000000000000000000000001"));
+    }
+
+    #[test]
+    fn local_definition_rejects_unknown_duplicate_null_and_out_of_budget_values() {
+        let valid = r#"{"cli_request_version":"1.0","model":"x","inputs":{"mesh":[{"path":"a.obj"}]},"parameters":{},"required_features":[],"evaluation_consent":false}"#;
+        let base = std::env::current_dir().unwrap();
+        assert!(ExecutionRequest::decode(valid.as_bytes(), &base).is_ok());
+        for invalid in [
+            valid.replace("\"model\":\"x\"", "\"model\":\"x\",\"model\":\"y\""),
+            valid.replace("\"model\":\"x\"", "\"model\":null"),
+            valid.replace(
+                "\"path\":\"a.obj\"",
+                "\"path\":\"a.obj\",\"media_type\":\"model/obj\"",
+            ),
+            valid.replace("\"parameters\":{}", "\"parameters\":{\"x\":1,\"x\":2}"),
+            valid.replace(
+                "\"required_features\":[]",
+                "\"required_features\":[\"x\",\"x\"]",
+            ),
+            valid.replace(
+                "\"evaluation_consent\":false",
+                "\"evaluation_consent\":null",
+            ),
+            valid.replace(
+                "\"inputs\":{\"mesh\":[{\"path\":\"a.obj\"}]}",
+                "\"inputs\":{}",
+            ),
+            valid.replace(
+                "\"model\":\"x\"",
+                &format!("\"model\":\"{}\"", "x".repeat(1025)),
+            ),
+        ] {
+            assert!(
+                ExecutionRequest::decode(invalid.as_bytes(), &base).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn omission_requires_one_publicly_declared_task_and_inputs_are_not_opened_early() {
+        let base = std::env::current_dir().unwrap();
+        let (definition, _) = ExecutionRequest::from_args(
+            &arguments(&[
+                "dissect3d",
+                "jobs",
+                "submit",
+                "--model",
+                "x",
+                "--input",
+                "mesh=absent.obj",
+            ]),
+            &base,
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let task = dissect3d_api::SubmittedTask {
+            id: "mesh.copy".into(),
+            version: "1.0".into(),
+        };
+        assert!(definition.select_task(&[]).is_err());
+        assert!(
+            definition
+                .select_task(&[task.clone(), task.clone()])
+                .is_err()
+        );
+        assert_eq!(
+            definition.select_task(std::slice::from_ref(&task)).ok(),
+            Some(task)
+        );
+        assert!(definition.open_inputs().is_err());
+    }
+
+    #[test]
+    fn resolved_task_is_validated_against_wire_budget_before_upload() {
+        let base = std::env::current_dir().unwrap();
+        let parameters = format!(r#"{{"padding":"{}"}}"#, "a".repeat(65_536 - 270));
+        let (definition, _) = ExecutionRequest::from_args(
+            &arguments(&[
+                "dissect3d",
+                "jobs",
+                "submit",
+                "--model",
+                "x",
+                "--input",
+                "mesh=absent.obj",
+                "--parameters-json",
+                &parameters,
+            ]),
+            &base,
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let task = SubmittedTask {
+            id: "t".repeat(128),
+            version: "1.0".into(),
+        };
+        assert!(definition.validate_selected_task(task).is_err());
+    }
 
     fn sample_1_1(execution: Option<serde_json::Value>) -> Vec<u8> {
         let mut obj = serde_json::json!({

@@ -1,5 +1,5 @@
 //! Crash-isolated, bounded device-probe subprocesses and native accelerator
-//! detection (FEAT-07a C-01).
+//! detection.
 //!
 //! A probe child runs under private fail-closed containment (a per-probe
 //! Windows Job Object, or a dedicated Unix process group) with a hard
@@ -10,7 +10,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,83 @@ use windows as os;
 pub const DEFAULT_PROBE_MAX_OUTPUT_BYTES: usize = 65_536;
 /// Largest capture [`ProbeCommand::validate`] accepts for either stream.
 const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-/// Bound on confirming tree termination and on draining the pipes afterwards.
+/// Bound on one probe's private input stream.
+const MAX_PROBE_INPUT_BYTES: usize = 192 * 1024;
+/// Grace for native tree termination or pipe drain. Startup shares one
+/// grace across both and also caps it at the engine's shutdown deadline.
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
+const CANCELLATION_POLL: Duration = Duration::from_millis(5);
+
+#[derive(Clone, Copy)]
+enum Cancellation<'a> {
+    None,
+    Flag(&'a AtomicBool),
+    Shutdown(&'a dyn Fn() -> Option<Instant>),
+}
+
+impl Cancellation<'_> {
+    fn requested(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Flag(flag) => flag.load(Ordering::Acquire),
+            Self::Shutdown(shutdown) => shutdown().is_some(),
+        }
+    }
+
+    fn shutdown_deadline(self) -> Option<Instant> {
+        match self {
+            Self::Shutdown(shutdown) => shutdown(),
+            _ => None,
+        }
+    }
+}
+
+/// The native run may already be cleaning up when the owner starts shutdown.
+struct Cleanup<'a> {
+    deadline: Instant,
+    shutdown: Cancellation<'a>,
+}
+
+impl<'a> Cleanup<'a> {
+    fn new(shutdown: Cancellation<'a>) -> Self {
+        Self {
+            deadline: Instant::now() + CLEANUP_GRACE,
+            shutdown,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        let deadline = self
+            .shutdown
+            .shutdown_deadline()
+            .map_or(self.deadline, |shutdown| self.deadline.min(shutdown));
+        deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn next_phase(self) -> Self {
+        match self.shutdown {
+            Cancellation::Shutdown(_) => self,
+            legacy => Self::new(legacy),
+        }
+    }
+
+    fn wait<T>(&self, receiver: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+        if !matches!(self.shutdown, Cancellation::Shutdown(_)) {
+            return receiver.recv_timeout(self.remaining());
+        }
+        loop {
+            let remaining = self.remaining();
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            match receiver.recv_timeout(remaining.min(CANCELLATION_POLL)) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                Ok(_) if self.remaining().is_zero() => return Err(RecvTimeoutError::Timeout),
+                result => return result,
+            }
+        }
+    }
+}
 
 /// An exact probe launch: no shell, no `PATH` search, and no inherited
 /// environment beyond `env`.
@@ -75,6 +150,29 @@ impl ProbeCommand {
             return Err(invalid("probe output bounds are out of range"));
         }
         Ok(())
+    }
+
+    /// Supplies private, bounded stdin to this contained probe, then closes the
+    /// writer. The payload never becomes a command-line or environment value.
+    /// Blocks the calling thread, like [`run_probe_process_cancellable`].
+    pub fn run_cancellable_with_input(
+        &self,
+        input: Vec<u8>,
+        canceled: &AtomicBool,
+    ) -> Result<ProbeOutput, ProbeError> {
+        run_with_cancel(self, Cancellation::Flag(canceled), Some(input))
+            .map_err(|failed| failed.error)
+    }
+
+    /// Run one contained probe and cancel it when the owner publishes a shutdown
+    /// deadline. The same deadline caps termination and all pipe drains,
+    /// including cleanup that was already in progress. Failure carries separate
+    /// evidence about whether any child still needs cleanup.
+    pub fn run_until_shutdown(
+        &self,
+        shutdown_deadline: impl Fn() -> Option<Instant>,
+    ) -> Result<ProbeOutput, ProbeRunError> {
+        run_with_cancel(self, Cancellation::Shutdown(&shutdown_deadline), None)
     }
 }
 
@@ -130,11 +228,34 @@ impl std::fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// A probe failure with native evidence for the shutdown owner.
+#[derive(Debug)]
+pub struct ProbeRunError {
+    pub error: ProbeError,
+    /// No child was created or every member of the probe tree is confirmed gone.
+    pub cleanup_confirmed: bool,
+}
+
+impl From<ProbeError> for ProbeRunError {
+    fn from(error: ProbeError) -> Self {
+        // Invalid commands and spawn failures imply that no child exists.
+        // I/O and containment errors alone do not establish that fact.
+        let cleanup_confirmed = matches!(
+            error,
+            ProbeError::InvalidCommand(_) | ProbeError::SpawnFailed(_)
+        );
+        Self {
+            error,
+            cleanup_confirmed,
+        }
+    }
+}
+
 /// Runs one probe to completion or its deadline. Blocks the calling thread
 /// for at most the timeout plus a bounded cleanup grace; call it off async
 /// executor threads.
 pub fn run_probe_process(command: &ProbeCommand) -> Result<ProbeOutput, ProbeError> {
-    run_with_cancel(command, None)
+    run_with_cancel(command, Cancellation::None, None).map_err(|failed| failed.error)
 }
 
 /// Request native containment and output drain when the caller abandons its sample.
@@ -142,18 +263,42 @@ pub fn run_probe_process_cancellable(
     command: &ProbeCommand,
     canceled: &AtomicBool,
 ) -> Result<ProbeOutput, ProbeError> {
-    run_with_cancel(command, Some(canceled))
+    run_with_cancel(command, Cancellation::Flag(canceled), None).map_err(|failed| failed.error)
 }
 
 fn run_with_cancel(
     command: &ProbeCommand,
-    canceled: Option<&AtomicBool>,
-) -> Result<ProbeOutput, ProbeError> {
+    shutdown: Cancellation<'_>,
+    input: Option<Vec<u8>>,
+) -> Result<ProbeOutput, ProbeRunError> {
     command.validate()?;
+    if input
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_PROBE_INPUT_BYTES)
+    {
+        return Err(ProbeError::InvalidCommand("probe input is too large").into());
+    }
     let deadline = Instant::now()
         .checked_add(command.timeout)
         .ok_or(ProbeError::InvalidCommand("probe timeout is out of range"))?;
-    os::run(command, deadline, canceled)
+    if shutdown.shutdown_deadline().is_some() {
+        return Ok(ProbeOutput {
+            status: ProbeExitStatus::TimedOut,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            cleanup_confirmed: true,
+        });
+    }
+    #[cfg(windows)]
+    {
+        os::run(command, deadline, shutdown, input)
+    }
+    #[cfg(unix)]
+    {
+        os::run(command, deadline, shutdown, input).map_err(ProbeRunError::from)
+    }
 }
 
 /// One bounded capture: the kept bytes and whether more arrived.
@@ -182,11 +327,8 @@ impl Capture {
     /// Both captures, once every writer has closed its pipe end. A pipe still
     /// open after the tree was terminated means a process escaped
     /// containment; its reader is abandoned rather than awaited without bound.
-    fn finish(self, cleanup: Instant) -> Result<(Stream, Stream), ProbeError> {
-        let deadline = cleanup + CLEANUP_GRACE;
-        let wait = |receiver: Receiver<Captured>| match receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
+    fn finish(self, cleanup: &Cleanup<'_>) -> Result<(Stream, Stream), ProbeError> {
+        let wait = |receiver: Receiver<Captured>| match cleanup.wait(&receiver) {
             Ok(result) => result.map_err(ProbeError::IoFailed),
             Err(RecvTimeoutError::Timeout) => Err(ProbeError::ContainmentFailed(
                 "probe output stayed open after termination",
@@ -244,9 +386,9 @@ fn read_bounded(source: &mut impl Read, max: usize) -> io::Result<(Vec<u8>, bool
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeDeviceSnapshot {
     pub device_id: String,
-    /// Raw driver identity text read from the same device handle as the
-    /// memory counters (the NVML UUID); unvalidated here and private.
+    /// Private NVML UUID or the host identity of the built-in Apple GPU.
     pub physical_id: Option<String>,
+    pub hardware_class: Option<NativeHardwareClass>,
     /// `"cuda"` or `"mps"`.
     pub accelerator_kind: &'static str,
     pub name: String,
@@ -258,6 +400,22 @@ pub struct NativeDeviceSnapshot {
     pub total_unified_bytes: Option<u64>,
     pub recommended_working_set_bytes: Option<u64>,
     pub current_allocated_bytes: Option<u64>,
+}
+
+/// Native facts needed to match a qualification receipt. Missing fields are
+/// represented by an absent class rather than synthesized from device names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeHardwareClass {
+    Cuda {
+        os_build: String,
+        pci_vendor_id: u16,
+        pci_device_id: u16,
+        pci_subsystem_id: u32,
+    },
+    Mps {
+        os_build: String,
+        soc_model: String,
+    },
 }
 
 /// The outcome of native accelerator detection.
@@ -280,3 +438,9 @@ pub fn detect_native_accelerators() -> NativeProbeSnapshot {
 #[cfg(test)]
 #[path = "probe_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod input_regressions;
+
+#[cfg(test)]
+mod shutdown_regressions;

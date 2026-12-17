@@ -595,7 +595,7 @@ class Probe:
 
 
 class GateTests(unittest.TestCase):
-    """FEAT-07b T-02: start gate and runtime device identity check."""
+    """Check the start gate and runtime device identity."""
 
     def test_only_the_complete_open_message_opens_the_gate(self):
         self.assertIsNone(parse_start_gate(b"d3d-gate/1 open\n"))

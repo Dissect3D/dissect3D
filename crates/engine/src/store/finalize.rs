@@ -1,23 +1,31 @@
-//! WE-P04 Store writers for supervised attempts (WE-002/003/004/005,
-//! ENG-029/030/031).
+//! Store writes for supervised attempts.
 //!
 //! `finalize` owns `running` -> `failed`/`interrupted` with a safe outcome
 //! code, applying the supervisor's cleanup facts through the single cleanup
-//! writer, with one revision and event in one transaction. Success is owned by
-//! publication (RP-P03) and never written here. A committed user cancellation
-//! takes the cancellation path instead. `observe` persists coalesced phase and
-//! progress for running work only.
+//! writer, with one revision and event in one transaction. `results_commit`
+//! records success together with the result. A committed user cancellation
+//! takes precedence. `observe` persists coalesced phase and progress for
+//! running work only.
 use super::cleanup::{
-    AttemptRef, CleanupReceipt, cleanup_transition, read_attempt, write_cleanup_facts,
+    AttemptRef, CleanupEvidence, CleanupReceipt, cleanup_transition, read_attempt,
+    write_cleanup_facts,
 };
 use super::execution::{ExecutionCommand, LiveAttempts, is_safe_code, record_event};
 use super::launch_identity::CleanupBasis;
 use super::*;
+use crate::cleanup_proof::NeverLaunched;
 use crate::domain::adapter_platform::ValidationFindings;
 use crate::domain::attempt_observation::{ObservationUpdate, safe_stage};
 use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::preparation::ReadinessInvalidationReason;
-use crate::execution::types::AttemptCleanup;
+
+/// Cleanup facts accepted by the finalization transition.
+#[derive(Debug)]
+pub(crate) enum AttemptCleanup {
+    Confirmed(CleanupEvidence),
+    NeverLaunched(NeverLaunched),
+    Fault(&'static str),
+}
 
 /// Typed failure/interruption report for one attempt. Never success.
 #[derive(Debug)]
@@ -64,7 +72,7 @@ fn terminal_for(end: AttemptEnd) -> Option<(&'static str, &'static str)> {
         AttemptEnd::OfflineDependencyMissing => {
             ("failed", dissect3d_api::OFFLINE_DEPENDENCY_MISSING_CODE)
         }
-        // The worker schema's `engine_shutdown` reason (WE-005: interrupted).
+        // Engine shutdown interrupts the attempt.
         AttemptEnd::Stopped(StopIntent::EngineShutdown) => ("interrupted", "engine_shutdown"),
         // A user stop follows committed cancellation: never a running outcome.
         AttemptEnd::Stopped(StopIntent::UserCancel | StopIntent::Continue) => return None,
@@ -90,6 +98,9 @@ impl AttemptFinalization {
         self.findings_json()?;
         match self.cleanup {
             AttemptCleanup::Fault(code) if !is_safe_code(code) => Err(CoreError::Conflict),
+            AttemptCleanup::NeverLaunched(ref proof) if !proof.covers(&self.attempt.attempt_id) => {
+                Err(CoreError::Conflict)
+            }
             _ => Ok(()),
         }
     }
@@ -149,14 +160,14 @@ pub(super) fn finalize(
     let attempt = &finalization.attempt;
     let basis = cleanup_basis(&finalization.cleanup);
     // Only a supervisor of this running instance can know no process was
-    // created; after restart that claim is never accepted (WE-P07 recovery).
+    // created; after restart that claim is never accepted.
     if matches!(basis, CleanupBasis::NeverLaunched) && !live.contains(&attempt.attempt_id) {
         return Err(CoreError::Conflict);
     }
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let facts = read_attempt(&tx, attempt)?;
     let result = match facts.state.as_str() {
-        // A committed user cancellation encountered first wins (WE-003).
+        // A committed user cancellation encountered first wins.
         "cancel_requested" | "canceled" => FinalizationReceipt {
             receipt: cleanup_transition(&tx, attempt, &facts, basis)?,
             path: FinalizationPath::Cancellation,
@@ -200,6 +211,7 @@ pub(super) fn finalize(
                     attempt.attempt_id.as_str(),
                     ReadinessInvalidationReason::OfflineDependencyMissing,
                     now,
+                    live.readiness_witness(&attempt.attempt_id),
                 )?;
             }
             FinalizationReceipt {
@@ -224,6 +236,14 @@ pub(super) fn finalize(
     };
     if result.receipt.changed {
         sql(tx.commit())?;
+        if facts.state == "running"
+            || (facts.state == "cancel_requested" && basis.status() == "confirmed")
+        {
+            live.qualification
+                .finalize(attempt, matches!(basis, CleanupBasis::NeverLaunched));
+        } else if facts.state == "cancel_requested" {
+            live.qualification.awaiting_reclamation(attempt);
+        }
         if basis.status() == "confirmed" {
             // The attempt is over; its live timing record is no longer needed.
             live.forget(&attempt.attempt_id);

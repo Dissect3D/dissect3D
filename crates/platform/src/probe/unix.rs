@@ -6,11 +6,14 @@
 //! exit is first observed without reaping (`WNOWAIT`): the unreaped leader
 //! pins the group ID, so `kill(-pgid, SIGKILL)` can only reach this probe's
 //! own group, never a reused ID.
-use super::{CLEANUP_GRACE, Capture, ProbeCommand, ProbeError, ProbeExitStatus, ProbeOutput};
-use std::io;
+use super::{
+    CANCELLATION_POLL, Cancellation, Capture, Cleanup, ProbeCommand, ProbeError, ProbeExitStatus,
+    ProbeOutput,
+};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// The probe's direct child, leader of its own process group. Dropping an
@@ -71,16 +74,33 @@ impl Tree {
         }
     }
 
-    fn reap(&mut self) -> Result<ExitStatus, ProbeError> {
-        let status = self.child.wait().map_err(ProbeError::IoFailed)?;
-        self.reaped = true;
-        Ok(status)
+    fn reap(&mut self, cleanup: &Cleanup<'_>) -> Result<ExitStatus, ProbeError> {
+        if !matches!(cleanup.shutdown, Cancellation::Shutdown(_)) {
+            let status = self.child.wait().map_err(ProbeError::IoFailed)?;
+            self.reaped = true;
+            return Ok(status);
+        }
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(ProbeError::IoFailed)? {
+                self.reaped = true;
+                return Ok(status);
+            }
+            let remaining = cleanup.remaining();
+            if remaining.is_zero() {
+                // Drop retains ownership of the unreaped leader. The engine's
+                // bounded join can report expiry while that final reap runs.
+                return Err(ProbeError::ContainmentFailed(
+                    "probe leader reap deadline expired",
+                ));
+            }
+            std::thread::sleep(remaining.min(CANCELLATION_POLL));
+        }
     }
 
     /// Whether no process remains in the group, within `deadline`. Killed
     /// members are reaped by their new parent; a member that cannot be
     /// confirmed gone leaves cleanup unconfirmed.
-    fn group_gone(&self, deadline: Instant) -> bool {
+    fn group_gone(&self, cleanup: &Cleanup<'_>) -> bool {
         loop {
             // SAFETY: signal 0 only checks for existence of group members.
             if unsafe { libc::kill(-self.group, 0) } != 0
@@ -88,12 +108,11 @@ impl Tree {
             {
                 return true;
             }
-            if Instant::now() >= deadline {
+            let remaining = cleanup.remaining();
+            if remaining.is_zero() {
                 return false;
             }
-            std::thread::sleep(
-                Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
-            );
+            std::thread::sleep(remaining.min(CANCELLATION_POLL));
         }
     }
 }
@@ -107,17 +126,60 @@ impl Drop for Tree {
     }
 }
 
+/// Drive input in the same loop as cancellation and the deadline. An unread
+/// pipe must never block the supervising thread, even if a child holds it open.
+struct Input {
+    pipe: ChildStdin,
+    bytes: Vec<u8>,
+    sent: usize,
+}
+
+impl Input {
+    fn new(child: &mut Child, bytes: Vec<u8>) -> Result<Self, ProbeError> {
+        let pipe = child
+            .stdin
+            .take()
+            .ok_or(ProbeError::ContainmentFailed("probe input pipe is missing"))?;
+        let flags = fcntl_getfl(&pipe).map_err(|error| ProbeError::IoFailed(error.into()))?;
+        fcntl_setfl(&pipe, flags | OFlags::NONBLOCK)
+            .map_err(|error| ProbeError::IoFailed(error.into()))?;
+        Ok(Self {
+            pipe,
+            bytes,
+            sent: 0,
+        })
+    }
+
+    fn send(&mut self) -> io::Result<bool> {
+        while self.sent < self.bytes.len() {
+            match self.pipe.write(&self.bytes[self.sent..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(sent) => self.sent += sent,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn run(
     command: &ProbeCommand,
     deadline: Instant,
-    canceled: Option<&AtomicBool>,
+    shutdown: Cancellation<'_>,
+    input: Option<Vec<u8>>,
 ) -> Result<ProbeOutput, ProbeError> {
     let mut launch = Command::new(&command.executable);
     launch
         .args(&command.args)
         .env_clear()
         .envs(command.env.iter().map(|(key, value)| (key, value)))
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -156,9 +218,13 @@ pub(super) fn run(
         stderr,
         command.max_stderr_bytes,
     )?;
+    let mut input = input
+        .map(|bytes| Input::new(&mut tree.child, bytes))
+        .transpose()?;
+    let mut input_result = Ok(());
 
     let exited = loop {
-        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if shutdown.requested() {
             break false;
         }
         if tree.exited()? {
@@ -168,12 +234,31 @@ pub(super) fn run(
         if now >= deadline {
             break false;
         }
-        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+        if let Some(pending) = &mut input {
+            match pending.send() {
+                Ok(false) => {}
+                result => {
+                    input_result = result.map(|_| ());
+                    // Close the write end so a reader waiting for EOF can finish.
+                    input = None;
+                }
+            }
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
     };
+    if input.is_some() {
+        input_result = Err(io::ErrorKind::BrokenPipe.into());
+    }
+    drop(input);
+    let cleanup = Cleanup::new(shutdown);
     tree.kill_group()?;
-    let status = tree.reap()?;
-    let cleanup_confirmed = tree.group_gone(Instant::now() + CLEANUP_GRACE);
-    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = capture.finish(Instant::now())?;
+    let status = tree.reap(&cleanup)?;
+    let cleanup = cleanup.next_phase();
+    let cleanup_confirmed = tree.group_gone(&cleanup);
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
+        capture.finish(&cleanup.next_phase())?;
     let status = match (exited, status.code(), status.signal()) {
         (false, _, _) => ProbeExitStatus::TimedOut,
         (true, Some(code), _) => ProbeExitStatus::Exited(code),
@@ -184,6 +269,9 @@ pub(super) fn run(
             ));
         }
     };
+    if cleanup_confirmed && status == ProbeExitStatus::Exited(0) {
+        input_result.map_err(ProbeError::IoFailed)?;
+    }
     Ok(ProbeOutput {
         status,
         stdout,

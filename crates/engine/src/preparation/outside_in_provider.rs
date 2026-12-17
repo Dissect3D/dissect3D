@@ -41,7 +41,12 @@ fn reference_restart_catalog(fixture: &Catalog) -> Catalog {
     model.declaration["assets"] = fixture.models[MODEL].declaration["assets"].clone();
     let runtime = catalog.runtimes.get_mut(REFERENCE_RUNTIME).unwrap();
     runtime.test_only = false;
-    runtime.realization = fixture.runtimes[RUNTIME].realization.clone();
+    let realization = fixture.runtimes[RUNTIME].realization.clone().unwrap();
+    runtime.declaration["interpreter"]["version"] =
+        dissect3d_api::DeclarationValue::String(realization.python_spec.version.clone());
+    runtime.declaration["interpreter"]["sha256"] =
+        dissect3d_api::DeclarationValue::String(realization.python_spec.sha256.clone());
+    runtime.realization = Some(realization);
     catalog
 }
 
@@ -118,6 +123,7 @@ fn dispatch_reconciliation_witness(store: &Store, job: &str, revision: &str) -> 
             target,
             revision.to_owned(),
             resolved.readiness,
+            None,
         )
         .unwrap();
     assert!(store.has_nonterminal_preparation_ref(realization).unwrap());
@@ -192,7 +198,7 @@ fn publish_cli_profiles(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "launched by the protected FEAT-08a Python consumer"]
+#[ignore = "requires a fixture mode and handoff from the managed preparation harness"]
 async fn managed_preparation_provider() {
     let mode = std::env::var("D3D_PREPARATION_FIXTURE_MODE").unwrap();
     let handoff =

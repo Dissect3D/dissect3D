@@ -1,10 +1,10 @@
-//! FEAT-08a C-06/C-08 CLI surface against the real binary: local refusals that
-//! never reach an engine, credential hygiene, the deferred `FEAT-08b`
-//! commands, and the connected normal-engine path (authorization, preflight,
-//! an empty catalog, and creator-private operation listing).
+//! Tests against the real CLI binary for local refusal before contacting the
+//! engine, credential handling, and unavailable lifecycle commands. Connected
+//! tests cover authorization, preflight, an empty catalog, and creator-private
+//! operation listing.
 #![expect(
     clippy::expect_used,
-    reason = "integration test harness; engineering.md Rule 9 allows expect in test setup"
+    reason = "missing test prerequisites must fail the integration harness"
 )]
 
 #[cfg(windows)]

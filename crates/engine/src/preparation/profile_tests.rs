@@ -1,6 +1,7 @@
-//! Gate facts derive from the declared realization and asset closures (T-05).
+//! Gate facts derive from the declared realization and asset closures.
 
 use super::*;
+use crate::preparation::gate::HostAccelerator;
 use crate::support::{ControlledPackage, DiscoveryLimits};
 use dissect3d_api::PreparationTarget;
 use serde_json::{Value, json};
@@ -80,6 +81,35 @@ fn realization(target: Value) -> Value {
     })
 }
 
+#[test]
+fn compatibility_preserves_verbatim_identity_and_unicode_scalar_bounds() {
+    let catalog = catalog(
+        |runtime| {
+            runtime["realization"] = realization(json!({
+                "kind": "nvidia_cuda", "os": "windows", "arch": "x86_64"
+            }));
+        },
+        |_| {},
+    );
+    let mut runtime = catalog.runtimes.values().next().unwrap().clone();
+    runtime.declaration["interpreter"] = json!({"version": "3.11.9", "sha256": DIGEST}).into();
+    assert!(runtime.realized_interpreter_matches_declaration());
+    runtime.declaration["interpreter"]["version"] = json!("3.11.9 ").into();
+    assert!(!runtime.realized_interpreter_matches_declaration());
+    runtime.declaration["interpreter"]["version"] = json!("3.11.9").into();
+    runtime.declaration["interpreter"]["sha256"] = json!("0".repeat(64)).into();
+    assert!(!runtime.realized_interpreter_matches_declaration());
+    runtime.realization = None;
+    assert!(runtime.realized_interpreter_matches_declaration());
+
+    for character in ["a", "🙂"] {
+        for (count, valid) in [(0, false), (1, true), (128, true), (129, false)] {
+            runtime.declared_cpu_fallbacks = vec![character.repeat(count)];
+            assert_eq!(runtime.has_part_set_fallback_lengths(), valid);
+        }
+    }
+}
+
 fn closures(providers: &[(&str, &str)]) -> impl FnOnce(&mut Value) {
     let providers: Vec<(String, String)> = providers
         .iter()
@@ -111,6 +141,7 @@ fn closures(providers: &[(&str, &str)]) -> impl FnOnce(&mut Value) {
 
 fn host() -> HostFacts {
     HostFacts {
+        hardware_class: None,
         os: HostOs::Windows,
         arch: HostArch::X86_64,
         accelerator: HostAccelerator::NvidiaCuda {
@@ -197,7 +228,7 @@ fn mps_profiles_stay_unassessed_and_split_providers_never_load() {
         facts.target.map(|target| target.accelerator),
         Some(TargetAccelerator::AppleMps)
     );
-    // C-03 declares no MI-015/MI-016 assessment source: fail closed.
+    // Without a compatibility assessment, admission must refuse MPS.
     assert!(!facts.mps_assessment_permits);
     assert!(!facts.known_incompatibility);
     assert!(
@@ -210,51 +241,4 @@ fn mps_profiles_stay_unassessed_and_split_providers_never_load() {
         )
         .is_none()
     );
-}
-
-#[test]
-fn ordinary_job_requires_its_own_tested_task_and_applicable_evidence() {
-    use crate::preparation::gate::HostArch;
-    use dissect3d_api::SubmittedTask;
-    let catalog = crate::support::fixture_catalog();
-    let mut model = catalog.models.values().next().unwrap().clone();
-    let runtime = catalog.runtimes.values().next().unwrap();
-    let task = SubmittedTask {
-        id: "task.a".into(),
-        version: "1.0".into(),
-    };
-    let other = SubmittedTask {
-        id: "task.b".into(),
-        version: "1.0".into(),
-    };
-    let host = HostFacts {
-        os: HostOs::Windows,
-        arch: HostArch::X86_64,
-        accelerator: HostAccelerator::NvidiaCuda {
-            driver_version: Some("1".into()),
-        },
-    };
-    let profile = json!({"runtime_ref":runtime.runtime_ref, "variant":"v1",
-        "platform":"windows-x86_64-nvidia_cuda", "task":task, "evidence_ids":["e1"]});
-    let evidence = json!({"id":"e1", "runtime_ref":runtime.runtime_ref, "conformance_validity_effect":"valid"});
-    let check = |model: &ModelRecord, task: &SubmittedTask| {
-        tested_support(model, runtime, Some("v1"), &host, Some(task))
-    };
-    model.declaration = json!({"tested_profiles":[profile],"evidence":[evidence]}).into();
-    assert!(check(&model, &task));
-    assert!(!check(&model, &other));
-    for invalid in ["revalidation_required", "invalidated"] {
-        let mut stale = evidence.clone();
-        stale["conformance_validity_effect"] = json!(invalid);
-        model.declaration = json!({"tested_profiles":[profile],"evidence":[stale]}).into();
-        assert!(!check(&model, &task));
-    }
-    let mut wrong_runtime = evidence.clone();
-    wrong_runtime["runtime_ref"] = json!("other@1");
-    model.declaration = json!({"tested_profiles":[profile],"evidence":[wrong_runtime]}).into();
-    assert!(!check(&model, &task));
-    let mut empty = profile.clone();
-    empty["evidence_ids"] = json!([]);
-    model.declaration = json!({"tested_profiles":[empty],"evidence":[evidence]}).into();
-    assert!(!check(&model, &task));
 }

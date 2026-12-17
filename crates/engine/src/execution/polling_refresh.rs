@@ -1,4 +1,4 @@
-//! Test-support resource refresh for the FEAT-06a S-16 polling fixture.
+//! Test-support resource refresh for the polling fixture.
 //!
 //! The `polling_refresh` example asks the running polling-contract host for
 //! one inventory refresh by writing a private request file into the engine's

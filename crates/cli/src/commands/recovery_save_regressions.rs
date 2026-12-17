@@ -1,5 +1,5 @@
-//! `CR-CS-01` / `CSD-05` seam regressions (S-CR01-6..8) for the exit `6` /
-//! exit `19` boundary. Companion to the protected `exit_rule_regressions.rs`.
+//! Tests for recovery-save failures at the exit `6` and exit `19` boundary.
+//! Companion to `exit_rule_regressions.rs`.
 //!
 //! A pending record or credential reused from an earlier attempt may already
 //! have reached the engine with its key, so a failure to save it is
@@ -77,7 +77,7 @@ fn assert_unknown_acceptance(error: &CommandError) {
     assert_eq!(data(error)["pending_record_saved"], false);
 }
 
-/// S-CR01-6: a retained `pending` stop record without a receipt is reused and
+/// A retained `pending` stop record without a receipt is reused and
 /// fails to save before the new request. Its key may already have reached
 /// the engine.
 #[test]
@@ -87,8 +87,7 @@ fn reused_pending_stop_record_save_failure_exits_19_acceptance_unknown() {
     assert_eq!(data(&error)["process_exit_confirmed"], false);
 }
 
-/// S-CR01-6 companion: a reused record that already holds a receipt reports
-/// the accepted shutdown, not a missing prerequisite.
+/// If the reused record holds a receipt, the error reports accepted shutdown.
 #[test]
 fn reused_pending_stop_record_with_receipt_save_failure_exits_19_accepted() {
     let operation_id =
@@ -120,7 +119,7 @@ fn reused_pending_stop_record_with_receipt_save_failure_exits_19_accepted() {
     assert_eq!(data(&error)["receipt_confirmed"], true);
 }
 
-/// S-CR01-7: the engine returned a `RevocationReceipt`; saving the revoked
+/// The engine returned a `RevocationReceipt`, but saving the revoked
 /// profile fails.
 #[test]
 fn accepted_revocation_with_unsaved_profile_exits_19() {
@@ -146,7 +145,7 @@ fn accepted_revocation_with_unsaved_profile_exits_19() {
     assert!(!data.to_string().contains(&"ab".repeat(32)));
 }
 
-/// S-CR01-7: the engine returned a `RevocationReceipt`; reloading the profile
+/// The engine returned a `RevocationReceipt`, but reloading the profile
 /// fails.
 #[test]
 fn accepted_revocation_with_unreadable_profile_exits_19() {
@@ -185,7 +184,7 @@ fn accepted_revocation_saves_the_revoked_profile() {
     assert_eq!(saved, Some(("revoked".to_owned(), String::new())));
 }
 
-/// S-CR01-8: a retained `pending` enrollment credential is reused and fails
+/// A retained `pending` enrollment credential is reused and fails
 /// to save before the new enroll. The earlier enroll may have committed.
 #[test]
 fn reused_pending_enrollment_save_failure_exits_19_acceptance_unknown() {
@@ -198,8 +197,8 @@ fn reused_pending_enrollment_save_failure_exits_19_acceptance_unknown() {
     assert!(!data.to_string().contains(&credential.secret_hex));
 }
 
-/// S-CR01-8 guard: a freshly generated credential that fails to save before
-/// the first enroll stays exit `6` (nothing can have been accepted).
+/// A fresh credential that fails to save before the first enrollment attempt
+/// reports exit `6` because the engine could never have received it.
 #[test]
 fn fresh_enrollment_save_failure_stays_exit_6() {
     let error = save_before_enroll(&credential(), false, |_| Err(ConnectionError::Storage))

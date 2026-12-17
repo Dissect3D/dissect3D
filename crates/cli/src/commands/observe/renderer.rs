@@ -1,7 +1,7 @@
-//! Transport-agnostic observation rendering (`FEAT-06a` `C-02`).
+//! Transport-independent rendering of job observations.
 //!
-//! The renderer consumes typed [`ObservationEvent`]s and never touches HTTP,
-//! so polling (`FEAT-06a`) and SSE (`FEAT-06b`) feed the same stderr display.
+//! Polling feeds typed [`ObservationEvent`]s to the stderr renderer, which
+//! has no HTTP dependency.
 //! Every engine-supplied string is escaped per field with
 //! [`escape_terminal_field`]; progress is shown only when the engine reports
 //! it, and missing progress is never presented as a stall or failure.
@@ -35,7 +35,7 @@ pub(crate) enum ObservationEvent<'a> {
     },
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "Reserved for FEAT-06b SSE replay gap handling")
+        expect(dead_code, reason = "only renderer tests currently emit replay gaps")
     )]
     ReplayGap {
         job_id: &'a JobId,

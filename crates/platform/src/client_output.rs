@@ -1,5 +1,5 @@
 //! Safe client-side local output confinement, private staging, and atomic
-//! no-replace file installation (`RP-005`, `RP-P05`, `RP-S13`, `RP-S14`).
+//! no-replace file installation.
 //!
 //! Unlike `OwnedRoot` (which enforces `0700` engine-owned storage roots),
 //! [`ClientOutputDirectory`] operates with the caller's normal user permissions

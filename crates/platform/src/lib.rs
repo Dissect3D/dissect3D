@@ -6,6 +6,7 @@
 mod artifact_files;
 mod client_output;
 mod console;
+mod deployment_files;
 mod files;
 mod identity;
 mod input_files;
@@ -35,7 +36,10 @@ pub use client_output::{
 pub use console::{
     EscAvailability, EscUnavailableReason, InteractiveEscGuard, TerminalKey, enable_console_ctrl_c,
 };
-pub use files::{RelativePath, SafeFileMetadata, open_config_lock, open_regular_file};
+pub use deployment_files::{DeploymentDir, current_executable_dir};
+pub use files::{
+    RelativePath, SafeFileMetadata, open_absolute_regular_file, open_config_lock, open_regular_file,
+};
 pub use identity::{OwnerIdentity, current_owner_identity};
 pub use input_files::{
     DurableFile, OwnedFileBatch, OwnedInputScan, PrivateInputReader, PrivateInputWriter,
@@ -44,22 +48,21 @@ pub use ipc::connect as connect_bootstrap;
 pub use ipc::{BootstrapEndpoint, BootstrapListener, MAX_BOOTSTRAP_FRAME_BYTES, PeerChannel};
 pub use lease::AuthorityLease;
 pub use probe::{
-    DEFAULT_PROBE_MAX_OUTPUT_BYTES, NativeDeviceSnapshot, NativeProbeSnapshot, ProbeCommand,
-    ProbeError, ProbeExitStatus, ProbeOutput, detect_native_accelerators, run_probe_process,
-    run_probe_process_cancellable,
+    DEFAULT_PROBE_MAX_OUTPUT_BYTES, NativeDeviceSnapshot, NativeHardwareClass, NativeProbeSnapshot,
+    ProbeCommand, ProbeError, ProbeExitStatus, ProbeOutput, ProbeRunError,
+    detect_native_accelerators, run_probe_process, run_probe_process_cancellable,
 };
 pub use process::{
+    AdapterWorkerCensus, AdapterWorkerSelector, CensusCounts, MANAGED_HOST_BOOTSTRAP,
     ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,
     launch_engine, process_matches, wait_for_process_exit,
 };
 pub use root::{OwnedRoot, PlatformError, RootPurpose};
-#[cfg(unix)]
-pub use worker::child_exit_reaping_unclaimed;
 pub use worker::{
     CleanupConfirmed, CleanupFault, GUARDIAN_VERDICT_ENV, MAX_WORKER_INPUTS, START_GATE_OPEN,
     StartGateOpened, SurvivorsAbsent, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV,
-    WorkerChannels, WorkerCommand, WorkerIdentity, WorkerProcess, reconcile_survivors,
-    worker_control_channels, worker_inherited_input, worker_wait_start_gate,
+    WorkerChannels, WorkerCommand, WorkerDiagnosticPipe, WorkerIdentity, WorkerProcess,
+    reconcile_survivors, worker_control_channels, worker_inherited_input, worker_wait_start_gate,
 };
 #[cfg(target_os = "macos")]
 pub use worker::{
@@ -67,3 +70,5 @@ pub use worker::{
     GuardianVerdictRecord, VerdictRejection, confirm_guardian_verdict, parse_guardian_verdict_env,
     write_guardian_verdict,
 };
+#[cfg(unix)]
+pub use worker::{SPLIT_WORKER_DIAGNOSTICS, child_exit_reaping_unclaimed};

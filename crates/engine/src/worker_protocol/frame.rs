@@ -1,4 +1,4 @@
-//! Finite LF-delimited frame splitting (WC-001). Pure: no I/O, no clock.
+//! Finite LF-delimited frame splitting. Pure: no I/O, no clock.
 //!
 //! A frame is at most `FRAME_BYTES_MAX` bytes including its LF. The partial
 //! line is checked against that bound before any byte is copied, so an

@@ -1,14 +1,14 @@
-//! WE-P04 supervisor core with the in-memory fake worker. These establish
-//! codec/legality/timer behavior only: not a provider, a real process or
-//! process-tree cleanup (see `process_fixture_tests` for real processes).
+//! The in-memory worker exercises codec, session legality and timers.
+//! `process_fixture_tests` exercises process-tree cleanup.
 use super::fake_worker::{
     Behavior, FakeLauncher, LaunchMode, LedgerMode, OnExecute, OnLoad, Record, TestLedger,
 };
 use super::legality_tests::expectation;
 use super::progress::{AttemptPhase, ObservationUpdate};
-use super::supervisor::{IDENTITY_UNRECORDED, StartGateFailed, WorkerSupervisor};
+use super::supervisor::{StartGateFailed, WorkerSupervisor};
 use super::types::*;
 use crate::store::execution::{AttemptTiming, DispatchRecord};
+use crate::store::finalize::AttemptCleanup;
 use crate::worker_protocol::{ExecuteInput, random_id};
 use dissect3d_api::JobId;
 use dissect3d_platform::CleanupFault;
@@ -30,7 +30,7 @@ pub(crate) fn limits() -> SupervisionLimits {
     }
 }
 /// Limits for tests that start and end real native process trees. Launch and
-/// whole-tree cleanup get the contract's bounds, since a loaded host (the
+/// whole-tree cleanup use `SupervisionLimits::CONTRACT`, since a loaded host (the
 /// full suite in parallel) can take longer than the unit harness's values:
 /// the launch bound also covers the durable identity write, which waits on
 /// SQLite alongside every other test. Only headroom: the tests still require
@@ -59,6 +59,7 @@ pub(crate) fn plan(limits: SupervisionLimits) -> AttemptPlan {
         publication_mode: crate::domain::publication_policy::PublicationLimitsMode::Rp01,
         limits,
         device_grant: None,
+        qualification: None,
         #[cfg(feature = "test-support")]
         evidence: None,
     }
@@ -74,6 +75,7 @@ pub(crate) fn dispatch(timeout: Option<Duration>) -> DispatchRecord {
         timeout_ms: timeout.map(|t| t.as_millis() as u64),
         timing: Arc::new(AttemptTiming::for_supervision_test(timeout)),
         allocation: None,
+        readiness_witness: None,
     }
 }
 
@@ -510,7 +512,7 @@ async fn pong_never_extends_the_load_bound_and_silent_control_only_warns() {
     assert!(categories(&r.exit).contains(&"control_unresponsive"));
 }
 
-/// WE-S09 (I level): a responsive worker that executes without reporting
+/// A responsive worker that executes without reporting
 /// progress, with no execution deadline. Silence repeats a safe `silent_stage`
 /// warning while the attempt keeps running; it never fails the attempt or
 /// fabricates progress. Only the explicit stop ends it.
@@ -721,7 +723,7 @@ async fn user_cancel_discards_a_racing_candidate_and_cleanup_fault_blocks_a_cand
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_or_stopped_attempts_never_launch_and_launch_failures_are_typed() {
-    // The Store's budget already expired: no launch and no new budget (AD-01).
+    // The Store's budget already expired: no launch and no new budget.
     let late = dispatch(Some(Duration::from_millis(1)));
     while !late.timing.expired() {
         std::thread::yield_now();
@@ -847,7 +849,7 @@ async fn an_unrecorded_launch_identity_terminates_the_worker_without_any_command
         // Confirmed native termination still cannot release: the Store has no
         // durable identity to bind it to, so holds stay.
         assert!(
-            matches!(cleanup, AttemptCleanup::Fault(code) if *code == IDENTITY_UNRECORDED),
+            matches!(cleanup, AttemptCleanup::Fault(code) if *code == "cleanup_identity_unrecorded"),
             "{mode:?}: {cleanup:?}"
         );
         assert_eq!(Record::count(&r.record.terminations), 1, "{mode:?}");

@@ -1,5 +1,5 @@
-//! The execution controller (WE-P06; WE-002/003/004, RP-003). One owner task
-//! runs every dispatch turn, so a committed `DispatchRecord` is launched once.
+//! One controller task runs every dispatch turn so a committed
+//! `DispatchRecord` is launched once.
 //!
 //! For each committed attempt the owner first registers the attempt's stop
 //! handle, keyed by attempt ID, and only then starts the attempt task. A
@@ -13,7 +13,7 @@
 //! one routing step. A candidate goes to `publication::service::publish`, the
 //! only path that succeeds a job; an ended attempt goes to finalization with
 //! its cleanup facts. `NotOwned` and `Uncertain` are recorded for restart
-//! reconciliation (WE-P07) and never retried. "Not owned" is not proof that
+//! reconciliation and never retried. "Not owned" is not proof that
 //! another writer finished the attempt, so the controller neither releases
 //! nor forgets anything for it; the Store keeps whatever holds it has.
 //!
@@ -23,29 +23,33 @@
 //! The controller also records which workers it holds loaded (`loaded`) for
 //! discovery: from the supervisor's first `executing` phase until the
 //! attempt's cleanup is confirmed.
-use super::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
-use super::loaded::{LoadedProfile, LoadedWorkers, Reservation};
-use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
-use super::shutdown::ShutdownClock;
+use super::cleanup_proof::NeverLaunched;
 use super::stops::StopRegistry;
 use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher, WorkerSupervisor};
-use super::types::{
-    AttemptCleanup, AttemptEnd, AttemptExit, AttemptPlan, NeverLaunched, StopIntent,
-    VerifiedAttemptInput,
-};
 use crate::CoreError;
+use crate::domain::attempt_observation::{AttemptPhase, ObservationUpdate};
 use crate::domain::{
     adapter_platform::PartSetPublishContext,
     publication_policy::{DEFAULT_PART_SET_VALIDATION_BUDGET_MS, PublicationLimitsMode},
     resources::DeviceSample,
 };
-use crate::execution::progress::{AttemptPhase, ObservationUpdate};
+use crate::execution::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
+use crate::execution::loaded::{LoadedProfile, LoadedWorkers, Reservation};
+use crate::execution::scheduler::{
+    DispatchStore, Eligibility, QueueEligibility, QueuedBlocker, dispatch_turn,
+    merge_dispatch_blocker, observe_blocker, queued_blockers, verified_blockers,
+};
+use crate::execution::shutdown::ShutdownClock;
+use crate::execution::types::{
+    AttemptEnd, AttemptExit, AttemptPlan, StopIntent, VerifiedAttemptInput, attempt_inputs_max,
+};
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
 use crate::store::allocations::AllocationId;
 use crate::store::cleanup::AttemptRef;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
-use crate::store::finalize::{AttemptFinalization, AttemptObservation};
+use crate::store::finalize::{AttemptCleanup, AttemptFinalization, AttemptObservation};
+use crate::worker_protocol::ExecuteInput;
 use dissect3d_api::JobId;
 use dissect3d_platform::{AttemptRoot, OwnedRoot};
 use std::collections::HashMap;
@@ -54,7 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-/// Host-side test-support hold options for `execution_test_host` (`WE-P09`).
+/// Host-side test hold options for `execution_test_host`.
 ///
 /// Strictly compiled behind `cfg(feature = "test-support")`; never
 /// exposed via production engine builds, CLI flags, config files, or env vars.
@@ -62,13 +66,13 @@ use tokio::sync::{mpsc, watch};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecutionTestHolds {
     /// Delay returning the `POST /v1/jobs` acceptance reply on negotiated
-    /// submissions (deterministic pre-receipt Ctrl+C window for `WE-S17`).
+    /// submissions to exercise Ctrl+C before receipt.
     pub pre_receipt_hold: Option<Duration>,
     /// Delay delivering active user cancellation from `cancel_requested` to
-    /// worker termination (deterministic cancel-wait Ctrl+C window for `WE-S17`).
+    /// worker termination to exercise Ctrl+C during cancellation.
     pub cancel_wait_hold: Option<Duration>,
-    /// Withhold this many committed native `authorize_execution` replies
-    /// (lost acknowledgement after commit, `WE-S15`, `WE-P11.1`).
+    /// Withhold this many committed native `authorize_execution` replies to
+    /// simulate acknowledgement loss.
     pub drop_authorization_acks: u32,
 }
 
@@ -78,7 +82,7 @@ const UNRECONCILED_MAX: usize = 64;
 /// Finite controller bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionLimits {
-    /// Concurrent attempts. The CPU fixture profile runs one (WE-002).
+    /// Concurrent attempts. The CPU fixture profile runs one.
     pub(crate) max_active: usize,
     /// Wall-clock budget for candidate capture and part-set validation.
     pub(crate) part_set_validation_budget_ms: u32,
@@ -100,12 +104,19 @@ pub(crate) struct PreparedAttempt<L> {
     pub(crate) part_set: Option<PartSetPublishContext>,
 }
 
-/// Verified prepared support, readiness and captured inputs, held outside
-/// the Store (WE-P06/3 supplies the real one).
+/// Verified prepared support, readiness and captured inputs held outside
+/// the Store.
 pub(crate) trait AttemptSource: Send + Sync + 'static {
     type Launcher: WorkerLauncher;
     /// Blocking eligibility of one queued job; reserves nothing.
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility;
+    fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
+        None
+    }
+
+    fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
+        self.eligibility(candidate).into()
+    }
     fn dispatch_eligibility(
         &self,
         candidate: &QueuedCandidate,
@@ -116,7 +127,7 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     /// Blocking: create this attempt's private files and verified launch.
     /// A refusal means no process was started.
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()>;
-    /// The accelerator the attempt is granted, if any (FEAT-07a).
+    /// The accelerator the attempt is granted, if any.
     fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
         None
     }
@@ -141,7 +152,7 @@ pub(crate) trait ControllerStore:
     ) -> Result<(), CoreError> {
         Err(CoreError::Conflict)
     }
-    /// Settle an unresolved hold with a qualifying sample (FEAT-07b T-05).
+    /// Settle an unresolved hold with a qualifying sample.
     fn settle_unresolved(
         &self,
         _hold: &UnresolvedHold,
@@ -263,14 +274,15 @@ pub(crate) struct ExecutionHandle {
 struct Owned {
     stops: StopRegistry,
     report: Mutex<Report>,
-    blocked: Mutex<HashMap<JobId, &'static str>>,
+    blocked: Mutex<HashMap<JobId, QueuedBlocker>>,
+    preparation_host: Option<crate::preparation::HostSource>,
     loaded: Arc<LoadedWorkers>,
     /// The accelerator inventory that gates reservation release, when the
-    /// host composes one (FEAT-07a).
+    /// host composes one.
     resources: Option<Arc<ResourceMonitor>>,
-    /// The engine's shutdown deadline once shutdown began (WE-P07/3).
+    /// The engine's shutdown deadline once shutdown began.
     clock: Arc<ShutdownClock>,
-    /// Unresolved holds for engine-owned recovery (FEAT-07b T-05).
+    /// Unresolved holds for engine-owned recovery.
     unresolved: Arc<HoldQueue>,
     /// Shutdown began: no further dispatch turns.
     stopping: AtomicBool,
@@ -288,7 +300,7 @@ impl ExecutionHandle {
     pub(crate) fn wake(&self) {
         let _ = self.wake.try_send(());
     }
-    /// Wait out the host-side `pre_receipt_hold`, if configured (`WE-P09`).
+    /// Wait out the host-side `pre_receipt_hold`, if configured.
     /// Aborts immediately if engine shutdown begins.
     #[cfg(feature = "test-support")]
     pub(crate) async fn wait_pre_receipt_hold(&self) {
@@ -331,26 +343,55 @@ impl ExecutionHandle {
         }
         self.owned.stops.signal(job_id, intent)
     }
-    /// A queued job's blocker as of the latest eligibility scan; `None` when
-    /// it is eligible and waits for its turn, or is not queued.
+    /// Recheck device reservations on the authorized jobs in this read.
+    pub(crate) fn blockers(
+        &self,
+        store: &crate::Store,
+        jobs: &[JobId],
+    ) -> HashMap<JobId, &'static str> {
+        let candidates = {
+            let blocked = self.owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.iter()
+                .filter_map(|job| {
+                    blocked
+                        .get(job)
+                        .map(|blocker| (job.clone(), blocker.clone()))
+                })
+                .collect()
+        };
+        verified_blockers(
+            store,
+            self.owned.resources.as_deref(),
+            &self.owned.loaded,
+            self.owned.preparation_host.as_ref(),
+            candidates,
+        )
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn blocker(&self, job_id: &JobId) -> Option<&'static str> {
         let blocked = self.owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
-        blocked.get(job_id).copied()
+        observe_blocker(
+            blocked.get(job_id)?,
+            self.owned.resources.as_deref(),
+            &self.owned.loaded.device_usage(),
+        )
+        .err()
     }
     /// The workers this controller holds loaded, for discovery observations.
     pub(crate) fn loaded(&self) -> Arc<LoadedWorkers> {
         Arc::clone(&self.owned.loaded)
     }
     /// Hand holds whose native verdict restart reconciliation established to
-    /// engine-owned recovery (FEAT-07b T-05). The Store keeps excluding
+    /// engine-owned recovery. The Store keeps excluding
     /// their devices until each one releases.
     pub(crate) fn adopt_holds(&self, holds: Vec<UnresolvedHold>) {
         for hold in holds {
             self.owned.unresolved.register(hold);
         }
     }
-    /// Engine-owned recovery of unresolved holds, for releases outside the
-    /// controller (FEAT-07b T-06 standalone idle allocations).
+    /// Engine-owned recovery of unresolved holds from standalone idle allocations
+    /// released outside the controller.
     pub(crate) fn hold_queue(&self) -> Arc<HoldQueue> {
         Arc::clone(&self.owned.unresolved)
     }
@@ -366,7 +407,7 @@ impl ExecutionHandle {
         (report.unreconciled.clone(), report.overflow)
     }
 
-    /// WE-P07/3, WE-005: stop for engine shutdown within the core deadline.
+    /// Stop for engine shutdown within the core deadline.
     /// The Store's shutdown barrier is already committed, so nothing new
     /// dispatches or publishes; this stops further turns, delivers
     /// `EngineShutdown` to every running attempt (an earlier user
@@ -452,7 +493,7 @@ pub(crate) fn start_prepared<S: ControllerStore, A: AttemptSource>(
     )
 }
 
-/// Start the controller with host-side `test-support` holds (`WE-P09`).
+/// Start the controller with host-side `test-support` holds.
 #[cfg(feature = "test-support")]
 pub(crate) fn start_with_holds<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
@@ -461,9 +502,9 @@ pub(crate) fn start_with_holds<S: ControllerStore, A: AttemptSource>(
     start_with_resources(deps, holds, Arc::new(LoadedWorkers::default()), None)
 }
 
-/// Start the controller of a host whose attempts may hold accelerators
-/// (FEAT-07a): `loaded` is shared with the attempt source's eligibility, and
-/// `resources` gates reservation release on post-exit reclamation.
+/// Start the controller for a host whose attempts may hold accelerators.
+/// The attempt source uses `loaded` for eligibility, and `resources` checks
+/// post-exit reclamation before releasing reservations.
 #[cfg(feature = "test-support")]
 pub(crate) fn start_with_resources<S: ControllerStore, A: AttemptSource>(
     deps: ExecutionDependencies<S, A>,
@@ -485,6 +526,7 @@ fn start_controller<S: ControllerStore, A: AttemptSource>(
         stops: StopRegistry::default(),
         report: Mutex::new(Report::default()),
         blocked: Mutex::new(HashMap::new()),
+        preparation_host: deps.source.dispatch_host(),
         loaded,
         resources,
         clock: Arc::default(),
@@ -516,17 +558,17 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
     // so their stop handles are not dropped (a dropped handle reads as an
     // engine stop the Store never committed).
     let mut closing = false;
-    // A bounded re-probe while queued work waits on a device fact (AC-05..07).
+    // A bounded re-probe while queued work waits on a device fact.
     // The deadline survives unrelated wakes, so it always fires. The refresh
     // runs off this loop and reports back, so endings, wakes and releases
-    // stay responsive while it is parked (FEAT-07b T-05).
+    // stay responsive while it is parked.
     let mut next_recovery_probe: Option<tokio::time::Instant> = None;
     let (refreshed_tx, mut refreshed) = mpsc::channel::<()>(1);
     let mut refreshing = false;
     // Engine-owned recovery of unresolved holds; it ends with this loop.
     let (released_tx, mut released) = mpsc::unbounded_channel::<UnresolvedHold>();
     let _recovery = owned.resources.as_ref().map(|resources| {
-        AbortOnDrop(tokio::spawn(super::holds::run(
+        AbortOnDrop(tokio::spawn(crate::execution::holds::run(
             Arc::clone(&owned.unresolved),
             Arc::clone(resources),
             Arc::clone(&deps.store),
@@ -606,6 +648,13 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
         if owned.stopping.load(Ordering::Acquire) {
             continue;
         }
+        if owned
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.initial_probe_pending())
+        {
+            continue;
+        }
         let free = max_active - active;
         let dispatching = free > 0
             && owned.active.send_if_modified(|count| {
@@ -624,9 +673,9 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             // through the turn, which would drop records already committed.
             let eligibility = |candidate: &QueuedCandidate| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    source.eligibility(candidate)
+                    source.queued_eligibility(candidate)
                 }))
-                .unwrap_or(Eligibility::Blocked("eligibility_failed"))
+                .unwrap_or_else(|_| Eligibility::Blocked("eligibility_failed").into())
             };
             // At capacity nothing is dispatched, but blockers stay current.
             let turn = dispatching.then(|| {
@@ -654,12 +703,26 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
         .await;
         let turn = match turn {
             Ok((turn, scanned)) => {
-                if let Some(Ok(scanned)) = scanned {
-                    let mut combined: HashMap<_, _> = scanned.into_iter().collect();
-                    if let Some(turn) = &turn {
-                        combined.extend(turn.blocked.iter().cloned());
+                match scanned {
+                    Some(Ok(scanned)) => {
+                        let mut combined: HashMap<_, _> = scanned.into_iter().collect();
+                        if let Some(turn) = &turn {
+                            for (job, code) in &turn.blocked {
+                                merge_dispatch_blocker(
+                                    &mut combined,
+                                    job,
+                                    code,
+                                    owned.resources.as_deref(),
+                                );
+                            }
+                        }
+                        *blocked.lock().unwrap_or_else(|e| e.into_inner()) = combined;
                     }
-                    *blocked.lock().unwrap_or_else(|e| e.into_inner()) = combined;
+                    Some(Err(_)) => blocked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|_, blocker| matches!(blocker, QueuedBlocker::Eligibility(_))),
+                    None => {}
                 }
                 match turn {
                     Some(turn) => Ok(turn),
@@ -687,7 +750,7 @@ async fn own_turns<S: ControllerStore, A: AttemptSource>(
             let Some(stop) = stops.register(&record) else {
                 continue;
             };
-            // Tracked from dispatch, before any worker can allocate (AC-05).
+            // Tracked from dispatch, before any worker can allocate.
             reserve(&owned, &*deps.source, &record);
             active += 1;
             let attempt_id = record.attempt_id.clone();
@@ -749,16 +812,20 @@ impl Drop for AbortOnDrop {
 /// changes (a release without a launch takes none); `None` if none is due.
 fn recovery_cooldown(owned: &Owned) -> Option<Duration> {
     let resources = owned.resources.as_ref()?;
-    if owned.stopping.load(Ordering::Acquire) {
+    if owned.stopping.load(Ordering::Acquire) || resources.initial_probe_pending() {
         return None;
     }
     let unhealthy = resources.any_unhealthy();
     let blocked = owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = blocked.values().any(|code| match *code {
-        "device_unhealthy" => unhealthy,
-        "insufficient_memory" | "hardware_unknown" => true,
-        _ => false,
-    });
+    let usage = owned.loaded.device_usage();
+    let waiting =
+        blocked.values().any(
+            |blocker| match observe_blocker(blocker, Some(resources), &usage) {
+                Err("device_unhealthy") => unhealthy,
+                Err("insufficient_memory" | "hardware_unknown") => true,
+                _ => false,
+            },
+        );
     waiting.then(|| Duration::from_millis(resources.policy().recovery_probe_cooldown_ms))
 }
 
@@ -859,6 +926,21 @@ async fn persist_observations<S: ControllerStore>(
     }
 }
 
+fn valid_attempt_inputs(
+    inputs: &[VerifiedAttemptInput],
+    worker: &[ExecuteInput],
+    mode: PublicationLimitsMode,
+) -> bool {
+    let limit = attempt_inputs_max(mode);
+    (1..=limit).contains(&inputs.len())
+        && inputs.len() == worker.len()
+        && inputs.iter().zip(worker).all(|(input, sent)| {
+            input.role == sent.role
+                && input.identity.sha256.as_str() == sent.sha256
+                && input.identity.byte_length == sent.byte_length
+        })
+}
+
 /// One committed attempt from preparation to exactly one routing step.
 async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     store: Arc<S>,
@@ -879,13 +961,13 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     match committed {
         Ok(Ok(StopIntent::Continue)) => {}
         Ok(Ok(intent)) => {
-            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
             loaded.cleaned(&record.attempt_id);
             return finalize(store, &record, AttemptEnd::Stopped(intent), cleanup).await;
         }
         // Ownership cannot be established: never launch on a guess.
         _ => {
-            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+            let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
             loaded.cleaned(&record.attempt_id);
             return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
         }
@@ -893,10 +975,15 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     let prepare_record = record.clone();
     let prepared = tokio::task::spawn_blocking(move || source.prepare(&prepare_record)).await;
     let Ok(Ok(prepared)) = prepared else {
-        let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new());
+        let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
         // No process existed: the dispatch-time reservation held nothing.
         loaded.cleaned(&record.attempt_id);
-        return finalize(store, &record, AttemptEnd::LaunchFailed, cleanup).await;
+        let end = if record.timing.expired() {
+            AttemptEnd::DeadlineExceeded
+        } else {
+            AttemptEnd::LaunchFailed
+        };
+        return finalize(store, &record, end, cleanup).await;
     };
     let PreparedAttempt {
         plan,
@@ -910,15 +997,13 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     } else {
         PublicationLimitsMode::Rp01
     };
-    if plan.publication_mode != mode
-        || !super::types::valid_attempt_inputs(&inputs, &plan.inputs, mode)
-    {
+    if plan.publication_mode != mode || !valid_attempt_inputs(&inputs, &plan.inputs, mode) {
         loaded.cleaned(&record.attempt_id);
         return finalize(
             store,
             &record,
             AttemptEnd::LaunchFailed,
-            AttemptCleanup::NeverLaunched(NeverLaunched::new()),
+            AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id)),
         )
         .await;
     }
@@ -951,9 +1036,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     // The last observation lands before the outcome is written.
     drop(observed);
     let _ = persisting.await;
-    // Reservations release only after post-exit reclamation (AC-06), and a
-    // declared accelerator failure marks its device before the outcome is
-    // written (AC-07).
+    // Reservations release only after post-exit reclamation. A declared
+    // accelerator failure marks its device before the outcome is written.
     // A hold whose native cleanup is established but whose memory has not
     // converged goes to engine-owned recovery once its outcome is recorded.
     let mut unresolved = None;
@@ -970,7 +1054,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                         occupied = None;
                     }
                 }
-                let (exit, established) = super::reclamation::gate_evidenced_cleanup(
+                let (exit, established) = crate::execution::reclamation::gate_evidenced_cleanup(
                     resources,
                     grant,
                     occupied.as_ref(),
@@ -1005,7 +1089,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 exit
             } else {
                 let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-                super::reclamation::gate_cleanup(
+                crate::execution::reclamation::gate_cleanup(
                     resources,
                     &reservation,
                     owned.clock.cap(bound),
@@ -1013,7 +1097,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 )
                 .await
             };
-            super::reclamation::mark_device_fault(resources, &reservation, &exit);
+            crate::execution::reclamation::mark_device_fault(resources, &reservation, &exit);
             exit
         }
         _ => exit,

@@ -1,10 +1,9 @@
-//! WE-P03 creator-scoped execution pages and the legacy-list guard (2026-11-17).
-//! Dispatch stays inactive; non-queued states come from the private dispatch and
-//! cancellation seams, and other-creator rows from isolated SQL setup.
+//! Creator-scoped execution pages and the legacy-list guard. The tests set
+//! non-queued states through Store commands and seed other creators through SQL.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::retry_tests::{accept, authorize, canceled_source, db, dispatch, prerequisites};
 use super::*;
@@ -316,8 +315,8 @@ fn corrupt_or_unpublishable_stored_rows_fail_the_page_closed_instead_of_being_sk
         ("state", "bogus", ErrorCode::StoreUnavailable),
         ("phase", "", ErrorCode::StoreUnavailable),
         ("cleanup_status", "maybe", ErrorCode::StoreUnavailable),
-        // Success is never shown without its committed result (RP-P03): a
-        // success row with none is corrupt and fails closed.
+        // A successful job must have a committed result. A missing result
+        // makes the row corrupt and the read fails.
         ("state", "succeeded", ErrorCode::StoreUnavailable),
     ] {
         let f = Fixture::new();

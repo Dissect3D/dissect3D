@@ -1,13 +1,11 @@
-//! WE-P07/4 restart reconciliation of earlier workers (WE-005, ENG-031/035;
-//! user decision 2026-11-24). Runs once at startup of the execution host,
+//! Restart reconciliation of earlier workers runs once at startup,
 //! after the Store marked formerly running work `interrupted` and before the
 //! controller dispatches. For each earlier attempt whose cleanup is not
 //! confirmed:
 //! - a recorded launch identity is reconciled natively: no recorded member
 //!   alive is `owner_death_containment`; a member found alive is ended by its
 //!   verified identity (`restart_survivor_terminated`);
-//! - on macOS, which has no tested owner-death subtree containment (WE-005,
-//!   CR-WK-01), absence of every recorded member is not enough: cleanup is
+//! - on macOS, owner-death subtree containment remains unverified. Cleanup is
 //!   confirmed only by the guardian's durable `CLEAN` verdict bound to the
 //!   attempt's session nonce and worker (`guardian_clean_verdict`); a
 //!   missing, unreadable, `FAULT` or mismatched verdict is a fault, even
@@ -20,14 +18,12 @@
 //! The reservation index already keeps held resources from being dispatched
 //! again, so a fault blocks only the resources it holds.
 //!
-//! FEAT-07b T-05 (AC-03, CR-RM-01): an attempt holding an evidence-backed
-//! accelerator grant needs refreshed evidence for its physical GPU or unified slot besides
-//! the native verdict. Reconciliation writes nothing for it once the native
-//! verdict is established: the hold is returned for engine-owned re-probes
-//! (`holds`), and the Store releases it only with a qualifying sample. A
-//! native fault or missing identity is recorded as before and is never
-//! probed. Candidates are read in keyset pages, so persistent faults never
-//! hide later attempts.
+//! Accelerator grants backed by evidence also require a fresh sample for
+//! the physical GPU or unified slot. After native confirmation, reconciliation
+//! returns the hold for the engine to probe again. The Store releases it only
+//! with a qualifying sample. A native fault or missing identity is recorded
+//! without probing. Keyset pagination prevents persistent faults from hiding
+//! later attempts.
 pub(crate) use super::holds::{HoldTarget, UnresolvedHold};
 use super::loaded::LoadedProfile;
 use crate::store::cleanup::{CleanupEvidence, CleanupOutcome, CleanupReport};
@@ -76,7 +72,8 @@ pub(crate) fn reconcile(store: &Store, root: &OwnedRoot) -> Result<RecoveryRepor
     reconcile_all(store, root).map(|recovered| recovered.report)
 }
 
-/// [`reconcile`], also returning the unresolved accelerator holds.
+/// Reconcile prior attempts and standalone idle grants. Return unresolved
+/// accelerator holds alongside the cleanup report for later probing.
 pub(crate) fn reconcile_all(store: &Store, root: &OwnedRoot) -> Result<Recovered, CoreError> {
     let mut recovered = Recovered::default();
     let mut cursor = None;
@@ -110,8 +107,8 @@ pub(crate) fn reconcile_all(store: &Store, root: &OwnedRoot) -> Result<Recovered
     Ok(recovered)
 }
 
-/// Native evidence that the recorded tree of a standalone grant has already
-/// exited (FEAT-07b T-06 accounting release): the restart rules, live. On
+/// Check whether the recorded tree of a standalone grant has exited, using
+/// the same native evidence as restart reconciliation. On
 /// macOS only the guardian verdict in the grant's owned folder confirms; no
 /// owned root there fails closed.
 pub(crate) fn exited_tree_outcome(
@@ -144,8 +141,8 @@ pub(crate) fn exited_tree_outcome(
     }
 }
 
-/// A standalone idle grant of an earlier instance (FEAT-07b T-05): the same
-/// native rules as an attempt, with its own launch binding and owned folder.
+/// Reconcile a standalone idle grant from an earlier instance using the same
+/// native rules as an attempt, with the grant's own launch binding and folder.
 fn reconcile_standalone(
     store: &Store,
     root: &OwnedRoot,

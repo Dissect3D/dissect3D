@@ -1,14 +1,13 @@
-//! WE-P06/3 real attempt source for the prepared r2 package, driven by the
+//! Prepared execution fixture driven by the
 //! controller with the real Store, real contained worker processes (this test
-//! binary re-executed as the r2 worker), real publication and finalization.
+//! binary re-executed as the worker), real publication and finalization.
 //!
 //! On Linux the guardian must already be built
-//! (`cargo build -p dissect3d-platform --bins`). Evidence is WSL2/ext4 or the
-//! host it ran on; it is not native acceptance of another platform.
+//! (`cargo build -p dissect3d-platform --bins`).
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::execution_controller_tests::{
     Faults, Shared, accept as accept_r1, facts, result_rows, terminal_within,
@@ -55,7 +54,7 @@ pub(super) fn worker_launch() -> WorkerLaunch {
     }
 }
 
-/// A Store whose root also holds the explicitly prepared r2 package.
+/// A Store root with the prepared execution fixture.
 fn prepared_store() -> (Arc<Shared>, PreparedExecutionFixture) {
     let dir = tempfile::tempdir().unwrap();
     prepare(&dir.path().join("engine"), &worker_launch()).unwrap();
@@ -64,7 +63,7 @@ fn prepared_store() -> (Arc<Shared>, PreparedExecutionFixture) {
     (shared, fixture)
 }
 
-/// Accept an r2 job through the real admission path with `parameters`.
+/// Accept a job for the prepared execution fixture through normal admission.
 pub(super) fn accept_r2(
     f: &Fixture,
     fixture: &PreparedExecutionFixture,
@@ -170,7 +169,7 @@ async fn a_prepared_r2_job_runs_through_the_real_worker_to_publication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_r1_job_stays_blocked_while_eligible_r2_work_runs() {
     let (shared, fixture) = prepared_store();
-    // Older r1 acceptance first: it keeps its place and is never remapped.
+    // Accept the job for the earlier submission fixture profile first.
     let (r1, _) = accept_r1(&shared.f, "r1-retained");
     let r2 = accept_r2(&shared.f, &fixture, "r2-after-r1", serde_json::json!({}));
     let r1_resolution: String = db(&shared.f)
@@ -180,7 +179,7 @@ async fn an_r1_job_stays_blocked_while_eligible_r2_work_runs() {
             |r| r.get(0),
         )
         .unwrap();
-    // The real source blocks the r1 job and offers the r2 job.
+    // The attempt source blocks the unavailable profile and offers the prepared job.
     let root = Arc::new(OwnedRoot::open(shared.f.root.path(), RootPurpose::EngineData).unwrap());
     let source = FixtureAttempts::new(load(&shared.f.root).unwrap(), root);
     let queued = shared.f.store.queued_candidates(0, 8).unwrap();

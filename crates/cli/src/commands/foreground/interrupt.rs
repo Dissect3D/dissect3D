@@ -1,4 +1,4 @@
-//! Two-stage interrupt state machine for foreground `run` (`WE-P08.5`, `CR-CS-03`).
+//! Two-stage Ctrl+C handling for foreground `run`.
 
 use dissect3d_api::JobId;
 

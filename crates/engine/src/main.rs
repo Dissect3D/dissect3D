@@ -11,36 +11,38 @@ fn main() -> ExitCode {
     {
         return dissect3d_engine::run_internal_device_probe();
     }
-    serve();
-    ExitCode::SUCCESS
+    serve()
 }
 
 #[tokio::main]
-async fn serve() {
+async fn serve() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(flag) = args.next() else {
         eprintln!("engine requires --data-root ABSOLUTE_PATH");
-        std::process::exit(2);
+        return ExitCode::from(2);
     };
     if flag == "--help" {
         println!("Usage: dissect3d-engine --data-root ABSOLUTE_PATH");
-        return;
+        return ExitCode::SUCCESS;
     }
     if flag != "--data-root" {
         eprintln!("engine accepts only --data-root ABSOLUTE_PATH");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     let Some(path) = args.next() else {
         eprintln!("engine requires an absolute data root");
-        std::process::exit(2);
+        return ExitCode::from(2);
     };
     if args.next().is_some() {
         eprintln!("engine accepts only --data-root ABSOLUTE_PATH");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     let data_root = PathBuf::from(path);
     if let Err(error) = dissect3d_engine::run_engine_with_native_probe(&data_root).await {
         eprintln!("engine startup or service failure: {}", error.safe_code());
-        std::process::exit(1);
+        // Return through the runtime so any remaining owned native cleanup
+        // can finish even after the engine reported a failed shutdown.
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }

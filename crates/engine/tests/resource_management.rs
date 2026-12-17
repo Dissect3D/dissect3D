@@ -1,11 +1,6 @@
-//! FEAT-07a T-08 through the public engine API: a normal host (no explicit
-//! execution host, so no resource management) refuses `models.unload` with
-//! `503 operation_unavailable` after strict decoding, while every other
-//! operation kind keeps the unchanged `engine.shutdown` path.
-//!
-//! The execution host's unload lifecycle is covered in-process by the
-//! engine's `unload_routes_tests` and `unload_service_tests`, and outside-in
-//! by `S-05`, `S-07` and `S-08`.
+//! The normal engine refuses `models.unload` with `503 operation_unavailable`
+//! after strict decoding. The execution host's unload lifecycle is covered
+//! by `unload_routes_tests` and `unload_service_tests`.
 use dissect3d_api::{ClientId, EnrollmentId, TokenDigest};
 use dissect3d_engine::{CorePolicy, HttpServer, Store, VerifiedEnrollment};
 use dissect3d_platform::{AuthorityLease, OwnedRoot, RootPurpose, current_owner_identity};

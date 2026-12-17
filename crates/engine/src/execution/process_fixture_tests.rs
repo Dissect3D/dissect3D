@@ -1,7 +1,7 @@
-//! WE-P04/6 real-process fixtures: the supervisor drives an actual contained
+//! The supervisor tests drive a contained
 //! worker process through `PlatformLauncher`, its inherited control pipes and
 //! its separate diagnostics pipe. The worker is this test binary re-executed
-//! with a private mode; it is not a provider or the WE-P05 r2 worker.
+//! in a private fixture mode.
 //!
 //! On Linux and macOS the platform guardian must already be built next to this binary
 //! (`cargo build -p dissect3d-platform --bins`); a missing guardian fails the
@@ -12,6 +12,7 @@ use super::supervisor::WorkerSupervisor;
 use super::supervisor_tests::{bounded, dispatch, limits, plan, process_limits};
 use super::types::*;
 use crate::store::execution::DispatchRecord;
+use crate::store::finalize::AttemptCleanup;
 use dissect3d_platform::{ProcessIdentity, ProcessWatcher, WorkerCommand};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -408,8 +409,7 @@ async fn worker_environment_is_exactly_the_scoped_launch_list() {
 /// Cleanup of a "blocked" tree, whose worker forked a grandchild. Linux and
 /// Windows confirm closure of the whole tree. The conservative Darwin guardian
 /// has no NOTE_TRACK and never confirms closure of a tree that forked, so
-/// macOS asserts that fail-closed outcome until forked-descendant closure
-/// lands (WE-P02). Callers still require the grandchild to be gone.
+/// macOS expects unconfirmed cleanup and separately verifies grandchild exit.
 fn assert_forked_tree_cleanup(cleanup: &AttemptCleanup) {
     #[cfg(target_os = "macos")]
     assert!(
@@ -482,7 +482,7 @@ async fn declared_out_of_memory_is_a_safe_typed_failure() {
     )
     .await;
     let (end, cleanup) = ended(&exit);
-    // CR-WK-02 (user-approved 2026-12-02): `out_of_memory` is its own end.
+    // The worker's `out_of_memory` report maps to a distinct attempt outcome.
     assert_eq!(end, AttemptEnd::OutOfMemory);
     assert!(
         matches!(cleanup, AttemptCleanup::Confirmed(_)),

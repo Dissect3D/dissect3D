@@ -1,4 +1,4 @@
-//! FEAT-06a S-17 native witness driver (feature `native-test-hooks`).
+//! Native foreground polling test driver (feature `native-test-hooks`).
 //! Usage: `polling_native_driver EMPTY_ABSOLUTE_ROOT`.
 //!
 //! It prepares an isolated `execution_test_host` (with the accepted HTTP
@@ -581,7 +581,7 @@ impl Driver {
             .read(native_witness::RECEIPT)
             .unwrap_or_default();
         self.job_id = Some(receipt.trim().to_owned());
-        // The baseline proceeds to observation; the repair holds its arming.
+        // Wait for observation to begin or for the reader to pause before arming.
         if !self.wait_until(|driver| {
             driver.witness.exists(native_witness::OBSERVATION_STARTED)
                 || driver.witness.exists(native_witness::ARM_FENCED)

@@ -1,18 +1,20 @@
-//! WE-P04 launch-identity record and release-time identity check
-//! (2026-11-19). Dispatch stays inactive; identities and evidence come from
+//! Launch-identity persistence and verification at release. Identity and
+//! cleanup evidence come from
 //! the test constructors, as a launch and its native witness would report them.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::cleanup::{AttemptRef, CleanupEvidence, CleanupOutcome, CleanupReport, test_identity};
 use super::execution_page_tests::reopen;
+use super::finalize::AttemptCleanup;
 use super::finalize::AttemptFinalization;
 use super::launch_identity::LaunchRecord;
 use super::retry_tests::{accept, authorize, db, dispatch};
 use super::*;
-use crate::execution::types::{AttemptCleanup, AttemptEnd, NeverLaunched};
+use crate::cleanup_proof::NeverLaunched;
+use crate::domain::attempt_outcome::AttemptEnd;
 use dissect3d_platform::{ProcessIdentity, WorkerIdentity};
 
 /// The identity a test launch reports for `attempt`.
@@ -368,7 +370,7 @@ fn release_with_a_mismatched_identity_is_rejected_and_the_matching_one_releases(
         f.store.finalize_attempt(finalization(
             &attempt,
             AttemptEnd::LaunchFailed,
-            AttemptCleanup::NeverLaunched(NeverLaunched::for_test()),
+            AttemptCleanup::NeverLaunched(NeverLaunched::for_test(&attempt.attempt_id)),
         )),
         Err(CoreError::Conflict)
     ));
@@ -411,7 +413,7 @@ fn a_never_launched_attempt_releases_without_an_identity() {
         .finalize_attempt(finalization(
             &attempt,
             AttemptEnd::LaunchFailed,
-            AttemptCleanup::NeverLaunched(NeverLaunched::for_test()),
+            AttemptCleanup::NeverLaunched(NeverLaunched::for_test(&attempt.attempt_id)),
         ))
         .unwrap();
     let after = snapshot(&f, &attempt);
@@ -425,6 +427,27 @@ fn a_never_launched_attempt_releases_without_an_identity() {
         ),
         ("failed", Some("worker_launch_failed"), "confirmed", 0, None)
     );
+}
+
+#[test]
+fn never_launched_proof_cannot_release_another_live_attempt() {
+    let f = Fixture::new();
+    let source = running(&f, "source");
+    let other = running_on(&f, "other", "cpu:second");
+    let source_before = snapshot(&f, &source);
+    let other_before = snapshot(&f, &other);
+    let proof = NeverLaunched::for_test(&source.attempt_id);
+
+    assert!(matches!(
+        f.store.finalize_attempt(finalization(
+            &other,
+            AttemptEnd::LaunchFailed,
+            AttemptCleanup::NeverLaunched(proof),
+        )),
+        Err(CoreError::Conflict)
+    ));
+    assert_eq!(snapshot(&f, &source), source_before);
+    assert_eq!(snapshot(&f, &other), other_before);
 }
 
 #[test]
@@ -515,7 +538,7 @@ fn never_launched_is_refused_for_an_attempt_this_instance_does_not_own() {
         f.store.finalize_attempt(finalization(
             &attempt,
             AttemptEnd::LaunchFailed,
-            AttemptCleanup::NeverLaunched(NeverLaunched::for_test()),
+            AttemptCleanup::NeverLaunched(NeverLaunched::for_test(&attempt.attempt_id)),
         )),
         Err(CoreError::Conflict)
     ));

@@ -1,10 +1,10 @@
 //! Creator-private result inspection, safe local downloads, and storage
-//! inspection through the shared API client (`RP-005`, `RP-P05`, `RP-S13`–`RP-S16`).
+//! inspection through the shared API client.
 //!
 //! `dissect3d-cli` remains strictly a client of `dissect3d-api` and
 //! `dissect3d-platform`: it never opens SQLite or touches engine-owned storage.
 //! [`download_result`] is shared between `results download --output DIR` and
-//! `WE-P08`'s foreground `run --output DIR`.
+//! foreground `run --output DIR`.
 
 use super::{CommandError, CommandErrorContext, discovery, invalid_error, tokio_runtime};
 use crate::config::ConfigFile;
@@ -43,7 +43,7 @@ pub(crate) struct DownloadReport {
 }
 
 /// Typed local download failure preserving known job/result identity and any
-/// files already installed before the failure (`RP-005`, `RP-S15`).
+/// files already installed before the failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DownloadError {
     pub(crate) category: &'static str,
@@ -233,7 +233,7 @@ impl DownloadSource for Client {
 }
 
 /// Reusable safe downloader shared by `results download --output DIR` and
-/// `WE-P08` foreground `run --output DIR`.
+/// foreground `run --output DIR`.
 ///
 /// Protocol (stage -> digest-verify -> atomic no-replace install):
 /// 1. Fetch and verify the canonical manifest via `client.result_manifest_any`.

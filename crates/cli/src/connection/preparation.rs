@@ -1,5 +1,5 @@
 //! Native scope reauthorization for `preparation.v1` and the separate
-//! `evaluation.qualify` grant (FEAT-08a C-02).
+//! `evaluation.qualify` grant.
 //!
 //! Like resource-management authorization, a durable pending record keeps the
 //! authorization ID and requested scopes across retries: it is written before
@@ -12,7 +12,7 @@ use dissect3d_api::AuthorizeScopesReceipt;
 const PENDING_FILE: &str = "preparation-authorization.json";
 pub(crate) const PREPARATION_SCOPE: &str = "preparation.v1";
 pub(crate) const QUALIFICATION_SCOPE: &str = "evaluation.qualify";
-/// The operation grants `preparation.v1` adds (CT-ACCESS).
+/// The operation grants added by `preparation.v1`.
 pub(crate) const PREPARATION_GRANTS: [&str; 4] = [
     "models.prepare",
     "models.verify",

@@ -1,10 +1,9 @@
-//! FEAT-08a T-05 (CR-CAT-04) through the public catalog check: optional
-//! runtime `realization` and support asset closures load beside the existing
-//! FEAT-02 fixture declarations, and every unsafe or unpinned declaration is
-//! refused before a catalog exists.
+//! The public catalog check accepts optional runtime realizations and support
+//! asset closures alongside the existing fixtures. Unsafe or unpinned
+//! declarations are refused before catalog construction.
 #![expect(
     clippy::expect_used,
-    reason = "integration test setup; engineering.md Rule 9 allows expect in tests"
+    reason = "missing prerequisites must fail the integration test"
 )]
 
 use dissect3d_engine::{CatalogCheckError, check_controlled_packages};

@@ -113,17 +113,24 @@ pub struct EngineInfo {
     /// Optional result-publication capability, absent on older or inactive engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_publication: Option<crate::ResultPublicationCapability>,
-    /// Optional live accelerator inventory, absent on older engines.
+    /// Optional live accelerator inventory, absent until the first observation
+    /// completes and on older engines without inventory support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::ResourceInventory>,
+    /// State of the first observation while no inventory exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_probe_status: Option<crate::ResourceProbeStatus>,
     /// Optional resource-management capability, absent where `models.unload`
     /// is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_management: Option<crate::ResourceManagementCapability>,
-    /// Optional model-adapter platform capability (`CR-AC-02`), ignored by
+    /// Optional model-adapter platform capability, ignored by
     /// older clients; `result_publication` stays unchanged beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_platform: Option<AdapterPlatformCapability>,
+    /// Creator-private attempt evidence, available after separate negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_observations: Option<crate::AttemptObservationsAdvertisement>,
     /// Optional preparation contract advertised by an active preparation provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation: Option<crate::PreparationCapability>,
@@ -160,7 +167,7 @@ impl AdapterPlatformCapability {
     }
 }
 
-/// Versioned, optional Stage 3 capability advertised only by an active composition.
+/// Optional `ds-0.1` capability advertised when durable submission is active.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionCapability {
     pub version: String,
@@ -280,13 +287,12 @@ pub enum BootstrapAddress {
     WindowsPipe { name: String },
 }
 
-/// Largest protected discovery record (`run/endpoint.json`) a client reads or
-/// the engine publishes: `CSC-006` / `CT-CLI-SURFACE` §2 local state limit.
+/// Clients and the engine enforce the same byte limit when reading and
+/// publishing the protected discovery record (`run/endpoint.json`).
 pub const MAX_DISCOVERY_BYTES: usize = 16_384;
 
 /// Largest pinned trust anchor accepted from discovery. The DER travels
-/// inside the discovery record, so it can never exceed that record's ceiling;
-/// no separate contract cap exists (`CT-ACCESS` §1).
+/// inside the discovery record and shares its byte limit.
 pub const MAX_TRUST_ANCHOR_DER_BYTES: usize = MAX_DISCOVERY_BYTES;
 
 /// Protected, nonsecret descriptor published after all service listeners are ready.

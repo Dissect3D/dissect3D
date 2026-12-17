@@ -1,100 +1,31 @@
 # Dissect3D agent guidance
 
-## Project state and reading order
+1. Read the [README](README.md) for current capabilities and setup.
+2. Read the [architecture map](ARCHITECTURE.md) for crate and module ownership,
+   dependency directions, and test locations.
+3. Read the [engineering rules](docs/engineering.md) and the affected
+   [compatibility surfaces](docs/compatibility.md).
+4. Inspect matching source and tests. Follow the workflow and skill
+   instructions selected for the task.
 
-Dissect3D has a Rust core-service implementation with native platform,
-connection/readiness, authenticated API, SQLite engine, and connected CLI
-packages, read-only support discovery, and bounded durable queued
-submission/recovery/list/show. Current core acceptance is incomplete; the README
-status and the maintainers' feature records list passed evidence and explicit
-native/non-native gates. The shipped engine uses an empty catalog, keeps dispatch inactive, and serves
-read-only result and storage routes. The internal prepared-catalog composition
-can run supervised managed Python workers and publish verified results. Native
-Windows and WSL2 controlled scenarios exercise that path. A separate explicit
-`test-support` host provides CPU fixture workers. The engine implements managed
-preparation and readiness for declared profiles. Production model inference,
-Desktop, plugins, and installers remain open.
+Use the user's instructions and confirmed requirements to resolve scope.
+Surface any material conflict between those requirements, the documentation
+and the implementation before making changes that depend on it. Preserve
+unrelated work.
 
-1. Read [README.md](README.md) for the project and current state.
-2. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the crate map, allowed
-   dependency directions and test locations.
-3. Verify with the single per-OS command in
-   [README](README.md#getting-started-today) (`scripts/verify-unix.sh` or
-   `scripts/verify-windows.ps1`); protected tests are listed in
-   `scripts/protected-inputs.json`.
-4. The maintainers' requirements, contracts, plans and evidence live in a
-   separate private `patompong-docs` checkout. When it is present, read
-   `patompong-docs/docs/engineering.md`, `docs/roadmap.md` and the matching
-   `features/<feature>/{contract.md,plan.md,state.json,log.md}`. It is not
-   required to build, test or verify the code.
-5. Inspect matching code and tests. Read only the selected workflow and the
-   skill dependencies needed for the session.
+The engine owns local state, runtime preparation, durable jobs and results.
+Keep native operations in the platform crate, persistence under the Store
+actor and worker execution in supervised child processes. See the
+[architecture boundaries](CLAUDE.md#architecture-to-preserve).
 
-User instructions and confirmed requirements govern. If documents, code, or
-upstream behavior disagree, identify the conflict before dependent work. Describe
-implemented behavior, accepted direction, architectural proposals, and unverified
-support separately.
+Keep documentation usable from a clean checkout. Link to the source that
+owns each rule or interface. Tie support claims to the exact host, profile and
+behavior exercised. When upstream behavior matters, inspect the primary source
+and record the revision or inspection date.
 
-## Established project direction
-
-- Follow Ollama's local-service approach: one local engine serves CLI, Desktop,
-  Blender, and Unity clients through a common API.
-- The engine owns the shared model inventory, runtime preparation, hardware and
-  resource management, accepted jobs, and generated artifacts.
-- Keep model execution in supervised workers and dependencies in managed,
-  compatible environments, outside Blender and Unity host environments.
-- Use a common adapter lifecycle with declared task capabilities. Preserve each
-  model's required inputs and upstream pipeline behavior.
-- Distinguish a model family, a task, a pipeline, model assets, and a runtime
-  profile. The Hunyuan target is mesh-input part processing; Hunyuan3D-Part is a
-  candidate implementation for segmentation and completion.
-- Windows with NVIDIA CUDA is the primary inference target; Apple Silicon macOS
-  (MPS) is a secondary target where a per-model compatibility assessment permits
-  (neither is validated yet). Managed Python and compatible prebuilt
-  dependencies are the intended ordinary-user setup.
-- Desktop is intended for preview. Editing and model-driven modifications need
-  later requirements before inclusion.
-- Quantization is a per-model, per-runtime capability. Precision changes,
-  offloading, and mesh simplification are separate concepts.
-- PartCrafter (object model) is selected as the first production model target
-  (not yet integrated or validated). Keep subsequent model order, client order,
-  delivery priorities, and implementation schedules open; the overview checklist
-  does not authorize them.
-
-## Documentation ownership and continuity
-
-- Keep project requirements and system context under `patompong-docs/docs/`.
-  Keep portable workflow/toolkit content under `.agents/` reusable and free of
-  project notes, model files, credentials, and generated output.
-- README owns the short project introduction and navigation. Requirements own
-  scope and observable expectations; system documents explain architecture;
-  the glossary owns vocabulary. Link to the governing source instead of copying
-  whole specifications into several files.
-- Use stable feature slugs and requirement identifiers. Preserve them during
-  updates; record material changes to accepted scope and affected artifacts.
-- Maintain concise status, acceptance evidence, unresolved decisions, and next
-  session context in the documents being changed. Do not invent confirmation,
-  benchmark results, support claims, or a completed implementation.
-- Detailed protocols, schemas, executable tests, and implementation plans belong
-  to their separately selected workflows. Create their directories when those
-  artifacts are actually needed.
-- Root README and agent guidance are explicitly assigned project files. Keep
-  their references aligned when governing requirements change.
-
-## Evidence and verification
-
-- Check primary upstream sources when model or dependency behavior matters.
-  Record the inspected revision when available, otherwise the date and the
-  limitation of a mutable source. The pasted concept is context, not proof.
-- A model is a target until its adapter, assets, runtime, hardware profile, and
-  declared tasks are integrated and validated. An upstream Linux demonstration
-  does not establish Windows support.
-- No model has a confirmed project memory floor or quantized variant. Do not
-  turn the pasted 8 GB suggestion into a support promise.
-- For documentation changes, verify local links, vocabulary, identifiers,
-  status, and consistency. Report these as documentation checks.
-- Select meaningful runtime tests when implementation work exists. Do not
-  install GPU runtimes, download weights, or create application scaffolding just
-  to verify overview documentation.
-- At handoff, state what changed, what was checked, what remains open, and any
-  unverified external or hardware acceptance criteria.
+For code changes, use the [per-OS verification commands](README.md#getting-started-today).
+Use the independent-host runner for Windows detached-engine tests. Keep protected
+tests at their recorded paths and contents and add defect regressions in new
+files. For documentation changes, check relative links, anchors, terminology
+and consistency with the source. Report the checks run, their outcomes and
+any material gaps in verification.

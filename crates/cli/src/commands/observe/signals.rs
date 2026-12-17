@@ -1,5 +1,4 @@
-//! Async termination-signal listener for observation loops (`FEAT-06a`
-//! `C-01`).
+//! Async termination-signal listener for observation loops.
 //!
 //! On Unix, `SIGTERM` and `SIGHUP` are received through tokio's signal
 //! driver instead of a raw C handler, so the observation loop returns

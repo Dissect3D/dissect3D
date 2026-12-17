@@ -228,20 +228,171 @@ def load_target(package_dir, support_ref, task_id, task_version, runtime_ref, va
                 raise TargetError("indexed document is not an object")
             documents.append((entry, document))
             by_kind.setdefault(entry["kind"], {})[entry["ref"]] = document
-        support = by_kind.get("support", {}).get(support_ref)
-        runtime = by_kind.get("runtime", {}).get(runtime_ref)
-        if support is None or runtime is None:
-            raise TargetError("package does not declare the support_ref and runtime_ref")
-        binding = next((b for b in support.get("tasks", [])
-                        if b.get("task") == {"id": task_id, "version": task_version}), None)
-        variants = {v.get("id") for v in support.get("variants", [])}
-        if binding is None or variant not in variants:
-            raise TargetError("support definition does not declare the task and variant")
-        schemas = {(d.get("id"), d.get("version")): d
-                   for d in by_kind.get("schema", {}).values()}
+        return _select(package_dir, support_ref, task_id, task_version, runtime_ref, variant,
+                       documents, by_kind)
     except TargetError:
         raise
     except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError) as error:
         raise TargetError(f"package index is unreadable: {type(error).__name__}") from None
+
+
+def _select(package_dir, support_ref, task_id, task_version, runtime_ref, variant,
+            documents, by_kind):
+    support = by_kind.get("support", {}).get(support_ref)
+    runtime = by_kind.get("runtime", {}).get(runtime_ref)
+    if support is None or runtime is None:
+        raise TargetError("package does not declare the support_ref and runtime_ref")
+    binding = next((b for b in support.get("tasks", [])
+                    if b.get("task") == {"id": task_id, "version": task_version}), None)
+    variants = {v.get("id") for v in support.get("variants", [])}
+    if binding is None or variant not in variants:
+        raise TargetError("support definition does not declare the task and variant")
+    schemas = {(d.get("id"), d.get("version")): d for d in by_kind.get("schema", {}).values()}
     return Target(package_dir, support_ref, task_id, task_version, runtime_ref, variant,
                   support, binding, runtime, schemas, documents)
+
+
+def confined_path(root, relative):
+    """Confine file members and refuse native path aliases or reparse points."""
+    if not isinstance(relative, str):
+        raise TargetError("invalid package path")
+    parts = relative.split("/")
+    if any(not part or part in {".", ".."} or part.endswith((".", " "))
+           or any(char in '\\:"<>|?*' or ord(char) < 32 for char in part)
+           or part.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL",
+               *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+           for part in parts):
+        raise TargetError("invalid package path")
+    current = root
+    for part in parts[:-1]:
+        current /= part
+        if not _regular(current.lstat(), stat.S_ISDIR):
+            raise TargetError("package path uses a non-directory member")
+    return current / parts[-1]
+
+
+@dataclass(frozen=True)
+class InstalledCatalog:
+    target: Target
+    revision: str
+    files: dict = field(repr=False)
+    document_digests: dict = field(repr=False)
+
+
+def _catalog_name(value):
+    return (isinstance(value, str) and value not in {".", ".."}
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value) is not None)
+
+
+def _catalog_ref(value, schema):
+    if not isinstance(value, str) or value.count("@") != 1:
+        return False
+    name, revision = value.split("@")
+    if not (_catalog_name(name) and _catalog_name(revision)):
+        return False
+    if not schema:
+        return True
+    version = re.fullmatch(r"(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})", revision)
+    return version is not None and all(int(part) <= 65535 for part in version.groups())
+
+
+def load_installed_catalog(engine, catalog_pin, support_ref, task_id, task_version,
+                           runtime_ref, variant, deadline):
+    """Load the actual pinned content-addressed closure beside the ordinary engine."""
+    engine = Path(os.path.abspath(engine))
+    directory = engine.parent
+    if Path(os.path.abspath(catalog_pin)) != directory / "catalog-pin.json":
+        raise TargetError("catalog pin must be adjacent to the ordinary engine")
+    try:
+        pin_bytes = _read_bounded(directory / "catalog-pin.json", 16_384, deadline)
+        pin = decode(pin_bytes)
+        required = {"schema_version", "required_features", "catalog_dir", "index"}
+        if (not isinstance(pin, dict) or not required <= pin.keys()
+                or pin.keys() - required - {"sequence", "feed_provenance", "signature"}
+                or pin["schema_version"] != "1.0" or pin["required_features"] != []
+                or not isinstance(pin["catalog_dir"], str)
+                or pin.get("feed_provenance") is not None or pin.get("signature") is not None):
+            raise TargetError("unsupported installed catalog pin")
+        seq = pin.get("sequence")
+        if seq is not None and (type(seq) is not int or not 0 <= seq < 1 << 53):
+            raise TargetError("invalid catalog sequence")
+        index_name = f'{pin["catalog_dir"]}/index.json'
+        index_pin = pin["index"]
+        limit = 8_388_608
+        if not isinstance(index_pin, dict) or index_pin.keys() != {"sha256", "byte_length"}:
+            raise TargetError("invalid installed catalog index pin")
+        files = {"catalog-pin.json": pin_bytes}
+        pins = {}
+
+        def checked(name, entry, maximum):
+            count, digest = entry["byte_length"], entry["sha256"]
+            if (type(count) is not int or not 0 < count <= maximum
+                    or not isinstance(digest, str) or re.fullmatch("[0-9a-f]{64}", digest) is None):
+                raise TargetError("invalid catalog content bound or digest")
+            data = files.get(name)
+            if data is None:
+                data = _read_bounded(confined_path(directory, name), count, deadline)
+                if len(data) != count or sha256(data) != digest:
+                    raise TargetError("installed catalog bytes do not match their pin")
+                files[name] = data
+                pins[name] = (count, digest)
+            elif pins.get(name) != (count, digest):
+                raise TargetError("installed catalog bytes do not match their pin")
+            return data
+
+        data = checked(index_name, index_pin, limit)
+        index = decode(data)
+        if (not isinstance(index, dict) or index.keys() != {"schema_version", "required_features", "documents", "aliases"}
+                or index["schema_version"] != "1.0" or index["required_features"] != []
+                or not isinstance(index["documents"], list) or len(index["documents"]) > 1024
+                or not isinstance(index["aliases"], list) or len(index["aliases"]) > 1024):
+            raise TargetError("unsupported installed catalog index")
+        remaining = limit - len(data)
+        digests = {}
+        for entry in index["documents"]:
+            if (not isinstance(entry, dict) or entry.keys() != {"kind", "ref", "byte_length", "sha256"}
+                    or entry["kind"] not in {"support", "runtime", "schema", "evidence_attachment"}
+                    or not _catalog_ref(entry["ref"], entry["kind"] == "schema")
+                    or type(entry["byte_length"]) is not int or not 0 < entry["byte_length"] <= remaining
+                    or not isinstance(entry["sha256"], str) or re.fullmatch("[0-9a-f]{64}", entry["sha256"]) is None):
+                raise TargetError("invalid installed catalog document entry")
+            identity = (entry["kind"], entry["ref"])
+            if identity in digests:
+                raise TargetError("duplicate installed catalog identity")
+            digests[identity] = entry["sha256"]
+            remaining -= entry["byte_length"]
+        documents, by_kind, decoded = [], {}, {}
+        for entry in index["documents"]:
+            digest = entry["sha256"]
+            name = f'{pin["catalog_dir"]}/blobs/sha256/{digest}'
+            data = checked(name, entry, limit)
+            if digest not in decoded:
+                decoded[digest] = decode(data)
+            document = decoded[digest]
+            if not isinstance(document, dict):
+                raise TargetError("installed document must be an object")
+            if entry["kind"] in {"support", "runtime"} and document.get("test_only", False) is not False:
+                raise TargetError("test-only declaration in ordinary qualification catalog")
+            documents.append((entry, document))
+            by_kind.setdefault(entry["kind"], {})[entry["ref"]] = document
+        aliases = {}
+        for alias in index["aliases"]:
+            if (not isinstance(alias, dict) or alias.keys() != {"kind", "name", "target"}
+                    or alias["kind"] not in {"model", "runtime"}
+                    or not _catalog_name(alias["name"])
+                    or alias["name"].startswith(("mdl_", "rtp_", "tsk_"))):
+                raise TargetError("invalid installed catalog alias")
+            key = (alias["kind"], alias["name"])
+            target_kind = "support" if alias["kind"] == "model" else "runtime"
+            if key in aliases or (target_kind, alias["target"]) not in digests:
+                raise TargetError("unresolved or duplicate installed catalog alias")
+            aliases[key] = alias["target"]
+        rows = [f"D\t{kind}\t{reference}\t{digest}\n" for (kind, reference), digest in digests.items()]
+        alias_rows = [f"A\t{kind}\t{name}\t{reference}\n" for (kind, name), reference in aliases.items()]
+        revision = sha256(("dissect3d-catalog-v1\n" + "".join(sorted(rows) + sorted(alias_rows))).encode())
+        target = _select(directory, support_ref, task_id, task_version, runtime_ref, variant, documents, by_kind)
+        return InstalledCatalog(target, revision, files, digests)
+    except TargetError:
+        raise
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError) as error:
+        raise TargetError(f"installed catalog is unreadable: {type(error).__name__}") from None

@@ -18,11 +18,19 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 use tokio::sync::oneshot;
 
+#[path = "queued_dispatch_scenarios.rs"]
+mod queued_dispatch_scenarios;
+#[path = "production_source_regressions.rs"]
+mod regressions;
+
 const MODEL: &str = "ref.image-part-count@1.0";
 const RUNTIME: &str = "test.python-cpu@1.0";
 const VARIANT: &str = "cpu-ref";
 const WEIGHTS: &[u8] = b"verified local asset";
 const PIN: &str = "0123456789012345678901234567890123456789";
+
+#[path = "qualification_provenance_tests.rs"]
+mod qualification_provenance_tests;
 
 #[test]
 fn managed_worker_environment_has_only_private_paths_and_offline_controls() {
@@ -72,6 +80,7 @@ fn prepared_profile_honors_discrete_requirements_and_python_310() {
 #[derive(Clone, Copy)]
 enum Case {
     Quiet,
+    QuietWithStdoutMarker,
     Missing,
     ReleaseDenied,
     ExecuteDenied,
@@ -116,7 +125,7 @@ async fn normal_empty_catalog_advertises_preparation_without_dispatch() {
 impl Case {
     fn source(self, adapter: &[u8]) -> Vec<u8> {
         let extra = match self {
-            Self::Quiet => {
+            Self::Quiet | Self::QuietWithStdoutMarker => {
                 r#"
 Reference = Adapter
 class Adapter(Reference):
@@ -169,7 +178,14 @@ class Adapter(Reference):
 "#
             }
         };
-        [adapter, extra.as_bytes()].concat()
+        let stdout = if matches!(self, Self::QuietWithStdoutMarker) {
+            r#"
+os.write(1, b'dissect3d-offline-guard {"hf_hub_offline":true,"transformers_offline":true,"offline_mode":true,"network_denied":true,"intercepted":1}\n')
+"#
+        } else {
+            ""
+        };
+        [adapter, extra.as_bytes(), stdout.as_bytes()].concat()
     }
 }
 
@@ -178,6 +194,10 @@ fn source_root() -> PathBuf {
 }
 
 fn wheel(case: Case) -> (Vec<u8>, String) {
+    build_wheel(case, None)
+}
+
+fn build_wheel(case: Case, visible_device: Option<&str>) -> (Vec<u8>, String) {
     let repo = source_root();
     let adapter =
         std::fs::read(repo.join("adapters/reference/image-part-count/ref_image_part_count.py"))
@@ -192,9 +212,18 @@ fn wheel(case: Case) -> (Vec<u8>, String) {
     for name in HOST_FILES {
         let file = format!("{HOST_PACKAGE}/{name}");
         writer.start_file(&file, options).unwrap();
-        writer
-            .write_all(&std::fs::read(repo.join(file)).unwrap())
-            .unwrap();
+        let mut bytes = std::fs::read(repo.join(file)).unwrap();
+        if let Some(device) = visible_device.filter(|_| name == "__main__.py") {
+            // Substitute only native CUDA observation. The host still reads
+            // the start gate and compares the observed identity itself.
+            let source = String::from_utf8(bytes).unwrap();
+            let call = "source_handle=args.adapter_source_handle)";
+            assert_eq!(source.matches(call).count(), 1);
+            bytes = source
+                .replace(call, &format!("visible_uuid=lambda: '{device}', {call}"))
+                .into_bytes();
+        }
+        writer.write_all(&bytes).unwrap();
     }
     (
         writer.finish().unwrap().into_inner(),
@@ -282,6 +311,8 @@ fn controlled_catalog(
         "accelerator_target":target,
         "verify_probes":[{"kind":"python_version","exact":version},{"kind":"adapter_host_handshake"}]
     })).unwrap();
+    runtime.declaration["interpreter"]["version"] = json!(realization.python_spec.version).into();
+    runtime.declaration["interpreter"]["sha256"] = json!(realization.python_spec.sha256).into();
     runtime.realization = Some(realization);
     catalog
 }
@@ -306,6 +337,7 @@ fn test_host() -> (HostFacts, ProfileFacts) {
     };
     (
         HostFacts {
+            hardware_class: None,
             os,
             arch,
             accelerator,
@@ -411,11 +443,26 @@ async fn settled(client: &TestClient, path: &str, transient: &[&str]) -> Value {
 }
 
 async fn prepare_model(client: &TestClient, kind: &str, key: &str) -> Value {
-    let receipt = client.post("/v1/operations", key, json!({
+    let receipt = client
+        .post(
+            "/v1/operations",
+            key,
+            model_operation(kind),
+            StatusCode::CREATED,
+        )
+        .await;
+    settled_operation(client, &receipt).await
+}
+
+fn model_operation(kind: &str) -> Value {
+    json!({
         "api_version":"1.0", "kind":kind,
         "target":{"kind":"model","selector":MODEL,"runtime_selector":RUNTIME,"variant":VARIANT},
         "options":{}, "required_features":[],
-    }), StatusCode::CREATED).await;
+    })
+}
+
+async fn settled_operation(client: &TestClient, receipt: &Value) -> Value {
     settled(
         client,
         &format!(
@@ -430,17 +477,32 @@ async fn prepare_model(client: &TestClient, kind: &str, key: &str) -> Value {
 struct Booted {
     _temp: Option<tempfile::TempDir>,
     data_root: PathBuf,
+    origin: ControlledOrigin,
+    service: RunningProvider,
+}
+
+struct ControlledOrigin {
+    catalog: Arc<Catalog>,
+    endpoint: url::Url,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ControlledOrigin {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct RunningProvider {
     ca_der: Vec<u8>,
     client: TestClient,
     handle: Arc<super::super::controller::ExecutionHandle>,
-    upstream: tokio::task::JoinHandle<()>,
     stop: oneshot::Sender<()>,
     server: tokio::task::JoinHandle<Result<(), crate::HttpError>>,
 }
 
-impl Booted {
+impl RunningProvider {
     async fn finish(self) {
-        self.upstream.abort();
         let _ = self.stop.send(());
         let outcome = self
             .handle
@@ -451,32 +513,47 @@ impl Booted {
     }
 }
 
-async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
-    use axum::http::Uri;
-    let (version, interpreter) = if existing.is_none() {
-        let file = std::env::var_os("DISSECT3D_S09_PYTHON_ARCHIVE")
-            .expect("set a private CPython fixture archive");
-        let version =
-            std::env::var("DISSECT3D_S09_PYTHON_VERSION").expect("set the fixture's exact version");
-        (version, std::fs::read(file).unwrap())
-    } else {
-        ("3.11.9".into(), Vec::new())
-    };
+fn fixture_interpreter() -> (String, Vec<u8>) {
+    let (version, archive) = fixture_interpreter_config();
+    (version, std::fs::read(archive).unwrap())
+}
+
+fn fixture_interpreter_config() -> (String, OsString) {
+    let archive = std::env::var_os("DISSECT3D_MANAGED_PYTHON_ARCHIVE")
+        .or_else(|| std::env::var_os("DISSECT3D_S09_PYTHON_ARCHIVE"))
+        .expect("set DISSECT3D_MANAGED_PYTHON_ARCHIVE to a CPython fixture archive");
+    let version = std::env::var("DISSECT3D_MANAGED_PYTHON_VERSION")
+        .or_else(|_| std::env::var("DISSECT3D_S09_PYTHON_VERSION"))
+        .expect("set DISSECT3D_MANAGED_PYTHON_VERSION to the archive's exact CPython version");
+    (version, archive)
+}
+
+async fn start_origin(case: Case, (version, interpreter): (String, Vec<u8>)) -> ControlledOrigin {
     let (wheel, adapter_digest) = wheel(case);
+    start_origin_with(
+        (version, interpreter),
+        wheel,
+        |base, version, archive, wheel| {
+            controlled_catalog(base, version, archive, wheel, &adapter_digest)
+        },
+    )
+    .await
+}
+
+async fn start_origin_with(
+    (version, interpreter): (String, Vec<u8>),
+    wheel: Vec<u8>,
+    catalog: impl FnOnce(&url::Url, &str, &[u8], &[u8]) -> Catalog,
+) -> ControlledOrigin {
+    use axum::http::Uri;
     let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = url::Url::parse(&format!(
         "http://{}/",
         upstream_listener.local_addr().unwrap()
     ))
     .unwrap();
-    let catalog = Arc::new(controlled_catalog(
-        &endpoint,
-        &version,
-        &interpreter,
-        &wheel,
-        &adapter_digest,
-    ));
-    let upstream = tokio::spawn(async move {
+    let catalog = Arc::new(catalog(&endpoint, &version, &interpreter, &wheel));
+    let server = tokio::spawn(async move {
         let router = axum::Router::new().fallback(move |uri: Uri| {
             let found = match uri.path().strip_prefix('/') {
                 Some(INTERPRETER) => Some(interpreter.clone()),
@@ -494,6 +571,20 @@ async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
         });
         axum::serve(upstream_listener, router).await.unwrap();
     });
+    ControlledOrigin {
+        catalog,
+        endpoint,
+        server,
+    }
+}
+
+async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
+    let interpreter = if existing.is_none() {
+        fixture_interpreter()
+    } else {
+        ("3.11.9".into(), Vec::new())
+    };
+    let origin = start_origin(case, interpreter).await;
     let (temp, path, owned) = if let Some(path) = existing {
         assert!(path.is_absolute());
         let root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
@@ -507,12 +598,29 @@ async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
     let lease = AuthorityLease::acquire(&owned).unwrap();
     let store = Arc::new(Store::open(owned, lease, &CorePolicy::default()).unwrap());
     let bearer = temp.as_ref().map_or_else(String::new, |_| enroll(&store));
+    let service = start_provider(store, &origin, bearer, None, None).await;
+    Booted {
+        _temp: temp,
+        data_root: path,
+        origin,
+        service,
+    }
+}
+
+async fn start_provider(
+    store: Arc<Store>,
+    origin: &ControlledOrigin,
+    bearer: String,
+    held: Option<Arc<std::sync::atomic::AtomicBool>>,
+    before_prepare: Option<regressions::PrepareHook>,
+) -> RunningProvider {
+    let catalog = origin.catalog.clone();
     let resources = ResourceMonitor::disabled();
     let (host, profile) = test_host();
     let preparation = Arc::new(
         PreparationService::new(store.clone(), catalog.clone(), HostSource::Fixed(host))
             .with_profile_override(profile)
-            .with_fixture_realizer(endpoint),
+            .with_fixture_realizer(origin.endpoint.clone()),
     );
     let loaded = Arc::new(LoadedWorkers::default());
     let root = store.preparation_root();
@@ -536,16 +644,41 @@ async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
                 .join("dissect3d-worker-guardian"),
         );
     }
-    let handle = Arc::new(start_prepared(
-        ExecutionDependencies {
-            store: store.clone(),
-            root: root.clone(),
-            source: Arc::new(source),
-            limits: ExecutionLimits::CONTROLLED,
-        },
-        loaded,
-        resources.clone(),
-    ));
+    let dependencies = ExecutionDependencies {
+        store: store.clone(),
+        root: root.clone(),
+        source: Arc::new(source),
+        limits: ExecutionLimits::CONTROLLED,
+    };
+    let handle = Arc::new(match held {
+        Some(held) => start_prepared(
+            ExecutionDependencies {
+                source: Arc::new(regressions::HeldSource {
+                    inner: dependencies.source,
+                    held,
+                    before_prepare,
+                }),
+                store: dependencies.store,
+                root: dependencies.root,
+                limits: dependencies.limits,
+            },
+            loaded,
+            resources.clone(),
+        ),
+        None => start_prepared(dependencies, loaded, resources.clone()),
+    });
+    running_provider(store, catalog, resources, preparation, handle, bearer).await
+}
+
+async fn running_provider(
+    store: Arc<Store>,
+    catalog: Arc<Catalog>,
+    resources: Arc<ResourceMonitor>,
+    preparation: Arc<PreparationService>,
+    handle: Arc<super::super::controller::ExecutionHandle>,
+    bearer: String,
+) -> RunningProvider {
+    let root = store.preparation_root();
     let service = HttpServer::bind_catalog_execution(
         &root,
         store.clone(),
@@ -571,21 +704,16 @@ async fn boot(case: Case, existing: Option<PathBuf>) -> Booted {
     };
     let (stop, stopped) = oneshot::channel();
     let server = tokio::spawn(service.run(stopped));
-    Booted {
-        _temp: temp,
-        data_root: path,
+    RunningProvider {
         ca_der,
         client,
         handle,
-        upstream,
         stop,
         server,
     }
 }
 
-async fn run_case(case: Case) {
-    let booted = boot(case, None).await;
-    let client = &booted.client;
+async fn submit_body(client: &TestClient) -> Value {
     let pixels = base64::engine::general_purpose::STANDARD.decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
     ).unwrap();
@@ -597,11 +725,17 @@ async fn run_case(case: Case) {
         .await
         .unwrap();
     let image = json_response(image, StatusCode::CREATED).await;
-    let request = json!({
+    json!({
         "api_version":"1.0", "support_ref":MODEL, "task":{"id":"ref.image-to-parts-count", "version":"1.0"},
         "inputs":{"image":[{"input_id":image["input_id"]}]}, "parameters":{"num_parts":2},
         "required_features":["job_execution.we-0.1"], "evaluation_consent":false,
-    });
+    })
+}
+
+async fn run_case(case: Case) {
+    let booted = boot(case, None).await;
+    let client = &booted.service.client;
+    let request = submit_body(client).await;
     let unprepared = client
         .post(
             "/v1/jobs",
@@ -613,7 +747,7 @@ async fn run_case(case: Case) {
     assert_eq!(unprepared["error"]["code"], "not_prepared", "{unprepared}");
     let active = prepare_model(client, "models.prepare", "prepare-model").await;
     assert_eq!(active["phase"], "activated", "{active}");
-    booted.upstream.abort();
+    booted.origin.server.abort();
     let discovery = format!("/v1/models/{MODEL}");
     let before = client.get(&discovery).await;
     let receipt = client
@@ -625,7 +759,7 @@ async fn run_case(case: Case) {
     assert_eq!(terminal["cleanup"]["status"], "confirmed", "{terminal}");
     let after = client.get(&discovery).await;
     match case {
-        Case::Quiet => {
+        Case::Quiet | Case::QuietWithStdoutMarker => {
             assert_eq!(terminal["state"], "succeeded", "{terminal}");
             let result = terminal["result_ids"][0].as_str().unwrap();
             let manifest = client.get(&format!("/v1/results/{result}/manifest")).await;
@@ -660,7 +794,7 @@ async fn run_case(case: Case) {
                 Case::Missing => "offline_dependency_missing",
                 Case::ReleaseDenied | Case::ExecuteDenied => "network_denied",
                 Case::PreHello => "worker_failed",
-                Case::Quiet => unreachable!(),
+                Case::Quiet | Case::QuietWithStdoutMarker => unreachable!(),
             };
             assert_eq!(terminal["state"], "failed", "{terminal}");
             assert_eq!(terminal["outcome"]["code"], outcome, "{terminal}");
@@ -701,35 +835,35 @@ async fn run_case(case: Case) {
             }
         }
     }
-    booted.finish().await;
+    booted.service.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09a_production_prepared_job_downloads_verified_bytes() {
     run_case(Case::Quiet).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09b_assigned_offline_dependency_invalidates_and_refuses_retry() {
     run_case(Case::Missing).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09c_release_denial_discards_candidate_without_invalidation() {
     run_case(Case::ReleaseDenied).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09_prehello_remains_worker_failed() {
     run_case(Case::PreHello).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires DISSECT3D_S09_PYTHON_ARCHIVE and exact DISSECT3D_S09_PYTHON_VERSION"]
+#[ignore = "requires a managed CPython archive and its exact interpreter version"]
 async fn s09_execute_denial_remains_typed() {
     run_case(Case::ExecuteDenied).await;
 }
@@ -764,10 +898,10 @@ async fn production_prepared_provider() {
     serde_json::to_writer(
         &mut output,
         &json!({
-            "base_url": provider.client.base,
-            "ca_der_base64": base64::engine::general_purpose::STANDARD.encode(&provider.ca_der),
+            "base_url": provider.service.client.base,
+            "ca_der_base64": base64::engine::general_purpose::STANDARD.encode(&provider.service.ca_der),
             "data_root":provider.data_root,
-            "bearer": (!replay).then_some(&provider.client.bearer),
+            "bearer": (!replay).then_some(&provider.service.client.bearer),
             "support_ref": MODEL, "runtime_ref": RUNTIME, "variant": VARIANT,
             "task": { "id": "ref.image-to-parts-count", "version": "1.0" }
         }),
@@ -784,5 +918,9 @@ async fn production_prepared_provider() {
         .await
         .unwrap()
         .unwrap();
-    provider.finish().await;
+    provider.origin.server.abort();
+    provider.service.finish().await;
 }
+
+#[path = "managed_resolution_scenarios.rs"]
+mod managed_resolution_scenarios;

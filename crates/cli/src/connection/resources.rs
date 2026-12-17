@@ -1,6 +1,6 @@
-//! Native `resource-management-v1` reauthorization (FEAT-07a C-03): the same
-//! client proves its secret over the native bootstrap channel and gains
-//! `models.unload`. The client identity, secret and earlier grants are kept.
+//! Native reauthorization for `resource-management-v1`. The client proves
+//! its secret over the native bootstrap channel and gains `models.unload`
+//! while keeping its identity, secret, and earlier grants.
 //!
 //! As for execution authorization, a durable pending record keeps the
 //! authorization ID across retries, so an uncertain reply is recovered by

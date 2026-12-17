@@ -6,8 +6,8 @@ fn capability_reports_namespace_support_separately_from_file_availability() {
     let temp = tempfile::tempdir().unwrap();
     let root =
         OwnedRoot::create_private(&temp.path().join("profile"), RootPurpose::ClientConfig).unwrap();
-    // Windows follows the DS-G04 decision (2026-11-23): a private local NTFS
-    // root is supported without flushing pre-existing ancestors above it.
+    // A private local NTFS root supports durable mutations without flushing
+    // pre-existing ancestors above it.
     assert_eq!(root.check_durable_mutation_support(), Ok(()));
 }
 

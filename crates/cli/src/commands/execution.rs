@@ -1,5 +1,5 @@
-//! Execution-aware command preflight, mode selection (`we-0.1` vs Stage 3),
-//! and shared error mapping for execution routes.
+//! Execution-aware command preflight, capability negotiation, and shared
+//! error mapping for execution routes.
 
 pub(crate) mod request;
 pub(crate) mod submit;
@@ -27,14 +27,14 @@ pub(crate) enum ExecutionMode {
     Stage3,
 }
 
-/// Probe `/v1/info` once and select negotiated `we-0.1` or legacy Stage 3 mode.
+/// Probe `/v1/info` once to select `we-0.1` execution or queued submission.
 pub(crate) async fn detect_mode(client: &Client) -> Result<ExecutionMode, CommandError> {
     let (mode, _) = detect_mode_with_info(client).await?;
     Ok(mode)
 }
 
 /// Probe `/v1/info` once and return both the selected mode and the core
-/// `EngineInfo` so Stage 3 fallback does not repeat the initial `/v1/info` call.
+/// `EngineInfo` so the queued-submission fallback can reuse the response.
 pub(crate) async fn detect_mode_with_info(
     client: &Client,
 ) -> Result<(ExecutionMode, dissect3d_api::EngineInfo), CommandError> {

@@ -1,5 +1,5 @@
-//! FEAT-06a S-16 comparison-control host. It takes the same launch as the
-//! accepted runner's scripted execution host:
+//! Comparison host for polling tests, using the scripted execution host's
+//! command-line arguments:
 //! `polling_conflict_host --data-root ABSOLUTE_PATH --polling-contract
 //! [--cancel-wait-hold-ms 1..=10000]`, then serves the prepared execution
 //! fixture with the separate `polling_conflict_fixture` script from

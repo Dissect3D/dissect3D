@@ -1,4 +1,4 @@
-//! Owner-private secret files supplied by a user (FEAT-08a C-06).
+//! Owner-private files containing acquisition credentials.
 //!
 //! An acquisition credential may be read only from an existing regular file
 //! that the current user owns and nobody else can read: mode `0600`-style on

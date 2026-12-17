@@ -10,7 +10,7 @@ from threading import Event, Lock
 
 from .protocol import adopt
 
-# Guard-line field for each offline variable the engine launch sets (MI-007).
+# The guard reports whether each offline setting was enabled at both observations.
 _OFFLINE = {
     "hf_hub_offline": "HF_HUB_OFFLINE",
     "transformers_offline": "TRANSFORMERS_OFFLINE",
@@ -45,7 +45,7 @@ def _offline_environment():
 
 
 class NetworkDenials:
-    """Python socket connects this process intercepted. Not an OS firewall."""
+    """Count outbound Python socket connections intercepted in this process."""
 
     def __init__(self):
         self.count = 0
@@ -113,7 +113,7 @@ class AttemptInputs:
             _, source = self.sources.popitem()
             source.close()
 
-    def read(self, handle, limit):
+    def read(self, handle, limit, *, read_ahead=True):
         if self.inherited:
             if handle not in self.sources:
                 raise ValueError("input handle is not available")
@@ -121,7 +121,19 @@ class AttemptInputs:
         else:
             source = Path(handle).open("rb")
         with source:
-            data = source.read(limit + 1)
+            if read_ahead:
+                data = source.read(limit + 1)
+            else:
+                # Buffered read() can consume more bytes than it returns.
+                chunks = []
+                remaining = limit + 1
+                while remaining:
+                    chunk = source.read1(remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
         if len(data) > limit:
             raise ValueError("input exceeds its bound")
         return data
@@ -133,7 +145,7 @@ class AdapterContext:
         self.scratch_dir = scratch_dir
         self.staging_dir = None
         self.device_grant = None
-        # "cuda:0" when the launch bound its granted GPU (FEAT-07b T-02).
+        # The host sets "cuda:0" once a loaded CUDA grant matches the bound device.
         self.logical_device = None
         self.disallow_undeclared_fallback = (
             os.environ.get("DISSECT3D_DISALLOW_UNDECLARED_FALLBACK") == "1"

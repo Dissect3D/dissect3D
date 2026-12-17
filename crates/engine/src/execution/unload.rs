@@ -1,4 +1,4 @@
-//! `models.unload` orchestration (FEAT-07a C-03; FEAT-07b T-06, CR-RM-03).
+//! `models.unload` orchestration.
 //!
 //! After strict decode and authorization, a request first reads the receipt
 //! retained under its key: an equivalent target (the accepted selector, or
@@ -14,7 +14,7 @@
 //! reclamation gate for discrete memory, then one Store release transaction
 //! that also settles every unfinished receipt naming the member. A native
 //! fault keeps the hold; a reclamation fault keeps it too and hands it to
-//! engine-owned recovery (T-05). Nothing here touches model weights,
+//! engine-owned recovery. Nothing here touches model weights,
 //! runtimes, inputs or published results.
 use crate::domain::operations::{MaintenanceOperationRecord, UnloadPhase, UnloadTargetRecord};
 use crate::execution::holds::{HoldQueue, HoldTarget, UnresolvedHold};

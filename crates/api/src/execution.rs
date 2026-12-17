@@ -3,6 +3,8 @@ use crate::{
     JobId, JobRequest, ResolvedJob, StorageStatus, SubmissionDecodeError, SubmissionValue,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub(crate) mod observation;
 use std::collections::BTreeMap;
 mod native;
 pub use native::*;
@@ -12,14 +14,14 @@ pub use local::*;
 pub const JOB_CONTRACT_HEADER: &str = "Dissect3D-Job-Contract";
 pub const JOB_CONTRACT: &str = "we-0.1";
 pub const EXECUTION_FEATURE: &str = "job_execution.we-0.1";
-/// Safe job outcome for a worker that used an undeclared accelerator CPU
-/// fallback (`MI-012`, `CR-JL-02`); never retryable.
+/// The worker fell back to the CPU without declaring that fallback.
+/// The engine never retries this policy violation.
 pub const UNDECLARED_CPU_FALLBACK_CODE: &str = "undeclared_cpu_fallback";
-/// Safe job outcome for a worker whose Python outbound connection the offline
-/// guard intercepted (`MI-007`, `CR-JL-04`); never retryable.
+/// The offline guard blocked an outbound Python connection.
+/// The engine never retries this policy violation.
 pub const NETWORK_DENIED_CODE: &str = "network_denied";
-/// Safe job outcome for a missing local asset, weight or import during
-/// offline execution (`MI-007`, `CR-JL-04`); never retryable.
+/// Offline execution lacks a local asset, weight or import.
+/// The engine never retries a missing dependency.
 pub const OFFLINE_DEPENDENCY_MISSING_CODE: &str = "offline_dependency_missing";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +94,7 @@ pub fn decode_execution_request(
         )?,
         None => ExecutionPolicy::default(),
     };
-    // Reuse Stage 3's closed shape, role, occurrence and numeric validation.
+    // Reuse the submission decoder's field, role, occurrence and number checks.
     let legacy_bytes =
         serde_json::to_vec(&value).map_err(|_| SubmissionDecodeError::InvalidRequest)?;
     let request = crate::decode_job_request(&legacy_bytes)?;
@@ -218,8 +220,8 @@ pub struct ExecutionJobSnapshot {
     #[serde(flatten)]
     pub summary: ExecutionJobSummary,
     pub resolved: ResolvedJob,
-    /// Part-set validation findings (`CR-JL-02`); omitted when empty and never
-    /// part of the closed `ExecutionJobSummary`.
+    /// Part-set findings appear only on the full snapshot, never on
+    /// [`ExecutionJobSummary`]. An empty list is omitted from the wire.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validation_findings: Vec<crate::ValidationFinding>,
 }

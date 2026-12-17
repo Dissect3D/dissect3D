@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::adapter_platform::{
     PartCountRule, PartSetOutputPolicy, SegmentationFaceRefs, TaskShape,
 };
-use crate::execution::types::VerifiedAttemptInput;
+use crate::publication::capture::VerifiedAttemptInput;
 use crate::publication::capture::{capture_part_set_candidate, verified_part_set_inputs};
 use crate::publication::tests::{MESH, SERIAL, fixture};
 use crate::store::cleanup::{CleanupEvidence, test_identity};

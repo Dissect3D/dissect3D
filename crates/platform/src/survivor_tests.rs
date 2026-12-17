@@ -1,4 +1,4 @@
-//! WE-P07/4 restart reconciliation of a previous engine's worker identity
+//! Restart reconciliation of a previous engine's worker identity
 //! against real processes: a matching survivor is ended through a verified
 //! handle, a reused PID (different start marker) is never signaled, and an
 //! exited worker is simply absent.

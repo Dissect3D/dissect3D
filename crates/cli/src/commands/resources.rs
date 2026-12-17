@@ -1,6 +1,5 @@
-//! `dissect3d models unload` and `auth authorize --resource-access`
-//! (FEAT-07a C-06). The CLI only asks the engine: it never stops workers or
-//! touches installed files itself.
+//! `dissect3d models unload` and `auth authorize --resource-access`.
+//! The engine owns worker shutdown and retains installed files during unload.
 
 use super::discovery::connected_mapping;
 use super::*;
@@ -161,7 +160,6 @@ pub(crate) fn unload_models(
                             failure(
                                 "observation_timeout",
                                 "Observation timed out; the unload remains engine-owned",
-                                // CR-CS-06 allows only 0, 2, 3, 4, 5 and 19.
                                 19,
                             ),
                             &operation_id,
@@ -208,10 +206,9 @@ fn terminal_failure(snapshot: MaintenanceOperationSnapshot) -> CommandError {
     error
 }
 
-/// Map an engine or client failure into the `models unload` exit set
-/// (CR-CS-06: 0, 2, 3, 4, 5, 19) by the CT-CLI-SURFACE §4 meanings. Failures
-/// §4 would send to 6 or 7 exit 19 and keep their category. Exhaustive: a new
-/// code needs an explicit decision here.
+/// Map failures to the `models unload` exit set (0, 2, 3, 4, 5, 19).
+/// Errors normally assigned exit 6 or 7 retain their category and exit 19.
+/// Match every engine error code so new codes need an explicit mapping.
 fn unload_error(error: ClientError) -> CommandError {
     use ErrorCode as C;
     let code = match error {
@@ -348,7 +345,6 @@ fn with_operation(
 fn new_key() -> Result<IdempotencyKey, CommandError> {
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|_| {
-        // §4 would exit 6; CR-CS-06 keeps unload within 0/2/3/4/5/19.
         failure(
             "entropy_unavailable",
             "Secure randomness is unavailable; nothing was sent",
@@ -430,11 +426,10 @@ mod tests {
         );
     }
 
-    /// CR-CS-06 allows `models unload` only exits 0, 2, 3, 4, 5 and 19.
-    /// Expected values follow CT-CLI-SURFACE §4: usage/invalid request 2,
-    /// engine unavailable 3, authorization 4, incompatible/unavailable 5, and
-    /// every other engine, control, lookup or storage failure 19 (the user's
-    /// 2026-12-04 decision for what §4 would send to 6 or 7).
+    /// Check each engine rejection against the unload exit codes. Errors map
+    /// to 2 for invalid usage or requests, 3 for an unavailable engine, 4 for
+    /// authorization, and 5 for unavailable or incompatible operations.
+    /// Other engine, control, lookup, and storage errors map to 19.
     #[test]
     fn every_engine_rejection_maps_to_an_unload_exit_code() {
         use ErrorCode as C;
@@ -509,8 +504,8 @@ mod tests {
         }
     }
 
-    /// Local connection failures keep their category; those §4 would send to
-    /// 6 or 7 exit 19 for `models unload`.
+    /// Local connection failures keep their category. `models unload` maps
+    /// the shared exit codes 6 and 7 to 19.
     #[test]
     fn every_connection_failure_maps_to_an_unload_exit_code() {
         for (error, category, exit) in [

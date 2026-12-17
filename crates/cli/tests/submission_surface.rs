@@ -1,6 +1,6 @@
 #![expect(
     clippy::expect_used,
-    reason = "integration test harness; engineering.md Rule 9 allows expect in test setup"
+    reason = "missing test prerequisites must fail the integration harness"
 )]
 
 use serde_json::Value;

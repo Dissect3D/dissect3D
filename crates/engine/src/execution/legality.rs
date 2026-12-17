@@ -1,4 +1,4 @@
-//! Pure worker-session legality (WC-001, WC-003, WE-004). No I/O, no clock.
+//! Pure worker-session legality. No I/O, no clock.
 //!
 //! Order: hello -> configure/configured -> load/loaded -> execute -> candidate
 //! (or a typed failure). The supervisor creates every identity; a frame for
@@ -105,7 +105,7 @@ impl Session {
         }
     }
 
-    /// Grant the attempt's one accelerator to the worker (CR-WK-02).
+    /// Grant the attempt's one accelerator to the worker.
     pub(crate) fn with_device_grant(mut self, device_grant: Option<DeviceGrant>) -> Self {
         self.device_grant = device_grant;
         self

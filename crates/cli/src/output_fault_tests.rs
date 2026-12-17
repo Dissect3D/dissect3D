@@ -1,6 +1,6 @@
-//! `WE-S18` I-level stdout fault harness (`WE-P11.2`, F5–F6): a known
-//! acceptance survives an output failure on stderr; other successes make no
-//! acceptance claim.
+//! Tests for output failures after a command succeeds. If writing to stdout
+//! fails, stderr can still report a known acceptance. Other successes carry
+//! no acceptance data.
 
 use crate::output::stream_faults::{capture_stderr, fail_stdout};
 use crate::run_connected_command;

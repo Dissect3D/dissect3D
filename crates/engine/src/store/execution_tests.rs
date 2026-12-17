@@ -441,7 +441,7 @@ fn cancellation_is_creator_scoped_repeat_safe_and_holds_active_resources() {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
         )
         .unwrap(),
-        // Durable cancellation intent survives restart (WE-005, ENG-031).
+        // Durable cancellation intent survives restart.
         ("cancel_requested".into(), true)
     );
     assert_eq!(
@@ -600,7 +600,7 @@ fn event_retention_is_bounded_without_erasing_the_current_snapshot() {
     );
 }
 
-// 2026-11-18 event-history retention (ENG-029, ENG-046): count and byte bounds,
+// Event-history retention checks count and byte bounds,
 // oldest first, newest kept, contiguous range; job records keep the facts.
 fn retained(db: &Connection, job: &str) -> (i64, i64, i64, i64) {
     db.query_row(

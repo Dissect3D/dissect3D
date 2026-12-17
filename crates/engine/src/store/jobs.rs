@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, SubmissionError>;
 
 /// Versioned high-water cursor bound to this installation, engine instance,
-/// creator, collection, order and limit (DS-C06: at most 1,024 bytes). A distinct
+/// creator, collection, order and limit. The cursor is at most 1,024 bytes. A distinct
 /// `collection` keeps one collection's cursor from being replayed on another.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,7 +204,7 @@ pub(super) fn list(
     }
 }
 
-/// WE-001: an unnegotiated read never shows active or terminal work as queued
+/// An unnegotiated read never shows active or terminal work as queued
 /// and never drops it. Once a job is not queued, its legacy show and any legacy
 /// page containing it fail explicitly; queued-only reads keep their old form.
 fn legacy_queued(state: Option<&str>) -> Result<()> {
@@ -215,10 +215,12 @@ fn legacy_queued(state: Option<&str>) -> Result<()> {
     }
 }
 
-/// DS-C06 page size: default 20, at most 100.
+/// Page size defaults to 20 and is capped at 100.
+pub(super) const MAX_JOB_PAGE: u8 = 100;
+
 pub(super) fn page_limit(limit: Option<u8>) -> Result<u8> {
     let limit = limit.unwrap_or(20);
-    if !(1..=100).contains(&limit) {
+    if !(1..=MAX_JOB_PAGE).contains(&limit) {
         return Err(invalid());
     }
     Ok(limit)

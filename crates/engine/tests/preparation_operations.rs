@@ -1,7 +1,6 @@
-//! FEAT-08a T-03 over the normal engine's public HTTPS surface: the
-//! preparation capability, creator-private listing, deferred FEAT-08b kinds,
-//! grant refusal and credential redaction. The normal catalog is empty, so no
-//! operation is accepted here; durable acceptance is covered in-crate.
+//! Public HTTPS tests for preparation capability, creator-private listing,
+//! unavailable lifecycle kinds, grants and credential redaction. Durable
+//! acceptance is tested separately with a populated catalog.
 use dissect3d_api::{ClientId, EnrollmentId, TokenDigest};
 use dissect3d_engine::{CorePolicy, HttpServer, Store, VerifiedEnrollment};
 use dissect3d_platform::{AuthorityLease, OwnedRoot, RootPurpose, current_owner_identity};

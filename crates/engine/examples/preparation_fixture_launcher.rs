@@ -11,20 +11,71 @@ fn run() -> Option<i32> {
     let image = std::env::current_exe().ok()?;
     let runtime = image.parent()?;
     let bytes = std::fs::read(&image).ok()?;
-    match bytes.rsplit(|byte| *byte == b'\n').next()? {
-        b"guarded" => Some(i32::from(!environment_is_guarded())),
+    let mode = bytes.rsplit(|byte| *byte == b'\n').next()?;
+    if let Some(expected) = mode.strip_prefix(b"fallback-policy:") {
+        return check_fallback_policy(expected);
+    }
+    match mode {
+        b"guarded" => {
+            drain_probe_input()?;
+            Some(i32::from(!environment_is_guarded()))
+        }
         b"loop" => wait_for_termination(),
         b"started-loop" => {
             std::fs::write(runtime.join("probe_started"), b"").ok()?;
             wait_for_termination()
         }
         b"damage-asset" => {
+            drain_probe_input()?;
             std::fs::write(runtime.join("../assets/shards/a.bin"), b"damage").ok()?;
             Some(0)
         }
         b"refuse" => Some(1),
         _ => None,
     }
+}
+
+fn drain_probe_input() -> Option<()> {
+    use std::io::{self, Read};
+
+    let mut args = std::env::args_os();
+    if args.len() == 5
+        && args
+            .nth(4)?
+            .to_string_lossy()
+            .contains("UndeclaredFallbackError")
+    {
+        io::copy(&mut io::stdin().take(196_609), &mut io::sink()).ok()?;
+    }
+    Some(())
+}
+
+fn check_fallback_policy(expected: &[u8]) -> Option<i32> {
+    use std::io::Read;
+
+    let mut args = std::env::args().skip(1);
+    if args.by_ref().take(3).ne(["-I", "-B", "-c"]) {
+        return Some(2);
+    }
+    if !args.next()?.contains("UndeclaredFallbackError") {
+        return Some(2);
+    }
+    let supplied = if let Some(argument) = args.next() {
+        argument.into_bytes()
+    } else {
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take(196_609)
+            .read_to_end(&mut input)
+            .ok()?;
+        input
+    };
+    Some(i32::from(
+        !environment_is_guarded()
+            || std::env::var("HF_HUB_OFFLINE").as_deref() != Ok("1")
+            || std::env::var("TRANSFORMERS_OFFLINE").as_deref() != Ok("1")
+            || supplied != expected,
+    ))
 }
 
 /// The fallback guards are set, nothing ambient is inherited, and the system

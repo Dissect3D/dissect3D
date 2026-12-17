@@ -22,11 +22,15 @@ pub(super) fn read_only_view(
     index: usize,
 ) -> Result<(std::fs::File, u64), PlatformError> {
     let fd = file.as_raw_fd();
-    // SAFETY: fcntl/fstat on a live descriptor borrowed from `file`.
+    // SAFETY: F_GETFL takes no extra argument and borrows the live
+    // descriptor owned by `file`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: all fields of the Darwin C stat record permit zero.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if flags < 0
         || flags & libc::O_ACCMODE != libc::O_RDONLY
+        // SAFETY: `file` owns the descriptor throughout the call, and
+        // `stat` is a writable buffer of the required type.
         || unsafe { libc::fstat(fd, &mut stat) } != 0
         || stat.st_mode & libc::S_IFMT != libc::S_IFREG
     {
@@ -71,7 +75,11 @@ impl Worker {
             .write(true)
             .open("/dev/null")
             .map_err(|_| PlatformError::Io)?;
-        let args = std::iter::once(command.executable.into_os_string())
+        let args = command
+            .split_diagnostics
+            .then(|| super::SPLIT_WORKER_DIAGNOSTICS.into())
+            .into_iter()
+            .chain(std::iter::once(command.executable.into_os_string()))
             .chain(command.args)
             .collect::<Vec<_>>();
         // Worker pipe ends reach the guardian at 3, 4 and 5 (see the guardian).
@@ -79,6 +87,12 @@ impl Worker {
         let (from_worker, worker_reports) = UnixStream::pair().map_err(|_| PlatformError::Io)?;
         let (diagnostics, worker_diagnostics) =
             UnixStream::pair().map_err(|_| PlatformError::Io)?;
+        let (stdout, worker_stdout) = if command.split_diagnostics {
+            let (reader, writer) = UnixStream::pair().map_err(|_| PlatformError::Io)?;
+            (Some(reader), Some(writer))
+        } else {
+            (None, None)
+        };
         let mut environment = command.environment;
         environment.push((WORKER_CONTROL_ENV.into(), "3:4".into()));
         // Inputs reach the guardian at 6.. and the worker at 5.. in order.
@@ -100,7 +114,7 @@ impl Worker {
         // environment.
         let verdict = command.verdict_directory;
         if verdict.is_some() {
-            let descriptor = 6 + inputs.len() + gate.iter().len();
+            let descriptor = 6 + worker_stdout.iter().len() + inputs.len() + gate.iter().len();
             let descriptor = i32::try_from(descriptor).map_err(|_| PlatformError::InvalidPath)?;
             environment.push((
                 GUARDIAN_VERDICT_ENV.into(),
@@ -116,6 +130,7 @@ impl Worker {
             worker_diagnostics.as_raw_fd(),
         ]
         .into_iter()
+        .chain(worker_stdout.iter().map(|pipe| pipe.as_raw_fd()))
         .chain(inputs.iter().map(|file| file.as_raw_fd()))
         .chain(gate.iter().map(|file| file.as_raw_fd()))
         .chain(verdict.iter().map(|directory| directory.as_raw_fd()))
@@ -134,6 +149,7 @@ impl Worker {
             worker_commands,
             worker_reports,
             worker_diagnostics,
+            worker_stdout,
             inputs,
             gate,
             verdict,
@@ -187,6 +203,7 @@ impl Worker {
             to_worker: std::fs::File::from(std::os::fd::OwnedFd::from(to_worker)),
             from_worker: std::fs::File::from(std::os::fd::OwnedFd::from(from_worker)),
             diagnostics: std::fs::File::from(std::os::fd::OwnedFd::from(diagnostics)),
+            stdout: stdout.map(|pipe| std::fs::File::from(std::os::fd::OwnedFd::from(pipe))),
         };
         Ok((worker, process, Some(guardian), channels))
     }
@@ -205,6 +222,10 @@ impl Drop for Worker {
         // may have been lost. The guardian must survive engine Drop to clean up.
         std::thread::spawn(move || {
             loop {
+                // SAFETY: `pid` is the positive PID returned when this
+                // worker spawned its direct guardian child. A null status
+                // pointer discards the exit status. If the child was
+                // already reaped, waitpid can return ECHILD.
                 let status = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
                 if status >= 0
                     || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)

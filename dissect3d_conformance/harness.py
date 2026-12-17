@@ -1,4 +1,4 @@
-"""Isolated engine host for conformance runs (FEAT-15 C-05, C-06).
+"""Isolated engine host for conformance runs.
 
 Each host gets a private temporary root: ``execution_fixture_tool prepare``,
 the ``execution_test_host`` with the package under test, two CLI profiles
@@ -39,7 +39,7 @@ ARTIFACT_BYTES_MAX = 268_435_456
 DIAGNOSTIC_BYTES_MAX = 1_048_576
 TEARDOWN_SECONDS = 1.0
 ADAPTER_HOST_MODULE = "dissect3d_adapter_host"
-# Set by the engine for every offline worker (MI-007).
+# Set by the engine for every offline worker.
 OFFLINE_ENVIRONMENT = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "DISSECT3D_OFFLINE_MODE",
                        "DISSECT3D_NETWORK_DENIED")
 
@@ -326,21 +326,26 @@ class EngineHost:
         deadline = min(self.deadline, time.monotonic() + REQUEST_SECONDS)
         connection = http.client.HTTPSConnection(self.host, self.port, context=self.context,
                                                  timeout=remaining(deadline, REQUEST_SECONDS))
-        cutoff = None
+        canceled = threading.Event()
         response = None
         try:
             connection.connect()
+            remaining(deadline, REQUEST_SECONDS)
             transport = connection.sock
 
             def interrupt():
+                # A timed wait can return early on Windows. Recheck the absolute deadline.
+                while (seconds := deadline - time.monotonic()) > 0:
+                    if canceled.wait(seconds):
+                        return
+                if canceled.is_set():
+                    return
                 try:
                     transport.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
-            cutoff = threading.Timer(remaining(deadline, REQUEST_SECONDS), interrupt)
-            cutoff.daemon = True
-            cutoff.start()
+            threading.Thread(target=interrupt, daemon=True).start()
             sent = {"Authorization": f"Bearer {self.token}", "Host": f"{self.host}:{self.port}"}
             sent.update(headers or {})
             payload = None
@@ -384,10 +389,10 @@ class EngineHost:
                     != hashlib.sha256(raw).hexdigest()):
                 raise HarnessError("result manifest differs from its committed digest or length")
         except (OSError, http.client.HTTPException) as error:
+            remaining(deadline, REQUEST_SECONDS)
             raise HarnessError(f"engine request failed: {type(error).__name__}") from None
         finally:
-            if cutoff is not None:
-                cutoff.cancel()
+            canceled.set()
             if response is not None:
                 response.close()
             connection.close()
@@ -473,14 +478,19 @@ class DirectHost:
     Every frame sent and received is kept for schema verification.
     """
 
-    def __init__(self, python_bin, target, session, scratch, fault=None, deadline=None):
-        import importlib.util
-        spec = importlib.util.find_spec(ADAPTER_HOST_MODULE)
-        if spec is None or spec.origin is None:
-            raise HarnessError("dissect3d_adapter_host is not importable")
-        host_root = Path(spec.origin).resolve().parent.parent
+    def __init__(self, python_bin, target, session, scratch, fault=None, deadline=None,
+                 *, installed_site=None, probe_environment=None, diagnostics=None):
+        if installed_site is None:
+            import importlib.util
+            spec = importlib.util.find_spec(ADAPTER_HOST_MODULE)
+            if spec is None or spec.origin is None:
+                raise HarnessError("dissect3d_adapter_host is not importable")
+            host_root = Path(spec.origin).resolve().parent.parent
+            pythonpath = os.pathsep.join([str(host_root), str(target.package_dir)])
+        else:
+            pythonpath = str(installed_site)
         environment = {
-            "PYTHONPATH": os.pathsep.join([str(host_root), str(target.package_dir)]),
+            "PYTHONPATH": pythonpath,
             "PYTHONUTF8": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
             "DISSECT3D_OFFLINE_MODE": "1", "DISSECT3D_NETWORK_DENIED": "1",
             "DISSECT3D_DISALLOW_UNDECLARED_FALLBACK": "1",
@@ -494,6 +504,9 @@ class DirectHost:
             environment["TMPDIR"] = str(scratch)
         if fault is not None:
             environment["DISSECT3D_TEST_ADAPTER_FAULT"] = fault
+        if installed_site is not None:
+            environment["PYTHONHOME"] = str(Path(python_bin).parents[0 if os.name == "nt" else 1])
+        environment.update(probe_environment or {})
         self._deadline = min(time.monotonic() + FRAME_SECONDS,
                              deadline if deadline is not None else float("inf"))
         remaining(self._deadline, FRAME_SECONDS)
@@ -501,7 +514,10 @@ class DirectHost:
         self._lines = queue.Queue(maxsize=32)
         self._stop_reader = threading.Event()
         self._writer = None
-        command = [str(python_bin), "-B", "-s", "-m", ADAPTER_HOST_MODULE,
+        self._close_error = None
+        self._closed = False
+        flags = ["-B", "-s", "-S"] if installed_site is not None else ["-B", "-s"]
+        command = [str(python_bin), *flags, "-m", ADAPTER_HOST_MODULE,
              "--adapter-module", target.module, "--adapter-class", target.adapter_class,
              "--adapter-file", str(target.verified_module_path(self._deadline)),
              "--adapter-sha256", target.adapter_sha256]
@@ -522,7 +538,7 @@ class DirectHost:
         self._reader = threading.Thread(target=pump, daemon=True)
         self._scope = DirectProcess(command, self._deadline, cwd=str(scratch), env=environment,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL)
+                                    stderr=diagnostics if diagnostics is not None else subprocess.DEVNULL)
         self.process = self._scope.process
         try:
             self._reader.start()
@@ -602,10 +618,41 @@ class DirectHost:
         except OSError:
             pass
 
+    def close_input(self):
+        """End a direct pipe session that reported a terminal phase failure."""
+        self._close_commands()
+
     def close(self):
+        if self._close_error:
+            raise HarnessError(self._close_error)
+        if self._closed:
+            return
         deadline = time.monotonic() + TEARDOWN_SECONDS
         self._stop_reader.set()
-        self._terminate(deadline)
+        try:
+            try:
+                self._terminate(deadline)
+                self._check_close_deadline(deadline)
+            finally:
+                writer_stuck = self._close_pipes(deadline)
+            self._check_close_deadline(deadline)
+            if writer_stuck:
+                raise HarnessError("direct adapter command pipe did not close")
+            if self._reader.is_alive():
+                raise HarnessError("direct adapter report pipe did not close")
+            self._check_close_deadline(deadline)
+        except HarnessError as error:
+            if os.name == "nt":
+                self._close_error = str(error)
+            raise
+        self._closed = True
+
+    @staticmethod
+    def _check_close_deadline(deadline):
+        if os.name == "nt" and time.monotonic() >= deadline:
+            raise HarnessError("direct adapter process tree cleanup exceeded its deadline")
+
+    def _close_pipes(self, deadline):
         writer_stuck = False
         if self._writer is not None:
             self._writer.join(timeout=_teardown_wait(deadline))
@@ -613,10 +660,7 @@ class DirectHost:
         if not writer_stuck:
             self._close_commands()
         self._reader.join(timeout=_teardown_wait(deadline))
-        if writer_stuck:
-            raise HarnessError("direct adapter command pipe did not close")
-        if self._reader.is_alive():
-            raise HarnessError("direct adapter report pipe did not close")
+        return writer_stuck
 
     def _terminate(self, deadline):
         try:

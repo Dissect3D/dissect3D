@@ -1,7 +1,6 @@
 //! Independent bounded validation of immutable captured candidate content.
 //! `capture` is the only producer of its inputs and `storage` durably prepares
-//! validated content privately (RP-P02); no dispatch, commit or public route
-//! uses any of this yet.
+//! validated content privately before the Store can commit it.
 use crate::store::execution::DispatchRecord;
 use crate::submission::obj::{MAX_BYTES, ObjError, parse_obj_until};
 use dissect3d_api::*;
@@ -111,13 +110,15 @@ fn digest(bytes: &[u8], deadline: Instant) -> Result<[u8; 32], PublicationError>
 fn stream_digest(
     mut reader: impl Read,
     length: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<[u8; 32], PublicationError> {
     let mut hash = Sha256::new();
     let mut remaining = length;
     let mut buffer = [0u8; 65_536];
     loop {
-        budget(deadline)?;
+        if let Some(deadline) = deadline {
+            budget(deadline)?;
+        }
         let cap = buffer.len().min(remaining.saturating_add(1) as usize);
         let count = reader
             .read(&mut buffer[..cap])
@@ -133,7 +134,9 @@ fn stream_digest(
             .ok_or(PublicationError::InvalidCandidate)?;
         hash.update(&buffer[..count]);
     }
-    budget(deadline)?;
+    if let Some(deadline) = deadline {
+        budget(deadline)?;
+    }
     Ok(hash.finalize().into())
 }
 fn hex(bytes: [u8; 32]) -> String {
@@ -320,7 +323,7 @@ pub(crate) mod policy;
 pub(crate) mod service;
 pub(crate) mod storage;
 
-/// The `result_publication` capability advertised by `/v1/info` (`RP-004`).
+/// The `result_publication` capability advertised by `/v1/info`.
 pub(crate) fn capability() -> dissect3d_api::ResultPublicationCapability {
     use crate::domain::publication_policy::{
         ARTIFACT_BYTES_PER_ATTEMPT_MAX, ARTIFACT_FILES_PER_ATTEMPT_MAX, PRIVATE_BYTES_MAX,

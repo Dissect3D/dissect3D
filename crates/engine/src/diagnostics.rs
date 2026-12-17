@@ -241,8 +241,7 @@ pub(crate) fn record_job_recovery_failure(root: &OwnedRoot) {
 }
 
 /// Keep the latest publication reclamation block in a bounded, fixed-category
-/// record. Never stores paths or OS text and never triggers automatic repair
-/// (user decision 2026-11-23).
+/// record. It omits paths and OS text and triggers no automatic repair.
 pub(crate) fn record_publication_reclaim_failure(root: &OwnedRoot, code: &'static str) {
     if !matches!(code, "reclamation_blocked" | "storage_unavailable") {
         return;

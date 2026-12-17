@@ -1,44 +1,46 @@
 //! Prepared execution over the retained Store resolution and a sealed model tree.
 
-use super::attempt_files::{AttemptInput, attempt_folder, prepare_attempt_files};
+use super::attempt_files::{AttemptInput, attempt_folder, prepare_attempt_files_for_host};
 use super::controller::{AttemptSource, PreparedAttempt};
 use super::launcher::PlatformLauncher;
 use super::legality::WorkerExpectation;
 use super::loaded::LoadedWorkers;
-use super::scheduler::Eligibility;
+use super::scheduler::{Eligibility, QueueEligibility, QueuedDevice};
 use super::shutdown::ShutdownClock;
 use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
-use crate::domain::adapter_platform::PartSetPublishContext;
-use crate::domain::adapter_platform::supports_host_python;
+use crate::domain::adapter_platform::{
+    PartSetPublishContext, bounded_prepared_resolution, supports_host_python,
+};
+use crate::domain::preparation::{
+    DispatchReadiness, DispatchReadinessWitness, StoredReadinessScope,
+};
 use crate::domain::publication_policy::PublicationLimitsMode;
+use crate::domain::qualification_observation::{
+    AdapterIdentity, CandidateIdentity, QualificationTarget,
+};
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::preparation::{PreparationService, PreparedExecution};
-use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor};
+use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::Store;
 use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::support::Catalog;
+use crate::support::declarations::evidence_attachment::{asset_digests, component_digests};
 use dissect3d_api::{AcceleratorKind, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath, WorkerCommand};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const HOST_PACKAGE: &str = "dissect3d_adapter_host";
-const HOST_BOOTSTRAP: &str = "import sys\nif sys.path and sys.path[0] == '':\n    del sys.path[0]\nimport runpy\nrunpy.run_module('dissect3d_adapter_host', run_name='__main__', alter_sys=True)";
-const HOST_FILES: [&str; 6] = [
-    "__init__.py",
-    "__main__.py",
-    "context.py",
-    "gate.py",
-    "host.py",
-    "protocol.py",
-];
-const MODULE_MAX: u64 = 1 << 20;
+pub(super) use crate::preparation::worker_resolution::sealed_host_digest;
+#[cfg(test)]
+use crate::preparation::worker_resolution::{HOST_FILES, HOST_PACKAGE, hex};
+use crate::preparation::worker_resolution::{member_path, read_module};
 
 pub(crate) struct ProductionFacts;
 
@@ -62,6 +64,35 @@ pub(crate) struct ProductionAttemptSource {
     guardian: Option<PathBuf>,
     #[cfg(test)]
     controlled_cpu: bool,
+    #[cfg(test)]
+    before_bind: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+enum QueueSelection {
+    Device {
+        model_id: String,
+        selection: QueuedDevice,
+        witness: Arc<DispatchReadinessWitness>,
+    },
+    Checked(Eligibility),
+}
+
+fn readiness_blocker(error: dissect3d_api::ErrorCode) -> &'static str {
+    match error {
+        dissect3d_api::ErrorCode::IncompatibleProfile => "incompatible_profile",
+        _ => "not_prepared",
+    }
+}
+
+fn confirm_probe_readiness(
+    refreshed: Result<DispatchReadinessWitness, dissect3d_api::ErrorCode>,
+    matches: impl FnOnce(&DispatchReadinessWitness) -> bool,
+) -> Result<(), &'static str> {
+    if matches(&refreshed.map_err(readiness_blocker)?) {
+        Ok(())
+    } else {
+        Err("not_prepared")
+    }
 }
 
 impl ProductionAttemptSource {
@@ -90,11 +121,14 @@ impl ProductionAttemptSource {
             guardian,
             #[cfg(test)]
             controlled_cpu: false,
+            #[cfg(test)]
+            before_bind: None,
         }
     }
 
     fn captured(&self, retained: &str) -> Result<ResolvedJob, ()> {
-        let resolved: ResolvedJob = serde_json::from_str(retained).map_err(|_| ())?;
+        let resolved: ResolvedJob =
+            dissect3d_api::decode_submission_json(retained.as_bytes(), 262_144).map_err(|_| ())?;
         let selected = &resolved.selection;
         let model = self.catalog.model(&selected.support_ref).ok_or(())?;
         let runtime = self.catalog.runtime(&selected.runtime_ref).ok_or(())?;
@@ -121,21 +155,12 @@ impl ProductionAttemptSource {
         class: &str,
         adapter_digest: &str,
         scratch: &Path,
-    ) -> Result<(WorkerCommand, String), ()> {
+    ) -> Result<WorkerCommand, ()> {
         let adapter = member_path(
             &installation.module_dir,
             &format!("{}.py", module.replace('.', "/")),
         )?;
-        let (source, _) = self.read_module(installation, &adapter, Some(adapter_digest))?;
-        let mut host_digest = Sha256::new();
-        for name in HOST_FILES {
-            let path = member_path(&installation.module_dir, &format!("{HOST_PACKAGE}/{name}"))?;
-            let (_, bytes) = self.read_module(installation, &path, None)?;
-            host_digest.update(name.as_bytes());
-            host_digest.update(b"\n");
-            host_digest.update(bytes);
-            host_digest.update(b"\n");
-        }
+        let (source, _) = read_module(&self.root, installation, &adapter, Some(adapter_digest))?;
         let mut command = WorkerCommand::new(installation.interpreter.clone());
         command.guardian = self.guardian.clone();
         command.args = [
@@ -143,7 +168,7 @@ impl ProductionAttemptSource {
             "-s",
             "-S",
             "-c",
-            HOST_BOOTSTRAP,
+            dissect3d_platform::MANAGED_HOST_BOOTSTRAP,
             "--adapter-module",
             module,
             "--adapter-class",
@@ -174,84 +199,68 @@ impl ProductionAttemptSource {
             &self.root.path_for_native_vfs(&installation.module_dir),
             scratch,
         )?;
-        Ok((command, hex(&host_digest.finalize())))
+        Ok(command)
     }
 
-    fn read_module(
-        &self,
-        installation: &PreparedExecution,
-        path: &RelativePath,
-        declaration: Option<&str>,
-    ) -> Result<(File, Vec<u8>), ()> {
-        let member = installation
-            .runtime_files
-            .iter()
-            .find(|file| file.path() == path)
-            .filter(|member| member.length() <= MODULE_MAX)
-            .ok_or(())?;
-        if declaration.is_some_and(|expected| expected != member.sha256()) {
-            return Err(());
-        }
-        let mut file = self.root.open_read_only(path).map_err(|_| ())?;
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(MODULE_MAX + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ())?;
-        if bytes.len() as u64 != member.length() || hex(&Sha256::digest(&bytes)) != member.sha256()
-        {
-            return Err(());
-        }
-        file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
-        Ok((file, bytes))
-    }
-
-    fn queued_device(
+    // A device replacement during the probe must invalidate the original selection.
+    fn still_ready_after_probe(
         &self,
         candidate: &QueuedCandidate,
-    ) -> Result<(String, String, Option<u64>), Eligibility> {
+        witness: &DispatchReadinessWitness,
+        device: &crate::resources::PrivateDeviceSnapshot,
+    ) -> Result<(), &'static str> {
         let resolved = self
             .captured(&candidate.resolved_json)
-            .map_err(|_| Eligibility::Blocked("not_prepared"))?;
-        let device = self
-            .preparation
-            .prepared_dispatch_device(&resolved)
-            .map_err(|_| Eligibility::Blocked("not_prepared"))?;
+            .map_err(|_| "not_prepared")?;
+        confirm_probe_readiness(
+            self.preparation.dispatch_readiness(&resolved),
+            |refreshed| {
+                witness == refreshed
+                    && self
+                        .preparation
+                        .matches_dispatch_scope(&refreshed.scope, device)
+            },
+        )
+    }
+
+    fn queue_selection(&self, candidate: &QueuedCandidate) -> QueueSelection {
+        let Ok(resolved) = self.captured(&candidate.resolved_json) else {
+            return QueueSelection::Checked(Eligibility::Blocked("not_prepared"));
+        };
+        let readiness = match self.preparation.dispatch_readiness(&resolved) {
+            Ok(witness) => witness,
+            Err(error) => {
+                return QueueSelection::Checked(Eligibility::Blocked(readiness_blocker(error)));
+            }
+        };
+        let witness = Arc::new(readiness);
         #[cfg(test)]
         if self.controlled_cpu {
-            return Err(Eligibility::Ready {
+            return QueueSelection::Checked(Eligibility::Managed {
                 resources: vec!["cpu:controlled-prepared".into()],
+                evidence: None,
+                witness,
             });
         }
-        let device = device.ok_or(Eligibility::Blocked("hardware_unknown"))?;
-        if self.loaded.unconfirmed_on(&device) {
-            return Err(Eligibility::Blocked("cleanup_unconfirmed"));
-        }
-        let model = self
-            .catalog
-            .model(&resolved.selection.support_ref)
-            .ok_or(Eligibility::Blocked("not_prepared"))?;
-        let required = discrete_requirement(&model.declaration, &device);
-        let tracked = self
-            .loaded
-            .tracked_by_device()
-            .get(&device)
-            .copied()
-            .unwrap_or(0);
-        let state = self.resources.device_state(&device, tracked);
-        match state {
-            DeviceDispatchState::Available {
-                effective_free_bytes,
-                ..
-            } if insufficient_vram(required, effective_free_bytes) => {
-                Err(Eligibility::Blocked("insufficient_memory"))
-            }
-            DeviceDispatchState::Available { .. } => {
-                Ok((resolved.selection.support_id, device, required))
-            }
-            DeviceDispatchState::ProbeFailed => Err(Eligibility::Blocked("hardware_unknown")),
-            DeviceDispatchState::Unavailable => Err(Eligibility::Blocked("device_unavailable")),
-            DeviceDispatchState::Unhealthy(_) => Err(Eligibility::Blocked("device_unhealthy")),
+        let Some(device) = witness.scope.ordinal().map(str::to_owned) else {
+            return QueueSelection::Checked(Eligibility::Blocked("hardware_unknown"));
+        };
+        let Some(model) = self.catalog.model(&resolved.selection.support_ref) else {
+            return QueueSelection::Checked(Eligibility::Blocked("not_prepared"));
+        };
+        let required_bytes = discrete_requirement(&model.declaration, &device);
+        QueueSelection::Device {
+            model_id: resolved.selection.support_id,
+            selection: QueuedDevice {
+                device_id: device,
+                required_bytes,
+                fixture: false,
+                readiness: Some(Arc::new(DispatchReadiness {
+                    check_id: witness.selected_check_id.clone(),
+                    scope: witness.scope.clone(),
+                })),
+            },
+            witness,
         }
     }
 }
@@ -260,11 +269,22 @@ impl AttemptSource for ProductionAttemptSource {
     type Launcher = PlatformLauncher;
 
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility {
-        match self.queued_device(candidate) {
-            Ok((_, device, _)) => Eligibility::Ready {
-                resources: vec![device],
-            },
-            Err(ineligible) => ineligible,
+        match self.queue_selection(candidate) {
+            QueueSelection::Device { selection, .. } => {
+                selection.eligibility(&self.resources, &self.loaded)
+            }
+            QueueSelection::Checked(result) => result,
+        }
+    }
+
+    fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
+        Some(self.preparation.dispatch_host())
+    }
+
+    fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
+        match self.queue_selection(candidate) {
+            QueueSelection::Device { selection, .. } => QueueEligibility::Device(selection),
+            QueueSelection::Checked(result) => result.into(),
         }
     }
 
@@ -273,10 +293,24 @@ impl AttemptSource for ProductionAttemptSource {
         candidate: &QueuedCandidate,
         shutdown: &ShutdownClock,
     ) -> Eligibility {
-        let (model_id, device, required_bytes) = match self.queued_device(candidate) {
-            Ok(target) => target,
-            Err(ineligible) => return ineligible,
+        let (model_id, selection, witness) = match self.queue_selection(candidate) {
+            QueueSelection::Device {
+                model_id,
+                selection,
+                witness,
+            } => (model_id, selection, witness),
+            QueueSelection::Checked(result) => return result,
         };
+        if let blocked @ Eligibility::Blocked(_) =
+            selection.eligibility(&self.resources, &self.loaded)
+        {
+            return blocked;
+        }
+        let QueuedDevice {
+            device_id: device,
+            required_bytes,
+            ..
+        } = selection;
         let policy = self.resources.policy();
         let deadline = Instant::now()
             + Duration::from_millis(policy.probe_timeout_ms.min(policy.reclamation_timeout_ms));
@@ -285,15 +319,24 @@ impl AttemptSource for ProductionAttemptSource {
             tokio::select! {
                 biased;
                 _ = shutdown.started() => Err(Eligibility::Stopping),
-                result = self.resources.fresh_sample(&selector, deadline) => {
-                    result.map_err(|_| Eligibility::Blocked("hardware_unknown"))
+                result = self.resources.fresh_sample_with_device(&selector, deadline) => {
+                    result.map_err(|error| match error {
+                        SampleError::NotReported
+                        | SampleError::Invalid("missing_device_identity" | "ambiguous_device_identity") => {
+                            Eligibility::Blocked("not_prepared")
+                        }
+                        _ => Eligibility::Blocked("hardware_unknown"),
+                    })
                 }
             }
         });
-        let sample = match result {
-            Ok(sample) => sample,
+        let (sample, private) = match result {
+            Ok(observation) => observation,
             Err(ineligible) => return ineligible,
         };
+        if let Err(code) = self.still_ready_after_probe(candidate, &witness, &private) {
+            return Eligibility::Blocked(code);
+        }
         let tracked_on_device = self
             .loaded
             .tracked_by_device()
@@ -316,20 +359,25 @@ impl AttemptSource for ProductionAttemptSource {
             SampledMemory::Unified if device.starts_with("mps:") => {}
             _ => return Eligibility::Blocked("hardware_unknown"),
         }
-        Eligibility::Observed(Box::new(DispatchEvidence {
-            model_id,
-            sample,
-            deadline,
-            required_bytes,
-            tracked_on_device,
-        }))
+        Eligibility::Managed {
+            resources: vec![sample.device_id.clone()],
+            evidence: Some(Box::new(DispatchEvidence {
+                model_id,
+                sample,
+                deadline,
+                required_bytes,
+                tracked_on_device,
+            })),
+            witness,
+        }
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
         let resolved = self.captured(&record.resolved_json)?;
+        let witness = record.readiness_witness.as_ref().ok_or(())?;
         let installation = self
             .preparation
-            .prepared_execution(&resolved)
+            .prepared_dispatch_execution(&resolved, witness)
             .map_err(|_| ())?;
         let selected = &resolved.selection;
         let model = self.catalog.model(&selected.support_ref).ok_or(())?;
@@ -350,24 +398,21 @@ impl AttemptSource for ProductionAttemptSource {
                 required_features.push(feature.into());
             }
         }
-        let (mut command, host_digest) = self.command(
+        let host_digest = sealed_host_digest(&self.root, &installation)?;
+        let resolution = bounded_prepared_resolution(
+            selected,
+            task_shape,
+            &runtime.declared_cpu_fallbacks,
+            &installation.asset_files,
+            &host_digest,
+        )?;
+        let mut command = self.command(
             &installation,
             &entry.module,
             &entry.class_name,
             &selected.adapter.sha256,
             &self.root.path_for_native_vfs(&scratch),
         )?;
-        let resolution = serde_json::to_vec(&serde_json::json!({
-            "resolution_version": "ap-prepared-1.0",
-            "support_ref": selected.support_ref,
-            "task": selected.task,
-            "task_shape": task_shape.as_str(),
-            "runtime_ref": selected.runtime_ref,
-            "variant": selected.variant,
-            "declared_cpu_fallbacks": runtime.declared_cpu_fallbacks,
-            "asset_files": installation.asset_files,
-        }))
-        .map_err(|_| ())?;
         let parameters = serde_json::to_vec(&resolved.effective_parameters).map_err(|_| ())?;
         let mut members = Vec::new();
         for (role, identities) in resolved.inputs {
@@ -390,10 +435,10 @@ impl AttemptSource for ProductionAttemptSource {
             })
             .collect();
         let device = self.device_grant(record, &installation)?;
-        let handles = prepare_attempt_files(
+        let handles = prepare_attempt_files_for_host(
             &self.root,
             &record.attempt_id,
-            &resolution,
+            (&resolution, &host_digest),
             &parameters,
             &inputs,
             &mut command,
@@ -411,25 +456,98 @@ impl AttemptSource for ProductionAttemptSource {
                     .as_ref()
                     .is_some_and(|grant| grant.accelerator_kind == AcceleratorKind::Cuda)
             });
-        let launcher = PlatformLauncher::new(command)
-            .with_start_gate(physical)
+        let (physical_scope, host_scope) = self
+            .preparation
+            .launch_physical_scope(device.as_ref().map(|grant| grant.device_id.as_str()))
             .map_err(|_| ())?;
-        self.store
-            .bind_job_preparation_refs(
-                record.job_id.clone(),
-                record.attempt_id.clone(),
-                installation.target,
-                self.catalog.revision.clone(),
-                resolved.readiness,
+        for (_, identity, worker, _) in &members {
+            crate::publication::capture::verify_attempt_input(
+                worker,
+                identity,
+                record.timing.deadline(),
             )
             .map_err(|_| ())?;
-        let conformance_kit_version = model.declaration["evidence"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|item| item["runtime_ref"] == selected.runtime_ref.as_str())
-            .and_then(|item| item["conformance_kit_version"].as_str())
-            .map(str::to_owned);
+        }
+        #[cfg(test)]
+        if let Some(before_bind) = &self.before_bind {
+            before_bind();
+        }
+        self.store
+            .bind_dispatched_preparation_refs(
+                record,
+                installation.target.clone(),
+                resolved.readiness.clone(),
+                physical_scope,
+            )
+            .map_err(|_| ())?;
+        // The manifest describes the scope that passed this attempt's bind.
+        let conformance_kit_version = match &witness.scope {
+            StoredReadinessScope::V2(scope) => Some(scope.active_kit_version.clone()),
+            StoredReadinessScope::V1(_) => None,
+        };
+        let qualification = conformance_kit_version.as_ref().and_then(|_| {
+            let asset_digests = asset_digests(model).ok()?;
+            let component_digests = component_digests(runtime).ok()?;
+            if asset_digests.len() > 1024 || component_digests.len() > 1024 {
+                return None;
+            }
+            Some(Box::new(QualificationTarget {
+                candidate: CandidateIdentity {
+                    catalog_revision: witness.catalog_revision.clone(),
+                    support_ref: selected.support_ref.clone(),
+                    support_doc_sha256: selected.support_sha256.clone(),
+                    runtime_ref: selected.runtime_ref.clone(),
+                    runtime_doc_sha256: selected.runtime_sha256.clone(),
+                    variant: selected.variant.clone(),
+                    task_id: selected.task.id.clone(),
+                    task_version: selected.task.version.clone(),
+                    adapter: AdapterIdentity {
+                        id: selected.adapter.id.clone(),
+                        revision: selected.adapter.revision.clone(),
+                        sha256: selected.adapter.sha256.clone(),
+                        interface_version: selected.adapter.interface_version.clone(),
+                    },
+                    asset_digests: asset_digests.into_iter().map(str::to_owned).collect(),
+                    runtime_component_digests: component_digests
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    worker_build_sha256: host_digest.clone(),
+                },
+                host_scope,
+            }))
+        });
+        if qualification.is_some() {
+            command.split_diagnostics();
+        }
+        let preparation = Arc::clone(&self.preparation);
+        let root = Arc::clone(&self.root);
+        let bound_witness = Arc::clone(witness);
+        let selection = selected.clone();
+        let prepared_host_digest = host_digest.clone();
+        let declared_cpu_fallbacks = runtime.declared_cpu_fallbacks.clone();
+        let launcher = PlatformLauncher::new(command)
+            .with_start_gate(physical)
+            .map_err(|_| ())?
+            .with_prelaunch_check(move |cancelled| {
+                // The Store bind fixes the witness and the captured selection for this attempt.
+                preparation
+                    .recheck_bound_installation(&bound_witness, cancelled)
+                    .map_err(|_| ())?;
+                recheck_prepared_resolution(
+                    &root,
+                    &installation,
+                    &selection,
+                    task_shape,
+                    &declared_cpu_fallbacks,
+                    (&resolution, &prepared_host_digest),
+                    cancelled,
+                )?;
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(());
+                }
+                Ok(())
+            });
         Ok(PreparedAttempt {
             plan: AttemptPlan {
                 expectation: WorkerExpectation {
@@ -447,6 +565,7 @@ impl AttemptSource for ProductionAttemptSource {
                 publication_mode: PublicationLimitsMode::PartSet10,
                 limits: SupervisionLimits::CONTRACT,
                 device_grant: device,
+                qualification,
                 #[cfg(feature = "test-support")]
                 evidence: None,
             },
@@ -476,6 +595,30 @@ impl AttemptSource for ProductionAttemptSource {
             }),
         })
     }
+}
+
+pub(super) fn recheck_prepared_resolution(
+    root: &OwnedRoot,
+    installation: &PreparedExecution,
+    selection: &dissect3d_api::SelectionSnapshot,
+    task_shape: crate::domain::adapter_platform::TaskShape,
+    declared_cpu_fallbacks: &[String],
+    (expected_bytes, expected_digest): (&[u8], &str),
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(), ()> {
+    let digest =
+        crate::preparation::worker_resolution::checked_host_digest(root, installation, cancelled)?;
+    let resolution = bounded_prepared_resolution(
+        selection,
+        task_shape,
+        declared_cpu_fallbacks,
+        &installation.asset_files,
+        &digest,
+    )?;
+    if digest != expected_digest || resolution != expected_bytes {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn discrete_requirement(
@@ -559,14 +702,10 @@ fn offline_environment(
     Ok(environment)
 }
 
-fn member_path(base: &RelativePath, suffix: &str) -> Result<RelativePath, ()> {
-    RelativePath::parse(format!("{}/{suffix}", base.as_str())).map_err(|_| ())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[cfg(test)]
 #[path = "production_source_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "compatibility_regressions.rs"]
+mod compatibility_regressions;

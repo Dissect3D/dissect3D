@@ -1,12 +1,9 @@
-//! WE-P07/3-4 through real engine processes: the explicit execution host
-//! binary (`examples/execution_test_host`) runs a held real worker, is killed
-//! with SIGKILL, and restarts; then it is stopped with SIGINT while another
-//! worker runs. Evidence is the host it ran on (WSL2/ext4 here), not native
-//! acceptance elsewhere.
+//! The explicit execution host runs a held worker, is killed with SIGKILL
+//! and restarts. It then handles SIGINT while another worker runs.
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,
@@ -37,8 +34,8 @@ fn host_binary() -> PathBuf {
         path.is_file(),
         "BLOCKED: cargo build -p dissect3d-engine --examples --features test-support"
     );
-    // WE-P11.3: `cargo test --lib` never rebuilds examples. A host from an
-    // older build closure refuses this binary's prepared r2 package at
+    // `cargo test --lib` never rebuilds examples. A host from an
+    // older build closure refuses this binary's prepared fixture package at
     // startup (`fixture_integrity_failed`), which used to surface only as
     // "host exited at startup".
     static CURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -60,7 +57,7 @@ pub(super) fn host_embeds_build_closure(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// A prepared r2 root with one enrolled, execution-authorized client.
+/// A prepared execution fixture and one enrolled client authorized to run it.
 fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("engine");
@@ -74,7 +71,7 @@ fn prepared() -> (tempfile::TempDir, PathBuf, (ClientId, [u8; 32])) {
     (dir, path, client)
 }
 
-/// Most host stderr kept for an early-exit report (WE-P11.3).
+/// Keep the last part of host stderr for an early-exit report.
 const STDERR_REPORT_BYTES: u64 = 4_096;
 
 /// Start the host and connect once it published its endpoint.

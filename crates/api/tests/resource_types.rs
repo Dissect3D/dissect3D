@@ -1,4 +1,4 @@
-//! FEAT-07a T-02: resource inventory and `models.unload` wire records.
+//! Resource inventory and `models.unload` wire records.
 
 use dissect3d_api::{
     AcceleratorKind, DeviceHealth, DeviceInventoryEntry, DeviceMemoryInventory, EngineInfo,

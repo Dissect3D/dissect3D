@@ -1,4 +1,4 @@
-//! WE-003 exact linked retry: bounded caller preparation and actor-only acceptance.
+//! Exact linked retry with bounded preparation and actor-only acceptance.
 //!
 //! Order matches submission. A retained retry binding is decided first (same
 //! source replays, another source conflicts) and never allocates a sequence,
@@ -417,14 +417,16 @@ pub(super) fn finish_retry(
         current: turn.epoch,
         observed_at: prepared.observed_at,
     };
-    let is_fresh = prepared.state.binding.is_none();
-    if is_fresh && freshness.stale_at_entry() {
-        return Ok(None);
-    }
-    // Source facts are rechecked here even when preparation rejected, so a
-    // rejection reflects the source as it is now, not an older read.
-    if is_fresh && source(&transaction, &auth, &source_id)? != prepared.state.source {
-        return Ok(None);
+    if prepared.state.binding.is_none() {
+        // A prerequisite refusal carries no free-space sample to expire.
+        // Recheck the Store generation and the source job before returning it.
+        let stale = match &prepared.outcome {
+            Ok(Outcome::Fresh(_)) => freshness.stale_at_entry(),
+            _ => freshness.read.generation != freshness.current.generation,
+        };
+        if stale || source(&transaction, &auth, &source_id)? != prepared.state.source {
+            return Ok(None);
+        }
     }
     let fresh = match prepared.outcome? {
         Outcome::Replay(receipt) => {

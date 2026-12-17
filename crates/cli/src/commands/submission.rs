@@ -1,19 +1,12 @@
-//! Shared client definition, durable pending records and submission/recovery.
+//! Durable queued-submission records and submission/recovery.
 
 mod control;
 use control::SubmissionControl;
 
-use crate::args::JobDefinitionArgs;
-use dissect3d_api::{
-    InputId, InputRef, JobRequest, SubmissionValue, SubmittedTask, decode_submission_json,
-    encode_job_request,
-};
-use serde::Deserialize;
+use super::execution::request::ExecutionRequest;
+use dissect3d_api::{EngineInfo, IdempotencyKey, InputRef, encode_job_request};
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-
-const MAX_DEFINITION_BYTES: usize = 65_536;
+use std::path::Path;
 
 #[derive(Clone, serde::Serialize)]
 pub(crate) struct SubmissionSuccess {
@@ -22,212 +15,21 @@ pub(crate) struct SubmissionSuccess {
     pub(crate) receipt: dissect3d_api::AcceptanceReceipt,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct DefinitionError;
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct LocalInput {
-    path: PathBuf,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct LocalDefinition {
-    cli_request_version: String,
-    model: String,
-    #[serde(default)]
-    task: Option<SubmittedTask>,
-    #[serde(default)]
-    runtime: Option<String>,
-    #[serde(default)]
-    variant: Option<String>,
-    inputs: BTreeMap<String, Vec<LocalInput>>,
-    parameters: BTreeMap<String, SubmissionValue>,
-    required_features: Vec<String>,
-    evaluation_consent: bool,
-}
-
-struct OpenInput {
-    role: String,
-    file: std::fs::File,
-    length: u64,
-    media_type: &'static str,
-}
-
-impl LocalDefinition {
-    fn decode(bytes: &[u8], base: &Path) -> Result<Self, DefinitionError> {
-        // The typed decoder alone would accept explicit null for optional fields.
-        let fields: BTreeMap<String, SubmissionValue> =
-            decode_submission_json(bytes, MAX_DEFINITION_BYTES).map_err(|_| DefinitionError)?;
-        for optional in ["task", "runtime", "variant"] {
-            if matches!(fields.get(optional), Some(SubmissionValue::Null)) {
-                return Err(DefinitionError);
-            }
-        }
-        let mut definition: Self =
-            decode_submission_json(bytes, MAX_DEFINITION_BYTES).map_err(|_| DefinitionError)?;
-        definition.validate_and_resolve_paths(base)?;
-        Ok(definition)
-    }
-
-    pub(crate) fn from_args(args: JobDefinitionArgs, cwd: &Path) -> Result<Self, DefinitionError> {
-        if let Some(path) = args.request {
-            let path = cwd.join(path);
-            let file = dissect3d_platform::open_regular_file(&path).map_err(|_| DefinitionError)?;
-            let mut bytes = Vec::new();
-            file.take(MAX_DEFINITION_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| DefinitionError)?;
-            return Self::decode(&bytes, path.parent().ok_or(DefinitionError)?);
-        }
-        let mut inputs: BTreeMap<String, Vec<LocalInput>> = BTreeMap::new();
-        for input in args.input {
-            let (role, path) = input.split_once('=').ok_or(DefinitionError)?;
-            inputs
-                .entry(role.into())
-                .or_default()
-                .push(LocalInput { path: path.into() });
-        }
-        let task = match (args.task, args.task_version) {
-            (Some(id), Some(version)) => Some(SubmittedTask { id, version }),
-            (None, None) => None,
-            _ => return Err(DefinitionError),
-        };
-        let parameters = match args.parameters_json {
-            Some(text) => decode_submission_json(text.as_bytes(), MAX_DEFINITION_BYTES)
-                .map_err(|_| DefinitionError)?,
-            None => BTreeMap::new(),
-        };
-        let mut definition = Self {
-            cli_request_version: "1.0".into(),
-            model: args.model.ok_or(DefinitionError)?,
-            task,
-            runtime: args.runtime,
-            variant: args.variant,
-            inputs,
-            parameters,
-            required_features: Vec::new(),
-            evaluation_consent: false,
-        };
-        definition.validate_and_resolve_paths(cwd)?;
-        Ok(definition)
-    }
-
-    fn validate_and_resolve_paths(&mut self, base: &Path) -> Result<(), DefinitionError> {
-        if self.cli_request_version != "1.0" || !base.is_absolute() {
-            return Err(DefinitionError);
-        }
-        self.validate_selected_task(self.task.clone().unwrap_or(SubmittedTask {
-            id: "omitted".into(),
-            version: "1.0".into(),
-        }))?;
-        for input in self.inputs.values_mut().flatten() {
-            let text = input.path.to_str().ok_or(DefinitionError)?;
-            if text.is_empty() || text.chars().count() > 32768 || text.contains('\0') {
-                return Err(DefinitionError);
-            }
-            input.path = base.join(&input.path);
-        }
-        Ok(())
-    }
-
-    fn validate_selected_task(&self, task: SubmittedTask) -> Result<(), DefinitionError> {
-        let placeholder =
-            InputId::parse(format!("inp_{}", "0".repeat(32))).map_err(|_| DefinitionError)?;
-        let request = self.request(
-            task,
-            self.inputs
-                .iter()
-                .map(|(role, inputs)| {
-                    (
-                        role.clone(),
-                        inputs
-                            .iter()
-                            .map(|_| InputRef {
-                                input_id: placeholder.clone(),
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
-        );
-        encode_job_request(&request).map_err(|_| DefinitionError)?;
-        Ok(())
-    }
-
-    fn request(&self, task: SubmittedTask, inputs: BTreeMap<String, Vec<InputRef>>) -> JobRequest {
-        JobRequest {
-            api_version: "1.0".into(),
-            support_ref: self.model.clone(),
-            task,
-            runtime_ref: self.runtime.clone(),
-            variant: self.variant.clone(),
-            inputs,
-            parameters: self.parameters.clone(),
-            required_features: self.required_features.clone(),
-            evaluation_consent: self.evaluation_consent,
-        }
-    }
-
-    fn select_task(&self, declared: &[SubmittedTask]) -> Result<SubmittedTask, DefinitionError> {
-        if let Some(task) = &self.task {
-            return Ok(task.clone());
-        }
-        match declared {
-            [task] => Ok(task.clone()),
-            _ => Err(DefinitionError),
-        }
-    }
-
-    fn open_inputs(&self) -> Result<Vec<OpenInput>, DefinitionError> {
-        let mut opened = Vec::new();
-        let mut total = 0u64;
-        for (role, inputs) in &self.inputs {
-            for input in inputs {
-                let file = dissect3d_platform::open_regular_file(&input.path)
-                    .map_err(|_| DefinitionError)?;
-                let length = file.metadata().map_err(|_| DefinitionError)?.len();
-                total = total.checked_add(length).ok_or(DefinitionError)?;
-                if !(1..=268_435_456).contains(&length) || total > 1_073_741_824 {
-                    return Err(DefinitionError);
-                }
-                // The Stage 3 capture contract uses binary transport; task
-                // validation, rather than a filename suffix, establishes format.
-                let media_type = "application/octet-stream";
-                opened.push(OpenInput {
-                    role: role.clone(),
-                    file,
-                    length,
-                    media_type,
-                });
-            }
-        }
-        Ok(opened)
-    }
-}
-
 async fn submit_inner(
-    args: JobDefinitionArgs,
+    definition: &ExecutionRequest,
+    key: IdempotencyKey,
     config: &crate::config::ConfigFile,
     config_path: &Path,
     limits: dissect3d_api::ClientLimits,
     control: &SubmissionControl,
-    prefetched_info: Option<dissect3d_api::EngineInfo>,
+    info: EngineInfo,
 ) -> Result<SubmissionSuccess, super::CommandError> {
     use crate::submissions::{PendingSubmission, SubmissionRecords};
     use dissect3d_api::{
-        IdempotencyKey, ModelLookup, ObservationScope, PageQuery, SubmissionId, TaskKey,
+        ModelLookup, ObservationScope, PageQuery, SubmissionId, SubmittedTask, TaskKey,
         TaskListQuery,
     };
 
-    let key = match args.idempotency_key.as_deref() {
-        Some(value) => IdempotencyKey::parse(value).map_err(|_| definition_error())?,
-        None => IdempotencyKey::parse(format!("submit-{}", random_hex()?))
-            .map_err(|_| definition_error())?,
-    };
-    let cwd = std::env::current_dir().map_err(|_| definition_error())?;
-    let definition = LocalDefinition::from_args(args, &cwd).map_err(|_| definition_error())?;
     let root = super::data_root(config, config_path).ok_or_else(|| {
         failure(
             "engine_unavailable",
@@ -249,10 +51,6 @@ async fn submit_inner(
     let client = engine.client(credential).map_err(before_connection_error)?;
     {
         control.checkpoint().await?;
-        let info = match prefetched_info {
-            Some(info) => info,
-            None => client.info().await.map_err(before_client_error)?,
-        };
         require_operations(&info)?;
         let mut model_selector = definition.model.clone();
         let declared = if definition.task.is_none() {
@@ -345,7 +143,7 @@ async fn submit_inner(
             });
             identities.push(receipt.identity);
         }
-        let request = definition.request(task, references);
+        let request = definition.to_job_request(task, references);
         let body = encode_job_request(&request).map_err(|_| definition_error())?;
         let record = PendingSubmission {
             record_version: "1.0".into(),
@@ -371,17 +169,18 @@ async fn submit_inner(
 }
 
 pub(crate) fn submit_with_info(
-    args: JobDefinitionArgs,
+    definition: &ExecutionRequest,
+    key: IdempotencyKey,
     config: &crate::config::ConfigFile,
     path: &Path,
     limits: dissect3d_api::ClientLimits,
-    prefetched_info: Option<dissect3d_api::EngineInfo>,
+    info: EngineInfo,
 ) -> Result<SubmissionSuccess, super::CommandError> {
     let runtime = super::tokio_runtime();
     let (control, signal) = SubmissionControl::new(&runtime)?;
     runtime.block_on(control.run(
         signal,
-        submit_inner(args, config, path, limits, &control, prefetched_info),
+        submit_inner(definition, key, config, path, limits, &control, info),
     ))
 }
 
@@ -471,8 +270,7 @@ async fn send_record(
     Ok(data)
 }
 
-/// The engine accepted the job but its local receipt could not be saved
-/// (`CSD-05`, `CT-CLI-SURFACE §4` row 19): the shared recovery-save rule with
+/// Report a failed local receipt save after engine acceptance, including
 /// the known `sub_id` and `job_id`.
 fn unsaved_receipt_error(data: &SubmissionSuccess) -> super::CommandError {
     super::CommandError::recovery_save_failure(
@@ -731,162 +529,4 @@ fn rejected_error(
         Some(false),
         id.map(|id| serde_json::json!({"sub_id": id})),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::args::{Cli, Command, JobsCommand};
-    use clap::Parser;
-
-    fn arguments(values: &[&str]) -> crate::args::JobDefinitionArgs {
-        let cli = Cli::try_parse_from(values).unwrap();
-        match cli.command.unwrap() {
-            Command::Jobs {
-                command: JobsCommand::Submit(args),
-            } => *args,
-            Command::Run(args) => args.definition,
-            _ => panic!("submission arguments"),
-        }
-    }
-
-    #[test]
-    fn argument_and_file_definitions_preserve_decimal_tokens_and_path_bases() {
-        let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("request.json");
-        std::fs::write(&file, br#"{"cli_request_version":"1.0","model":"test.mesh-copy@fixture-r1","task":{"id":"mesh.copy","version":"1.0"},"inputs":{"mesh":[{"path":"shape.obj"}]},"parameters":{"scale":1.000000000000000000000000001},"required_features":[],"evaluation_consent":false}"#).unwrap();
-        let definition = LocalDefinition::from_args(
-            arguments(&[
-                "dissect3d",
-                "jobs",
-                "submit",
-                "--request",
-                file.to_str().unwrap(),
-            ]),
-            temp.path(),
-        )
-        .unwrap();
-        let direct = LocalDefinition::from_args(
-            arguments(&[
-                "dissect3d",
-                "run",
-                "--detach",
-                "--model",
-                "test.mesh-copy@fixture-r1",
-                "--task",
-                "mesh.copy",
-                "--task-version",
-                "1.0",
-                "--input",
-                "mesh=shape.obj",
-                "--parameters-json",
-                r#"{"scale":1.000000000000000000000000001}"#,
-            ]),
-            temp.path(),
-        )
-        .unwrap();
-        assert_eq!(definition, direct);
-        assert_eq!(
-            definition.inputs["mesh"][0].path,
-            temp.path().join("shape.obj")
-        );
-        let text = serde_json::to_string(&definition.parameters).unwrap();
-        assert!(text.contains("1.000000000000000000000000001"));
-    }
-
-    #[test]
-    fn local_definition_rejects_unknown_duplicate_null_and_out_of_budget_values() {
-        let valid = r#"{"cli_request_version":"1.0","model":"x","inputs":{"mesh":[{"path":"a.obj"}]},"parameters":{},"required_features":[],"evaluation_consent":false}"#;
-        let base = std::env::current_dir().unwrap();
-        assert!(LocalDefinition::decode(valid.as_bytes(), &base).is_ok());
-        for invalid in [
-            valid.replace("\"model\":\"x\"", "\"model\":\"x\",\"model\":\"y\""),
-            valid.replace("\"model\":\"x\"", "\"model\":null"),
-            valid.replace(
-                "\"path\":\"a.obj\"",
-                "\"path\":\"a.obj\",\"media_type\":\"model/obj\"",
-            ),
-            valid.replace("\"parameters\":{}", "\"parameters\":{\"x\":1,\"x\":2}"),
-            valid.replace(
-                "\"required_features\":[]",
-                "\"required_features\":[\"x\",\"x\"]",
-            ),
-            valid.replace(
-                "\"evaluation_consent\":false",
-                "\"evaluation_consent\":null",
-            ),
-            valid.replace(
-                "\"inputs\":{\"mesh\":[{\"path\":\"a.obj\"}]}",
-                "\"inputs\":{}",
-            ),
-            valid.replace(
-                "\"model\":\"x\"",
-                &format!("\"model\":\"{}\"", "x".repeat(1025)),
-            ),
-        ] {
-            assert!(
-                LocalDefinition::decode(invalid.as_bytes(), &base).is_err(),
-                "{invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn omission_requires_one_publicly_declared_task_and_inputs_are_not_opened_early() {
-        let base = std::env::current_dir().unwrap();
-        let definition = LocalDefinition::from_args(
-            arguments(&[
-                "dissect3d",
-                "jobs",
-                "submit",
-                "--model",
-                "x",
-                "--input",
-                "mesh=absent.obj",
-            ]),
-            &base,
-        )
-        .unwrap();
-        let task = dissect3d_api::SubmittedTask {
-            id: "mesh.copy".into(),
-            version: "1.0".into(),
-        };
-        assert!(definition.select_task(&[]).is_err());
-        assert!(
-            definition
-                .select_task(&[task.clone(), task.clone()])
-                .is_err()
-        );
-        assert_eq!(
-            definition.select_task(std::slice::from_ref(&task)).unwrap(),
-            task
-        );
-        assert!(definition.open_inputs().is_err());
-    }
-
-    #[test]
-    fn resolved_task_is_validated_against_wire_budget_before_upload() {
-        let base = std::env::current_dir().unwrap();
-        let parameters = format!(r#"{{"padding":"{}"}}"#, "a".repeat(65_536 - 270));
-        let definition = LocalDefinition::from_args(
-            arguments(&[
-                "dissect3d",
-                "jobs",
-                "submit",
-                "--model",
-                "x",
-                "--input",
-                "mesh=absent.obj",
-                "--parameters-json",
-                &parameters,
-            ]),
-            &base,
-        )
-        .unwrap();
-        let task = SubmittedTask {
-            id: "t".repeat(128),
-            version: "1.0".into(),
-        };
-        assert!(definition.validate_selected_task(task).is_err());
-    }
 }

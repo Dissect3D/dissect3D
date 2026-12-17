@@ -1,7 +1,6 @@
-//! WE-P06/6 discovery facts of the explicit execution host: the verified
+//! Discovery facts of the explicit execution host come from the verified
 //! prepared profile from the readiness snapshot built at `load()`, and the
-//! controller's loaded workers. Nothing here infers readiness or loaded
-//! state; both come from their engine owners.
+//! controller's loaded workers.
 use crate::execution::loaded::{LoadedProfile, LoadedWorkers};
 use crate::submission_fixture::PreparedReadiness;
 use crate::support::live_facts::{
@@ -48,7 +47,7 @@ impl LoadedLookup for LoadedWorkers {
 }
 
 /// The execution host's observation source; `device` is the accelerator its
-/// first prepared profile requires, if any. FEAT-15 Python profiles are CPU.
+/// first prepared profile requires, if any. Python adapter profiles use CPU.
 pub(crate) fn host_facts(
     readiness: &PreparedReadiness,
     python: &[PreparedReadiness],

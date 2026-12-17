@@ -1,4 +1,4 @@
-"""Command line for the conformance kit (FEAT-15 C-05).
+"""Command line for the conformance kit.
 
 Run::
 
@@ -29,6 +29,11 @@ from . import CHECK_IDS, KIT_VERSION, checks, evidence, harness
 
 FAULT = re.compile(r"[a-z0-9_]{1,64}")
 SELECTOR = re.compile(r"[A-Za-z0-9_.@+-]{1,128}")
+FIXTURE_SCOPE = (
+    "Dissect3D fixture checks use execution_test_host for engine-backed tests. "
+    "Production qualification requires testing the production binaries "
+    "with the exact execution profile."
+)
 
 
 def _fault(value):
@@ -39,7 +44,8 @@ def _fault(value):
 
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(prog="python -m dissect3d_conformance",
-                                     description=f"Dissect3D model conformance kit {KIT_VERSION}")
+                                     description=f"Dissect3D model conformance kit {KIT_VERSION}. "
+                                                 f"{FIXTURE_SCOPE}")
     for name in ("--engine-host", "--python-bin", "--package-dir", "--output-report"):
         parser.add_argument(name, required=True, type=Path)
     for name in ("--support-ref", "--task", "--runtime-ref", "--variant"):
@@ -97,6 +103,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["evaluate-evidence"]:
         return _evaluate(argv[1:])
+    if argv[:1] == ["qualify"]:
+        from . import qualify
+        return qualify.main(argv[1:])
     args = parse_arguments(argv)
     deadline = time.monotonic() + harness.INVOCATION_SECONDS
     selected = list(dict.fromkeys(args.only_check or CHECK_IDS))
@@ -128,6 +137,7 @@ def main(argv=None):
             print(f"{item['status'].upper():6} {item['id']}: {'; '.join(item['details'])[:300]}")
     selected_passed = all(row["passed"] for row in report["checks"] if row["id"] in selected)
     scope = "overall" if len(selected) == len(CHECK_IDS) else "selected checks"
+    print(FIXTURE_SCOPE)
     print(f"{scope}: {'PASS' if selected_passed else 'FAIL'}")
     return 0 if selected_passed else 1
 

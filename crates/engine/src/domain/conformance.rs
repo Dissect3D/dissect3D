@@ -1,13 +1,16 @@
-//! Private, bounded observations used only by the explicit conformance host.
+//! Private, bounded diagnostics and conformance fixture observations.
 
+#[cfg(feature = "test-support")]
 use dissect3d_api::JobId;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "test-support")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::SyncSender,
 };
 
+#[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttemptFact {
     CancelAcknowledged,
@@ -47,6 +50,7 @@ impl OfflineGuard {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AttemptEvidence {
     pub(crate) job_id: JobId,
@@ -55,12 +59,14 @@ pub(crate) struct AttemptEvidence {
     pub(crate) fact: AttemptFact,
 }
 
+#[cfg(feature = "test-support")]
 #[derive(Clone, Debug)]
 pub(crate) struct EvidenceObserver {
     pub(crate) sender: SyncSender<AttemptEvidence>,
     pub(crate) lost: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "test-support")]
 impl EvidenceObserver {
     pub(crate) fn observe(&self, evidence: AttemptEvidence) {
         if self.sender.try_send(evidence).is_err() {

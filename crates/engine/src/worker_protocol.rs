@@ -1,4 +1,4 @@
-//! WE-P04 private worker protocol (WC-001, WE-004): pure codec, no I/O.
+//! Codec for the private worker protocol.
 //!
 //! `frame` splits finite LF-delimited UTF-8 frames, `message` decodes closed
 //! worker reports and encodes engine commands, and `diagnostics` bounds the

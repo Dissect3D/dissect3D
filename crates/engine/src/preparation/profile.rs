@@ -3,8 +3,7 @@
 
 use super::SubmitError;
 use super::gate::{
-    AccessPrerequisite, HostAccelerator, HostArch, HostFacts, HostOs, ProfileFacts, ProfileTarget,
-    TargetAccelerator,
+    AccessPrerequisite, HostArch, HostFacts, HostOs, ProfileFacts, ProfileTarget, TargetAccelerator,
 };
 use crate::domain::preparation::ResolvedPreparationTarget;
 use crate::support::{Catalog, ModelRecord, RuntimeRecord};
@@ -13,6 +12,7 @@ use dissect3d_api::{DeclarationValue as Value, PreparationTarget};
 pub(super) struct ResolvedProfile {
     pub(super) target: ResolvedPreparationTarget,
     pub(super) facts: ProfileFacts,
+    pub(super) incompatible_declaration: bool,
 }
 
 pub(super) fn resolve(
@@ -37,6 +37,7 @@ pub(super) fn resolve_for_task(
                     runtime_id: runtime.id.clone(),
                 },
                 facts: runtime_facts(runtime, None),
+                incompatible_declaration: incompatible_declaration(catalog, runtime, None),
             })
         }
         PreparationTarget::Model {
@@ -47,7 +48,14 @@ pub(super) fn resolve_for_task(
             let model = catalog.model(selector).ok_or(SubmitError::NotFound)?;
             let runtime = model_runtime(catalog, model, runtime_selector.as_deref())?;
             let variant = model_variant(model, runtime, variant.as_deref())?;
-            let tested = tested_support(model, runtime, variant.as_deref(), host, task);
+            let tested = crate::support::evidence::evaluate_trusted_receipt_applicability(
+                catalog,
+                model,
+                &runtime.runtime_ref,
+                variant.as_deref(),
+                task.map(|task| (task.id.as_str(), task.version.as_str())),
+                host.hardware_class.as_ref(),
+            );
             Ok(ResolvedProfile {
                 target: ResolvedPreparationTarget::Model {
                     model_id: model.id.clone(),
@@ -65,9 +73,33 @@ pub(super) fn resolve_for_task(
                         }),
                     ..runtime_facts(runtime, Some(model))
                 },
+                incompatible_declaration: incompatible_declaration(catalog, runtime, Some(model)),
             })
         }
     }
+}
+
+pub(super) fn incompatible_declaration(
+    catalog: &Catalog,
+    runtime: &RuntimeRecord,
+    model: Option<&ModelRecord>,
+) -> bool {
+    if runtime.realization.is_none() || runtime.declaration["execution_kind"] != "managed_python" {
+        return false;
+    }
+    if !runtime.realized_interpreter_matches_declaration() {
+        return true;
+    }
+    let has_part_set =
+        |model: &ModelRecord| model.tasks.iter().any(|task| task.output_policy.is_some());
+    !runtime.has_part_set_fallback_lengths()
+        && match model {
+            Some(model) => has_part_set(model),
+            None => catalog.models.values().any(|model| {
+                has_part_set(model)
+                    && declared_runtime_refs(model).contains(&runtime.runtime_ref.as_str())
+            }),
+        }
 }
 
 fn declared_runtime_refs(model: &ModelRecord) -> Vec<&str> {
@@ -121,76 +153,10 @@ fn model_variant(
     Ok(Some(variant.to_owned()))
 }
 
-/// The canonical platform token a tested profile names for this host.
-pub(super) fn host_platform_token(host: &HostFacts) -> Option<&'static str> {
-    match (host.os, &host.accelerator) {
-        (HostOs::Windows, HostAccelerator::NvidiaCuda { .. }) => Some("windows-x86_64-nvidia_cuda"),
-        (HostOs::Macos, HostAccelerator::AppleMps) => Some("macos-aarch64-apple_mps"),
-        _ => None,
-    }
-}
-
-/// Ordinary use needs a declared tested profile for this exact runtime,
-/// variant and host platform. Qualification never adds one.
-fn tested_support(
-    model: &ModelRecord,
-    runtime: &RuntimeRecord,
-    variant: Option<&str>,
-    host: &HostFacts,
-    task: Option<&dissect3d_api::SubmittedTask>,
-) -> bool {
-    let (Some(platform), Some(variant)) = (host_platform_token(host), variant) else {
-        return false;
-    };
-    model.declaration["tested_profiles"]
-        .as_array()
-        .is_some_and(|profiles| {
-            profiles.iter().any(|profile| {
-                profile["runtime_ref"] == runtime.runtime_ref.as_str()
-                    && profile["variant"] == variant
-                    && profile["platform"] == platform
-                    && task.is_none_or(|task| {
-                        profile["task"]["id"] == task.id.as_str()
-                            && profile["task"]["version"] == task.version.as_str()
-                            && has_applicable_job_evidence(
-                                &model.declaration,
-                                profile,
-                                &runtime.runtime_ref,
-                            )
-                    })
-            })
-        })
-}
-
-/// Historical records can omit the optional conformance fields. An explicit
-/// stale effect or a record for another runtime cannot authorize this job.
-fn has_applicable_job_evidence(model: &Value, profile: &Value, runtime_ref: &str) -> bool {
-    let Some(ids) = profile["evidence_ids"].as_array() else {
-        return false;
-    };
-    let Some(evidence) = model["evidence"].as_array() else {
-        return false;
-    };
-    !ids.is_empty()
-        && ids.iter().all(|id| {
-            evidence.iter().any(|record| {
-                record["id"] == *id
-                    && record
-                        .get("runtime_ref")
-                        .is_none_or(|value| value == runtime_ref)
-                    && record
-                        .get("conformance_validity_effect")
-                        .is_none_or(|effect| effect == "valid")
-            })
-        })
-}
-
-/// Declaration facts of one runtime (and model, for model operations).
-/// Declaration facts from the runtime's closed realization (C-03) and, for a
-/// model, its asset closures. A runtime without a realization is a CPU-only
-/// profile. C-03 declares no MI-015/MI-016 assessment or known-incompatibility
-/// source, so no MPS profile is permitted and none is marked incompatible
-/// here (fail closed until a per-model source is specified).
+/// Facts from the runtime's realization and, for model operations, its asset
+/// closures. A runtime without a realization permits CPU only. Both MPS
+/// assessment and known incompatibility default to false until those facts
+/// have a declaration source.
 fn runtime_facts(runtime: &RuntimeRecord, model: Option<&ModelRecord>) -> ProfileFacts {
     use crate::support::declarations::{
         AccessPrerequisite as Declared, DeclaredAccelerator, DeclaredArch, DeclaredOs,
@@ -245,3 +211,11 @@ fn runtime_facts(runtime: &RuntimeRecord, model: Option<&ModelRecord>) -> Profil
 #[cfg(test)]
 #[path = "profile_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "profile_evidence_tests.rs"]
+pub(super) mod evidence_tests;
+
+#[cfg(test)]
+#[path = "profile_g02_tests.rs"]
+mod profile_g02_tests;

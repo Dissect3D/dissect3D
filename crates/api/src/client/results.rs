@@ -1,4 +1,4 @@
-//! Shared typed client for creator-private result publication reads (`RP-004`).
+//! Shared typed client for creator-private result publication reads.
 //!
 //! All methods verify `EngineInfo.result_publication` before issuing a route
 //! request, enforce finite response and streaming bounds, and return safe
@@ -20,9 +20,8 @@ const X_CONTENT_SHA256: &str = "x-content-sha256";
 
 /// Canonical manifest decoded and verified against its exact wire bytes.
 ///
-/// `raw_bytes` preserves the exact immutable engine bytes so clients (such as
-/// `RP-P05` local downloads) can persist `manifest.json` verbatim without
-/// re-serializing.
+/// `raw_bytes` lets clients save the verified `manifest.json` verbatim
+/// and preserve its digest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedManifest {
     pub manifest: ResultManifest,
@@ -210,7 +209,7 @@ impl Client {
 
     /// Read one manifest of either supported interpretation. Any
     /// `manifest_version` or `required_features` entry this client does not
-    /// implement fails closed with [`ClientError::Incompatible`] (`CR-AC-02`).
+    /// implement fails closed with [`ClientError::Incompatible`].
     pub async fn result_manifest_any(
         &self,
         result_id: &str,

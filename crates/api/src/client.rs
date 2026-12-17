@@ -54,12 +54,11 @@ const INPUT_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 const SAFE_READ_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Default engine connect timeout in milliseconds (`CT-CLI-SURFACE` §2
-/// `connect_timeout_ms`, range 100..30,000). Clients without their own
-/// preference resolution use it through [`ClientLimits::default`].
+/// [`ClientLimits::default`] uses the CLI default for `connect_timeout_ms`
+/// when the caller supplies no preference. The CLI accepts 100 to 30,000 ms.
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 1_000;
-/// Default per-request read timeout in milliseconds (`CT-CLI-SURFACE` §2
-/// `read_timeout_ms`, range 100..60,000).
+/// Default per-request read timeout. The CLI accepts 100 to 60,000 ms
+/// for `read_timeout_ms`.
 pub const DEFAULT_READ_TIMEOUT_MS: u64 = 5_000;
 
 /// Trust and identity material obtained from protected engine discovery.

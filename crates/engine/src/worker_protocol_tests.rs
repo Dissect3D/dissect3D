@@ -1,4 +1,4 @@
-//! WE-P04 codec regressions (plan protocol list, WC-001). In-memory only.
+//! In-memory codec regressions.
 use super::*;
 use serde_json::{Value, json};
 
@@ -497,7 +497,7 @@ fn part_set_candidate_bound_and_fallback_decode_before_supervision() {
     );
 }
 
-/// `CR-WK-06`: both offline failures are typed on load and on execution, and
+/// Both offline failures are typed on load and on execution, and
 /// only for their exact codes.
 #[test]
 fn offline_failures_are_typed_on_load_and_execution() {

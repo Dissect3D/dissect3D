@@ -1,11 +1,7 @@
-//! 2026-12-04 regression (FEAT-07a feature-gate reopen, F1): `POST
-//! /v1/operations` was not commit-capable. Both kinds commit durably before
-//! their reply (CT-OPERATIONS §1 and §3: "durable commit before
-//! acknowledgement"; accepted operations outlive the client). `models.unload`
-//! accepts on an engine-owned task and `engine.shutdown` on a blocking
-//! handoff, so a slow acceptance could commit after the request timeout had
-//! already answered a fabricated retryable `503 busy` (WE-P06/5). The
-//! connection deadline still bounds the transport.
+//! `models.unload` accepts on an engine-owned task and `engine.shutdown` on
+//! a blocking handoff. Both may commit after the service timeout, so the
+//! route waits for the real outcome instead of returning a retryable
+//! `503 busy`. The connection deadline still bounds the transport.
 use super::*;
 
 #[test]

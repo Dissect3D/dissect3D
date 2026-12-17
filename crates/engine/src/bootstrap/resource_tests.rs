@@ -1,4 +1,4 @@
-//! FEAT-07a T-07: native `resource_capabilities` and
+//! Native `resource_capabilities` and
 //! `authorize_resource_management` are offered only when enabled.
 use super::{Request, RequestError, Response, SecretHex, process_request_with};
 use crate::{CorePolicy, Store};

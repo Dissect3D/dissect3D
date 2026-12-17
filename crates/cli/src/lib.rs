@@ -6,39 +6,74 @@ mod commands;
 mod config;
 mod connection;
 mod output;
+mod qualification_admission;
 mod submissions;
+
+#[doc(hidden)]
+pub use qualification_admission::run_qualification_admission;
 
 #[cfg(test)]
 mod output_fault_tests;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use args::{
     Cli, Command, ConfigCommand, JobsCommand, ModelsCommand, OperationsCommand, ResultsCommand,
     RuntimesCommand, StorageCommand, TasksCommand,
 };
-use clap::{Parser, error::ErrorKind};
-use config::{ConfigEnvironment, ConfigFile, ConfigProblem, default_config_path, resolve_config};
-use output::{CommandOutcome, ErrorInfo, render};
+use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
+use config::{ConfigEnvironment, ConfigFile, ConfigProblem, resolve_config};
+use output::{CLI_OUTPUT_VERSION, CommandOutcome, ErrorInfo, render};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Run the offline CLI command subset implemented by the current feature slice.
+fn parse_with_input_order<I, T>(raw_args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = Cli::command().try_get_matches_from(raw_args)?;
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    let (definition, definition_matches) = match cli.command.as_mut() {
+        Some(Command::Run(args)) => (&mut args.definition, matches.subcommand_matches("run")),
+        Some(Command::Jobs {
+            command: JobsCommand::Submit(args),
+        }) => (
+            args.as_mut(),
+            matches
+                .subcommand_matches("jobs")
+                .and_then(|jobs| jobs.subcommand_matches("submit")),
+        ),
+        _ => return Ok(cli),
+    };
+    if let Some(matches) = definition_matches {
+        definition.input_positions = matches.indices_of("input").into_iter().flatten().collect();
+        definition.typed_input_positions = matches
+            .indices_of("typed_input")
+            .into_iter()
+            .flatten()
+            .collect();
+    }
+    Ok(cli)
+}
+
+/// Parse process arguments, resolve local configuration, and dispatch a local
+/// or engine-connected command. Write the requested output and return the
+/// command's exit status, including usage and operational failures.
 pub fn run() -> i32 {
     let raw_args = std::env::args_os().collect::<Vec<_>>();
     let explicit_json = raw_args.iter().any(|arg| arg == "--json");
     let environment = ConfigEnvironment::capture();
     let requested_json = explicit_json || environment.output_is_json();
 
-    let cli = match Cli::try_parse_from(&raw_args) {
+    let cli = match parse_with_input_order(&raw_args) {
         Ok(cli) => cli,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
             print!("{error}");
             return 0;
         }
         Err(error) if error.kind() == ErrorKind::DisplayVersion => {
-            println!("dissect3d {VERSION}");
+            println!("dissect3d {CLI_VERSION}");
             return 0;
         }
         Err(error) => {
@@ -57,24 +92,24 @@ pub fn run() -> i32 {
     };
 
     if cli.version {
-        if cli.json {
+        if environment.version_output_is_json(cli.json) {
             render(
                 &CommandOutcome::success(
                     "version",
                     serde_json::json!({
-                        "cli_version": VERSION,
-                        "cli_output_version": "1.0"
+                        "cli_version": CLI_VERSION,
+                        "cli_output_version": CLI_OUTPUT_VERSION
                     }),
                 ),
                 true,
             );
         } else {
-            println!("dissect3d {VERSION}");
+            println!("dissect3d {CLI_VERSION}");
         }
         return 0;
     }
 
-    let (config_path, explicitly_selected) = config_path(&environment);
+    let (config_path, explicitly_selected) = environment.selected_config_path();
     #[cfg(windows)]
     let config_path = if config_path.is_absolute() {
         std::fs::canonicalize(&config_path).unwrap_or_else(|_| {
@@ -100,7 +135,7 @@ pub fn run() -> i32 {
         }
         return 2;
     }
-    if let Some(exit_code) = stage3_preflight(
+    if let Some(exit_code) = preflight_command(
         cli.command.as_ref(),
         &config_path,
         cli.json || requested_json,
@@ -436,6 +471,23 @@ pub fn run() -> i32 {
             json_output,
         ),
         Some(Command::Jobs {
+            command: JobsCommand::Observation { job_id },
+        }) => {
+            let name = "jobs observation";
+            match commands::jobs::observation(job_id, &config, &config_path, client_limits) {
+                Ok(outcome) => {
+                    if output::render_checked(&outcome, json_output).is_ok() {
+                        0
+                    } else {
+                        19
+                    }
+                }
+                Err(error) => {
+                    run_connected_command::<serde_json::Value>(name, Err(error), json_output)
+                }
+            }
+        }
+        Some(Command::Jobs {
             command: command @ (JobsCommand::List { .. } | JobsCommand::Show { .. }),
         }) => {
             let name = if matches!(&command, JobsCommand::List { .. }) {
@@ -620,7 +672,7 @@ pub fn run() -> i32 {
         },
         Some(Command::Run(args)) => {
             match commands::foreground::run_foreground(
-                args,
+                *args,
                 cli.non_interactive,
                 &config,
                 &config_path,
@@ -650,7 +702,7 @@ pub fn run() -> i32 {
     }
 }
 
-fn stage3_preflight(
+fn preflight_command(
     command: Option<&Command>,
     config_path: &std::path::Path,
     json: bool,
@@ -668,8 +720,7 @@ fn stage3_preflight(
         exit_code
     };
     match command {
-        // FEAT-08b lifecycle commands are unavailable whatever the local
-        // configuration holds, so they are refused before it is read.
+        // Return the unavailable-operation error before a configuration error can mask it.
         Some(Command::Models {
             command:
                 command @ (ModelsCommand::Update(_)
@@ -774,6 +825,19 @@ fn stage3_preflight(
         Some(Command::Jobs {
             command: JobsCommand::List { .. } | JobsCommand::Show { .. },
         }) => None,
+        Some(Command::Jobs {
+            command: JobsCommand::Observation { job_id },
+        }) => {
+            if dissect3d_api::JobId::parse(job_id.clone()).is_err() {
+                return Some(failure(
+                    "jobs observation",
+                    "usage_error",
+                    "Job ID is invalid",
+                    2,
+                ));
+            }
+            None
+        }
         Some(Command::Jobs {
             command:
                 JobsCommand::Watch {
@@ -966,13 +1030,6 @@ fn run_discovery_command(
             error.exit_code
         }
     }
-}
-
-fn config_path(environment: &ConfigEnvironment) -> (PathBuf, bool) {
-    if let Some(path) = &environment.config_file {
-        return (path.clone(), true);
-    }
-    (default_config_path(environment), false)
 }
 
 fn run_config(

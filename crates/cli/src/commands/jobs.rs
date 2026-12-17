@@ -3,7 +3,8 @@
 use super::execution::{ExecutionMode, detect_mode, execution_client_error};
 use crate::args::JobsCommand;
 use crate::config::ConfigFile;
-use dissect3d_api::{ClientLimits, JobId, JobsQuery};
+use crate::output::CommandOutcome;
+use dissect3d_api::{ClientError, ClientLimits, ErrorCode, JobId, JobsQuery};
 use std::path::Path;
 
 pub(crate) fn inspect(
@@ -75,4 +76,47 @@ fn error(problem: dissect3d_api::ClientError) -> super::CommandError {
         context.accepted = None;
     }
     problem
+}
+
+pub(crate) fn observation(
+    job_id: String,
+    config: &ConfigFile,
+    path: &Path,
+    limits: ClientLimits,
+) -> Result<CommandOutcome, super::CommandError> {
+    let id =
+        JobId::parse(job_id).map_err(|_| super::execution::usage_error("Job ID is invalid"))?;
+    super::discovery::connected(config, path, limits, |client| {
+        let raw = super::tokio_runtime()
+            .block_on(client.execution_job_observation(&id))
+            .map_err(observation_client_error)?;
+        let summary = crate::output::attempt_observation_summary(&raw, id.as_str());
+        Ok(CommandOutcome::success_raw("jobs observation", raw)
+            .with_job_id(id.as_str())
+            .with_human_summary(summary))
+    })
+    .map_err(|error| match error.exit_code {
+        2 | 3 | 4 | 5 | 19 => error,
+        _ => super::CommandError {
+            exit_code: 19,
+            ..error
+        },
+    })
+}
+
+fn observation_client_error(problem: ClientError) -> super::CommandError {
+    let exit_code = match problem {
+        ClientError::Transport => 3,
+        ClientError::Rejected(ErrorCode::Unauthorized | ErrorCode::Forbidden) => 4,
+        ClientError::Incompatible
+        | ClientError::InvalidMaterial
+        | ClientError::Rejected(
+            ErrorCode::OperationUnavailable | ErrorCode::IncompatibleContract,
+        ) => 5,
+        _ => 19,
+    };
+    super::CommandError {
+        exit_code,
+        ..execution_client_error(problem)
+    }
 }

@@ -1,15 +1,12 @@
-//! WE-P02.1 (WE-005, CR-WK-01): the Darwin guardian's durable cleanup
-//! verdict through real processes. An "owner" process (this test binary,
-//! re-executed) launches a worker under the guardian with a verdict folder
-//! inside a test-owned root and is then killed, standing in for engine
-//! death. Restart evidence is `reconcile_survivors` followed by
-//! `confirm_guardian_verdict`. Native-only: cross-checking compiles this
-//! target empty. Evidence is the host it ran on.
+//! Verify durable cleanup verdicts from a real macOS guardian. The test
+//! binary re-executes as the owner and launches a worker with a verdict
+//! directory inside a test-owned root. The test kills the owner to simulate
+//! engine death, then runs `reconcile_survivors` and `confirm_guardian_verdict`.
 #![cfg_attr(
     target_os = "macos",
     expect(
         clippy::unwrap_used,
-        reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+        reason = "invalid fixtures or failed setup must fail the integration test"
     )
 )]
 #![cfg(target_os = "macos")]

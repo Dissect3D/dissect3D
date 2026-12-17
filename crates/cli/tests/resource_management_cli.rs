@@ -1,10 +1,8 @@
-//! FEAT-07a C-06 CLI surface: `models unload` and `auth authorize
-//! --resource-access` usage rules, plus the normal engine's refusal. The
-//! execution-host lifecycle (forbidden, reauthorize, unload, protected) is
-//! exercised outside-in by S-09.
+//! Usage rules for `models unload` and `auth authorize --resource-access`,
+//! plus the normal engine's refusal.
 #![expect(
     clippy::expect_used,
-    reason = "integration test harness; engineering.md Rule 9 allows expect in test setup"
+    reason = "missing test prerequisites must fail the integration harness"
 )]
 
 use serde_json::Value;

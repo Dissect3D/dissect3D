@@ -1,20 +1,20 @@
 {
-  "purpose": "Byte-protected integration tests. Never edit these files; add new coverage in new files (patompong-docs/docs/engineering.md rule 9, .gitattributes).",
+  "purpose": "Byte-protected test inputs. During implementation preserve each listed path and its recorded content. Add regression coverage in new files. See rule 5 in docs/engineering.md.",
   "provenance": {
-    "recorded_in": "patompong-docs git 9d49d00, tests/core-service/artifact-manifest.json (revision cs-g5-r1), group unchanged_existing_assertion_inputs, crates/ entries",
+    "recorded_in": "The 22 original integration-test pins were imported in public commit 0906740171782af3c274191c498230225d33fc11.",
     "revisions_applied": [
-      "tests/durable-submission/database-baseline-v1-r1.json",
-      "tests/worker-execution/revisions/we-rp-0.1/accepted-inventory.json"
+      "Durable-submission database baseline review",
+      "Worker-execution and result-publication inventory review"
     ],
     "revisions_changed_entries": 0,
-    "copied": "2026-11-26, copied from the record; not recomputed from the working tree",
+    "copied": "The original hashes were copied from the accepted record on 2026-11-26.",
     "additions": {
-      "crates/cli/src/commands/exit_rule_regressions.rs": "CR-CS-01 (CSD-05), accepted 2026-11-27; SHA-256 of the CRLF form of the bytes committed in cdba375, computed 2026-11-27"
+      "crates/cli/src/commands/exit_rule_regressions.rs": "CR-CS-01 (CSD-05), accepted 2026-11-27. The entry was added in fc6065111d23a26670c2d38971677e583e17d93f using the SHA-256 of the CRLF form of the regression source in cdba37569cb7f6fb81ed27e90eca4e8b01a1c577."
     },
     "revisions": {
       "codex-lint-guardrails": {
         "accepted": "2026-11-27, one-time change authorized by the maintainer",
-        "change": "each listed file gained exactly one inserted inner #![allow(clippy::..., reason = \"...\")] attribute naming only the lints it triggers; the reason keeps only matching clauses of \"integration test helpers; direct SQLite access plants or inspects store state for tests; engineering.md Rule 6 permits unwrap in test setup\" (the SQLite clause only where clippy::disallowed_methods is listed); no other bytes changed",
+        "change": "Public commit bc30d4fbfad4cc262cce63536c052d12d86b89c4 inserted one inner Clippy allow attribute per listed file and updated its pin. Each attribute records the applicable test-only rationale. The assertions were preserved.",
         "files": [
           "crates/cli/tests/core_service.rs",
           "crates/cli/tests/core_service_windows.rs",
@@ -32,7 +32,7 @@
       }
     }
   },
-  "line_endings": "SHA-256 of the CRLF bytes that .gitattributes (text eol=crlf) checks out on every OS",
+  "line_endings": "SHA-256 of CRLF bytes. The integration tests have CRLF checkout attributes. The CLI exit regression follows checkout settings. The verifier accepts an LF copy only if its CRLF form matches the recorded hash.",
   "files": {
     "crates/api/tests/decode.rs": "3eb6b3bfcd2c19ba877d9ac0da59465a62d9bcfeed3218eef75063bf296074b7",
     "crates/api/tests/discovery.rs": "9f21adde274f83137d4842af97fa038c6fe0d7574e94405642b313a4f3e3d7f1",

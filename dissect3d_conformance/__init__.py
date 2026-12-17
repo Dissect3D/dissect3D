@@ -1,4 +1,4 @@
-"""Dissect3D model conformance kit (FEAT-15 C-05).
+"""Dissect3D model conformance kit.
 
 Runs a support definition, runtime profile and Python adapter through the real
 test-support engine host, shared adapter host, public API and CLI enrollment,
@@ -7,7 +7,7 @@ passing report is conformance evidence for that exact configuration, not
 production support or hardware validation.
 """
 
-KIT_VERSION = "1.2"
+KIT_VERSION = "1.3"
 REPORT_VERSION = "1.0"
 CHECK_IDS = (
     "protocol_legality_and_wire_fixtures",

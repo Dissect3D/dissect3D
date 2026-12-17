@@ -1,8 +1,8 @@
-//! RP-P03/6: process death around each durable publication step.
+//! Process death around each durable publication step.
 //!
 //! The child is this test executable hosting the real Store and the real
-//! publication sequence (capture, validation, durable preparation, commit);
-//! no product host calls publication until WE-P06. It stops at one named
+//! publication sequence (capture, validation, durable preparation, commit).
+//! It stops at one named
 //! boundary, the parent SIGKILLs it, then reopens the Store exactly as restart
 //! does and checks the recovered facts against the on-disk bytes. Process
 //! death is one evidence class; injected faults and physical power loss are
@@ -11,7 +11,7 @@
     clippy::expect_used,
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 #![expect(
     clippy::disallowed_methods,

@@ -57,7 +57,8 @@ pub(super) fn read_only_view(file: &File, _index: usize) -> Result<(File, u64), 
     if unsafe { GetFileType(original) } != FILE_TYPE_DISK || !super::is_regular_file(original) {
         return Err(PlatformError::InvalidFile);
     }
-    // SAFETY: ReOpenFile returns a new non-inheritable handle or INVALID_HANDLE_VALUE.
+    // SAFETY: `file` keeps the original file handle live through ReOpenFile,
+    // which returns a separate handle on success.
     let reopened = unsafe { ReOpenFile(original, GENERIC_READ, FILE_SHARE_READ, 0) };
     if reopened == INVALID_HANDLE_VALUE || reopened.is_null() {
         return Err(PlatformError::InvalidFile);
@@ -118,6 +119,12 @@ impl Worker {
         let (to_worker, worker_commands) = pipe(true)?;
         let (from_worker, worker_reports) = pipe(false)?;
         let (diagnostics, worker_diagnostics) = pipe(false)?;
+        let (stdout, worker_stdout) = if command.split_diagnostics {
+            let (reader, writer) = pipe(false)?;
+            (Some(reader), Some(writer))
+        } else {
+            (None, None)
+        };
         let inputs = command.inputs;
         let mut inherited: Vec<HANDLE> = vec![
             worker_commands.as_raw_handle().cast(),
@@ -143,7 +150,19 @@ impl Worker {
             gate.iter()
                 .map(|gate| gate.as_raw_handle().cast::<std::ffi::c_void>()),
         );
+        let stdout_handle = worker_stdout
+            .as_ref()
+            .map_or(inherited[2], |pipe| pipe.as_raw_handle().cast());
+        if worker_stdout.is_some() {
+            inherited.push(stdout_handle);
+        }
 
+        // The attribute list borrows `jobs`. Declare its storage before the
+        // list guard so that early returns delete the list first.
+        #[cfg(feature = "native-test-hooks")]
+        let mut jobs = [raw];
+        #[cfg(not(feature = "native-test-hooks"))]
+        let jobs = [raw];
         let mut size = 0usize;
         // SAFETY: passing null queries the required attribute-list buffer size into `size`.
         unsafe {
@@ -198,20 +217,15 @@ impl Worker {
             {
                 return Err(PlatformError::Io);
             }
+            jobs[0] = duplicate;
             // SAFETY: `DuplicateHandle` succeeded and transferred a unique handle.
             Some(unsafe { OwnedHandle::from_raw_handle(duplicate.cast()) })
         } else {
             None
         };
-        #[cfg(feature = "native-test-hooks")]
-        let job_handle = assignment_copy
-            .as_ref()
-            .map_or(raw, |handle| handle.as_raw_handle().cast());
-        #[cfg(not(feature = "native-test-hooks"))]
-        let job_handle = raw;
-        let jobs = [job_handle];
-        // SAFETY: `attributes.0` is initialized and `jobs` lives past `CreateProcessW`
-        // and `DeleteProcThreadAttributeList`.
+        // SAFETY: `attributes.0` is initialized and `jobs` is a readable array
+        // of the passed size. Its storage outlives the guard, so the pointer
+        // remains valid until `DeleteProcThreadAttributeList` on every exit.
         if unsafe {
             UpdateProcThreadAttribute(
                 attributes.0,
@@ -240,9 +254,10 @@ impl Worker {
         #[cfg(feature = "native-test-hooks")]
         drop(assignment_copy);
         // Inherit only the listed pipes, inputs, optional verified adapter
-        // source and optional start gate (WC-001, WE-004).
-        // SAFETY: `attributes.0` is initialized and `inherited` lives past `CreateProcessW`
-        // and `DeleteProcThreadAttributeList`.
+        // source and optional start gate.
+        // SAFETY: `attributes.0` is initialized. The `inherited` buffer
+        // stays allocated and unchanged until after the list is deleted,
+        // and its handle owners stay live through CreateProcessW.
         if unsafe {
             UpdateProcThreadAttribute(
                 attributes.0,
@@ -303,10 +318,10 @@ impl Worker {
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of_val(&startup) as u32;
         startup.lpAttributeList = attributes.0;
-        // No stdin; stdout and stderr go only to the diagnostics pipe.
+        // No stdin. Only explicitly inherited diagnostics handles serve stdio.
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = std::ptr::null_mut();
-        startup.StartupInfo.hStdOutput = inherited[2];
+        startup.StartupInfo.hStdOutput = stdout_handle;
         startup.StartupInfo.hStdError = inherited[2];
         let mut process = PROCESS_INFORMATION::default();
         #[cfg(feature = "native-test-hooks")]
@@ -323,9 +338,10 @@ impl Worker {
         // Inheritance is limited to the explicit handle list above. Atomic
         // job-list assignment precedes any user instruction; suspended launch
         // is an additional ownership gate.
-        // SAFETY: `application`, `arguments`, and `environment` are NUL-terminated
-        // UTF-16 buffers, `startup` carries the initialized attribute list, and
-        // `process` is a writable `PROCESS_INFORMATION` out-parameter.
+        // SAFETY: the path and writable command line end in NUL and the
+        // UTF-16 environment block ends in two NULs. `startup` is a full
+        // STARTUPINFOEXW with a live attribute list; the inherited handles
+        // are live and marked inheritable. `process` is writable output.
         let created = unsafe {
             CreateProcessW(
                 application.as_ptr(),
@@ -348,6 +364,7 @@ impl Worker {
             worker_commands,
             worker_reports,
             worker_diagnostics,
+            worker_stdout,
             inputs,
             gate,
             adapter_source,
@@ -400,6 +417,7 @@ impl Worker {
             to_worker: File::from(to_worker),
             from_worker: File::from(from_worker),
             diagnostics: File::from(diagnostics),
+            stdout: stdout.map(File::from),
         };
         Ok((worker, identity, None, channels))
     }

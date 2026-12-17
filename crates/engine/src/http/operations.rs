@@ -1,8 +1,6 @@
-//! `POST /v1/operations`, `GET /v1/operations` and `GET /v1/operations/{id}`:
-//! `engine.shutdown`, `models.unload` (FEAT-07a C-03) and the FEAT-08a
-//! preparation and verification kinds (CR-OP-02). Each kind's exact grant is
-//! checked after strict decoding; any other kind keeps the `engine.shutdown`
-//! path unchanged, and the `FEAT-08b` lifecycle kinds are unavailable.
+//! Create, list and inspect operations under `/v1/operations`.
+//! The create route checks the grant for the requested operation kind.
+//! Replacement, repair and removal are unavailable.
 use super::access::{
     discovery_error_response, error_response, exact_single_header, extract_acquisition_auth,
 };
@@ -52,7 +50,7 @@ async fn unload(
             false,
         );
     };
-    // C-03: the per-kind grant is checked after the strict decode.
+    // The per-kind grant is checked after the strict decode.
     let request: ModelsUnloadRequest = match decode_json(body) {
         Ok(request) => request,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
@@ -361,7 +359,7 @@ pub(super) async fn operation_create(
             return preparation(&state, authorized, key, acquisition, &body).await;
         }
         if DEFERRED_KINDS.contains(&kind) {
-            // FEAT-08b owns replacement, repair and removal.
+            // Replacement, repair and removal are reserved lifecycle kinds.
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::OperationUnavailable,
@@ -443,8 +441,8 @@ pub(super) async fn operation_create(
         .into_response()
 }
 
-/// The single C-07 gate status mapping (CT-ACCESS): an invalid declaration is
-/// `422`, a missing grant `403`, and every other tier `409`.
+/// Admission refusals map invalid declarations to `422`, missing grants to
+/// `403`, and all other tiers to `409`.
 pub(super) const fn gate_status(gate: crate::preparation::gate::GateError) -> StatusCode {
     use crate::preparation::gate::GateError;
     match gate {

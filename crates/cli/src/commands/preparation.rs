@@ -1,6 +1,5 @@
-//! FEAT-08a preparation surface (C-06, C-08): `models|runtimes prepare|verify`,
-//! `operations list|show|watch`, `auth authorize --preparation-access` and the
-//! deferred `FEAT-08b` lifecycle commands.
+//! Model and runtime `prepare` and `verify` commands, `operations list|show|watch`,
+//! `auth authorize --preparation-access`, and unavailable lifecycle commands.
 //!
 //! The CLI only asks the engine. Accepted operations are engine-owned: leaving
 //! observation (detach, timeout, a closed terminal) never stops them, and no
@@ -42,7 +41,7 @@ pub(crate) struct PreparationRequest {
     pub(crate) credentials: Option<AcquisitionCredentialArgs>,
 }
 
-/// `models|runtimes update|repair|remove`: deferred to `FEAT-08b`.
+/// Return the unavailable-command error for `models|runtimes update|repair|remove`.
 pub(crate) fn deferred_lifecycle() -> CommandError {
     failure(
         "operation_unavailable",
@@ -52,7 +51,7 @@ pub(crate) fn deferred_lifecycle() -> CommandError {
 }
 
 // ---------------------------------------------------------------------------
-// Acquisition credentials (C-06)
+// Acquisition credentials
 // ---------------------------------------------------------------------------
 
 /// Read the acquisition secret before any engine contact. Every refusal is a
@@ -124,10 +123,9 @@ fn secret_file_error(error: SecretFileError) -> CommandError {
     failure(category, message, 6)
 }
 
-/// The upstream provider a credential is scoped to. The CLI never takes it
-/// from the command line: it is the single provider of the target's
-/// token-gated assets (CT-CATALOG `CR-CAT-04`: an asset entry carries
-/// `provider_id` beside `access_prerequisite: "none" | "token_required"`).
+/// Read distinct token providers from the target's declared assets so the CLI
+/// can scope credentials to the declaration. Each token-gated asset carries
+/// `provider_id` alongside `access_prerequisite: "token_required"`.
 pub(crate) fn declared_token_providers(declaration: &serde_json::Value) -> Vec<String> {
     fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
         match value {
@@ -553,7 +551,7 @@ pub(crate) fn map_scope_failure(failure: ScopeAuthorizationFailure) -> CommandEr
 }
 
 // ---------------------------------------------------------------------------
-// Error mapping (CT-CLI-SURFACE §4, plan T-04)
+// Preparation command error mapping
 // ---------------------------------------------------------------------------
 
 /// Every engine rejection a preparation or operations command can see, mapped

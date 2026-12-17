@@ -1,5 +1,5 @@
 //! Native confinement, private staging, and atomic no-replace installation
-//! tests for `ClientOutputDirectory` (`RP-P05`, `RP-S13`, `RP-S14`).
+//! tests for `ClientOutputDirectory`.
 
 use dissect3d_platform::{ClientOutputDirectory, ClientOutputError, OutputFilename};
 use std::fs;

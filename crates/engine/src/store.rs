@@ -5,6 +5,7 @@
 //! ordering is explicit and overload is returned as `Busy` instead of growing
 //! unbounded work in memory.
 
+use crate::domain::equivalence::SubmittedJobRequest;
 use crate::{AuthContext, CorePolicy, VerifiedEnrollment, credentials::GrantPolicy};
 use dissect3d_api::{
     ClientId, EnrollmentReceipt, IdempotencyKey, InstallationId, InstanceId, OperationId,
@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use submission::AdmissionCandidate;
 
 const WAITING: u8 = 0;
 const STARTED: u8 = 1;
@@ -77,11 +79,12 @@ pub(crate) mod admission;
     not(all(test, feature = "test-support")),
     expect(
         dead_code,
-        reason = "FEAT-07b T-04/T-05/T-06 wire dispatch evidence, recovery and unload"
+        reason = "Allocation records serve worker dispatch, recovery and unload"
     )
 )]
 pub(crate) mod allocations;
 pub(crate) mod jobs;
+mod qualification_observations;
 pub(crate) mod retry;
 pub(crate) mod submission;
 
@@ -89,7 +92,7 @@ pub(crate) mod submission;
     not(all(test, feature = "test-support")),
     expect(
         dead_code,
-        reason = "WE-P04/07 report attempt cleanup through this seam; dispatch stays inactive"
+        reason = "Supervision and restart recovery record attempt cleanup"
     )
 )]
 pub(crate) mod cleanup;
@@ -97,48 +100,47 @@ pub(crate) mod cleanup;
     not(all(test, feature = "test-support")),
     expect(
         dead_code,
-        reason = "WE-P04/06 integrate the private lifecycle seam; dispatch stays inactive"
+        reason = "The execution controller drives the attempt lifecycle"
     )
 )]
 pub(crate) mod execution;
 #[cfg_attr(
     not(all(test, feature = "test-support")),
-    expect(dead_code, reason = "WE-P06 owns public execution read activation")
+    expect(
+        dead_code,
+        reason = "Execution job reads require an execution-enabled host"
+    )
 )]
 mod execution_reads;
 mod execution_schema;
 #[cfg_attr(
     not(all(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "WE-P04/06 compose supervised finalization; dispatch stays inactive"
-    )
+    expect(dead_code, reason = "Worker supervision drives attempt finalization")
 )]
 pub(crate) mod finalize;
 #[cfg_attr(
     not(all(test, feature = "test-support")),
     expect(
         dead_code,
-        reason = "WE-P06 composes the supervisor's launch ledger; dispatch stays inactive"
+        reason = "The supervisor records the launch identity before releasing the worker"
     )
 )]
 pub(crate) mod launch_identity;
 pub(crate) mod operations;
 pub(crate) mod reauthorization;
 pub(crate) mod unload_release;
-// WE-P07/4 restart reconciliation reads; only the execution host uses them.
-
+// The execution controller reads these records during restart recovery.
 pub(crate) mod recovery;
 #[expect(
     dead_code,
-    reason = "RP-P03/RP-P04/WE-P06 compose result metadata; publication stays inactive"
+    reason = "Publication manages allocations and storage charges through the Store"
 )]
 pub(crate) mod results;
 #[cfg_attr(
     not(all(test, feature = "test-support")),
     expect(
         dead_code,
-        reason = "WE-P06 drives the publication commit; publication stays inactive"
+        reason = "A validated attempt publication drives this commit"
     )
 )]
 pub(crate) mod results_commit;
@@ -152,6 +154,8 @@ mod credentials;
 mod ids;
 mod preflight;
 pub(crate) mod preparation;
+#[cfg(test)]
+mod preparation_v3_tests;
 mod schema;
 mod shutdown;
 use actor::*;
@@ -162,7 +166,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4442;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;
@@ -341,7 +345,7 @@ impl Store {
         not(test),
         expect(
             dead_code,
-            reason = "HTTP reads operations through show_maintenance_operation (FEAT-07a C-03)"
+            reason = "HTTP reads operations through show_maintenance_operation"
         )
     )]
     pub(crate) fn show_operation(
@@ -436,12 +440,7 @@ impl Store {
         key: IdempotencyKey,
         request: dissect3d_api::JobRequest,
     ) -> Result<Option<dissect3d_api::AcceptanceReceipt>, crate::domain::SubmissionError> {
-        self.prepare_submission(
-            auth,
-            key,
-            crate::submission::equivalence::SubmittedJobRequest::Legacy(request),
-            None,
-        )
+        self.prepare_submission(auth, key, SubmittedJobRequest::Legacy(request), None)
     }
 
     pub(crate) fn accept_job(
@@ -449,12 +448,12 @@ impl Store {
         auth: AuthContext,
         key: IdempotencyKey,
         request: dissect3d_api::JobRequest,
-        candidate: crate::submission::admission::AdmissionCandidate,
+        candidate: AdmissionCandidate,
     ) -> Result<dissect3d_api::AcceptanceReceipt, crate::domain::SubmissionError> {
         self.prepare_submission(
             auth,
             key,
-            crate::submission::equivalence::SubmittedJobRequest::Legacy(request),
+            SubmittedJobRequest::Legacy(request),
             Some(candidate),
         )?
         .ok_or_else(|| dissect3d_api::ErrorCode::StoreUnavailable.into())
@@ -469,19 +468,14 @@ impl Store {
         dissect3d_api::encode_execution_request(&request).map_err(|_| {
             crate::domain::SubmissionError::from(dissect3d_api::ErrorCode::InvalidRequest)
         })?;
-        self.prepare_submission(
-            auth,
-            key,
-            crate::submission::equivalence::SubmittedJobRequest::Execution(request),
-            None,
-        )
+        self.prepare_submission(auth, key, SubmittedJobRequest::Execution(request), None)
     }
     pub(crate) fn accept_execution_job(
         &self,
         auth: AuthContext,
         key: IdempotencyKey,
         request: dissect3d_api::ExecutionJobRequest,
-        candidate: crate::submission::admission::AdmissionCandidate,
+        candidate: AdmissionCandidate,
     ) -> Result<dissect3d_api::AcceptanceReceipt, crate::domain::SubmissionError> {
         dissect3d_api::encode_execution_request(&request).map_err(|_| {
             crate::domain::SubmissionError::from(dissect3d_api::ErrorCode::InvalidRequest)
@@ -489,7 +483,7 @@ impl Store {
         self.prepare_submission(
             auth,
             key,
-            crate::submission::equivalence::SubmittedJobRequest::Execution(request),
+            SubmittedJobRequest::Execution(request),
             Some(candidate),
         )?
         .ok_or_else(|| dissect3d_api::ErrorCode::StoreUnavailable.into())
@@ -514,32 +508,18 @@ impl Store {
         auth: AuthContext,
         key: IdempotencyKey,
         request: dissect3d_api::JobRequest,
-        candidate: crate::submission::admission::AdmissionCandidate,
+        candidate: AdmissionCandidate,
     ) {
-        let request = crate::submission::equivalence::SubmittedJobRequest::Legacy(request);
+        let request = SubmittedJobRequest::Legacy(request);
         let state = self
             .request(|reply| {
                 Command::ReadSubmission(auth.clone(), key.clone(), request.clone(), reply)
             })
             .unwrap();
-        let prepared = submission::prepare(
-            &self.preparation_root,
-            &auth,
-            &key,
-            &request,
-            Some(&candidate),
-            state,
-        );
+        let commit = submission::prepare(&self.preparation_root, Some(Arc::new(candidate)), state);
         let (reply, receiver) = mpsc::sync_channel(1);
         self.sender
-            .send(Command::FinishSubmission(
-                auth,
-                key,
-                request,
-                Some(Arc::new(candidate)),
-                Box::new(prepared),
-                reply,
-            ))
+            .send(Command::CommitSubmission(Box::new(commit), reply))
             .ok()
             .unwrap();
         drop(receiver);
@@ -549,8 +529,8 @@ impl Store {
         &self,
         auth: AuthContext,
         key: IdempotencyKey,
-        request: crate::submission::equivalence::SubmittedJobRequest,
-        candidate: Option<crate::submission::admission::AdmissionCandidate>,
+        request: SubmittedJobRequest,
+        candidate: Option<AdmissionCandidate>,
     ) -> Result<Option<dissect3d_api::AcceptanceReceipt>, crate::domain::SubmissionError> {
         // Candidate ownership must survive stale preparation. A finish command
         // borrows it through an Arc, including after its reply is abandoned.
@@ -561,33 +541,16 @@ impl Store {
                     Command::ReadSubmission(auth.clone(), key.clone(), request.clone(), reply)
                 })
             },
-            |state| {
-                submission::prepare(
-                    &self.preparation_root,
-                    &auth,
-                    &key,
-                    &request,
-                    candidate.as_deref(),
-                    state,
-                )
-            },
-            |prepared| {
-                self.request(|reply| {
-                    Command::FinishSubmission(
-                        auth.clone(),
-                        key.clone(),
-                        request.clone(),
-                        candidate.clone(),
-                        Box::new(prepared),
-                        reply,
-                    )
-                })
+            |state| submission::prepare(&self.preparation_root, candidate.clone(), state),
+            |commit| {
+                self.request(|reply| Command::CommitSubmission(Box::new(commit), reply))
+                    .map(submission::CommitOutcome::into_settled_receipt)
             },
         )
     }
 
-    /// WE-003 exact linked retry of a terminal source this client created.
-    /// WE-P06 owns the public route; dispatch of the new job stays inactive.
+    /// Accept an exact, linked retry of a terminal job this client created.
+    /// The Store queues the retry. The execution controller owns dispatch.
     pub(crate) fn retry_job(
         &self,
         auth: AuthContext,

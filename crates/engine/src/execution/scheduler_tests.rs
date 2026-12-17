@@ -1,4 +1,4 @@
-//! WE-P06/1 dispatch-turn decisions against a scripted Store. The real Store
+//! Dispatch-turn decisions against a scripted Store. The real Store
 //! transaction (atomic reservation, cancel-before-dispatch, duplicates) is
 //! exercised in `store/dispatch_turn_tests.rs`.
 use super::scheduler::{DispatchStore, Eligibility, dispatch_turn, queued_blockers};
@@ -33,6 +33,7 @@ fn record(request: &DispatchRequest) -> DispatchRecord {
         timeout_ms: None,
         timing: Arc::new(AttemptTiming::for_validation_test()),
         allocation: None,
+        readiness_witness: None,
     }
 }
 
@@ -276,7 +277,7 @@ fn a_job_with_an_input_integrity_fault_is_blocked_without_asking_or_reserving() 
     assert_eq!(store.dispatched_jobs(), vec![job(2)]);
 }
 
-/// Regression (WE-P06/1 QA): a COMMIT that landed but reported an error is
+/// A COMMIT that landed but reported an error is
 /// not in the Store's live set, so the replay answers Conflict (or Busy while
 /// stopping). That must stay uncertain, never "changed, skip".
 #[test]
@@ -316,9 +317,18 @@ fn the_blocker_scan_reports_every_blocked_queued_job_and_reserves_nothing() {
     assert_eq!(
         blocked,
         vec![
-            (job(3), "storage_integrity_fault"),
-            (job(5), "profile_not_executable"),
-            (job(38), "profile_not_executable"),
+            (
+                job(3),
+                super::scheduler::QueuedBlocker::Eligibility("storage_integrity_fault")
+            ),
+            (
+                job(5),
+                super::scheduler::QueuedBlocker::Eligibility("profile_not_executable")
+            ),
+            (
+                job(38),
+                super::scheduler::QueuedBlocker::Eligibility("profile_not_executable")
+            ),
         ]
     );
     assert!(

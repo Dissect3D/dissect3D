@@ -1,4 +1,4 @@
-//! Supervised worker execution (WE-P04, WE-P06). Prepared catalog selections
+//! Supervised worker execution. Prepared catalog selections
 //! can dispatch through the controller. The empty normal catalog stays idle.
 //!
 //! `legality` is the pure session state machine, `progress` the pure
@@ -11,27 +11,24 @@
 //! finalization lives in `store::finalize`.
 pub(crate) mod attempt_files;
 pub(crate) mod control;
-pub(crate) mod controller;
 pub(crate) mod holds;
 pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
-// FEAT-06a S-16 inventory refresh request; only the polling-contract host.
+// Inventory refresh request for the polling-contract host.
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_refresh;
-// FEAT-06a S-17 receipt and worker gates; only the native witness host.
+// Receipt and worker gates for the native witness host.
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_receipt_fixture;
 pub(crate) mod production_source;
-pub(crate) mod progress;
 pub(crate) mod reclamation;
 pub(crate) mod recovery;
 pub(crate) mod scheduler;
 pub(crate) mod shutdown;
-mod stops;
-pub(crate) mod supervisor;
 pub(crate) mod types;
 pub(crate) mod unload;
+pub(crate) use crate::supervision::{controller, progress, supervisor};
 
 #[cfg(test)]
 #[path = "execution/fake_worker.rs"]
@@ -51,3 +48,6 @@ mod scheduler_tests;
 #[cfg(test)]
 #[path = "execution/supervisor_tests.rs"]
 pub(crate) mod supervisor_tests;
+#[cfg(test)]
+#[path = "execution/worker_resolution_pair_tests.rs"]
+mod worker_resolution_pair_tests;

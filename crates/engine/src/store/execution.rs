@@ -1,7 +1,9 @@
 //! Store-owned execution transactions. No scheduler or public activation lives here.
+use super::qualification_observations as qualification;
 use super::*;
+use crate::domain::attempt_outcome::StopIntent;
 use dissect3d_api::JobId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// This clock is never serialized or reconstructed after restart.
 #[derive(Debug)]
@@ -78,6 +80,7 @@ pub(crate) struct DispatchRecord {
     pub(crate) timing: Arc<AttemptTiming>,
     /// The evidence-backed grant, when dispatch carried fresh evidence.
     pub(crate) allocation: Option<super::allocations::AllocationGrant>,
+    pub(crate) readiness_witness: Option<Arc<crate::domain::preparation::DispatchReadinessWitness>>,
 }
 /// One queued job as the dispatcher sees it, in acceptance order. Reading it
 /// reserves nothing; the dispatch transaction rechecks everything.
@@ -95,28 +98,41 @@ pub(crate) struct QueuedCandidate {
 pub(crate) const CANDIDATE_PAGE: usize = 32;
 
 #[derive(Default)]
-pub(super) struct LiveAttempts(
-    HashMap<String, DispatchRecord>,
+pub(crate) struct DeviceReservationFacts {
+    pub(crate) held_keys: HashSet<String>,
+    pub(crate) ready_checks: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct LiveAttempts {
+    records: HashMap<String, DispatchRecord>,
     /// Test-only stand-in for a slow success COMMIT: entered, then release.
     #[cfg(test)]
-    Option<(SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
-);
+    hold_commit: Option<(SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+    pub(super) qualification: qualification::QualificationObservations,
+}
 
 pub(super) enum ExecutionCommand {
     Dispatch(
         DispatchRequest,
         SyncSender<Result<DispatchRecord, CoreError>>,
     ),
-    /// Dispatch with fresh device evidence (FEAT-07b CR-RM-01).
+    /// Dispatch with fresh device evidence.
     DispatchWithEvidence(
         DispatchRequest,
         Box<super::allocations::DispatchEvidence>,
         SyncSender<Result<DispatchRecord, CoreError>>,
     ),
+    DispatchManaged(
+        DispatchRequest,
+        Option<Box<super::allocations::DispatchEvidence>>,
+        Arc<crate::domain::preparation::DispatchReadinessWitness>,
+        SyncSender<Result<DispatchRecord, CoreError>>,
+    ),
     Timing(String, SyncSender<Result<Arc<AttemptTiming>, CoreError>>),
     StopIntent(
         super::cleanup::AttemptRef,
-        SyncSender<Result<crate::execution::types::StopIntent, CoreError>>,
+        SyncSender<Result<StopIntent, CoreError>>,
     ),
     Cancel(
         AuthContext,
@@ -139,6 +155,12 @@ pub(super) enum ExecutionCommand {
         super::launch_identity::LaunchRecord,
         SyncSender<Result<(), CoreError>>,
     ),
+    StageQualification(
+        super::launch_identity::LaunchRecord,
+        Box<crate::domain::qualification_observation::CollectedObservation>,
+        SyncSender<Result<(), CoreError>>,
+    ),
+    ReadQualification(AuthContext, JobId, SyncSender<Result<Vec<u8>, CoreError>>),
     CommitPublication(
         Box<super::results_commit::PublicationCommit>,
         SyncSender<Result<super::results_commit::CommitOutcome, CoreError>>,
@@ -148,7 +170,12 @@ pub(super) enum ExecutionCommand {
         usize,
         SyncSender<Result<Vec<QueuedCandidate>, CoreError>>,
     ),
-    /// Earlier instances' attempts with unconfirmed cleanup (WE-P07/4).
+    DeviceReservationFacts(
+        HashSet<String>,
+        HashSet<String>,
+        SyncSender<Result<DeviceReservationFacts, CoreError>>,
+    ),
+    /// Earlier instances' attempts with unconfirmed cleanup.
     Recovery(
         Option<super::recovery::RecoveryCursor>,
         SyncSender<Result<Vec<super::recovery::RecoveryCandidate>, CoreError>>,
@@ -158,8 +185,8 @@ pub(super) enum ExecutionCommand {
     HoldNextCommit(SyncSender<()>, std::sync::mpsc::Receiver<()>),
 }
 impl Store {
-    // WE-P04/06 must supply fresh readiness, input-integrity and eligibility checks
-    // before using this private seam. No current service calls it.
+    // The scheduler checks readiness, input integrity and eligibility before
+    // dispatch. Use dispatch_attempt_with_evidence for a discrete device.
     pub(crate) fn dispatch_attempt(
         &self,
         request: DispatchRequest,
@@ -167,7 +194,7 @@ impl Store {
         request.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::Dispatch(request, reply)))
     }
-    /// Dispatch with a fresh sample of one requested device (CR-RM-01). The
+    /// Dispatch with a fresh sample of one requested device. The
     /// attempt, its reservations and the allocation commit together; the
     /// record's `resources` keep their public-safe IDs.
     pub(crate) fn dispatch_attempt_with_evidence(
@@ -181,6 +208,20 @@ impl Store {
                 request,
                 Box::new(evidence),
                 reply,
+            ))
+        })
+    }
+
+    pub(crate) fn dispatch_managed_attempt(
+        &self,
+        request: DispatchRequest,
+        evidence: Option<Box<super::allocations::DispatchEvidence>>,
+        witness: Arc<crate::domain::preparation::DispatchReadinessWitness>,
+    ) -> Result<DispatchRecord, CoreError> {
+        request.validate()?;
+        self.request(|reply| {
+            Command::Execution(ExecutionCommand::DispatchManaged(
+                request, evidence, witness, reply,
             ))
         })
     }
@@ -204,13 +245,32 @@ impl Store {
             Command::Execution(ExecutionCommand::Candidates(after_sequence, limit, reply))
         })
     }
+    /// Verify selected holds and immutable readiness in one read-only actor turn.
+    pub(crate) fn device_reservation_facts(
+        &self,
+        keys: HashSet<String>,
+        checks: HashSet<String>,
+    ) -> Result<DeviceReservationFacts, CoreError> {
+        let max = usize::from(super::jobs::MAX_JOB_PAGE);
+        if keys.len() > max
+            || checks.len() > max
+            || keys.iter().chain(&checks).any(|value| value.len() > 128)
+        {
+            return Err(CoreError::Conflict);
+        }
+        self.request(|reply| {
+            Command::Execution(ExecutionCommand::DeviceReservationFacts(
+                keys, checks, reply,
+            ))
+        })
+    }
     /// The committed stop intent of this instance's running attempt: a
     /// durable user cancellation reads as `UserCancel`. Terminal or foreign
     /// attempts are `Conflict`.
     pub(crate) fn attempt_stop_intent(
         &self,
         attempt: super::cleanup::AttemptRef,
-    ) -> Result<crate::execution::types::StopIntent, CoreError> {
+    ) -> Result<StopIntent, CoreError> {
         attempt.validate()?;
         self.request(|reply| Command::Execution(ExecutionCommand::StopIntent(attempt, reply)))
     }
@@ -227,20 +287,28 @@ impl Store {
 impl LiveAttempts {
     /// Drop a finished attempt's live record; only confirmed cleanup calls this.
     pub(super) fn forget(&mut self, attempt_id: &str) {
-        self.0.remove(attempt_id);
+        self.records.remove(attempt_id);
     }
     /// Whether this running instance dispatched the attempt and still owns it.
     pub(super) fn contains(&self, attempt_id: &str) -> bool {
-        self.0.contains_key(attempt_id)
+        self.records.contains_key(attempt_id)
+    }
+    pub(super) fn readiness_witness(
+        &self,
+        attempt_id: &str,
+    ) -> Option<&crate::domain::preparation::DispatchReadinessWitness> {
+        self.records.get(attempt_id)?.readiness_witness.as_deref()
     }
     /// The Store-owned clock registered at this attempt's dispatch.
     pub(super) fn timing(&self, attempt_id: &str) -> Option<Arc<AttemptTiming>> {
-        self.0.get(attempt_id).map(|record| record.timing.clone())
+        self.records
+            .get(attempt_id)
+            .map(|record| record.timing.clone())
     }
     /// Test-only: stall here, as a COMMIT that started in time but is slow.
     #[cfg(test)]
     pub(super) fn hold_commit(&mut self) {
-        if let Some((entered, release)) = self.1.take() {
+        if let Some((entered, release)) = self.hold_commit.take() {
             let _ = entered.send(());
             let _ = release.recv_timeout(Duration::from_secs(5));
         }
@@ -255,7 +323,7 @@ impl LiveAttempts {
         match command {
             #[cfg(test)]
             ExecutionCommand::HoldNextCommit(entered, release) => {
-                self.1 = Some((entered, release));
+                self.hold_commit = Some((entered, release));
             }
             ExecutionCommand::Dispatch(request, reply) => {
                 let result = if stopping {
@@ -267,8 +335,20 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             ExecutionCommand::DispatchWithEvidence(request, evidence, reply) => {
-                let result = dispatch_with(connection, self, request, Some(&evidence), stopping);
+                let result =
+                    dispatch_with(connection, self, request, Some(&evidence), None, stopping);
                 // Receiver loss cannot remove the committed attempt or its clock.
+                let _ = reply.send(result);
+            }
+            ExecutionCommand::DispatchManaged(request, evidence, witness, reply) => {
+                let result = dispatch_with(
+                    connection,
+                    self,
+                    request,
+                    evidence.as_deref(),
+                    Some(witness),
+                    stopping,
+                );
                 let _ = reply.send(result);
             }
             ExecutionCommand::Cancel(auth, job, reply) => {
@@ -280,19 +360,27 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             // Cleanup facts are recorded even while stopping: shutdown and
-            // recovery must be able to establish them (WE-005).
+            // recovery must be able to establish them.
             ExecutionCommand::Cleanup(report, reply) => {
+                let attempt = report.attempt.clone();
                 let result = if stopping && deadline.is_some() {
                     Err(CoreError::Busy)
                 } else {
                     super::cleanup::record_cleanup(connection, self, report, deadline)
                 };
+                if matches!(result, Err(CoreError::StoreUnavailable)) {
+                    self.qualification.discard(&attempt);
+                }
                 let _ = reply.send(result);
             }
             // Shutdown records `interrupted` outcomes, so finalization also
-            // runs while stopping (WE-005).
+            // runs while stopping.
             ExecutionCommand::Finalize(finalization, reply) => {
+                let attempt = finalization.attempt.clone();
                 let result = super::finalize::finalize(connection, self, finalization);
+                if matches!(result, Err(CoreError::StoreUnavailable)) {
+                    self.qualification.discard(&attempt);
+                }
                 let _ = reply.send(result);
             }
             ExecutionCommand::Observe(observation, reply) => {
@@ -304,20 +392,41 @@ impl LiveAttempts {
                 let _ = reply.send(result);
             }
             // A launch that completes during shutdown is still recorded, so
-            // restart recovery can identify the worker (WE-005).
+            // restart recovery can identify the worker.
             ExecutionCommand::Launch(record, reply) => {
                 let result = super::launch_identity::record_launch(connection, self, record);
                 let _ = reply.send(result);
             }
+            ExecutionCommand::StageQualification(launch, observation, reply) => {
+                let _ = reply.send(qualification::stage(
+                    connection,
+                    self,
+                    launch,
+                    *observation,
+                    deadline,
+                ));
+            }
+            ExecutionCommand::ReadQualification(auth, job, reply) => {
+                let result = super::execution_reads::observation_scope(connection, &auth, &job)
+                    .map(|(state, attempt)| self.qualification.read(&state, attempt.as_deref()));
+                let _ = reply.send(result);
+            }
             // The shutdown barrier refuses inside the transaction, so its
-            // ordering against publication is decided by the actor (RP-P03/1).
+            // ordering against publication is decided by the actor.
             ExecutionCommand::CommitPublication(commit, reply) => {
+                let attempt = commit.attempt.clone();
                 let result =
                     super::results_commit::commit_publication(connection, self, *commit, stopping);
+                if matches!(result, Err(CoreError::StoreUnavailable)) {
+                    self.qualification.discard(&attempt);
+                }
                 let _ = reply.send(result);
             }
             ExecutionCommand::Candidates(after, limit, reply) => {
                 let _ = reply.send(queued_candidates(connection, after, limit));
+            }
+            ExecutionCommand::DeviceReservationFacts(keys, checks, reply) => {
+                let _ = reply.send(device_reservation_facts(connection, &keys, &checks));
             }
             ExecutionCommand::Recovery(after, reply) => {
                 let _ = reply.send(super::recovery::candidates(connection, after.as_ref()));
@@ -332,7 +441,7 @@ impl LiveAttempts {
             }
             ExecutionCommand::Timing(id, reply) => {
                 let _ = reply.send(
-                    self.0
+                    self.records
                         .get(&id)
                         .map(|r| r.timing.clone())
                         .ok_or(CoreError::NotFound),
@@ -344,8 +453,7 @@ impl LiveAttempts {
 fn stop_intent(
     connection: &Connection,
     attempt: &super::cleanup::AttemptRef,
-) -> Result<crate::execution::types::StopIntent, CoreError> {
-    use crate::execution::types::StopIntent;
+) -> Result<StopIntent, CoreError> {
     let facts: Option<(String, String)> = sql(connection
         .query_row(
             "SELECT e.state,e.phase FROM job_execution e JOIN job_attempts a USING(job_id)
@@ -400,12 +508,53 @@ fn queued_candidates(
     }
     Ok(candidates)
 }
+
+fn device_reservation_facts(
+    db: &Connection,
+    keys: &HashSet<String>,
+    checks: &HashSet<String>,
+) -> Result<DeviceReservationFacts, CoreError> {
+    let keys = serde_json::to_string(keys).map_err(|_| CoreError::Conflict)?;
+    let checks = serde_json::to_string(checks).map_err(|_| CoreError::Conflict)?;
+    // Readiness rows are immutable. The scan validated the exact admitted check;
+    // it is current only while it remains the newest for its active installation.
+    let mut statement = sql(db.prepare(
+        "SELECT 0, requested.value FROM json_each(?1) AS requested
+         WHERE EXISTS(SELECT 1 FROM accelerator_allocations
+                      WHERE device_key=requested.value AND state<>'released')
+            OR EXISTS(SELECT 1 FROM resource_reservations
+                      WHERE resource_id=requested.value AND released=0)
+         UNION ALL
+         SELECT 1, admitted.check_id FROM json_each(?2) AS requested
+         JOIN readiness_records admitted ON admitted.check_id=requested.value
+         JOIN prepared_realizations realization USING (realization_id)
+         JOIN active_installations active USING (target_kind,target_id,realization_id)
+         WHERE admitted.sequence=(
+             SELECT current.sequence FROM readiness_records AS current
+             WHERE current.configuration_id=admitted.configuration_id
+             ORDER BY current.sequence DESC LIMIT 1
+         )",
+    ))?;
+    let rows = sql(statement.query_map([keys, checks], |row| {
+        Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))
+    }))?;
+    let mut facts = DeviceReservationFacts::default();
+    for row in rows {
+        let (readiness, value) = sql(row)?;
+        if readiness {
+            facts.ready_checks.insert(value);
+        } else {
+            facts.held_keys.insert(value);
+        }
+    }
+    Ok(facts)
+}
 pub(super) fn dispatch(
     db: &mut Connection,
     live: &mut LiveAttempts,
     request: DispatchRequest,
 ) -> Result<DispatchRecord, CoreError> {
-    dispatch_with(db, live, request, None, false)
+    dispatch_with(db, live, request, None, None, false)
 }
 /// One transaction for the attempt, its reservations and any allocation.
 pub(super) fn dispatch_with(
@@ -413,6 +562,7 @@ pub(super) fn dispatch_with(
     live: &mut LiveAttempts,
     mut request: DispatchRequest,
     evidence: Option<&super::allocations::DispatchEvidence>,
+    witness: Option<Arc<crate::domain::preparation::DispatchReadinessWitness>>,
     stopping: bool,
 ) -> Result<DispatchRecord, CoreError> {
     request.validate()?;
@@ -423,17 +573,29 @@ pub(super) fn dispatch_with(
     request.resources.sort();
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let identity = read_identity(&tx)?;
-    type Row = (String, i64, String, Option<i64>, String, String);
+    type Row = (String, i64, String, Option<i64>, String, bool);
     let row: Option<Row> = sql(tx
         .query_row(
-            "SELECT e.state,e.snapshot_revision,j.resolved_json,e.timeout_ms,j.storage_status,j.client_id
+            "SELECT e.state,e.snapshot_revision,j.resolved_json,e.timeout_ms,j.storage_status,
+                    CASE WHEN json_valid(j.resolved_json)
+                         THEN coalesce(json_extract(j.resolved_json,'$.evidence_scope')='input-admission',0)
+                         ELSE 0 END
              FROM job_execution e JOIN jobs j USING(job_id)
              WHERE e.job_id=?1",
             [request.job_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional())?;
-    let (state, revision, resolved, timeout, status, _creator) = row.ok_or(CoreError::NotFound)?;
+    let (state, revision, resolved, timeout, status, managed) = row.ok_or(CoreError::NotFound)?;
     if resolved != request.resolved_json || status != "verified" {
         return Err(CoreError::Conflict);
     }
@@ -444,7 +606,7 @@ pub(super) fn dispatch_with(
     // A duplicate command can retrieve only the existing live, uncanceled attempt.
     if state == "running" {
         let record = live
-            .0
+            .records
             .values()
             .find(|r| r.job_id == request.job_id)
             .ok_or(CoreError::Conflict)?;
@@ -459,10 +621,21 @@ pub(super) fn dispatch_with(
     if stopping {
         return Err(CoreError::Busy);
     }
-    if live.0.len() >= 128 {
+    if let Some(witness) = &witness {
+        let job = dissect3d_api::decode_submission_json(resolved.as_bytes(), 262_144)
+            .map_err(|_| CoreError::InvalidStore)?;
+        if !super::preparation::matches_dispatch_witness(&tx, &job, witness)? {
+            return Err(CoreError::Conflict);
+        }
+    } else if managed {
+        return Err(CoreError::Conflict);
+    }
+    if live.records.len() >= 128 {
         return Err(CoreError::LimitReached);
     }
-    live.0.try_reserve(1).map_err(|_| CoreError::LimitReached)?;
+    live.records
+        .try_reserve(1)
+        .map_err(|_| CoreError::LimitReached)?;
     let attempt = random_id("att_")?;
     let session = random_id("ses_")?;
     let grant = random_id("grt_")?;
@@ -482,6 +655,11 @@ pub(super) fn dispatch_with(
     ))?;
     // Allocation checks see every held grant, independent of any projection.
     let allocation = super::allocations::grant_job(&tx, &attempt, &request.resources, evidence)?;
+    if let Some(crate::domain::preparation::StoredReadinessScope::V2(scope)) =
+        witness.as_deref().map(|witness| &witness.scope)
+    {
+        super::preparation::validate_attempt_device(&tx, &attempt, scope)?;
+    }
     for (_, key) in &allocation.keys {
         let held: bool = sql(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)",
@@ -530,12 +708,13 @@ pub(super) fn dispatch_with(
         timeout_ms: timeout,
         timing,
         allocation: allocation.grant,
+        readiness_witness: witness,
     };
-    live.0.insert(attempt, record.clone());
+    live.records.insert(attempt, record.clone());
     Ok(record)
 }
 
-/// Per-job persisted event history bound (ENG-029, ENG-046). Pruning drops the
+/// Per-job persisted event history bound. Pruning drops the
 /// oldest events first and never the newest; job records hold the authoritative
 /// facts, so retention never erases terminal, cancellation or cleanup state.
 #[derive(Clone, Copy, Debug)]
@@ -624,8 +803,8 @@ pub(super) fn record_event_within(
     Ok(())
 }
 
-/// The phase of running work that carries durable engine-shutdown stop intent
-/// (WE-P07/3). No supervisor observation writes it, and observations are
+/// The phase of running work with durable engine-shutdown stop intent.
+/// The shutdown barrier sets it, and supervisor observations are
 /// refused once the barrier committed, so it stays until the outcome.
 pub(super) const SHUTDOWN_PHASE: &str = "engine_stopping";
 
@@ -644,7 +823,7 @@ fn running_jobs(tx: &Transaction<'_>) -> Result<Vec<(String, String)>, CoreError
     Ok(jobs)
 }
 
-/// WE-P07/3: inside the shutdown barrier transaction, mark every running
+/// Inside the shutdown barrier transaction, mark every running
 /// attempt with durable engine-shutdown stop intent, one revision and event
 /// each. `cancel_requested` is not running, so an earlier user cancellation
 /// keeps winning; queued jobs stay queued. The caller commits or rolls back
@@ -668,8 +847,7 @@ pub(super) fn mark_shutdown_intent(tx: &Transaction<'_>) -> Result<(), CoreError
 /// Restart reconciliation: only `running` work becomes `interrupted`, as an
 /// engine shutdown when the barrier had already marked it. Durable
 /// user cancellation stays `cancel_requested` with its holds and awaits
-/// termination evidence, which `cleanup::record_cleanup` turns into `canceled`
-/// (WE-005, ENG-031; ENG-004 "unless durable user cancellation already won").
+/// termination evidence, which `cleanup::record_cleanup` turns into `canceled`.
 pub(super) fn interrupt_active(tx: &Transaction<'_>) -> Result<(), CoreError> {
     for (job, phase) in running_jobs(tx)? {
         let outcome = if phase == SHUTDOWN_PHASE {

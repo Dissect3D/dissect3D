@@ -13,7 +13,7 @@ const MAX_LINE_BYTES: usize = 4_096;
 const MAX_TOKEN_BYTES: usize = 64;
 const MAX_COORDINATE: f64 = 1_000_000.0;
 const VALIDATION_SLOTS: usize = 2;
-pub(super) const VALIDATION_WALL_BUDGET: Duration = Duration::from_millis(5_000);
+pub(crate) const VALIDATION_WALL_BUDGET: Duration = Duration::from_millis(5_000);
 
 static ACTIVE_VALIDATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -34,10 +34,10 @@ pub(crate) struct ObjSummary {
     pub(crate) faces: usize,
 }
 
-pub(super) struct ValidationPermit<'a>(&'a AtomicUsize);
+pub(crate) struct ValidationPermit<'a>(&'a AtomicUsize);
 
 impl ValidationPermit<'static> {
-    pub(super) fn acquire() -> Result<Self, ObjError> {
+    pub(crate) fn acquire() -> Result<Self, ObjError> {
         Self::acquire_from(&ACTIVE_VALIDATIONS)
     }
 }
@@ -72,7 +72,7 @@ fn validate_obj_until<R: Read>(reader: R, deadline: Instant) -> Result<ObjSummar
     validate_obj_in(reader, deadline, &permit)
 }
 
-pub(super) fn validate_obj_in<R: Read>(
+pub(crate) fn validate_obj_in<R: Read>(
     reader: R,
     deadline: Instant,
     _permit: &ValidationPermit<'_>,
@@ -186,7 +186,7 @@ pub(crate) fn parse_obj_until<R: Read>(
     })
 }
 
-pub(super) fn check_deadline(deadline: Instant) -> Result<(), ObjError> {
+pub(crate) fn check_deadline(deadline: Instant) -> Result<(), ObjError> {
     if Instant::now() >= deadline {
         Err(ObjError::Deadline)
     } else {

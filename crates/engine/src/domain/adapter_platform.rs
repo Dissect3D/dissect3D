@@ -1,9 +1,118 @@
-//! Below-store adapter-platform vocabulary (FEAT-15, `CR-CAT-02`, `CR-JL-02`).
+//! Shared types for adapter declarations and output validation.
 //!
 //! Shared by the store (persisted validation findings) and the catalog,
 //! admission and publication services above it, so none of them owns these
-//! types. Depends only on `dissect3d-api` and the standard library.
-use dissect3d_api::ValidationFinding;
+//! types.
+use dissect3d_api::{SelectionSnapshot, SubmittedTask, ValidationFinding};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+pub(crate) const LEGACY_RESOLUTION_BYTES_MAX: usize = 65_536;
+pub(crate) const EFFECTIVE_PARAMETERS_BYTES_MAX: usize = 65_536;
+
+/// Six-file host closure digests for releases verified to read 1 MiB.
+pub(crate) const COMPATIBLE_HOST_1MIB_ALLOWLIST: &[&str] =
+    &["66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2"];
+
+pub(crate) fn resolution_byte_ceiling_for_host_digest(digest: &str) -> usize {
+    if COMPATIBLE_HOST_1MIB_ALLOWLIST.contains(&digest) {
+        1_048_576
+    } else {
+        LEGACY_RESOLUTION_BYTES_MAX
+    }
+}
+
+/// Serialize the exact handle document, retaining the existing key order.
+/// The digest must come from bytes verified against sealed inventory.
+pub(crate) fn bounded_prepared_resolution(
+    selection: &SelectionSnapshot,
+    task_shape: TaskShape,
+    declared_cpu_fallbacks: &[String],
+    asset_files: &BTreeMap<String, Vec<PathBuf>>,
+    verified_host_digest: &str,
+) -> Result<Vec<u8>, ()> {
+    serialize_prepared_resolution(
+        selection,
+        task_shape,
+        declared_cpu_fallbacks,
+        asset_files,
+        verified_host_digest,
+    )
+    .map_err(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolutionError {
+    TooLarge,
+    Encoding,
+}
+
+pub(crate) fn serialize_prepared_resolution(
+    selection: &SelectionSnapshot,
+    task_shape: TaskShape,
+    declared_cpu_fallbacks: &[String],
+    asset_files: &BTreeMap<String, Vec<PathBuf>>,
+    verified_host_digest: &str,
+) -> Result<Vec<u8>, ResolutionError> {
+    #[derive(serde::Serialize)]
+    struct PreparedResolution<'a> {
+        asset_files: &'a BTreeMap<String, Vec<PathBuf>>,
+        declared_cpu_fallbacks: &'a [String],
+        resolution_version: &'static str,
+        runtime_ref: &'a str,
+        support_ref: &'a str,
+        task: &'a SubmittedTask,
+        task_shape: &'static str,
+        variant: &'a str,
+    }
+
+    let mut writer = ResolutionWriter {
+        bytes: Vec::new(),
+        ceiling: resolution_byte_ceiling_for_host_digest(verified_host_digest),
+    };
+    serde_json::to_writer(
+        &mut writer,
+        &PreparedResolution {
+            asset_files,
+            declared_cpu_fallbacks,
+            resolution_version: "ap-prepared-1.0",
+            runtime_ref: &selection.runtime_ref,
+            support_ref: &selection.support_ref,
+            task: &selection.task,
+            task_shape: task_shape.as_str(),
+            variant: &selection.variant,
+        },
+    )
+    .map_err(|error| {
+        if error.is_io() {
+            // ResolutionWriter only returns I/O errors on overflow.
+            ResolutionError::TooLarge
+        } else {
+            ResolutionError::Encoding
+        }
+    })?;
+    Ok(writer.bytes)
+}
+
+struct ResolutionWriter {
+    bytes: Vec<u8>,
+    ceiling: usize,
+}
+
+impl Write for ResolutionWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.ceiling - self.bytes.len() {
+            return Err(io::Error::other("prepared resolution is too large"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// The shared Python host evaluates PEP 604 union annotations at import time.
 pub(crate) fn supports_host_python(version: &str) -> bool {
@@ -15,7 +124,7 @@ pub(crate) fn supports_host_python(version: &str) -> bool {
             .is_some_and(|minor| minor >= 10)
 }
 
-/// Closed `support.tasks[].task_shape` enum (`C-01`).
+/// Closed `support.tasks[].task_shape` enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TaskShape {
     ImagePartCount,
@@ -45,7 +154,7 @@ impl TaskShape {
     }
 }
 
-/// `adapter.entrypoint` for `managed_python` execution (`C-01`).
+/// `adapter.entrypoint` for `managed_python` execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterEntrypoint {
     pub(crate) module: String,
@@ -89,14 +198,14 @@ pub(crate) struct PartSetPublishContext {
     pub(crate) declared_cpu_fallbacks: Vec<String>,
     pub(crate) intentional_modifications: Vec<String>,
     pub(crate) conformance_kit_version: Option<String>,
-    /// Test-only `--inject-manifest-required-feature` (`C-06`, `S-09`).
+    /// Test-only `--inject-manifest-required-feature`.
     #[cfg(feature = "test-support")]
     pub(crate) extra_required_features: Vec<String>,
 }
 
 /// Most findings one attempt records (`part-set-manifest.schema.json`).
 pub(crate) const VALIDATION_FINDINGS_MAX: usize = 128;
-/// The `validation_findings_json` column's `CHECK` bound (`CR-SM-02`).
+/// The `validation_findings_json` column's `CHECK` bound.
 pub(crate) const VALIDATION_FINDINGS_JSON_BYTES_MAX: usize = 32_768;
 
 /// Findings that do not fit the bounded, closed finding shape.

@@ -1,8 +1,8 @@
 #![expect(
     clippy::unwrap_used,
-    reason = "integration test helpers; engineering.md Rule 6 permits unwrap in test setup"
+    reason = "invalid fixtures or failed setup must fail the integration test"
 )]
-//! Direct wire-schema fixture verification for the FEAT-15 additions:
+//! Check the part-set wire format against public fixtures for
 //! `part-set-manifest.schema.json` (`PartSetManifest`), the optional
 //! `ExecutionJobSnapshot.validation_findings` and `EngineInfo.adapter_platform`.
 //! The `rp-0.1` records stay byte-for-byte compatible.

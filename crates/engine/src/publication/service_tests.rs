@@ -1,16 +1,18 @@
-//! RP-P03 publication composition: every candidate ends in exactly one
+//! Publication tests check that every candidate ends in one
 //! authoritative outcome. Capture, validation and preparation are real (native
 //! files, real result SQL); commit and finalization are scripted, because their
 //! transactions are verified on the real Store in `store/results_commit_tests`
 //! and `store/finalize_tests`.
 use super::*;
+use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
 use crate::domain::publication_policy::DEFAULT_PART_SET_VALIDATION_BUDGET_MS;
-use crate::execution::types::{AttemptCleanup, AttemptEnd, StopIntent, VerifiedAttemptInput};
+use crate::publication::capture::VerifiedAttemptInput;
 use crate::publication::service::{
     PublicationStore, PublishOutcome, PublishRequest, publish, publish_blocking,
 };
 use crate::store::cleanup::{CleanupEvidence, CleanupReceipt, test_identity};
 use crate::store::execution::{AttemptTiming, DispatchRecord};
+use crate::store::finalize::AttemptCleanup;
 use crate::store::finalize::{AttemptFinalization, FinalizationPath, FinalizationReceipt};
 use crate::store::results_commit::{
     CommitOutcome, CommitRefusal, CommittedFile, PublicationCommit, PublicationReceipt,
@@ -586,7 +588,7 @@ fn run_with_commit_held_past_expiry(mut case: Case) -> (Case, PublishOutcome) {
     (case, outcome)
 }
 
-/// AD-01: an eligible commit that completes, or whose reply arrives, after
+/// An eligible commit that completes, or whose reply arrives, after
 /// the attempt clock expired is success. The late clock is not consulted.
 #[test]
 fn a_commit_acknowledged_after_expiry_is_published_not_a_deadline_failure() {
@@ -596,7 +598,7 @@ fn a_commit_acknowledged_after_expiry_is_published_not_a_deadline_failure() {
     assert!(case.finalized().is_empty());
 }
 
-/// AD-01: the commit reply is lost after expiry. The authoritative read finds
+/// The commit reply is lost after expiry. The authoritative read finds
 /// the committed result, so nothing is finalized as a failure.
 #[test]
 fn a_commit_reply_lost_after_expiry_is_reconciled_to_the_committed_result() {
@@ -607,7 +609,7 @@ fn a_commit_reply_lost_after_expiry_is_reconciled_to_the_committed_result() {
     assert!(case.finalized().is_empty());
 }
 
-/// AD-03: the worker, candidate and cleanup finished in time, but durable
+/// The worker, candidate and cleanup finished in time, but durable
 /// preparation is delayed past the attempt deadline. The budget is not reset,
 /// no commit is attempted, the attempt ends with the deadline outcome on its
 /// cleanup witness, and the abandoned allocation stays charged.

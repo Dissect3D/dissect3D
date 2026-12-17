@@ -25,8 +25,10 @@ fn base_info(
         submission: None,
         result_publication,
         resources: None,
+        resource_probe_status: None,
         resource_management: None,
         adapter_platform: None,
+        attempt_observations: None,
         preparation: None,
     }
 }

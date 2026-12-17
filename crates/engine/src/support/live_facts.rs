@@ -1,12 +1,11 @@
-//! Discovery facts of an explicit execution host (WE-P06/6, SD-C06). Real
-//! engine owners supply them: the verified prepared profile (installation and
-//! readiness) and the dispatch controller's loaded workers. Installation,
+//! Discovery reads installation and readiness from the verified prepared
+//! profile and loaded state from the dispatch controller. Installation,
 //! readiness, authorization, loaded state and eligibility stay independent:
 //! preparation never implies loaded, and loaded state clears only with
 //! confirmed cleanup (the controller's rule).
 //!
-//! Live accelerator availability (FEAT-07a AC-03) overlays eligibility only:
-//! a prepared profile keeps `readiness: passed` while its required device is
+//! Live accelerator availability affects eligibility independently of readiness.
+//! A prepared profile keeps `readiness: passed` while its required device is
 //! missing, unhealthy, short of memory or unobserved.
 use super::observations::{InspectionScope, ObservationFacts, ObservationSource, reason};
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
@@ -202,7 +201,7 @@ impl ObservationSource for ExecutionHostFacts {
                     allocation_ids,
                     ..Self::prepared(profile, base, now)
                 };
-                // Unconfirmed cleanup still holds its allocation (AC-03).
+                // Unconfirmed cleanup still holds its allocation.
                 if status == "unknown" {
                     facts.blockers.push(reason(
                         "cleanup_unconfirmed",
@@ -236,7 +235,7 @@ impl ObservationSource for ExecutionHostFacts {
                 observed_at_ms: Some(now),
                 ..base
             },
-            // SD-C06: realization-scoped facts stay unknown until the
+            // Realization-scoped facts stay unknown until the
             // selection is complete; readiness and loaded keep their binding
             // values. Authorization is sourced independently.
             (InspectionScope::Binding { .. }, Some((_, device))) => {
@@ -246,7 +245,7 @@ impl ObservationSource for ExecutionHostFacts {
                         base.blockers.clone(),
                         &["execution_unavailable", "not_prepared"],
                     ),
-                    // The Phase 2 placeholder is replaced by live checks.
+                    // Live checks replace the default eligibility placeholder.
                     unknowns: Vec::new(),
                     authorization_status: "allowed".into(),
                     evaluation_required: false,

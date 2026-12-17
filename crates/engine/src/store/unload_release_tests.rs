@@ -1,4 +1,4 @@
-//! FEAT-07b T-06 durable live-unload acceptance and settlement (CR-RM-03),
+//! Durable live unload acceptance and settlement,
 //! on disposable stores only: the immutable original members, overlapping
 //! receipts that share one release, settlement inside the allocation release
 //! transaction, binding-first replay and restart interruption. Native
@@ -6,7 +6,7 @@
 #![expect(
     clippy::unwrap_used,
     reason = "Test-only module behind a compound cfg(all(test, ...)) gate that clippy test \
-              allowances do not recognize; Rule 6 permits unwrap in tests"
+              allowances do not recognize"
 )]
 use super::allocations::{AllocationId, IdleRelease, NewIdleAllocation};
 use super::cleanup::{CleanupEvidence, test_identity};

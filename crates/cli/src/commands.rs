@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod auth;
 mod authorize;
 mod engine;
+mod input_size;
 pub(crate) mod resources;
 use auth::*;
 use engine::*;
@@ -122,10 +123,8 @@ impl CommandError {
         }
     }
 
-    /// The single `CSD-05` / `CT-CLI-SURFACE §4` rule for a failed save of local
-    /// recovery state (a pending record, receipt or credential). Every command
-    /// builds that failure here, so the exit `6` / exit `19` boundary is decided
-    /// in one place:
+    /// Classify failed saves of a pending record, receipt, or credential in
+    /// one place so commands use the same exit `6` and exit `19` boundary.
     ///
     /// - [`RequestAcceptance::NotSent`]: nothing can have been accepted, exit
     ///   `6` `storage_error`.
@@ -174,7 +173,7 @@ impl CommandError {
 }
 
 /// What the engine may know about a request whose local recovery state could
-/// not be saved (`CSD-05`).
+/// not be saved.
 pub(crate) enum RequestAcceptance {
     /// No request carrying this record's key was ever sent.
     NotSent,
@@ -463,8 +462,7 @@ pub(crate) fn auth(
 }
 
 /// Persist an accepted revocation. The engine already committed it, so a
-/// failure to reload or save the profile is `recovery_storage_failed`
-/// (`CSD-05`), never a missing prerequisite.
+/// failure to reload or save the profile is `recovery_storage_failed`.
 fn record_revocation(
     receipt: &dissect3d_api::RevocationReceipt,
     installation_id: &dissect3d_api::InstallationId,

@@ -1,5 +1,5 @@
 //! Creator-private HTTP routes for committed results, manifests, and streamed
-//! artifact bytes (`RP-004`).
+//! artifact bytes.
 //!
 //! Handlers stay thin: validate request framing/headers, delegate metadata
 //! reads to the serialized `Store` actor and file verification to
@@ -281,7 +281,7 @@ async fn artifact(
     };
     // Backpressure-aware 64 KiB stream with no producer queue. Active delivery re-checks
     // credential revocation between chunks so revoked clients stop at bounded
-    // boundaries (`RP-004`).
+    // boundaries.
     let body = match content {
         VerifiedArtifact::Buffered(bytes) => Body::from_stream(artifact_body_stream(
             io::Cursor::new(bytes),

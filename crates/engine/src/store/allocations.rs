@@ -1,4 +1,4 @@
-//! Durable accelerator allocations and unload membership (CR-SM-03).
+//! Durable accelerator allocations and unload membership.
 //!
 //! Job-bound allocations share the attempt's launch identity. Standalone idle
 //! grants carry their own. Discrete grants use a private physical key and
@@ -11,14 +11,17 @@ use crate::domain::resources::{
 };
 use dissect3d_api::MemoryModel;
 
-/// Concurrently held standalone idle grants per isolated host (S-07, S-09).
+mod recovery;
+use recovery::recovery_page;
+
+/// Concurrently held standalone idle grants per isolated host.
 pub(crate) const MAX_STANDALONE_ALLOCATIONS: i64 = 2;
 /// Allocations bound to one unload receipt.
 pub(crate) const MAX_UNLOAD_MEMBERS: usize = 2;
 /// Most rows one recovery read returns.
 pub(crate) const RECOVERY_PAGE: usize = 32;
 
-/// Create the allocation and unload-membership tables in consolidated v1.
+/// Create the allocation and unload-membership tables during Store initialization.
 pub(super) fn add_allocation_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     sql(tx.execute_batch(
         "CREATE TABLE accelerator_allocations (
@@ -102,7 +105,7 @@ impl AllocationId {
     }
 }
 
-/// Fresh evidence for one device of a job dispatch (CR-RM-01).
+/// Fresh evidence for one device of a job dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DispatchEvidence {
     /// The canonical model the job loads.
@@ -166,7 +169,7 @@ pub(crate) struct AllocationRecovery {
     pub(crate) state: &'static str,
     pub(crate) launch_nonce: Option<[u8; 16]>,
     pub(crate) launch_identity: Option<dissect3d_platform::WorkerIdentity>,
-    /// A sealed occupied anchor exists (T-05 may reuse it after restart).
+    /// A sealed occupied anchor exists for restart recovery.
     pub(crate) anchored: bool,
     pub(crate) locator: RelativePath,
     /// The original grant and evidence used for recovery.
@@ -220,6 +223,10 @@ fn model_text(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
+pub(crate) fn physical_reservation_key(physical_id: &PhysicalDeviceId) -> String {
+    format!("physical:{}", physical_id.as_str())
+}
+
 /// The device's private key and validated memory values.
 struct Keyed {
     physical_id: Option<PhysicalDeviceId>,
@@ -247,7 +254,7 @@ fn keyed(sample: &DeviceSample) -> Result<Keyed, CoreError> {
                 physical_id: Some(physical_id.clone()),
                 tracked_bytes: None,
                 device_id: sample.device_id.clone(),
-                key: format!("physical:{}", physical_id.as_str()),
+                key: physical_reservation_key(physical_id),
                 memory_model: sample.memory.memory_model(),
                 baseline: Some((*total_bytes, *free_bytes)),
             })
@@ -517,7 +524,7 @@ fn unified_observed(evidence: &CleanupEvidence, slot: &str) -> bool {
 
 /// The reclaimed free bytes, if `sample` is a qualifying reading of the
 /// grant's own GPU: same physical key and total, and free within
-/// `min(64 MiB, total / 20)` of the baseline (CR-RM-01).
+/// `min(64 MiB, total / 20)` of the baseline.
 fn reclaimed_free(
     key: &str,
     baseline_total: Option<i64>,
@@ -653,7 +660,7 @@ impl Store {
         }
         self.allocation(|reply| AllocationCommand::Recovery(after, limit, reply))
     }
-    /// One unreleased allocation, as recovery reads it (T-06 releases).
+    /// Read one unreleased allocation before reconciling cleanup.
     pub(crate) fn unreleased_allocation(
         &self,
         allocation: AllocationId,
@@ -886,7 +893,7 @@ fn anchor(
 
 /// Allocation-only release of a standalone grant. A released grant that no
 /// receipt names is deleted in the same transaction; members are retained,
-/// and the unfinished receipts naming them are settled in it (T-06).
+/// and the transaction settles their unfinished receipts.
 fn release_idle(
     db: &mut Connection,
     id: &AllocationId,
@@ -989,121 +996,8 @@ fn release_idle(
     committed
 }
 
-fn recovery_page(
-    db: &mut Connection,
-    after: Option<&AllocationId>,
-    limit: usize,
-    exact: Option<&AllocationId>,
-) -> Result<Vec<AllocationRecovery>, CoreError> {
-    type Raw = (
-        (String, String, Option<String>, String, String, String),
-        (Option<String>, Option<String>, Option<i64>),
-        (
-            String,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-        ),
-    );
-    let raw: Vec<Raw> = {
-        let mut statement = sql(db.prepare(
-            "SELECT allocation_id,origin,attempt_id,device_id,memory_model,state,launch_nonce,
-                    launch_identity_json,occupied_free_bytes,device_key,baseline_total_bytes,
-                    baseline_free_bytes,tracked_bytes,reason,profile_ref
-             FROM accelerator_allocations
-             WHERE state<>'released' AND allocation_id>?1 AND (?3 IS NULL OR allocation_id=?3)
-             ORDER BY allocation_id LIMIT ?2",
-        ))?;
-        let rows = sql(statement.query_map(
-            rusqlite::params![
-                after.map_or("", AllocationId::as_str),
-                limit as i64,
-                exact.map(AllocationId::as_str)
-            ],
-            |r| {
-                Ok((
-                    (
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ),
-                    (r.get(6)?, r.get(7)?, r.get(8)?),
-                    (
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get(11)?,
-                        r.get(12)?,
-                        r.get(13)?,
-                        r.get(14)?,
-                    ),
-                ))
-            },
-        ))?;
-        sql(rows.collect::<rusqlite::Result<_>>())?
-    };
-    raw.into_iter()
-        .map(
-            |(
-                (id, origin, attempt, device, model, state),
-                (nonce, launch, occupied),
-                (key, total, free, tracked, reason, profile_ref),
-            )| {
-                let allocation_id = AllocationId::parse(&id).ok_or(CoreError::InvalidStore)?;
-                let grant =
-                    stored_grant(&id, device.clone(), &key, &model, (total, free), tracked)?;
-                let occupied_free = occupied
-                    .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
-                    .transpose()?;
-                let launch_identity = match launch {
-                    Some(json) => {
-                        Some(super::launch_identity::decode(&json).ok_or(CoreError::InvalidStore)?)
-                    }
-                    None => None,
-                };
-                let launch_nonce = match nonce {
-                    Some(hex) => Some(decode_nonce(&hex).ok_or(CoreError::InvalidStore)?),
-                    None => None,
-                };
-                Ok(AllocationRecovery {
-                    locator: allocation_id.locator()?,
-                    allocation_id,
-                    origin: match origin.as_str() {
-                        "job" => "job",
-                        "standalone" => "standalone",
-                        _ => return Err(CoreError::InvalidStore),
-                    },
-                    attempt_id: attempt,
-                    device_id: device,
-                    memory_model: match model.as_str() {
-                        "discrete_vram" => MemoryModel::DiscreteVram,
-                        "unified_memory" => MemoryModel::UnifiedMemory,
-                        _ => return Err(CoreError::InvalidStore),
-                    },
-                    state: match state.as_str() {
-                        "held" => "held",
-                        "fault" => "fault",
-                        _ => return Err(CoreError::InvalidStore),
-                    },
-                    launch_nonce,
-                    launch_identity,
-                    anchored: occupied_free.is_some(),
-                    grant,
-                    occupied_free,
-                    reason,
-                    profile_ref,
-                })
-            },
-        )
-        .collect()
-}
-
 /// The unreleased evidence-backed grant of one job attempt, as restart
-/// recovery needs it (FEAT-07b T-05).
+/// recovery needs it.
 pub(super) fn held_job_grant(
     db: &Connection,
     attempt_id: &str,
@@ -1161,7 +1055,7 @@ pub(super) fn held_job_grant(
 }
 
 /// Bind an unload receipt's immutable original membership, in the caller's
-/// receipt transaction (CT-OPERATIONS ยง2). Members are held standalone
+/// receipt transaction. Members are held standalone
 /// grants; they are retained with the receipt.
 pub(super) fn bind_unload_members(
     tx: &Transaction<'_>,
@@ -1197,11 +1091,10 @@ pub(super) fn bind_unload_members(
     Ok(())
 }
 
-/// Test-support accounting idle (`--fixture-hold-idle-loaded`, FEAT-07b
-/// T-06): in the caller's unload acceptance transaction, retain the released
-/// grant of an attempt whose cleanup is already confirmed as a standalone
-/// row, so the receipt can name it. The row binds the attempt's recorded,
-/// already-exited launch identity (its nonce included) and is labelled
+/// For `--fixture-hold-idle-loaded`, retain the released grant of an
+/// attempt with confirmed cleanup as a standalone row in the unload
+/// acceptance transaction so the receipt can name it. The row binds the
+/// recorded launch identity of the exited worker (its nonce included) and is labelled
 /// `accounting:` in `profile_ref`; no live tree or new identity is minted.
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn seed_accounting(

@@ -1,5 +1,4 @@
-//! Durable `models.unload` records shared by the store and the unload
-//! service (FEAT-07a C-03). Depends only on `dissect3d-api`, `sha2` and `std`.
+//! Durable `models.unload` records shared by the Store and the unload service.
 
 use dissect3d_api::{
     ClientId, MaintenanceOperationTarget, OperationId, OperationState, TimestampMs,
