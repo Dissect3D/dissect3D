@@ -382,7 +382,7 @@ impl AttemptSource for LaunchRaceSource {
         let launcher = PlatformLauncher::new(command)
             .with_start_gate(None)
             .unwrap()
-            .with_prelaunch_check(move || {
+            .with_prelaunch_check(move |cancelled| {
                 let facts = read_lifecycle(&root);
                 assert_eq!(
                     (facts.state.as_str(), facts.held, facts.launches),
@@ -412,6 +412,7 @@ impl AttemptSource for LaunchRaceSource {
                     TaskShape::ImagePartCount,
                     &[],
                     (&resolution, &known),
+                    cancelled,
                 )
             });
         Ok(PreparedAttempt {
@@ -586,3 +587,6 @@ async fn same_known_pair_reaches_native_start_marker() {
 
 #[path = "worker_resolution_matrix.rs"]
 mod worker_resolution_matrix;
+
+#[path = "prelaunch_tests.rs"]
+mod prelaunch_tests;

@@ -89,6 +89,14 @@ pub(crate) trait WorkerLauncher: Send + 'static {
     type Reader: AsyncRead + Unpin + Send + 'static;
     type Writer: AsyncWrite + Unpin + Send + 'static;
     type Diagnostics: AsyncRead + Unpin + Send + 'static;
+    /// Dropping this future must revoke launch. Only a returned launcher
+    /// may enter native process creation.
+    fn preflight(self) -> impl Future<Output = Result<Self, ()>> + Send
+    where
+        Self: Sized,
+    {
+        std::future::ready(Ok(self))
+    }
     #[expect(
         clippy::type_complexity,
         reason = "associated launcher types parameterize the returned Launched struct"
@@ -703,6 +711,41 @@ impl WorkerSupervisor {
         };
         let launch_identity = identity.clone();
         let launch_deadline = tokio::time::Instant::now() + limits.launch;
+        // Until preflight completes we alone own the launcher. Revoking it
+        // establishes non-start even if an in-flight file read finishes late.
+        let mut interrupt = stop.clone();
+        let checked = tokio::select! {
+            biased;
+            _ = interrupt.wait_for(|intent| *intent != StopIntent::Continue) => Err(()),
+            _ = shutdown.started() => Err(()),
+            () = sleep_until(dispatch.timing.deadline()) => Err(()),
+            () = tokio::time::sleep_until(launch_deadline) => Err(()),
+            result = launcher.preflight() => result,
+        };
+        let intent = *stop.borrow();
+        let interrupted = if intent != StopIntent::Continue {
+            Some(AttemptEnd::Stopped(intent))
+        } else if shutdown.deadline().is_some() || stop.has_changed().is_err() {
+            Some(AttemptEnd::Stopped(StopIntent::EngineShutdown))
+        } else if dispatch.timing.expired() {
+            note(DiagnosticCategory::DeadlineExceeded);
+            Some(AttemptEnd::DeadlineExceeded)
+        } else {
+            None
+        };
+        let Some(launcher) = checked
+            .ok()
+            .filter(|_| interrupted.is_none() && tokio::time::Instant::now() < launch_deadline)
+        else {
+            return ended(
+                interrupted.unwrap_or_else(|| {
+                    note(DiagnosticCategory::LaunchFailed);
+                    AttemptEnd::LaunchFailed
+                }),
+                AttemptCleanup::NeverLaunched(NeverLaunched::new(&dispatch.attempt_id)),
+                &capture,
+            );
+        };
         let launch = tokio::task::spawn_blocking(move || {
             launcher.launch_before(&launch_identity, launch_deadline.into_std())
         });

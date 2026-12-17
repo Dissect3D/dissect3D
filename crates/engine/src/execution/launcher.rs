@@ -19,6 +19,8 @@ use dissect3d_platform::{
 use std::future::Future;
 use std::io::{self, Read};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, ReadBuf};
@@ -27,11 +29,21 @@ use tokio::io::{AsyncRead, ReadBuf};
 /// an engine-private correlation ID, not a credential.
 pub(crate) const WORKER_SESSION_ENV: &str = "DISSECT3D_WORKER_SESSION";
 
+type InstallationCheck = Box<dyn FnOnce(&AtomicBool) -> Result<(), ()> + Send>;
+
+struct CancelRead(Arc<AtomicBool>);
+
+impl Drop for CancelRead {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Launches one verified `WorkerCommand` from prepared support. The command
 /// comes from the engine rather than the client.
 pub(crate) struct PlatformLauncher {
     command: WorkerCommand,
-    prelaunch_check: Option<Box<dyn FnOnce() -> Result<(), ()> + Send>>,
+    prelaunch_check: Option<InstallationCheck>,
 }
 impl PlatformLauncher {
     pub(crate) fn new(command: WorkerCommand) -> Self {
@@ -43,7 +55,7 @@ impl PlatformLauncher {
 
     pub(super) fn with_prelaunch_check(
         mut self,
-        check: impl FnOnce() -> Result<(), ()> + Send + 'static,
+        check: impl FnOnce(&AtomicBool) -> Result<(), ()> + Send + 'static,
     ) -> Self {
         self.prelaunch_check = Some(Box::new(check));
         self
@@ -134,6 +146,29 @@ impl WorkerLauncher for PlatformLauncher {
     type Writer = tokio::fs::File;
     type Diagnostics = WorkerDiagnostics;
 
+    async fn preflight(mut self) -> Result<Self, ()> {
+        if let Some(check) = self.prelaunch_check.take() {
+            // A stalled filesystem call must not hold Tokio runtime shutdown
+            // open. Count even cancelled readers until the OS returns.
+            static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+            let slot = READERS.try_acquire().map_err(|_| ())?;
+            let cancel = CancelRead(Arc::default());
+            let cancelled = Arc::clone(&cancel.0);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("installation-check".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    if !cancelled.load(Ordering::Acquire) {
+                        let _ = send.send(check(&cancelled));
+                    }
+                })
+                .map_err(|_| ())?;
+            receive.await.map_err(|_| ())??;
+        }
+        Ok(self)
+    }
+
     fn launch(
         self,
         session: &SessionIdentity,
@@ -179,13 +214,9 @@ impl PlatformLauncher {
         self.command
             .environment
             .push((WORKER_SESSION_ENV.into(), session.session_id.clone().into()));
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(LaunchFailure::NotStarted);
-        }
-        if let Some(check) = self.prelaunch_check.take() {
-            check().map_err(|()| LaunchFailure::NotStarted)?;
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if self.prelaunch_check.is_some()
+            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(LaunchFailure::NotStarted);
         }
         let mut process =

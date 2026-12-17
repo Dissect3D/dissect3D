@@ -108,7 +108,7 @@ impl Coordinator {
     ) -> Result<(), VerifyFailure> {
         compatibility(host, facts).map_err(VerifyFailure::host)?;
         let installed = self.installed_files(work, active)?;
-        self.check_installed_files(&installed)?;
+        self.check_installed_files(&installed, &self.cancel)?;
         let context = StagingDir {
             root: &self.root,
             path: &installed.path,
@@ -130,7 +130,7 @@ impl Coordinator {
             Duration::from_secs(60),
         )
         .map_err(VerifyFailure::runtime)?;
-        self.check_installed_files(&installed)
+        self.check_installed_files(&installed, &self.cancel)
     }
 
     fn installed_files(
@@ -192,17 +192,21 @@ impl Coordinator {
         active: &PreparedRealizationRecord,
     ) -> Result<(), VerifyFailure> {
         self.installed_files(work, active)
-            .and_then(|installed| self.check_installed_files(&installed))
+            .and_then(|installed| self.check_installed_files(&installed, &self.cancel))
     }
 
-    fn check_installed_files(&self, installed: &InstalledFiles) -> Result<(), VerifyFailure> {
+    fn check_installed_files(
+        &self,
+        installed: &InstalledFiles,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), VerifyFailure> {
         for file in &installed.assets {
-            verify_installed_preparation_file(&self.root, file, &self.cancel)
+            verify_installed_preparation_file(&self.root, file, cancelled)
                 .map_err(platform_error)
                 .map_err(VerifyFailure::asset)?;
         }
         for file in &installed.runtime.files {
-            verify_installed_preparation_file(&self.root, file, &self.cancel)
+            verify_installed_preparation_file(&self.root, file, cancelled)
                 .map_err(platform_error)
                 .map_err(VerifyFailure::runtime)?;
         }
@@ -210,7 +214,7 @@ impl Coordinator {
             &self.root,
             &installed.path,
             installed.assets.iter().chain(&installed.runtime.files),
-            &self.cancel,
+            cancelled,
         )
         .map_err(platform_error)
         .map_err(VerifyFailure::runtime)?;
@@ -256,7 +260,7 @@ impl Coordinator {
         };
         if let Some(reason) = self
             .installed_files(&work, active)
-            .and_then(|installed| self.check_installed_files(&installed))
+            .and_then(|installed| self.check_installed_files(&installed, &self.cancel))
             .err()
             .and_then(|failure| failure.invalidation)
             && !reasons.contains(&reason)
@@ -497,6 +501,7 @@ impl super::PreparationService {
     pub(crate) fn recheck_bound_installation(
         &self,
         witness: &DispatchReadinessWitness,
+        cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<(), ErrorCode> {
         let active = self
             .store
@@ -525,7 +530,8 @@ impl super::PreparationService {
             )
             .map_err(SubmitError::code)?;
         coordinator
-            .check_existing_installation(&work, &active)
+            .installed_files(&work, &active)
+            .and_then(|installed| coordinator.check_installed_files(&installed, cancelled))
             .map_err(|_| ErrorCode::IntegrityCheckFailed)
     }
 

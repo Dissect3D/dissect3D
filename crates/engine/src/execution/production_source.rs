@@ -523,17 +523,16 @@ impl AttemptSource for ProductionAttemptSource {
         let preparation = Arc::clone(&self.preparation);
         let root = Arc::clone(&self.root);
         let bound_witness = Arc::clone(witness);
-        let timing = Arc::clone(&record.timing);
         let selection = selected.clone();
         let prepared_host_digest = host_digest.clone();
         let declared_cpu_fallbacks = runtime.declared_cpu_fallbacks.clone();
         let launcher = PlatformLauncher::new(command)
             .with_start_gate(physical)
             .map_err(|_| ())?
-            .with_prelaunch_check(move || {
+            .with_prelaunch_check(move |cancelled| {
                 // The Store bind fixes the witness and the captured selection for this attempt.
                 preparation
-                    .recheck_bound_installation(&bound_witness)
+                    .recheck_bound_installation(&bound_witness, cancelled)
                     .map_err(|_| ())?;
                 recheck_prepared_resolution(
                     &root,
@@ -542,8 +541,9 @@ impl AttemptSource for ProductionAttemptSource {
                     task_shape,
                     &declared_cpu_fallbacks,
                     (&resolution, &prepared_host_digest),
+                    cancelled,
                 )?;
-                if timing.expired() {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(());
                 }
                 Ok(())
@@ -604,8 +604,10 @@ pub(super) fn recheck_prepared_resolution(
     task_shape: crate::domain::adapter_platform::TaskShape,
     declared_cpu_fallbacks: &[String],
     (expected_bytes, expected_digest): (&[u8], &str),
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), ()> {
-    let digest = sealed_host_digest(root, installation)?;
+    let digest =
+        crate::preparation::worker_resolution::checked_host_digest(root, installation, cancelled)?;
     let resolution = bounded_prepared_resolution(
         selection,
         task_shape,

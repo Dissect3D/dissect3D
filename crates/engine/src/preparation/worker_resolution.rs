@@ -4,6 +4,7 @@ use dissect3d_platform::{OwnedRoot, RelativePath};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const HOST_PACKAGE: &str = "dissect3d_adapter_host";
 pub(crate) const HOST_FILES: [&str; 6] = [
@@ -20,8 +21,19 @@ pub(crate) fn sealed_host_digest(
     root: &OwnedRoot,
     installation: &PreparedExecution,
 ) -> Result<String, ()> {
+    checked_host_digest(root, installation, &AtomicBool::new(false))
+}
+
+pub(crate) fn checked_host_digest(
+    root: &OwnedRoot,
+    installation: &PreparedExecution,
+    cancelled: &AtomicBool,
+) -> Result<String, ()> {
     let mut digest = Sha256::new();
     for name in HOST_FILES {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(());
+        }
         let path = member_path(&installation.module_dir, &format!("{HOST_PACKAGE}/{name}"))?;
         let (_, bytes) = read_module(root, installation, &path, None)?;
         digest.update(name.as_bytes());
