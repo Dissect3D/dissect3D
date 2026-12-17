@@ -1,0 +1,9 @@
+[project]
+name = "dissect3d-partcrafter"
+version = "1.0"
+description = "Dissect3D interface 1.0 entry point for PartCrafter object evaluation"
+requires-python = ">=3.11,<3.12"
+
+[tool.dissect3d.bundle]
+host-files = ["__init__.py", "__main__.py", "context.py", "gate.py", "host.py", "protocol.py"]
+host-closure-sha256 = "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2"

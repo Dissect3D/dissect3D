@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "support_ref": "partcrafter.object@1.0",
+  "family": "partcrafter",
+  "implementation": "partcrafter.object",
+  "description": "PartCrafter object image-to-parts evaluation",
+  "limitations": ["Private evaluation candidate. Platform qualification and measurements are pending."],
+  "test_only": false,
+  "release_stage": "development",
+  "code": {
+    "upstream_repository": "https://github.com/wgsxm/PartCrafter",
+    "upstream_revision": "3d773bf02fad51c7ab31a5615573fec93b287b30",
+    "executed_repository": "repository:Dissect3D/adapters/partcrafter",
+    "build_provenance": "Fixed object CLI choices: seed 0, 1024 tokens, 50 steps, guidance 7.0, expansion cap 1000000000, flash decoder disabled."
+  },
+  "adapter": {
+    "id": "partcrafter.object.adapter",
+    "revision": "1.0",
+    "interface_version": "1.0",
+    "required_worker_features": ["cooperative_cancel"],
+    "entrypoint": {"module": "partcrafter_adapter", "class": "Adapter"}
+  },
+  "tasks": [{
+    "task": {"id": "partcrafter.object", "version": "1.0"},
+    "pipeline": {"id": "partcrafter.object.pipeline", "revision": "1"},
+    "constraints": [{
+      "kind": "alpha_valid",
+      "fields": ["inputs.image", "parameters.image_preparation"],
+      "validator": {"id": "dissect3d.png-alpha.opencv-4-11", "revision": "1"},
+      "description": "alpha_crop requires the pinned OpenCV PNG foreground assessment"
+    }],
+    "preprocessing": [
+      {"id": "none", "revision": "1", "description": "Upstream object CLI PNG image opening"},
+      {"id": "alpha_crop", "revision": "1", "description": "Upstream valid-alpha crop, white compositing and padding"}
+    ],
+    "required_features": [],
+    "validator": {"id": "dissect3d.part_set.validator", "revision": "1"},
+    "task_shape": "image_part_count"
+  }],
+  "runtime_refs": ["partcrafter.win-cuda@1.0"],
+  "default_runtime_ref": "partcrafter.win-cuda@1.0",
+  "variants": [{
+    "id": "cuda-fp16",
+    "components": [],
+    "offload": false,
+    "task_keys": [{"id": "partcrafter.object", "version": "1.0"}],
+    "runtime_refs": ["partcrafter.win-cuda@1.0"],
+    "constraints": [],
+    "evidence_ids": []
+  }],
+  "default_variant": "cuda-fp16",
+  "resources": {"device": "nvidia_cuda", "ram_bytes": null, "vram_bytes": null, "workload": "Windows CUDA FP16 object evaluation", "evidence_ids": []},
+  "lifecycle": {"cancellation": "cooperative", "progress": "activity", "reuse": false, "reset": "unsupported", "cleanup": "process_exit"},
+  "tested_profiles": [],
+  "evidence": []
+}

@@ -1,0 +1,72 @@
+{
+  "access_prerequisite": "none",
+  "asset_id": "partcrafter-object",
+  "files": [
+    {
+      "byte_length": 436,
+      "publisher_object": "ff5b47c2edcd1d3556d63c01a65d93b58b9efce1",
+      "relative_path": "feature_extractor_dinov2/preprocessor_config.json",
+      "sha256": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/feature_extractor_dinov2/preprocessor_config.json"
+    },
+    {
+      "byte_length": 1086,
+      "publisher_object": "5e9d5cdca633ae80a48470aab1d781b04c377598",
+      "relative_path": "image_encoder_dinov2/config.json",
+      "sha256": "25329e19f8c1dc678017cc5fb47428a25169e1d90238a3584cccc89fbabc8525",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/image_encoder_dinov2/config.json"
+    },
+    {
+      "byte_length": 608785376,
+      "publisher_object": "aa0b83921a3339259fb1ef684ce63c9d09b5a45f9998e0789a0ad4cba318b07b",
+      "relative_path": "image_encoder_dinov2/model.safetensors",
+      "sha256": "aa0b83921a3339259fb1ef684ce63c9d09b5a45f9998e0789a0ad4cba318b07b",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/image_encoder_dinov2/model.safetensors"
+    },
+    {
+      "byte_length": 525,
+      "publisher_object": "bbd40a80fce8fdf78c2a5880bd8bc9620bb0884a",
+      "relative_path": "model_index.json",
+      "sha256": "c6956993e6a5fb84dfaac5e003d2fec9ad2565fa7a27a22910e9905ba2bad6f4",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/model_index.json"
+    },
+    {
+      "byte_length": 158,
+      "publisher_object": "1114433d587fdd738bfd703d7163982df468f9b6",
+      "relative_path": "scheduler/scheduler_config.json",
+      "sha256": "83b4baea6a130db64b069df0e3e57417c2a1170a529c095d78f562ff89b31a7c",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/scheduler/scheduler_config.json"
+    },
+    {
+      "byte_length": 476,
+      "publisher_object": "5aa569206c601b4895c5b9e37e345fc51a29b895",
+      "relative_path": "transformer/config.json",
+      "sha256": "0c65b565d90ddcdeaaaff594b5c4622ca5d0e387b1dc583a2112d40c2f6f77dc",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/transformer/config.json"
+    },
+    {
+      "byte_length": 2879298752,
+      "publisher_object": "915aba1d29c626d960305a0d36a6edb7798288a19c6724388b005c2fa53bcbf8",
+      "relative_path": "transformer/diffusion_pytorch_model.safetensors",
+      "sha256": "915aba1d29c626d960305a0d36a6edb7798288a19c6724388b005c2fa53bcbf8",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/transformer/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "byte_length": 385,
+      "publisher_object": "4e372be189914d498950c05a3b2192cf372ace03",
+      "relative_path": "vae/config.json",
+      "sha256": "c49fbf1e80542386d0bc14472061ee831c5edb558b973913a374325bbb9576dd",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/vae/config.json"
+    },
+    {
+      "byte_length": 485361378,
+      "publisher_object": "b43b006e5692223877427cdb568c2c1477f52a2d226db4d5eb354b4886c167a4",
+      "relative_path": "vae/diffusion_pytorch_model.safetensors",
+      "sha256": "b43b006e5692223877427cdb568c2c1477f52a2d226db4d5eb354b4886c167a4",
+      "source_uri": "https://huggingface.co/wgsxm/PartCrafter/resolve/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f/vae/diffusion_pytorch_model.safetensors"
+    }
+  ],
+  "immutable_revision": "69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f",
+  "provider_id": "huggingface",
+  "source": "https://huggingface.co/wgsxm/PartCrafter"
+}
