@@ -106,19 +106,14 @@ impl ProcessWatcher {
     fn open(identity: &ProcessIdentity, terminate: bool) -> Result<Self, PlatformError> {
         #[cfg(not(windows))]
         let _ = terminate;
+        #[cfg(not(target_os = "linux"))]
         if !process_matches(identity)? {
             return Err(PlatformError::NotFound);
         }
         #[cfg(target_os = "linux")]
         {
-            let handle = open_linux_process(identity)?;
-            if !process_matches(identity)? {
-                return Err(PlatformError::NotFound);
-            }
             Ok(Self {
-                #[cfg(target_os = "macos")]
-                identity: identity.clone(),
-                handle,
+                handle: open_linux_process(identity)?,
             })
         }
         #[cfg(target_os = "macos")]
@@ -291,31 +286,52 @@ impl ProcessWatcher {
 fn open_linux_process(identity: &ProcessIdentity) -> Result<std::os::fd::OwnedFd, PlatformError> {
     let raw_pid = i32::try_from(identity.pid).map_err(|_| PlatformError::InvalidPath)?;
     let pid = rustix::process::Pid::from_raw(raw_pid).ok_or(PlatformError::InvalidPath)?;
-    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
-        .map_err(|error| pidfd_open_error(error, identity))
+    let handle = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        .map_err(|error| pidfd_open_error(error, pid, identity))?;
+    match process_start_marker(identity.pid) {
+        Ok(marker) if marker == identity.start_marker => Ok(handle),
+        Ok(_) => Err(PlatformError::NotFound),
+        Err(PlatformError::NotFound) => Err(linux_group_absence(pid)),
+        Err(error) => Err(error),
+    }
 }
 
-/// A failed `pidfd_open`. ESRCH definitively means no such process. EINVAL
-/// means the PID number is allocated but no thread-group leader holds it,
-/// which has two causes with opposite meanings:
-/// - `/proc/PID` names another task (the number was reused, for example by a
-///   non-leader thread): the recorded process is gone, so `NotFound`;
-/// - `/proc/PID` is absent because the recorded leader was reaped while its
-///   process group or session still pins the number: members of that group
-///   may still be running, so cleanup is not established and it stays `Io`.
-///
-/// Every other error leaves cleanup unconfirmed.
+/// Linux v6.14 `kernel/fork.c::pidfd_prepare` uses EINVAL for a missing
+/// thread-group leader. v6.17 uses ENOENT for a non-leader task and ESRCH
+/// for a reaped task, even when a process group still pins the number.
+/// Recheck the recorded identity before treating any of them as absence.
 #[cfg(target_os = "linux")]
-fn pidfd_open_error(error: rustix::io::Errno, identity: &ProcessIdentity) -> PlatformError {
+fn pidfd_open_error(
+    error: rustix::io::Errno,
+    pid: rustix::process::Pid,
+    identity: &ProcessIdentity,
+) -> PlatformError {
     match error {
-        rustix::io::Errno::SRCH => PlatformError::NotFound,
-        rustix::io::Errno::INVAL => match process_start_marker(identity.pid) {
-            Ok(marker) if marker != identity.start_marker => PlatformError::NotFound,
-            Ok(_) | Err(_) => PlatformError::Io,
-        },
+        rustix::io::Errno::SRCH | rustix::io::Errno::INVAL | rustix::io::Errno::NOENT => {
+            match process_start_marker(identity.pid) {
+                Ok(marker) if marker != identity.start_marker => PlatformError::NotFound,
+                Err(PlatformError::NotFound) if error == rustix::io::Errno::SRCH => {
+                    linux_group_absence(pid)
+                }
+                Ok(_) | Err(_) => PlatformError::Io,
+            }
+        }
         _ => PlatformError::Io,
     }
 }
+
+#[cfg(target_os = "linux")]
+fn linux_group_absence(pid: rustix::process::Pid) -> PlatformError {
+    // Signal zero queries group existence without signaling any member.
+    match rustix::process::test_kill_process_group(pid) {
+        Err(rustix::io::Errno::SRCH) => PlatformError::NotFound,
+        Ok(()) | Err(_) => PlatformError::Io,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "process/pidfd_compatibility_tests.rs"]
+mod pidfd_compatibility_tests;
 
 /// Return a start marker for the running engine or CLI process.
 pub fn current_process_identity() -> Result<ProcessIdentity, PlatformError> {
