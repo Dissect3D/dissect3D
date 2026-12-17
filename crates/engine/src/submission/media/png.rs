@@ -2,7 +2,7 @@
 
 use super::{
     AlphaAssessment, ChannelLayout, InspectedMedia, MediaError, check_deadline, deflate,
-    dimensions, raster,
+    dimensions, opencv_alpha, raster,
 };
 use std::{borrow::Cow, time::Instant};
 
@@ -66,7 +66,11 @@ impl Header {
     }
 }
 
-pub(super) fn parse(mut bytes: &[u8], deadline: Instant) -> Result<InspectedMedia, MediaError> {
+pub(super) fn parse(
+    mut bytes: &[u8],
+    deadline: Instant,
+    check_opencv_alpha: bool,
+) -> Result<InspectedMedia, MediaError> {
     bytes = bytes
         .strip_prefix(b"\x89PNG\r\n\x1a\n")
         .ok_or(MediaError::Invalid)?;
@@ -128,7 +132,14 @@ pub(super) fn parse(mut bytes: &[u8], deadline: Instant) -> Result<InspectedMedi
         }
     }
     let compressed = compressed.ok_or(MediaError::Invalid)?;
-    let alpha = decode(header, palette_size, transparency, &compressed, deadline)?;
+    let alpha = decode(
+        header,
+        palette_size,
+        transparency,
+        &compressed,
+        deadline,
+        check_opencv_alpha,
+    )?;
     Ok(alpha)
 }
 
@@ -189,6 +200,7 @@ fn decode(
     transparency: Option<&[u8]>,
     compressed: &[u8],
     deadline: Instant,
+    check_opencv_alpha: bool,
 ) -> Result<InspectedMedia, MediaError> {
     let (width, height) = (header.width as usize, header.height as usize);
     let passes = if header.interlaced {
@@ -267,7 +279,26 @@ fn decode(
         }
     }
     let assessment = if has_alpha {
-        alpha_histogram(&alpha, width, height, alpha_max, deadline)?
+        let legacy = alpha_histogram(&alpha, width, height, alpha_max, deadline)?;
+        if check_opencv_alpha {
+            let opencv_valid = match (header.color, header.bits) {
+                (2, 16) => {
+                    // OpenCV expands truecolor tRNS to a 16-bit alpha channel.
+                    alpha.iter_mut().for_each(|value| *value *= 257);
+                    opencv_alpha::valid(&alpha, width, height, 65_535, deadline)?
+                }
+                (2 | 6, _) => {
+                    opencv_alpha::valid(&alpha, width, height, alpha_max as u16, deadline)?
+                }
+                _ => false,
+            };
+            AlphaAssessment::PngWithOpenCv {
+                legacy_valid: legacy == AlphaAssessment::ValidBimodalForeground,
+                opencv_valid,
+            }
+        } else {
+            legacy
+        }
     } else {
         AlphaAssessment::NoAlpha
     };

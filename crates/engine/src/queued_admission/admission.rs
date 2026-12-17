@@ -7,10 +7,11 @@ use super::verified::{AdmissionFacts, VerifiedCandidate};
 #[cfg(all(test, feature = "test-support"))]
 use crate::domain::equivalence::CanonicalizationVersion;
 use crate::domain::equivalence::{SubmittedJobRequest, VerifiedInputMap};
+use crate::domain::input_policy::opencv_png_alpha_validator;
 use crate::domain::media::MediaError;
 pub(crate) use crate::store::submission::AdmissionCandidate;
 use crate::store::{inputs::PinnedInputSet, retry::PreparedRetrySelection};
-use crate::submission::media::{InspectedMedia, inspect_input_bytes};
+use crate::submission::media::{InspectedMedia, inspect_input_for_admission};
 use crate::submission::obj::{
     ObjError, ObjSummary, VALIDATION_WALL_BUDGET, ValidationPermit, check_deadline, validate_obj_in,
 };
@@ -313,7 +314,43 @@ fn build_candidate_inner(
     let validated_input_ids = if part_set {
         let schema = schema_for_binding(task_binding, "input_schema")?;
         validate_inputs_against_schema(schema, &resolved_inputs).map_err(map_constraint_error)?;
-        let inspected = validate_typed_inputs(&identities, input_readers)?;
+        let variant = model.declaration["variants"]
+            .as_array()
+            .and_then(|variants| {
+                variants
+                    .iter()
+                    .find(|variant| variant["id"] == resolved_selection.variant)
+            })
+            .ok_or(AdmissionError::UnsupportedSelection)?;
+        let task_constraints = task_binding.binding["constraints"]
+            .as_array()
+            .ok_or(AdmissionError::RequiredFeatureUnsupported)?;
+        let variant_constraints = variant["constraints"]
+            .as_array()
+            .ok_or(AdmissionError::RequiredFeatureUnsupported)?;
+        let opencv_inputs = task_constraints
+            .iter()
+            .chain(variant_constraints)
+            .filter_map(|rule| {
+                if rule["kind"] != "alpha_valid" || !opencv_png_alpha_validator(&rule["validator"])
+                {
+                    return None;
+                }
+                let [image, prep] = rule["fields"].as_array()?.as_slice() else {
+                    return None;
+                };
+                let parameter = prep.as_str()?.strip_prefix("parameters.")?;
+                if !matches!(effective_parameters.get(parameter),
+                    Some(dissect3d_api::SubmissionValue::String(value)) if value == "alpha_crop")
+                {
+                    return None;
+                }
+                resolved_inputs.get(image.as_str()?.strip_prefix("inputs.")?)
+            })
+            .flatten()
+            .map(|input| input.input_id.as_str())
+            .collect();
+        let inspected = validate_typed_inputs(&identities, input_readers, &opencv_inputs)?;
         validate_input_representations(schema, &resolved_inputs, &inspected)
             .map_err(map_constraint_error)?;
         let inspected_roles = resolved_inputs
@@ -331,18 +368,7 @@ fn build_candidate_inner(
                 Ok((role.clone(), values))
             })
             .collect::<Result<BTreeMap<_, _>, AdmissionError>>()?;
-        let variant = model.declaration["variants"]
-            .as_array()
-            .and_then(|variants| {
-                variants
-                    .iter()
-                    .find(|variant| variant["id"] == resolved_selection.variant)
-            })
-            .ok_or(AdmissionError::UnsupportedSelection)?;
-        for declaration in [&task_binding.binding, variant] {
-            let constraints = declaration["constraints"]
-                .as_array()
-                .ok_or(AdmissionError::RequiredFeatureUnsupported)?;
+        for constraints in [task_constraints, variant_constraints] {
             evaluate_constraints(constraints, &inspected_roles, &effective_parameters)
                 .map_err(map_constraint_error)?;
         }
@@ -486,6 +512,7 @@ fn validate_fixture_media(
 fn validate_typed_inputs(
     inputs: &VerifiedInputMap,
     readers: InputReaders,
+    opencv_inputs: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, InspectedMedia>, AdmissionError> {
     let mut inspected = BTreeMap::new();
     let deadline = Instant::now() + VALIDATION_WALL_BUDGET;
@@ -506,12 +533,16 @@ fn validate_typed_inputs(
             bytes.extend_from_slice(batch)
         })?;
         verify_integrity(reader, identity)?;
-        let media = inspect_input_bytes(&identity.media_type, &bytes, deadline).map_err(
-            |error| match error {
-                MediaError::Invalid => AdmissionError::InvalidInput,
-                MediaError::Deadline => AdmissionError::CapacityExceeded,
-            },
-        )?;
+        let media = inspect_input_for_admission(
+            &identity.media_type,
+            &bytes,
+            deadline,
+            opencv_inputs.contains(id.as_str()),
+        )
+        .map_err(|error| match error {
+            MediaError::Invalid => AdmissionError::InvalidInput,
+            MediaError::Deadline => AdmissionError::CapacityExceeded,
+        })?;
         inspected.insert(id, media);
     }
     Ok(inspected)

@@ -2,6 +2,7 @@
 
 use super::METADATA_BYTES_MAX;
 use crate::domain::SubmissionError;
+use crate::domain::input_policy::opencv_png_alpha_validator;
 use crate::submission::media::{AlphaAssessment, ChannelLayout, InspectedMedia};
 use crate::support::schema_values::value_matches;
 use dissect3d_api::{DeclarationValue as Value, ErrorCode, InputIdentity, SubmissionValue};
@@ -217,7 +218,8 @@ impl InputRepresentation {
                 InspectedMedia::Raster {
                     channels: ChannelLayout::Color | ChannelLayout::Indexed,
                     alpha: AlphaAssessment::ValidBimodalForeground
-                        | AlphaAssessment::InvalidEmptyOrUniform,
+                        | AlphaAssessment::InvalidEmptyOrUniform
+                        | AlphaAssessment::PngWithOpenCv { .. },
                     ..
                 }
             ),
@@ -279,17 +281,13 @@ pub(crate) fn evaluate_constraints(
             }
             (Some("alignment"), [_, _, ..]) => false,
             (Some("alpha_valid"), [Field::Input(image), Field::Parameter(prep)]) => {
+                let opencv = opencv_png_alpha_validator(&constraint["validator"]);
                 !prep.is_some_and(|value| value == "alpha_crop")
                     || image.is_some_and(|values| {
                         !values.is_empty()
                             && values.iter().all(|media| {
-                                matches!(
-                                    media,
-                                    InspectedMedia::Raster {
-                                        alpha: AlphaAssessment::ValidBimodalForeground,
-                                        ..
-                                    }
-                                )
+                                matches!(media, InspectedMedia::Raster { alpha, .. }
+                                    if alpha.valid_bimodal(opencv))
                             })
                     })
             }

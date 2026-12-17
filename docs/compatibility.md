@@ -93,6 +93,16 @@ declaration does not establish hardware support or preparation readiness.
 
 ## Model and runtime identities
 
+Part-set catalog declarations can select
+`dissect3d.png-alpha.opencv-4-11@1` as the validator for an `alpha_valid`
+input constraint. For `alpha_crop`, the engine checks the captured PNG
+against the pinned OpenCV area-resize and alpha histogram rules before it
+accepts a job. Declarations using `dissect3d.part_set.validator@1` select
+the original alpha assessment. Engines predating the OpenCV validator
+report a required-feature blocker for declarations that select it. See
+the [catalog constraint reader](../crates/engine/src/support/declarations/section_validation.rs)
+and the [PNG regression vectors](../crates/engine/tests/fixtures/alpha-admission/PROVENANCE.md).
+
 An exact [catalog selection](../crates/engine/src/support.rs) records the model
 code revision, asset revisions and SHA-256 digests, adapter ID and revision,
 adapter interface version, task ID and version, and runtime profile reference

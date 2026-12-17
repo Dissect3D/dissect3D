@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod deflate;
 mod img_headers;
+mod opencv_alpha;
 mod png;
 
 pub(crate) use crate::domain::input_policy::ACCEPTED_INPUT_MEDIA_TYPES;
@@ -17,6 +18,21 @@ pub(crate) enum AlphaAssessment {
     ValidBimodalForeground,
     InvalidEmptyOrUniform,
     UnassessedAlpha,
+    PngWithOpenCv {
+        legacy_valid: bool,
+        opencv_valid: bool,
+    },
+}
+
+impl AlphaAssessment {
+    pub(crate) fn valid_bimodal(self, opencv: bool) -> bool {
+        match (self, opencv) {
+            (Self::PngWithOpenCv { opencv_valid, .. }, true) => opencv_valid,
+            (Self::PngWithOpenCv { legacy_valid, .. }, false) => legacy_valid,
+            (Self::ValidBimodalForeground, false) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +58,20 @@ pub(crate) enum InspectedMedia {
     },
     OctetStream,
 }
+#[cfg(test)]
 pub(crate) fn inspect_input_bytes(
     media_type: &str,
     bytes: &[u8],
     deadline: Instant,
+) -> Result<InspectedMedia, MediaError> {
+    inspect_input_for_admission(media_type, bytes, deadline, false)
+}
+
+pub(crate) fn inspect_input_for_admission(
+    media_type: &str,
+    bytes: &[u8],
+    deadline: Instant,
+    opencv_alpha: bool,
 ) -> Result<InspectedMedia, MediaError> {
     check_deadline(deadline)?;
     if bytes.is_empty() || bytes.len() as u64 > crate::domain::input_policy::MAX_INPUT_BYTES {
@@ -53,7 +79,7 @@ pub(crate) fn inspect_input_bytes(
     }
     match media_type {
         "application/octet-stream" => Ok(InspectedMedia::OctetStream),
-        "image/png" => png::parse(bytes, deadline),
+        "image/png" => png::parse(bytes, deadline, opencv_alpha),
         "image/jpeg" => img_headers::jpeg(bytes, deadline),
         "image/webp" => img_headers::webp(bytes, deadline),
         "image/x-exr" => img_headers::exr(bytes, deadline),
@@ -115,3 +141,7 @@ fn raster(
 #[cfg(test)]
 #[path = "media_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "media/opencv_alpha_tests.rs"]
+mod opencv_alpha_tests;
