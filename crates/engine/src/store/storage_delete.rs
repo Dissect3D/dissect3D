@@ -88,10 +88,11 @@ pub(crate) struct InputDeleteClaim {
 }
 
 pub(super) enum StorageDeleteCommand {
-    BeginResult {
+    Begin {
         auth: AuthContext,
         key: IdempotencyKey,
-        result_id: String,
+        target: StorageDeleteTarget,
+        phase2_slot_reserved: bool,
         reply: SyncSender<Result<DeleteAccepted, StorageDeleteError>>,
     },
     ClaimResult {
@@ -112,12 +113,6 @@ pub(super) enum StorageDeleteCommand {
         result_id: String,
         error_code: &'static str,
         reply: SyncSender<Result<(), CoreError>>,
-    },
-    BeginInput {
-        auth: AuthContext,
-        key: IdempotencyKey,
-        input_id: String,
-        reply: SyncSender<Result<DeleteAccepted, StorageDeleteError>>,
     },
     ConfirmInput {
         claim_token: String,
@@ -167,14 +162,26 @@ pub(super) fn handle(
     pin_counts: &InputPinCounts,
 ) {
     match command {
-        StorageDeleteCommand::BeginResult {
+        StorageDeleteCommand::Begin {
             auth,
             key,
-            result_id,
+            target,
+            phase2_slot_reserved,
             reply,
         } => {
-            let res = begin_result_delete(connection, &auth, &key, &result_id, stopping);
-            let _ = reply.send(res);
+            let admission = DeleteAdmission {
+                stopping,
+                phase2_slot_reserved,
+            };
+            let result = match target {
+                StorageDeleteTarget::Result { result_id } => {
+                    begin_result_delete(connection, &auth, &key, &result_id, admission)
+                }
+                StorageDeleteTarget::Input { input_id } => {
+                    begin_input_delete(connection, &auth, &key, &input_id, admission, pin_counts)
+                }
+            };
+            let _ = reply.send(result);
         }
         // A live owner of already-accepted work may still claim during the
         // shutdown drain, until the shared deadline. Recovery uses the batch
@@ -217,15 +224,6 @@ pub(super) fn handle(
                 &result_id,
                 error_code,
             ));
-        }
-        StorageDeleteCommand::BeginInput {
-            auth,
-            key,
-            input_id,
-            reply,
-        } => {
-            let res = begin_input_delete(connection, &auth, &key, &input_id, stopping, pin_counts);
-            let _ = reply.send(res);
         }
         StorageDeleteCommand::ConfirmInput {
             claim_token,
@@ -270,20 +268,32 @@ pub(super) fn handle(
 }
 
 impl Store {
+    pub(crate) fn begin_storage_delete(
+        &self,
+        auth: AuthContext,
+        key: IdempotencyKey,
+        target: StorageDeleteTarget,
+        phase2_slot_reserved: bool,
+    ) -> Result<DeleteAccepted, StorageDeleteError> {
+        self.request(|reply| {
+            Command::StorageDelete(StorageDeleteCommand::Begin {
+                auth,
+                key,
+                target,
+                phase2_slot_reserved,
+                reply,
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_result_delete(
         &self,
         auth: AuthContext,
         key: IdempotencyKey,
         result_id: String,
     ) -> Result<DeleteAccepted, StorageDeleteError> {
-        self.request(|reply| {
-            Command::StorageDelete(StorageDeleteCommand::BeginResult {
-                auth,
-                key,
-                result_id,
-                reply,
-            })
-        })
+        self.begin_storage_delete(auth, key, StorageDeleteTarget::Result { result_id }, true)
     }
 
     pub(crate) fn claim_deleting_result(
@@ -332,20 +342,14 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_input_delete(
         &self,
         auth: AuthContext,
         key: IdempotencyKey,
         input_id: String,
     ) -> Result<DeleteAccepted, StorageDeleteError> {
-        self.request(|reply| {
-            Command::StorageDelete(StorageDeleteCommand::BeginInput {
-                auth,
-                key,
-                input_id,
-                reply,
-            })
-        })
+        self.begin_storage_delete(auth, key, StorageDeleteTarget::Input { input_id }, true)
     }
 
     pub(crate) fn confirm_deleting_input_removed(
@@ -505,12 +509,17 @@ fn check_operation_capacity(tx: &Transaction<'_>) -> Result<(), StorageDeleteErr
     Ok(())
 }
 
+struct DeleteAdmission {
+    stopping: bool,
+    phase2_slot_reserved: bool,
+}
+
 fn begin_result_delete(
     connection: &mut Connection,
     auth: &AuthContext,
     key: &IdempotencyKey,
     result_id: &str,
-    stopping: bool,
+    admission: DeleteAdmission,
 ) -> Result<DeleteAccepted, StorageDeleteError> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -528,7 +537,7 @@ fn begin_result_delete(
             execute_phase2: false,
         });
     }
-    if stopping {
+    if admission.stopping {
         return Err(StorageDeleteError::Busy);
     }
     if !generated_name(result_id, "res_") {
@@ -557,6 +566,9 @@ fn begin_result_delete(
         });
     }
 
+    if deletion_state == "active" && !admission.phase2_slot_reserved {
+        return Err(StorageDeleteError::Busy);
+    }
     check_operation_capacity(&tx)?;
     let identity = read_identity(&tx)?;
     let op_id =
@@ -633,7 +645,7 @@ fn begin_input_delete(
     auth: &AuthContext,
     key: &IdempotencyKey,
     raw_input_id: &str,
-    stopping: bool,
+    admission: DeleteAdmission,
     pin_counts: &InputPinCounts,
 ) -> Result<DeleteAccepted, StorageDeleteError> {
     let tx = connection
@@ -652,7 +664,7 @@ fn begin_input_delete(
             execute_phase2: false,
         });
     }
-    if stopping {
+    if admission.stopping {
         return Err(StorageDeleteError::Busy);
     }
     let Ok(input_id) = InputId::parse(raw_input_id.to_owned()) else {
@@ -735,6 +747,9 @@ fn begin_input_delete(
         return Err(StorageDeleteError::InvalidStore);
     }
 
+    if cleanup_state == "complete" && !admission.phase2_slot_reserved {
+        return Err(StorageDeleteError::Busy);
+    }
     check_operation_capacity(&tx)?;
     let identity = read_identity(&tx)?;
     let op_id =

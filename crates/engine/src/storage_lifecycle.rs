@@ -163,11 +163,9 @@ impl StorageLifecycleService {
         key: IdempotencyKey,
         target: StorageDeleteTarget,
     ) -> Result<StorageDeleteOperationReceipt, StorageDeleteError> {
-        let slot = self
-            .live_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StorageDeleteError::Busy)?;
+        // The Store resolves bindings even when all native removal slots are
+        // occupied. Only a fresh intent that needs Phase 2 requires a slot.
+        let slot = self.live_slots.clone().try_acquire_owned().ok();
         let (reply, receipt) = oneshot::channel();
         let service = self.clone();
         let guard = self.activity.enter();
@@ -175,19 +173,10 @@ impl StorageLifecycleService {
         // future drops only the receipt receiver.
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let _slot = slot;
-            let accepted = match &target {
-                StorageDeleteTarget::Result { result_id } => {
-                    service
-                        .store
-                        .begin_result_delete(auth, key, result_id.clone())
-                }
-                StorageDeleteTarget::Input { input_id } => {
-                    service
-                        .store
-                        .begin_input_delete(auth, key, input_id.clone())
-                }
-            };
+            let accepted =
+                service
+                    .store
+                    .begin_storage_delete(auth, key, target.clone(), slot.is_some());
             match accepted {
                 Ok(accepted) => {
                     let _ = reply.send(Ok(accepted.receipt));
@@ -237,11 +226,16 @@ impl StorageLifecycleService {
 
     fn remove_result(&self, claim: &ResultDeleteClaim) -> bool {
         match remove_result_objects(&self.root, &claim.objects) {
-            Ok(()) => self
-                .retry_store(|| self.store.confirm_deleting_result_removed(claim))
-                .is_ok(),
+            Ok(()) => self.confirm_removal(RemovalKind::Result, || {
+                self.store.confirm_deleting_result_removed(claim)
+            }),
             Err(code) => {
-                let _ = self.retry_store(|| self.store.fail_result_delete_claim(claim, code));
+                let _ = self.retry_store(|| {
+                    #[cfg(all(test, feature = "test-support"))]
+                    test_support::for_root(self.root.path())
+                        .before_failure_settlement(RemovalKind::Result);
+                    self.store.fail_result_delete_claim(claim, code)
+                });
                 false
             }
         }
@@ -249,14 +243,35 @@ impl StorageLifecycleService {
 
     fn remove_input(&self, claim: &InputDeleteClaim) -> bool {
         match remove_input_object(&self.root, &claim.input_id) {
-            Ok(()) => self
-                .retry_store(|| self.store.confirm_deleting_input_removed(claim))
-                .is_ok(),
+            Ok(()) => self.confirm_removal(RemovalKind::Input, || {
+                self.store.confirm_deleting_input_removed(claim)
+            }),
             Err(code) => {
-                let _ = self.retry_store(|| self.store.fail_input_delete_claim(claim, code));
+                let _ = self.retry_store(|| {
+                    #[cfg(all(test, feature = "test-support"))]
+                    test_support::for_root(self.root.path())
+                        .before_failure_settlement(RemovalKind::Input);
+                    self.store.fail_input_delete_claim(claim, code)
+                });
                 false
             }
         }
+    }
+
+    fn confirm_removal(
+        &self,
+        _kind: RemovalKind,
+        mut confirm: impl FnMut() -> Result<(), CoreError>,
+    ) -> bool {
+        self.retry_store(|| {
+            let result = confirm();
+            #[cfg(all(test, feature = "test-support"))]
+            if result == Err(CoreError::Busy) {
+                test_support::for_root(self.root.path()).record_confirmation_rejection(_kind);
+            }
+            result
+        })
+        .is_ok()
     }
 
     /// Retry temporary Store pressure during normal service and within the
@@ -382,12 +397,14 @@ pub(crate) enum RemovalKind {
     Input,
 }
 
-#[cfg(all(test, feature = "test-support"))]
-fn before_native_removal(root: &OwnedRoot, kind: RemovalKind) {
-    test_support::for_root(root.path()).before_removal(kind);
+#[cfg(feature = "test-support")]
+fn before_native_removal(_root: &OwnedRoot, kind: RemovalKind) {
+    #[cfg(test)]
+    test_support::for_root(_root.path()).before_removal(kind);
+    test_removal_barrier::before_removal(kind);
 }
 
-#[cfg(not(all(test, feature = "test-support")))]
+#[cfg(not(feature = "test-support"))]
 fn before_native_removal(_root: &OwnedRoot, _kind: RemovalKind) {}
 
 /// Remove only the committed object paths of a result. Uncommitted
@@ -431,6 +448,41 @@ fn remove_input_object(root: &OwnedRoot, input_id: &InputId) -> Result<(), &'sta
     }
 }
 
+/// Cross-process deterministic removal barrier for explicit test-support
+/// builds. The driver writes `hold` in an absolute barrier directory named by
+/// the environment; the engine writes `entered` before waiting for `release`.
+#[cfg(feature = "test-support")]
+mod test_removal_barrier {
+    use super::RemovalKind;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    const BARRIER_DIR_ENV: &str = "DISSECT3D_TEST_STORAGE_REMOVAL_BARRIER";
+    const WAIT: Duration = Duration::from_secs(120);
+    const POLL: Duration = Duration::from_millis(10);
+
+    pub(super) fn before_removal(kind: RemovalKind) {
+        let Some(dir) = std::env::var_os(BARRIER_DIR_ENV)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        else {
+            return;
+        };
+        if !dir.join("hold").is_file() || dir.join("release").is_file() {
+            return;
+        }
+        let label = match kind {
+            RemovalKind::Result => "result",
+            RemovalKind::Input => "input",
+        };
+        let _ = std::fs::write(dir.join("entered"), label);
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline && !dir.join("release").is_file() {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
 /// Per-root deterministic fault latches for lib unit tests only. Never
 /// compiled into a product host or an integration-test build.
 #[cfg(all(test, feature = "test-support"))]
@@ -438,6 +490,7 @@ pub(crate) mod test_support {
     use super::*;
     use std::collections::{BTreeMap, VecDeque};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{OnceLock, Weak};
 
     struct RemovalPause {
@@ -446,9 +499,26 @@ pub(crate) mod test_support {
         release: std::sync::mpsc::Receiver<()>,
     }
 
+    struct SettlementPause {
+        kind: Option<RemovalKind>,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    fn kind_index(kind: RemovalKind) -> usize {
+        match kind {
+            RemovalKind::Result => 0,
+            RemovalKind::Input => 1,
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct Hooks {
         removals: Mutex<VecDeque<RemovalPause>>,
+        settlements: Mutex<VecDeque<SettlementPause>>,
+        removal_attempts: [AtomicUsize; 2],
+        confirmation_rejections: [AtomicUsize; 2],
+        settlement_attempts: [AtomicUsize; 2],
     }
 
     fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -479,9 +549,61 @@ pub(crate) mod test_support {
             (entered_rx, release_tx)
         }
 
+        /// Pause the next failed-removal settlement attempt (optionally only
+        /// one target kind) before it sends its Store command.
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn pause_next_failure_settlement(
+            &self,
+            kind: Option<RemovalKind>,
+        ) -> (
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::SyncSender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            lock(&self.settlements).push_back(SettlementPause {
+                kind,
+                entered: entered_tx,
+                release: release_rx,
+            });
+            (entered_rx, release_tx)
+        }
+
+        pub(crate) fn removal_attempts(&self, kind: RemovalKind) -> usize {
+            self.removal_attempts[kind_index(kind)].load(AtomicOrdering::Acquire)
+        }
+
+        pub(crate) fn settlement_attempts(&self, kind: RemovalKind) -> usize {
+            self.settlement_attempts[kind_index(kind)].load(AtomicOrdering::Acquire)
+        }
+
+        pub(crate) fn confirmation_rejections(&self, kind: RemovalKind) -> usize {
+            self.confirmation_rejections[kind_index(kind)].load(AtomicOrdering::Acquire)
+        }
+
+        pub(super) fn record_confirmation_rejection(&self, kind: RemovalKind) {
+            self.confirmation_rejections[kind_index(kind)].fetch_add(1, AtomicOrdering::AcqRel);
+        }
+
         pub(crate) fn before_removal(&self, kind: RemovalKind) {
+            self.removal_attempts[kind_index(kind)].fetch_add(1, AtomicOrdering::AcqRel);
             let pause = {
                 let mut queue = lock(&self.removals);
+                let index = queue
+                    .iter()
+                    .position(|pause| pause.kind.is_none() || pause.kind == Some(kind));
+                index.and_then(|index| queue.remove(index))
+            };
+            if let Some(pause) = pause {
+                let _ = pause.entered.send(());
+                let _ = pause.release.recv_timeout(Duration::from_secs(120));
+            }
+        }
+
+        pub(crate) fn before_failure_settlement(&self, kind: RemovalKind) {
+            self.settlement_attempts[kind_index(kind)].fetch_add(1, AtomicOrdering::AcqRel);
+            let pause = {
+                let mut queue = lock(&self.settlements);
                 let index = queue
                     .iter()
                     .position(|pause| pause.kind.is_none() || pause.kind == Some(kind));

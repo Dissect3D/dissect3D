@@ -232,6 +232,16 @@ fn claim_count(root_path: &Path, kind: Kind) -> i64 {
     .unwrap()
 }
 
+fn claim_token(root_path: &Path, kind: Kind) -> String {
+    let db = Connection::open(root_path.join("metadata.sqlite3")).unwrap();
+    db.query_row(
+        "SELECT claim_token FROM storage_delete_claims WHERE target_kind=?1",
+        [kind.claim_kind()],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 fn target_state(root_path: &Path, kind: Kind, target_id: &str) -> String {
     let db = Connection::open(root_path.join("metadata.sqlite3")).unwrap();
     match kind {
@@ -445,6 +455,13 @@ fn spawn_recovery_worker(service: &StorageLifecycleService) -> std::thread::Join
     })
 }
 
+fn removal_kind(kind: Kind) -> RemovalKind {
+    match kind {
+        Kind::Result => RemovalKind::Result,
+        Kind::Input => RemovalKind::Input,
+    }
+}
+
 fn arm_removal_barrier(
     hooks: &Hooks,
     kind: Kind,
@@ -452,10 +469,7 @@ fn arm_removal_barrier(
     std::sync::mpsc::Receiver<()>,
     std::sync::mpsc::SyncSender<()>,
 ) {
-    hooks.pause_next_removal(Some(match kind {
-        Kind::Result => RemovalKind::Result,
-        Kind::Input => RemovalKind::Input,
-    }))
+    hooks.pause_next_removal(Some(removal_kind(kind)))
 }
 
 /// Finding 1: while the Store queue is full across filesystem removal and
@@ -740,6 +754,121 @@ fn failed_receipt_survives_later_cleanup_for_both_kinds() {
             "no second cleanup after the target is deleted"
         );
         assert_terminal_failed_preserved(&root_path, &store, &auth, &target, &operation_id);
+    }
+}
+
+/// A full Store queue rejects the initial failed-settlement attempt without
+/// dropping the original claim. Restoring Store access while the file fault
+/// stays active lets a recovery turn observe the target, claim nothing and
+/// attempt no second removal; only then does the original token-bound failure
+/// transaction commit and preserve its receipt through later cleanup.
+#[cfg(unix)]
+#[test]
+fn full_queue_rejects_failed_settlement_and_recovery_turn_waits_for_original_transaction_for_both_kinds_and_owners()
+ {
+    for owner in [Owner::Live, Owner::Recovery] {
+        for kind in [Kind::Result, Kind::Input] {
+            let (_dir, root_path, owner_identity, store, root, service) = setup_service();
+            let hooks = Arc::new(Hooks::default());
+            test_support::register(&root_path, &hooks);
+            let auth = enroll_client(&store, &owner_identity, 0x67);
+            let target = seed_target(&root, &root_path, &store, &auth, kind);
+            let outside = root_path.join("outside-full-queue.txt");
+            let fault_path = plant_removal_fault(&target, &outside);
+            let operation_id = begin_delete(&store, &auth, &target, "full-queue-failure");
+            let (entered, release) = arm_removal_barrier(&hooks, kind);
+            let worker = match owner {
+                Owner::Live => spawn_live_worker(&service, &target),
+                Owner::Recovery => spawn_recovery_worker(&service),
+            };
+            assert!(entered.recv_timeout(Duration::from_secs(20)).is_ok());
+            assert_eq!(claim_count(&root_path, kind), 1);
+            assert_eq!(hooks.removal_attempts(removal_kind(kind)), 1);
+            let token_before = claim_token(&root_path, kind);
+
+            let saturation = store.saturate_queue_for_test(QUEUE_CAPACITY);
+            let _ = release.send(());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while hooks.settlement_attempts(removal_kind(kind)) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "failure settlement attempt was not attempted"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(claim_count(&root_path, kind), 1);
+            assert_eq!(target_state(&root_path, kind, &target.id()), "deleting");
+            assert_eq!(raw_charge(&root_path, auth.client_id.as_str(), kind), 512);
+            let (state, phase, _) = raw_operation(&root_path, &operation_id);
+            assert_eq!(
+                (state.as_str(), phase.as_str()),
+                ("queued", "accepted"),
+                "the rejected failure transaction changed nothing"
+            );
+            assert!(outside.is_file());
+
+            // Hold the next attempt before it can send its Store transaction,
+            // then restore Store access while the original claim still stands.
+            let (settle_entered, settle_release) =
+                hooks.pause_next_failure_settlement(Some(removal_kind(kind)));
+            assert!(settle_entered.recv_timeout(Duration::from_secs(20)).is_ok());
+            saturation.release();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let progressed = loop {
+                match service.drain_recovery_turn() {
+                    Ok(progressed) => break progressed,
+                    Err(CoreError::Busy) => {
+                        assert!(Instant::now() < deadline, "Store queue did not drain");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(other) => panic!("unexpected recovery error: {other:?}"),
+                }
+            };
+            assert!(
+                !progressed,
+                "a recovery turn claims nothing while the original token owns the target"
+            );
+            assert_eq!(claim_count(&root_path, kind), 1);
+            assert_eq!(claim_token(&root_path, kind), token_before);
+            assert_eq!(
+                hooks.removal_attempts(removal_kind(kind)),
+                1,
+                "no second native removal attempt before failure settlement"
+            );
+            assert_eq!(target_state(&root_path, kind, &target.id()), "deleting");
+            assert_eq!(raw_charge(&root_path, auth.client_id.as_str(), kind), 512);
+            let (state, phase, _) = raw_operation(&root_path, &operation_id);
+            assert_eq!(
+                (state.as_str(), phase.as_str()),
+                ("queued", "accepted"),
+                "the original failure transaction is still uncommitted"
+            );
+            assert!(outside.is_file());
+
+            let _ = settle_release.send(());
+            worker.join().expect("the original owner settles failed");
+            let snap = store
+                .show_storage_delete_operation(auth.clone(), operation_id.clone())
+                .unwrap();
+            assert_eq!(snap.state, OperationState::Failed);
+            assert_eq!(snap.phase, "failed");
+            assert_eq!(snap.error.as_deref(), Some(FAULT_CODE));
+            assert_eq!(
+                claim_count(&root_path, kind),
+                0,
+                "the same failure transaction cleared the claim"
+            );
+            assert_eq!(target_state(&root_path, kind, &target.id()), "deleting");
+            assert_eq!(charge(&store, &auth, kind), 512);
+            assert!(outside.is_file());
+
+            // Release the file fault only after the failed receipt was acknowledged.
+            clear_removal_fault(&fault_path, &outside);
+            assert!(service.drain_recovery_turn().unwrap());
+            assert_terminal_failed_preserved(&root_path, &store, &auth, &target, &operation_id);
+            assert!(!service.drain_recovery_turn().unwrap());
+            assert_terminal_failed_preserved(&root_path, &store, &auth, &target, &operation_id);
+        }
     }
 }
 
@@ -1642,3 +1771,6 @@ mod disconnect_tests;
 
 #[path = "storage_lifecycle_resilience_tests.rs"]
 mod resilience_tests;
+
+#[path = "storage_lifecycle_connected_tests.rs"]
+mod connected_tests;
