@@ -32,6 +32,7 @@ mod publication;
 mod queued_admission;
 mod resources;
 mod startup;
+mod storage_lifecycle;
 mod store;
 mod submission;
 #[cfg(feature = "test-support")]

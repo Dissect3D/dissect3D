@@ -80,26 +80,45 @@ pub(super) fn pin_inputs(
         if !seen.insert(input_id.as_str().to_owned()) {
             continue;
         }
-        let record: Option<(String, i64, String, String, i64, Vec<u8>)> = transaction
+        struct PinRow {
+            client_id: String,
+            expires_at: i64,
+            state: String,
+            deleting_operation_id: Option<String>,
+            media_type: String,
+            byte_length: i64,
+            sha256: Vec<u8>,
+        }
+        let record: Option<PinRow> = transaction
             .query_row(
-                "SELECT client_id,expires_at_ms,cleanup_state,media_type,byte_length,sha256
+                "SELECT client_id,expires_at_ms,cleanup_state,deleting_operation_id,media_type,byte_length,sha256
                  FROM captured_inputs
                  WHERE input_id=?1",
                 [input_id.as_str()],
                 |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
+                    Ok(PinRow {
+                        client_id: row.get(0)?,
+                        expires_at: row.get(1)?,
+                        state: row.get(2)?,
+                        deleting_operation_id: row.get(3)?,
+                        media_type: row.get(4)?,
+                        byte_length: row.get(5)?,
+                        sha256: row.get(6)?,
+                    })
                 },
             )
             .optional()
             .map_err(|_| CoreError::StoreUnavailable)?;
-        let Some((client_id, expires_at, state, media_type, byte_length, sha256)) = record else {
+        let Some(PinRow {
+            client_id,
+            expires_at,
+            state,
+            deleting_operation_id,
+            media_type,
+            byte_length,
+            sha256,
+        }) = record
+        else {
             return Err(CoreError::NotFound);
         };
         let retained: bool = transaction
@@ -109,10 +128,13 @@ pub(super) fn pin_inputs(
                 |row| row.get(0),
             )
             .map_err(|_| CoreError::StoreUnavailable)?;
-        if client_id != context.client_id.as_str()
-            || (expires_at <= now && !retained)
-            || state != "complete"
-        {
+        if client_id != context.client_id.as_str() {
+            return Err(CoreError::NotFound);
+        }
+        if state == "deleted" || (state == "deleting" && deleting_operation_id.is_some()) {
+            return Err(CoreError::DataDeleted);
+        }
+        if state != "complete" || (expires_at <= now && !retained) {
             return Err(CoreError::NotFound);
         }
         let digest: [u8; 32] = sha256.try_into().map_err(|_| CoreError::InvalidStore)?;
@@ -212,6 +234,8 @@ pub(super) fn claim_input_cleanup(
                 .prepare(
                     "SELECT input_id,cleanup_state,expires_at_ms FROM captured_inputs
                      WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)
+                       AND deleting_operation_id IS NULL
+                       AND cleanup_state<>'deleted'
                        AND (cleanup_state='deleting' OR expires_at_ms<=?1)
                        AND (?2 IS NULL OR (expires_at_ms,input_id)>(?2,?3))
                      ORDER BY expires_at_ms,input_id LIMIT ?4",
@@ -304,7 +328,7 @@ pub(super) fn confirm_input_cleanup(
             transaction
                 .execute(
                     "DELETE FROM captured_inputs
-                     WHERE input_id=?1 AND cleanup_state='deleting'",
+                     WHERE input_id=?1 AND cleanup_state='deleting' AND deleting_operation_id IS NULL",
                     [claim.input_id.as_str()],
                 )
                 .map_err(|_| CoreError::StoreUnavailable)?;
@@ -413,14 +437,22 @@ pub(super) fn reserve_upload(
         return Err(CoreError::CapacityExceeded("upload_concurrency_max"));
     }
     let total_inputs: i64 = transaction
-        .query_row("SELECT count(*) FROM captured_inputs WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)", [], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM captured_inputs
+             WHERE cleanup_state<>'deleted'
+               AND NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
+            [],
+            |row| row.get(0),
+        )
         .map_err(|_| CoreError::StoreUnavailable)?;
     if total_inputs.saturating_add(open_uploads) >= MAX_INPUT_ROWS {
         return Err(CoreError::CapacityExceeded("staged_input_records_max"));
     }
     let captured_bytes: i64 = transaction
         .query_row(
-            "SELECT coalesce(sum(byte_length),0) FROM captured_inputs WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
+            "SELECT coalesce(sum(byte_length),0) FROM captured_inputs
+             WHERE cleanup_state<>'deleted'
+               AND NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
             [],
             |row| row.get(0),
         )

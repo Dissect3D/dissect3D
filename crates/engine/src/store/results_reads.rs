@@ -137,6 +137,7 @@ pub(crate) struct RawResultRow {
     pub(crate) attempt_id: String,
     pub(crate) published_at_ms: u64,
     pub(crate) acceptance_sequence: i64,
+    pub(crate) deleted: bool,
     pub(crate) files: Vec<StoredResultFile>,
 }
 
@@ -335,7 +336,7 @@ fn list_results(
     let mut base_rows = {
         let mut statement = sql(tx.prepare(
             "SELECT r.result_id,r.job_id,r.attempt_id,r.published_at_ms,j.acceptance_sequence,
-                    a.publication_id
+                    a.publication_id,r.deletion_state
              FROM results r
              JOIN jobs j USING(job_id)
              JOIN publication_allocations a USING(result_id)
@@ -360,6 +361,7 @@ fn list_results(
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             },
         ))?;
@@ -372,9 +374,17 @@ fn list_results(
         "SELECT object_name,role,byte_length,sha256,filename,media_type FROM result_files
          WHERE result_id=?1 ORDER BY object_name",
     ))?;
-    for (result_id, raw_job_id, attempt_id, published_at_ms, acceptance_sequence, publication_id) in
-        base_rows
+    for (
+        result_id,
+        raw_job_id,
+        attempt_id,
+        published_at_ms,
+        acceptance_sequence,
+        publication_id,
+        deletion_state,
+    ) in base_rows
     {
+        let deleted = deletion_state != "active";
         let job_id = JobId::parse(raw_job_id).map_err(|_| CoreError::InvalidStore)?;
         let published_at_ms =
             u64::try_from(published_at_ms).map_err(|_| CoreError::InvalidStore)?;
@@ -414,6 +424,7 @@ fn list_results(
             attempt_id,
             published_at_ms,
             acceptance_sequence,
+            deleted,
             files,
         });
     }
@@ -435,9 +446,9 @@ fn read_manifest_file(
     }
     let tx = sql(db.unchecked_transaction())?;
     require_active_grant(&tx, auth, "results.show")?;
-    let row: Option<(String, String, String, i64, Vec<u8>)> = sql(tx
+    let row: Option<(String, String, String, i64, Vec<u8>, String)> = sql(tx
         .query_row(
-            "SELECT f.object_name,f.filename,f.media_type,f.byte_length,f.sha256
+            "SELECT f.object_name,f.filename,f.media_type,f.byte_length,f.sha256,r.deletion_state
              FROM results r
              JOIN jobs j USING(job_id)
              JOIN result_files f USING(result_id)
@@ -450,12 +461,16 @@ fn read_manifest_file(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional())?;
-    let (object_name, filename, media_type, byte_length, sha256) =
+    let (object_name, filename, media_type, byte_length, sha256, deletion_state) =
         row.ok_or(CoreError::NotFound)?;
+    if deletion_state != "active" {
+        return Err(CoreError::DataDeleted);
+    }
     Ok(StoredResultFile {
         file: CommittedFile {
             object_name,
@@ -481,9 +496,9 @@ fn read_artifact_file(
     require_active_grant(&tx, auth, "artifacts.read")?;
     // Joining `results` guarantees uncommitted/private staging files are never
     // exposed through public artifact reads.
-    let row: Option<(String, String, String, i64, Vec<u8>)> = sql(tx
+    let row: Option<(String, String, String, i64, Vec<u8>, String)> = sql(tx
         .query_row(
-            "SELECT f.result_id,f.filename,f.media_type,f.byte_length,f.sha256
+            "SELECT f.result_id,f.filename,f.media_type,f.byte_length,f.sha256,r.deletion_state
              FROM result_files f
              JOIN results r USING(result_id)
              JOIN jobs j USING(job_id)
@@ -496,11 +511,16 @@ fn read_artifact_file(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional())?;
-    let (result_id, filename, media_type, byte_length, sha256) = row.ok_or(CoreError::NotFound)?;
+    let (result_id, filename, media_type, byte_length, sha256, deletion_state) =
+        row.ok_or(CoreError::NotFound)?;
+    if deletion_state != "active" {
+        return Err(CoreError::DataDeleted);
+    }
     let byte_length = u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?;
     let extended_artifact_profile = if byte_length > ARTIFACT_BYTES_PER_ATTEMPT_MAX {
         let manifest: Option<(String, i64, Vec<u8>)> = sql(tx
@@ -556,7 +576,7 @@ fn read_storage_usage(
     let retained_input_bytes = sum_for_client(
         &tx,
         "SELECT coalesce(sum(byte_length),0) FROM captured_inputs
-         WHERE client_id=?1
+         WHERE client_id=?1 AND cleanup_state<>'deleted'
            AND EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
         client,
     )?;
@@ -565,14 +585,14 @@ fn read_storage_usage(
         "SELECT coalesce(sum(f.byte_length),0) FROM result_files f
          JOIN publication_allocations a USING(result_id)
          JOIN jobs j USING(job_id)
-         WHERE j.client_id=?1 AND a.state='published'",
+         WHERE j.client_id=?1 AND a.state IN ('published','deleting')",
         client,
     )?;
     let pub_staging = sum_for_client(
         &tx,
         "SELECT coalesce(sum(a.reserved_bytes),0) FROM publication_allocations a
          JOIN jobs j USING(job_id)
-         WHERE j.client_id=?1 AND a.state<>'published'",
+         WHERE j.client_id=?1 AND a.state NOT IN ('published','deleting','deleted')",
         client,
     )?;
     let upload_reservations = sum_for_client(
@@ -584,7 +604,7 @@ fn read_storage_usage(
     let unreferenced_inputs = sum_for_client(
         &tx,
         "SELECT coalesce(sum(byte_length),0) FROM captured_inputs
-         WHERE client_id=?1
+         WHERE client_id=?1 AND cleanup_state<>'deleted'
            AND NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
         client,
     )?;

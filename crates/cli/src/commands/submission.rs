@@ -507,6 +507,7 @@ fn rejected_error(
         ErrorCode::AlreadyPrepared => "already_prepared",
         ErrorCode::IntegrityCheckFailed => "integrity_check_failed",
         ErrorCode::ActiveExecutionProtected => "active_execution_protected",
+        ErrorCode::ReferenceProtected => "reference_protected",
     };
     let exit = match code {
         ErrorCode::Unauthorized

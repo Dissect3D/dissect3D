@@ -9,6 +9,7 @@ use crate::execution::unload::UnloadError;
 use crate::preparation::{AcquisitionAuth, DEFERRED_KINDS, SubmitError};
 use crate::store::operations::StoredOperation;
 use crate::store::preparation::ListError;
+use crate::store::storage_delete::StorageDeleteError;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Extension, Path, Request, State};
 use axum::http::StatusCode;
@@ -35,6 +36,112 @@ fn holds(authorized: &AuthorizedRequest, grant: &str) -> bool {
         .granted_operations()
         .iter()
         .any(|item| item == grant)
+}
+
+async fn storage_delete(
+    state: &ServiceState,
+    authorized: AuthorizedRequest,
+    key: IdempotencyKey,
+    kind: &str,
+    body: &[u8],
+) -> Response {
+    let required_grant = match kind {
+        dissect3d_api::RESULTS_DELETE_KIND => dissect3d_api::RESULTS_DELETE_GRANT,
+        dissect3d_api::STORAGE_INPUTS_DELETE_KIND => dissect3d_api::INPUTS_DELETE_GRANT,
+        _ => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
+    };
+    if !holds(&authorized, required_grant) {
+        return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
+    }
+    let request: dissect3d_api::StorageDeleteOperationRequest = match decode_json(body) {
+        Ok(request) => request,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
+    };
+    if request.kind != request.target.operation_kind() {
+        return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
+    }
+    if request.api_version != "1.0" {
+        return error_response(StatusCode::CONFLICT, ErrorCode::IncompatibleContract, false);
+    }
+    if !request.required_features.is_empty() {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::RequiredFeatureUnsupported,
+            false,
+        );
+    }
+    let result = state
+        .storage_lifecycle
+        .submit_delete(authorized.context, key, request.target)
+        .await;
+    match result {
+        Ok(receipt) => {
+            let status = if receipt.replayed {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            (status, Json(receipt)).into_response()
+        }
+        Err(StorageDeleteError::Unauthorized) => {
+            error_response(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, false)
+        }
+        Err(StorageDeleteError::NotFound) => {
+            error_response(StatusCode::NOT_FOUND, ErrorCode::NotFound, false)
+        }
+        Err(StorageDeleteError::IdempotencyConflict) => {
+            error_response(StatusCode::CONFLICT, ErrorCode::IdempotencyConflict, false)
+        }
+        Err(StorageDeleteError::ReferenceProtected {
+            reason,
+            blocking_job_count,
+            retryable,
+        }) => {
+            let mut details = serde_json::json!({ "reason": reason });
+            if blocking_job_count > 0 {
+                details["blocking_job_count"] = serde_json::json!(blocking_job_count);
+            }
+            if retryable {
+                let correlation_id = super::access::correlation_id();
+                let body = dissect3d_api::ApiError {
+                    api_version: "1.0".to_owned(),
+                    error: dissect3d_api::ApiErrorBody {
+                        code: ErrorCode::ReferenceProtected,
+                        message: "Target deletion is already in progress.".to_owned(),
+                        correlation_id,
+                        retryable: true,
+                        details: Some(details),
+                    },
+                    operation_id: None,
+                };
+                (StatusCode::CONFLICT, Json(body)).into_response()
+            } else {
+                discovery_error_response(
+                    StatusCode::CONFLICT,
+                    ErrorCode::ReferenceProtected,
+                    Some(details),
+                )
+            }
+        }
+        Err(StorageDeleteError::Busy) => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true)
+        }
+        Err(StorageDeleteError::LimitReached) => error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::CapacityExceeded,
+            false,
+        ),
+        Err(StorageDeleteError::InvalidStore) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::StorageIntegrityFault,
+            false,
+        ),
+        Err(StorageDeleteError::StoreUnavailable) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::PersistenceUnavailable,
+            true,
+        ),
+    }
 }
 
 async fn unload(
@@ -281,6 +388,7 @@ pub(super) async fn operation(
     {
         Ok(Ok(StoredOperation::Shutdown(snapshot))) => Json(snapshot).into_response(),
         Ok(Ok(StoredOperation::Unload(snapshot))) => Json(snapshot).into_response(),
+        Ok(Ok(StoredOperation::StorageDelete(snapshot))) => Json(snapshot).into_response(),
         Ok(Err(crate::CoreError::Unauthorized)) => {
             error_response(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, false)
         }
@@ -353,6 +461,14 @@ pub(super) async fn operation_create(
     };
     if kind.as_deref() == Some(dissect3d_api::MODELS_UNLOAD_KIND) {
         return unload(&state, authorized, key, &body).await;
+    }
+    if let Some(delete_kind) = kind.as_deref().filter(|k| {
+        matches!(
+            *k,
+            dissect3d_api::RESULTS_DELETE_KIND | dissect3d_api::STORAGE_INPUTS_DELETE_KIND
+        )
+    }) {
+        return storage_delete(&state, authorized, key, delete_kind, &body).await;
     }
     if let Some(kind) = kind.as_deref() {
         if preparation_kind(kind).is_some() {

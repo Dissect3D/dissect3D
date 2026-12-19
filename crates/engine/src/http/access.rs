@@ -191,6 +191,8 @@ async fn authorize(
         && request.uri().path() == "/v1/operations"
         && !holds("engine.shutdown")
         && !holds(dissect3d_api::RESOURCE_MANAGEMENT_GRANT)
+        && !holds(dissect3d_api::RESULTS_DELETE_GRANT)
+        && !holds(dissect3d_api::INPUTS_DELETE_GRANT)
     {
         return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
     }
@@ -470,6 +472,8 @@ async fn info(
             "results.show",
             "artifacts.read",
             "storage.show",
+            dissect3d_api::RESULTS_DELETE_GRANT,
+            dissect3d_api::INPUTS_DELETE_GRANT,
         ]
         .into_iter()
         .map(str::to_owned),
@@ -478,6 +482,13 @@ async fn info(
     info.result_publication = Some(crate::publication::capability());
     info.adapter_platform = Some(dissect3d_api::AdapterPlatformCapability::current());
     info.preparation = Some(state.preparation.capability());
+    info.storage_lifecycle = Some(dissect3d_api::StorageLifecycleCapability {
+        contract_version: dissect3d_api::STORAGE_LIFECYCLE_CONTRACT.to_owned(),
+        supported_kinds: vec![
+            dissect3d_api::RESULTS_DELETE_KIND.to_owned(),
+            dissect3d_api::STORAGE_INPUTS_DELETE_KIND.to_owned(),
+        ],
+    });
     info.supported_operations.extend(
         crate::preparation::SUPPORTED_KINDS
             .iter()
@@ -718,6 +729,9 @@ fn error_message(code: ErrorCode) -> &'static str {
         ErrorCode::ActiveExecutionProtected => {
             "Cannot unload model while an active job attempt is executing; cancel the job first."
         }
+        ErrorCode::ReferenceProtected => {
+            "Target is protected by an active job, cleanup hold, pin, or deletion in progress."
+        }
     }
 }
 
@@ -726,7 +740,7 @@ fn error_message(code: ErrorCode) -> &'static str {
     reason = "The fallback is a fixed literal in the corr_ + 32 lowercase hex grammar that \
               CorrelationId::parse accepts; dissect3d-api exposes no infallible constructor."
 )]
-fn correlation_id() -> CorrelationId {
+pub(super) fn correlation_id() -> CorrelationId {
     let mut random = [0_u8; 16];
     if getrandom::fill(&mut random).is_ok() {
         let mut encoded = String::with_capacity(37);

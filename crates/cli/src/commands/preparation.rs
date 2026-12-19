@@ -654,6 +654,11 @@ pub(crate) fn preparation_error(error: ClientError) -> CommandError {
             "Downloaded or installed content failed verification",
             19,
         ),
+        C::ReferenceProtected => failure(
+            "reference_protected",
+            "The target is still referenced by active work or a deletion in progress",
+            19,
+        ),
         // Codes no preparation or operations route returns.
         C::InputUnavailable
         | C::DataDeleted

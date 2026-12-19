@@ -149,7 +149,7 @@ async fn ordinary_observation_route_checks_contract_grant_creator_and_revocation
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

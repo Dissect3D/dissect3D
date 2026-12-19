@@ -118,6 +118,11 @@ fn valid_list_item(item: &OperationListItem) -> bool {
         OperationListItem::Unload(snapshot) => {
             snapshot.api_version == API_VERSION && snapshot.kind == MODELS_UNLOAD_KIND
         }
+        OperationListItem::StorageDelete(snapshot) => {
+            snapshot.api_version == API_VERSION
+                && (snapshot.kind == crate::RESULTS_DELETE_KIND
+                    || snapshot.kind == crate::STORAGE_INPUTS_DELETE_KIND)
+        }
     }
 }
 

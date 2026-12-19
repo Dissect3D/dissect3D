@@ -44,7 +44,8 @@ pub(super) fn audit_batch(connection: &Connection, after: String) -> Result<Vec<
     let mut statement = sql(connection.prepare(
         "SELECT DISTINCT ji.input_id,c.media_type,c.byte_length,c.sha256
         FROM job_inputs ji LEFT JOIN captured_inputs c ON c.input_id=ji.input_id
-        WHERE ji.input_id>?1 ORDER BY ji.input_id LIMIT 2",
+        WHERE ji.input_id>?1 AND (c.cleanup_state IS NULL OR c.cleanup_state='complete')
+        ORDER BY ji.input_id LIMIT 2",
     ))?;
     let rows = sql(statement.query_map([after], |row| {
         Ok((

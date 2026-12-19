@@ -30,6 +30,7 @@ fn base_info(
         adapter_platform: None,
         attempt_observations: None,
         preparation: None,
+        storage_lifecycle: None,
     }
 }
 

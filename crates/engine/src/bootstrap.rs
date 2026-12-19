@@ -214,6 +214,7 @@ impl From<CoreError> for RequestError {
             | CoreError::InvalidStore
             | CoreError::StoreIncompatible
             | CoreError::NotFound
+            | CoreError::DataDeleted
             | CoreError::StoreUnavailable
             | CoreError::Platform(_) => Self::Unavailable,
         }

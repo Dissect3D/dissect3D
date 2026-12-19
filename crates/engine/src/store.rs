@@ -158,6 +158,7 @@ pub(crate) mod preparation;
 mod preparation_v3_tests;
 mod schema;
 mod shutdown;
+pub(crate) mod storage_delete;
 use actor::*;
 use credentials::*;
 pub(crate) use ids::random_id;
@@ -166,7 +167,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4442;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;
@@ -212,6 +213,7 @@ pub enum CoreError {
     Conflict,
     Unauthorized,
     NotFound,
+    DataDeleted,
     LimitReached,
     /// A finite input-policy limit, identified by its public safe key.
     CapacityExceeded(&'static str),
@@ -232,6 +234,8 @@ pub struct StoreIdentity {
 pub struct Store {
     sender: SyncSender<Command>,
     thread: Option<JoinHandle<()>>,
+    // Native writers retain Store even if its actor exits unexpectedly.
+    _lease: Arc<AuthorityLease>,
     stopping: Arc<AtomicBool>,
     preparation_root: Arc<OwnedRoot>,
     /// Submission/retry admission only (`bounded_admission`). Execution reads
@@ -266,6 +270,8 @@ impl Store {
         let stopping = Arc::new(AtomicBool::new(false));
         let actor_stopping = stopping.clone();
         let root = Arc::new(root);
+        let lease = Arc::new(lease);
+        let actor_lease = lease.clone();
         let preparation_root = root.clone();
         let preparation_capacity = policy.queue_capacity;
         let policy = policy.clone();
@@ -274,7 +280,7 @@ impl Store {
             .spawn(move || {
                 actor(
                     root,
-                    lease,
+                    actor_lease,
                     policy,
                     receiver,
                     ready_tx,
@@ -287,6 +293,7 @@ impl Store {
             Ok(()) => Ok(Self {
                 sender,
                 thread: Some(thread),
+                _lease: lease,
                 stopping,
                 preparation_root,
                 submission_preparation: admission::PreparationGate::new(preparation_capacity),
@@ -433,6 +440,40 @@ impl Store {
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn fail_next_job_commit(&self) -> Result<(), CoreError> {
         self.request(Command::FailNextJobCommit)
+    }
+
+    /// Test-only: fail the next storage-delete settlement transaction once.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn fail_next_storage_delete_settle(&self) -> Result<(), CoreError> {
+        self.request(Command::FailNextStorageDeleteSettle)
+    }
+
+    /// Test-only: park the actor thread and fill its bounded admission queue
+    /// to capacity so concurrent callers observe the real `Busy` outcome.
+    /// Releasing the returned guard lets the actor drain the queued filler
+    /// commands and store pressure clears.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn saturate_queue_for_test(&self, capacity: usize) -> QueueSaturation {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        if self
+            .sender
+            .send(Command::PauseExecutionQueue(entered_tx, release_rx))
+            .is_err()
+        {
+            return QueueSaturation { release: None };
+        }
+        let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+        for _ in 0..capacity {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if self.sender.try_send(Command::Identity(tx)).is_err() {
+                break;
+            }
+            drop(rx);
+        }
+        QueueSaturation {
+            release: Some(release_tx),
+        }
     }
     pub(crate) fn probe_job_binding(
         &self,
@@ -678,6 +719,11 @@ impl Store {
             .map_err(|_| CoreError::StoreUnavailable)?
     }
 
+    /// Whether the actor can no longer execute commands.
+    pub(crate) fn actor_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
     /// Send one typed command and wait for its reply, for any Store error type.
     fn request<T, E: From<CoreError>>(
         &self,
@@ -738,6 +784,33 @@ impl Store {
                 }
             }
         }
+    }
+}
+
+/// Releases a test-only queue saturation when dropped, so a failed assertion
+/// cannot leave the actor parked for the rest of the test process.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) struct QueueSaturation {
+    release: Option<SyncSender<()>>,
+}
+
+#[cfg(all(test, feature = "test-support"))]
+impl QueueSaturation {
+    pub(crate) fn release(mut self) {
+        self.release_now();
+    }
+
+    fn release_now(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+impl Drop for QueueSaturation {
+    fn drop(&mut self) {
+        self.release_now();
     }
 }
 

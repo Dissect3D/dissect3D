@@ -429,6 +429,7 @@ pub(super) fn error(problem: SubmissionError) -> Response {
         ErrorCode::Unauthorized => (StatusCode::UNAUTHORIZED, false),
         ErrorCode::Forbidden => (StatusCode::FORBIDDEN, false),
         ErrorCode::NotFound | ErrorCode::InputUnavailable => (StatusCode::NOT_FOUND, false),
+        ErrorCode::DataDeleted => (StatusCode::GONE, false),
         ErrorCode::IdempotencyConflict
         | ErrorCode::JobNotTerminal
         | ErrorCode::RetryPrerequisiteUnavailable

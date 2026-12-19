@@ -2034,7 +2034,7 @@ async fn scenario_v3_store_v1_v2_readiness_and_downgrade() {
     let version: i64 = db_c
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let original_v1_row: String = db_c
         .query_row(
             "SELECT record_json FROM readiness_records WHERE check_id = ?1",

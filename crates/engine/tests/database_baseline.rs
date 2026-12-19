@@ -20,7 +20,7 @@ const WAL: &str = "metadata.sqlite3-wal";
 const SHM: &str = "metadata.sqlite3-shm";
 const JOURNAL: &str = "metadata.sqlite3-journal";
 const APPLICATION_ID: i64 = 0x4433_4442;
-const CURRENT_VERSION: i64 = 3;
+const CURRENT_VERSION: i64 = 4;
 const DEV_ID: i64 = 0x4433_4431;
 
 struct Fixture {
@@ -203,12 +203,13 @@ async fn assert_refusal(label: &str, fixture: &Fixture) {
     assert_eq!(records[0]["code"], "persistence_unavailable");
 }
 
-const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 9] = [
+const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 10] = [
     ("development v10", DEV_ID, 10),
     ("development v11", DEV_ID, 11),
     ("consolidated v1", APPLICATION_ID, 1),
     ("preparation v2", APPLICATION_ID, 2),
-    ("future v4", APPLICATION_ID, 4),
+    ("preparation v3", APPLICATION_ID, 3),
+    ("future v5", APPLICATION_ID, 5),
     ("future v99", APPLICATION_ID, 99),
     ("version zero", APPLICATION_ID, 0),
     ("unidentified zero markers", 0, 0),

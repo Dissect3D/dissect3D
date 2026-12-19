@@ -222,12 +222,13 @@ fn usage_in(tx: &Transaction<'_>) -> Result<ResultUsage, CoreError> {
         private_bytes: sum(
             tx,
             "SELECT coalesce(sum(reserved_bytes),0) FROM publication_allocations
-             WHERE state<>'published'",
+             WHERE state NOT IN ('published','deleting','deleted')",
         )?,
         published_bytes: sum(
             tx,
             "SELECT coalesce(sum(f.byte_length),0) FROM result_files f
-             JOIN publication_allocations a USING(result_id) WHERE a.state='published'",
+             JOIN publication_allocations a USING(result_id)
+             WHERE a.state IN ('published','deleting')",
         )?,
         unwritten_bytes: sum(
             tx,
