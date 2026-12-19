@@ -88,6 +88,26 @@ impl Client {
         Ok(page)
     }
 
+    /// Read one creator-private operation, using its wire kind to select the snapshot.
+    pub async fn show_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<OperationListItem, ClientError> {
+        let snapshot: OperationListItem = self
+            .get(&format!("/v1/operations/{}", operation_id.as_str()))
+            .await?;
+        let received_id = match &snapshot {
+            OperationListItem::Preparation(item) => &item.operation_id,
+            OperationListItem::Shutdown(item) => &item.operation_id,
+            OperationListItem::Unload(item) => &item.operation_id,
+            OperationListItem::StorageDelete(item) => &item.operation_id,
+        };
+        if received_id != &operation_id || !valid_list_item(&snapshot) {
+            return Err(ClientError::Incompatible);
+        }
+        Ok(snapshot)
+    }
+
     /// Read one preparation or verification operation created by this client.
     pub async fn show_preparation_operation(
         &self,
@@ -119,9 +139,7 @@ fn valid_list_item(item: &OperationListItem) -> bool {
             snapshot.api_version == API_VERSION && snapshot.kind == MODELS_UNLOAD_KIND
         }
         OperationListItem::StorageDelete(snapshot) => {
-            snapshot.api_version == API_VERSION
-                && (snapshot.kind == crate::RESULTS_DELETE_KIND
-                    || snapshot.kind == crate::STORAGE_INPUTS_DELETE_KIND)
+            snapshot.api_version == API_VERSION && snapshot.kind == snapshot.target.operation_kind()
         }
     }
 }

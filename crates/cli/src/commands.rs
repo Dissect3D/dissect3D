@@ -10,6 +10,7 @@ pub(crate) mod jobs;
 pub(crate) mod observe;
 pub(crate) mod preparation;
 pub(crate) mod results;
+pub(crate) mod storage_delete;
 pub(crate) mod submission;
 
 use crate::args::{AuthCommand, EngineCommand};
@@ -369,18 +370,21 @@ pub(crate) fn auth(
             execution_access: true,
             resource_access: false,
             preparation_access: false,
+            storage_delete_access: false,
             qualification_access: false,
         } => authorize::authorize_execution(&profile, &profile_control, &engine),
         AuthCommand::Authorize {
             execution_access: false,
             resource_access: true,
             preparation_access: false,
+            storage_delete_access: false,
             qualification_access: false,
         } => resources::authorize_resources(&profile, &profile_control, &engine),
         AuthCommand::Authorize {
             execution_access: false,
             resource_access: false,
             preparation_access: true,
+            storage_delete_access: false,
             qualification_access,
         } => preparation::authorize_preparation(
             &profile,
@@ -388,9 +392,16 @@ pub(crate) fn auth(
             &engine,
             qualification_access,
         ),
+        AuthCommand::Authorize {
+            execution_access: false,
+            resource_access: false,
+            preparation_access: false,
+            storage_delete_access: true,
+            qualification_access: false,
+        } => storage_delete::authorize_storage_delete(&profile, &profile_control, &engine),
         AuthCommand::Authorize { .. } => Err(CommandError {
             category: "usage_error",
-            message: "Specify exactly one of --execution-access, --resource-access or --preparation-access",
+            message: "Specify exactly one of --execution-access, --resource-access, --preparation-access or --storage-delete-access",
             exit_code: 2,
             context: None,
         }),

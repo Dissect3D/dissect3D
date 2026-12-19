@@ -10,6 +10,7 @@ use super::*;
 use dissect3d_api::AuthorizeScopesReceipt;
 
 const PENDING_FILE: &str = "preparation-authorization.json";
+const STORAGE_DELETE_PENDING_FILE: &str = "storage-delete-authorization.json";
 pub(crate) const PREPARATION_SCOPE: &str = "preparation.v1";
 pub(crate) const QUALIFICATION_SCOPE: &str = "evaluation.qualify";
 /// The operation grants added by `preparation.v1`.
@@ -18,6 +19,10 @@ pub(crate) const PREPARATION_GRANTS: [&str; 4] = [
     "models.verify",
     "runtimes.prepare",
     "runtimes.verify",
+];
+const STORAGE_DELETE_GRANTS: [&str; 2] = [
+    dissect3d_api::RESULTS_DELETE_GRANT,
+    dissect3d_api::INPUTS_DELETE_GRANT,
 ];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,14 +54,50 @@ impl PendingScopeAuthorization {
     }
 }
 
-/// The only scope sets a client may request; qualification never stands alone.
+/// The only scope sets a client may request, in the native canonical order.
 pub(crate) fn canonical_scopes(scopes: &[String]) -> Option<Vec<String>> {
+    let preparation = PREPARATION_SCOPE;
+    let qualification = QUALIFICATION_SCOPE;
+    let storage_delete = dissect3d_api::STORAGE_DELETE_SCOPE;
     match scopes {
-        [one] if one == PREPARATION_SCOPE => Some(vec![PREPARATION_SCOPE.into()]),
-        [one, two] if one == PREPARATION_SCOPE && two == QUALIFICATION_SCOPE => {
-            Some(vec![PREPARATION_SCOPE.into(), QUALIFICATION_SCOPE.into()])
+        [one] if one == preparation => Some(vec![preparation.into()]),
+        [one, two] if one == preparation && two == qualification => {
+            Some(vec![preparation.into(), qualification.into()])
+        }
+        [one] if one == storage_delete => Some(vec![storage_delete.into()]),
+        [one, two] if one == preparation && two == storage_delete => {
+            Some(vec![preparation.into(), storage_delete.into()])
+        }
+        [one, two, three]
+            if one == preparation && two == qualification && three == storage_delete =>
+        {
+            Some(vec![
+                preparation.into(),
+                qualification.into(),
+                storage_delete.into(),
+            ])
         }
         _ => None,
+    }
+}
+
+fn pending_file(scopes: &[String]) -> &'static str {
+    if scopes.len() == 1 && scopes[0] == dissect3d_api::STORAGE_DELETE_SCOPE {
+        STORAGE_DELETE_PENDING_FILE
+    } else {
+        PENDING_FILE
+    }
+}
+
+fn required_grants(scope: &str) -> Option<&'static [&'static str]> {
+    if scope == PREPARATION_SCOPE {
+        Some(&PREPARATION_GRANTS)
+    } else if scope == QUALIFICATION_SCOPE {
+        Some(&[QUALIFICATION_SCOPE])
+    } else if scope == dissect3d_api::STORAGE_DELETE_SCOPE {
+        Some(&STORAGE_DELETE_GRANTS)
+    } else {
+        None
     }
 }
 
@@ -91,8 +132,9 @@ struct ScopeAuthorizationRequest<'a> {
 impl Profile {
     fn read_scope_authorization(
         &self,
+        file: &str,
     ) -> Result<Option<PendingScopeAuthorization>, ConnectionError> {
-        let path = RelativePath::parse(PENDING_FILE).map_err(|_| ConnectionError::Storage)?;
+        let path = RelativePath::parse(file).map_err(|_| ConnectionError::Storage)?;
         let bytes = match self.root.read_file(&path, 4096) {
             Ok(bytes) => bytes,
             Err(PlatformError::NotFound) => return Ok(None),
@@ -106,13 +148,14 @@ impl Profile {
 
     fn write_scope_authorization(
         &self,
+        file: &str,
         pending: &PendingScopeAuthorization,
     ) -> Result<(), ConnectionError> {
         pending.validate()?;
         let bytes = serde_json::to_vec(pending).map_err(|_| ConnectionError::Invalid)?;
         self.root
             .write_recovery_record(
-                &RelativePath::parse(PENDING_FILE).map_err(|_| ConnectionError::Storage)?,
+                &RelativePath::parse(file).map_err(|_| ConnectionError::Storage)?,
                 &bytes,
             )
             .map_err(|_| ConnectionError::Storage)
@@ -130,20 +173,20 @@ impl Profile {
         let scopes = canonical_scopes(scopes).ok_or(ScopeAuthorizationFailure::BeforeSend(
             ConnectionError::EnrollmentRejected,
         ))?;
+        let file = pending_file(&scopes);
         if let Some(pending) = self
-            .read_scope_authorization()
+            .read_scope_authorization(file)
             .map_err(ScopeAuthorizationFailure::BeforeSend)?
         {
             if pending.installation_id == credential.installation_id
                 && pending.client_id == credential.client_id
                 && pending.scopes == scopes
             {
-                self.write_scope_authorization(&pending).map_err(|_| {
-                    ScopeAuthorizationFailure::RecordRewrite {
+                self.write_scope_authorization(file, &pending)
+                    .map_err(|_| ScopeAuthorizationFailure::RecordRewrite {
                         client_id: pending.client_id.clone(),
                         authorization_id: pending.authorization_id.clone(),
-                    }
-                })?;
+                    })?;
                 return Ok(pending);
             }
             if credential.state != "active" {
@@ -174,7 +217,7 @@ impl Profile {
             scopes,
             state: "pending".into(),
         };
-        self.write_scope_authorization(&pending)
+        self.write_scope_authorization(file, &pending)
             .map_err(ScopeAuthorizationFailure::BeforeSend)?;
         Ok(pending)
     }
@@ -212,7 +255,9 @@ impl Profile {
         };
         let mut complete = pending;
         complete.state = "complete".into();
-        if lease.require(self).is_err() || self.write_scope_authorization(&complete).is_err() {
+        let file = pending_file(&complete.scopes);
+        if lease.require(self).is_err() || self.write_scope_authorization(file, &complete).is_err()
+        {
             return Err(ScopeAuthorizationFailure::ReceiptUnsaved(Box::new(receipt)));
         }
         Ok(receipt)
@@ -249,14 +294,11 @@ impl DiscoveredEngine {
                 other => other,
             })?;
         let granted_all = pending.scopes.iter().all(|scope| {
-            let grants: &[&str] = if scope == PREPARATION_SCOPE {
-                &PREPARATION_GRANTS
-            } else {
-                &[QUALIFICATION_SCOPE]
-            };
-            grants
-                .iter()
-                .all(|grant| receipt.granted_operations.iter().any(|g| g == grant))
+            required_grants(scope).is_some_and(|grants| {
+                grants
+                    .iter()
+                    .all(|grant| receipt.granted_operations.iter().any(|g| g == grant))
+            })
         });
         if receipt.authorization_id != pending.authorization_id
             || receipt.scopes != pending.scopes
@@ -305,7 +347,7 @@ mod tests {
         assert_eq!(pending.state, "pending");
         assert_eq!(
             profile
-                .read_scope_authorization()
+                .read_scope_authorization(PENDING_FILE)
                 .unwrap()
                 .unwrap()
                 .authorization_id,
@@ -349,7 +391,12 @@ mod tests {
                 ConnectionError::EnrollmentRejected
             ))
         ));
-        assert!(profile.read_scope_authorization().unwrap().is_none());
+        assert!(
+            profile
+                .read_scope_authorization(PENDING_FILE)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -365,6 +412,63 @@ mod tests {
                 ))
             ));
         }
-        assert!(profile.read_scope_authorization().unwrap().is_none());
+        assert!(
+            profile
+                .read_scope_authorization(PENDING_FILE)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn storage_delete_scope_is_canonical_and_keeps_its_own_pending_record() {
+        let preparation = PREPARATION_SCOPE.to_owned();
+        let qualification = QUALIFICATION_SCOPE.to_owned();
+        let storage = dissect3d_api::STORAGE_DELETE_SCOPE.to_owned();
+        for good in [
+            vec![storage.clone()],
+            vec![preparation.clone(), storage.clone()],
+            vec![preparation.clone(), qualification.clone(), storage.clone()],
+        ] {
+            assert_eq!(canonical_scopes(&good), Some(good.clone()), "{good:?}");
+        }
+        for bad in [
+            vec![storage.clone(), preparation.clone()],
+            vec![qualification.clone(), storage.clone()],
+            vec![storage.clone(), storage.clone()],
+        ] {
+            assert!(canonical_scopes(&bad).is_none(), "{bad:?}");
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::open(&temp.path().join("profile.json")).unwrap();
+        let client = ClientId::parse("cli_22222222222222222222222222222222").unwrap();
+        let active = credential(&client, "active");
+        let preparation_pending = profile
+            .begin_scope_authorization(&active, &[preparation])
+            .unwrap();
+        let storage_pending = profile
+            .begin_scope_authorization(&active, &[storage])
+            .unwrap();
+        assert_ne!(
+            preparation_pending.authorization_id,
+            storage_pending.authorization_id
+        );
+        assert_eq!(
+            profile
+                .read_scope_authorization(PENDING_FILE)
+                .unwrap()
+                .unwrap()
+                .authorization_id,
+            preparation_pending.authorization_id
+        );
+        assert_eq!(
+            profile
+                .read_scope_authorization(STORAGE_DELETE_PENDING_FILE)
+                .unwrap()
+                .unwrap()
+                .authorization_id,
+            storage_pending.authorization_id
+        );
     }
 }

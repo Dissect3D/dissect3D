@@ -295,7 +295,7 @@ async fn create_operation(
         .map_err(preparation_error)
 }
 
-fn connect_observer(
+pub(super) fn connect_observer(
     config: &ConfigFile,
     config_path: &Path,
     limits: ClientLimits,
@@ -424,25 +424,10 @@ pub(crate) fn operations_show(
 ) -> Result<serde_json::Value, CommandError> {
     let operation_id = parse_operation_id(operation_id)?;
     connected(config, config_path, client_limits, |client| {
-        tokio_runtime().block_on(async {
-            match client
-                .show_preparation_operation(operation_id.clone())
-                .await
-            {
-                Ok(snapshot) => return snapshot_value(&snapshot),
-                // Another operation family has a different snapshot shape.
-                Err(ClientError::InvalidResponse | ClientError::Incompatible) => {}
-                Err(error) => return Err(preparation_error(error)),
-            }
-            if let Ok(snapshot) = client.maintenance_operation(operation_id.clone()).await {
-                return serde_json::to_value(snapshot).map_err(|_| invalid_error());
-            }
-            let snapshot = client
-                .operation(operation_id.clone())
-                .await
-                .map_err(preparation_error)?;
-            serde_json::to_value(snapshot).map_err(|_| invalid_error())
-        })
+        let snapshot = tokio_runtime()
+            .block_on(client.show_operation(operation_id))
+            .map_err(preparation_error)?;
+        serde_json::to_value(snapshot).map_err(|_| invalid_error())
     })
 }
 
@@ -459,15 +444,14 @@ pub(crate) fn operations_watch(
     let runtime = tokio_runtime();
     let result = runtime.block_on(async {
         let mut signals = ObservationSignals::install()?;
-        let snapshot = observe::observe(
+        observe::watch(
             &mut client,
             &reconnect,
             &operation_id,
             timeout,
             &mut signals,
         )
-        .await?;
-        snapshot_value(&snapshot)
+        .await
     });
     runtime.shutdown_timeout(Duration::from_millis(250));
     result
