@@ -87,6 +87,10 @@ fn catalog(
         ("runtime_doc_sha256", json!(runtime.document_sha256)),
         ("task_id", json!(evidence_task)),
         ("variant", json!(VARIANT)),
+        (
+            "conformance_kit_version",
+            json!(crate::support::evidence::ACTIVE_CONFORMANCE_KIT_VERSION),
+        ),
         ("host_scope", hardware_class()),
         ("asset_digests", json!([hex(&Sha256::digest(WEIGHTS))])),
         (
@@ -1062,7 +1066,7 @@ async fn changed_readiness() {
         |scope| scope.arch = "aarch64".into(),
         |scope| scope.driver_scope = Some("553.0".into()),
         |scope| scope.driver_scope = None,
-        |scope| scope.active_kit_version = "1.4".into(),
+        |scope| scope.active_kit_version = "1.3".into(),
         |scope| scope.selected_ordinal = "cuda:1".into(),
     ];
     for (index, change) in changes.into_iter().enumerate() {
@@ -1592,7 +1596,7 @@ async fn offline_attribution() {
             panic!("expected selected v2 record");
         };
         if different_scope {
-            scope.active_kit_version = "1.4".into();
+            scope.active_kit_version = "1.3".into();
         }
         fixture.release(&provider);
         gate.reached().await;

@@ -4,7 +4,7 @@ pub(crate) use super::declarations::evidence_attachment::HardwareClass;
 use super::declarations::evidence_attachment::valid_kit_version;
 use super::{Catalog, ModelRecord};
 
-pub(crate) const ACTIVE_CONFORMANCE_KIT_VERSION: &str = "1.3";
+pub(crate) const ACTIVE_CONFORMANCE_KIT_VERSION: &str = "1.4";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConformanceValidityEffect {

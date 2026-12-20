@@ -171,7 +171,7 @@ async fn prove_readback(legacy_versions: &[&str]) {
     let path = format!("/v1/results/{result_id}/manifest");
     let manifest = client.get(&path).await;
     assert_eq!(
-        manifest["provenance"]["conformance_kit_version"], "1.3",
+        manifest["provenance"]["conformance_kit_version"], "1.4",
         "{legacy_versions:?}"
     );
     let observation_path = format!("/v1/jobs/{job_id}/observation");

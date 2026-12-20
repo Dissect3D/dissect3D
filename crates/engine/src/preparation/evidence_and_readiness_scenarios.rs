@@ -292,6 +292,7 @@ async fn scenario_ordinary_catalog_authority() {
         ("/host_scope/pci_subsystem_id", json!("0x168110de")),
         ("/host_scope/driver_version", json!("552.1")),
         ("/conformance_kit_version", json!("1.2")),
+        ("/conformance_kit_version", json!("1.3")),
         ("/conformance_kit_version", json!("2.0")),
     ] {
         let catalog = load_profiles_with_receipt(
@@ -334,8 +335,12 @@ async fn scenario_ordinary_catalog_authority() {
 
     // 4. Strict major.minor kit comparison.
     assert_eq!(
-        evaluate_kit_validity("1.3", ACTIVE_CONFORMANCE_KIT_VERSION),
+        evaluate_kit_validity("1.4", ACTIVE_CONFORMANCE_KIT_VERSION),
         ConformanceValidityEffect::Valid
+    );
+    assert_eq!(
+        evaluate_kit_validity("1.3", ACTIVE_CONFORMANCE_KIT_VERSION),
+        ConformanceValidityEffect::RevalidationRequired
     );
     assert_eq!(
         evaluate_kit_validity("1.2", ACTIVE_CONFORMANCE_KIT_VERSION),

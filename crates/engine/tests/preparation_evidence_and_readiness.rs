@@ -148,7 +148,7 @@ fn fixture_docs_with_cuda_realization() -> (Vec<(String, String, Vec<u8>)>, Valu
             "pci_subsystem_id": "0x168010de",
             "driver_version": "552.0"
         },
-        "conformance_kit_version": "1.3",
+        "conformance_kit_version": "1.4",
         "required_checks": {
             "protocol_legality_and_wire_fixtures": "pass",
             "declaration_validity": "pass",

@@ -178,6 +178,7 @@ pub(super) fn validate_input_representations(
 
 enum InputRepresentation {
     Format(&'static str),
+    PngTruecolor,
     Rgb,
     Rgba,
     Gray,
@@ -189,6 +190,7 @@ impl InputRepresentation {
         Some(match name {
             "octet-stream" => Self::Format("application/octet-stream"),
             "png" => Self::Format("image/png"),
+            "png_truecolor" => Self::PngTruecolor,
             "jpeg" | "jpg" => Self::Format("image/jpeg"),
             "webp" => Self::Format("image/webp"),
             "exr" => Self::Format("image/x-exr"),
@@ -205,6 +207,16 @@ impl InputRepresentation {
     fn matches(&self, media_type: &str, value: &InspectedMedia) -> bool {
         match self {
             Self::Format(expected) => *expected == media_type,
+            Self::PngTruecolor => {
+                media_type == "image/png"
+                    && matches!(
+                        value,
+                        InspectedMedia::Raster {
+                            channels: ChannelLayout::Color,
+                            ..
+                        }
+                    )
+            }
             Self::Rgb => matches!(
                 value,
                 InspectedMedia::Raster {
@@ -346,3 +358,7 @@ fn dimensions(media: &InspectedMedia) -> Option<(u32, u32)> {
 #[cfg(test)]
 #[path = "constraints_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "png_truecolor_tests.rs"]
+mod png_truecolor_tests;

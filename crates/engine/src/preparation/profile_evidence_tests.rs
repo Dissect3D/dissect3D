@@ -91,6 +91,8 @@ pub(in crate::preparation) fn load_profiles_with_receipt(
         .unwrap();
         receipt["support_doc_sha256"] = index["documents"][7]["sha256"].clone();
         receipt["runtime_doc_sha256"] = index["documents"][6]["sha256"].clone();
+        receipt["conformance_kit_version"] =
+            json!(crate::support::evidence::ACTIVE_CONFORMANCE_KIT_VERSION);
         change_receipt(&mut receipt);
         let bytes = serde_json::to_vec(&receipt).unwrap();
         index["documents"].as_array_mut().unwrap().push(json!({
