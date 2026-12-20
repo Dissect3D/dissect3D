@@ -1712,12 +1712,15 @@ async fn live_discovery_marks_legacy_readiness_invalid_without_replacing_evidenc
     let model = catalog.model(MODEL).unwrap();
     let (scope, _, _) =
         crate::support::for_model_binding(&catalog, model, &model.tasks[0], None).unwrap();
-    let (controlled, _) = controlled_host();
-    let controlled = Arc::new(PreparationService::new(
-        host.store.clone(),
-        catalog.clone(),
-        HostSource::Fixed(controlled),
-    ));
+    let (controlled, profile) = controlled_host();
+    let controlled = Arc::new(
+        PreparationService::new(
+            host.store.clone(),
+            catalog.clone(),
+            HostSource::Fixed(controlled),
+        )
+        .with_profile_override(profile),
+    );
     let live = Arc::new(PreparationService::new(
         host.store.clone(),
         catalog.clone(),
