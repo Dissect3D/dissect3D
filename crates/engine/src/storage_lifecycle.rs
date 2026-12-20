@@ -551,6 +551,7 @@ pub(crate) mod test_support {
 
         /// Pause the next failed-removal settlement attempt (optionally only
         /// one target kind) before it sends its Store command.
+        #[cfg(unix)]
         #[allow(clippy::type_complexity)]
         pub(crate) fn pause_next_failure_settlement(
             &self,
@@ -569,10 +570,12 @@ pub(crate) mod test_support {
             (entered_rx, release_tx)
         }
 
+        #[cfg(unix)]
         pub(crate) fn removal_attempts(&self, kind: RemovalKind) -> usize {
             self.removal_attempts[kind_index(kind)].load(AtomicOrdering::Acquire)
         }
 
+        #[cfg(unix)]
         pub(crate) fn settlement_attempts(&self, kind: RemovalKind) -> usize {
             self.settlement_attempts[kind_index(kind)].load(AtomicOrdering::Acquire)
         }

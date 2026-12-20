@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 const QUEUE_CAPACITY: usize = 64;
 /// A planted symlink surfaces as the safe native-removal failure category.
+#[cfg(unix)]
 const FAULT_CODE: &str = "storage_unavailable";
 
 fn setup_service() -> (
@@ -232,6 +233,7 @@ fn claim_count(root_path: &Path, kind: Kind) -> i64 {
     .unwrap()
 }
 
+#[cfg(unix)]
 fn claim_token(root_path: &Path, kind: Kind) -> String {
     let db = Connection::open(root_path.join("metadata.sqlite3")).unwrap();
     db.query_row(
@@ -872,6 +874,7 @@ fn full_queue_rejects_failed_settlement_and_recovery_turn_waits_for_original_tra
     }
 }
 
+#[cfg(unix)]
 fn assert_terminal_failed_preserved(
     root_path: &Path,
     store: &Store,
