@@ -23,8 +23,7 @@
           "image/png"
         ],
         "x-representations": [
-          "rgb",
-          "rgba"
+          "png_truecolor"
         ]
       }
     }

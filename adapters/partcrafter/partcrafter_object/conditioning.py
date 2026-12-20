@@ -17,7 +17,6 @@ def condition_image(data, mode, context):
     import torch
     from torch.nn.functional import pad
 
-    context.record_fallback("partcrafter.alpha_png", "decode, area resize and find the alpha bounds")
     rgba = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     if rgba is None or rgba.ndim != 3 or rgba.shape[2] != 4:
         raise ValueError("alpha_crop requires an alpha channel")

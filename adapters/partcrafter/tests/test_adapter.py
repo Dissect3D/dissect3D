@@ -96,22 +96,33 @@ class AdapterTests(unittest.TestCase):
         context.record_fallback.assert_not_called()
         self.assertEqual(adapter.release(context), {"released": True})
 
-    def test_undeclared_fallback_is_propagated(self):
-        from dissect3d_adapter_host.context import UndeclaredFallbackError
-
+    def test_normal_decode_does_not_invoke_the_fallback_guard(self):
         adapter = self.adapter()
-        context = Mock()
-        context.is_canceled.return_value = False
-        context.record_fallback.side_effect = UndeclaredFallbackError("denied")
+        cases = {
+            "none": ["partcrafter.marching_cubes.cpu"],
+            "alpha_crop": ["partcrafter.alpha_png.cpu", "partcrafter.marching_cubes.cpu"],
+        }
+        for mode, stages in cases.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as path:
+                context = Mock(staging_dir=Path(path))
+                context.is_canceled.return_value = False
+                context.record_fallback.side_effect = AssertionError("unexpected CPU fallback")
+                mesh = Mock()
+                mesh.export.return_value = "v 0 0 0\n"
 
-        def pipeline(**settings):
-            settings["before_decode"](0)
-            self.fail("guard refusal entered mesh decoding")
+                def pipeline(**settings):
+                    settings["before_decode"](0)
+                    return SimpleNamespace(meshes=[mesh])
 
-        adapter.pipeline = pipeline
-        adapter.generator = Mock()
-        with patch("partcrafter_adapter.condition_image"), self.assertRaises(UndeclaredFallbackError):
-            adapter.execute({"effective_parameters": {"num_parts": 1}}, context)
+                adapter.pipeline = pipeline
+                adapter.generator = Mock()
+                with patch("partcrafter_adapter.condition_image"):
+                    result = adapter.execute({"effective_parameters": {
+                        "num_parts": 1, "image_preparation": mode,
+                    }}, context)
+                notes = result["description"]["provenance_notes"]
+                self.assertEqual(notes["pipeline_stages"], stages)
+                self.assertEqual(notes["declared_cpu_fallbacks"], [])
 
     def test_execute_uses_captured_image_fixed_choices_and_ordered_failed_slot(self):
         adapter = self.adapter()
@@ -227,6 +238,7 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual(unchanged.tobytes(), source.tobytes())
         context.record_fallback.assert_not_called()
         cropped = condition_image(stream.getvalue(), "alpha_crop", context)
+        context.record_fallback.assert_not_called()
         self.assertEqual(cropped.mode, "RGB")
         self.assertEqual(cropped.size, (4, 3))
         white_row = bytes([255] * 12)

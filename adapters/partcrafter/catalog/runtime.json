@@ -14,7 +14,7 @@
   "realization": {
     "kind": "hybrid",
     "accelerator_target": {"kind": "nvidia_cuda", "os": "windows", "arch": "x86_64", "cuda_runtime_family": "cu124"},
-    "declared_cpu_fallbacks": ["partcrafter.alpha_png", "partcrafter.mesh_extraction"],
+    "declared_cpu_fallbacks": [],
     "verify_probes": [
       {"kind": "python_version", "exact": "3.11.13"},
       {"kind": "load_native_lib", "library": "c10_cuda.dll"},

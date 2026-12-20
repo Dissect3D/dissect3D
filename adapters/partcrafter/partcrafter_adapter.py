@@ -105,6 +105,10 @@ def candidate_for(meshes, mode, count, captured, context):
             "local_transform": IDENTITY,
         })
 
+    pipeline_stages = []
+    if mode == "alpha_crop":
+        pipeline_stages.append("partcrafter.alpha_png.cpu")
+    pipeline_stages.append("partcrafter.marching_cubes.cpu")
     description = {
         "description_version": "1.0", "task_shape": "image_part_count", "parts": parts,
         "normalization_transform": IDENTITY, "inverse_normalization_transform": IDENTITY,
@@ -113,6 +117,7 @@ def candidate_for(meshes, mode, count, captured, context):
         "materials": {"status": "none", "filenames": []},
         "provenance_notes": {
             "preprocessing_path": mode, "effective_seed": 0, "declared_cpu_fallbacks": [],
+            "pipeline_stages": pipeline_stages,
             "transformations": [],
             "reproducibility_limits": ["numerical results depend on the exact runtime and device"],
         },
@@ -179,7 +184,6 @@ class Adapter:
 
         def before_decode(index):
             checkpoint(context)
-            context.record_fallback("partcrafter.mesh_extraction", "CPU indexing and marching cubes")
             context.report_progress("decode", index / count)
 
         try:
