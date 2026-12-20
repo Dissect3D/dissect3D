@@ -787,5 +787,11 @@ async fn managed_prelaunch_race() {
         .unwrap();
     assert_eq!(held, 0);
     drop(db);
+    let readiness = ready(c).await;
+    assert_eq!(readiness["status"], "invalid", "{readiness}");
+    assert_eq!(
+        readiness["invalidation_reasons"][0]["code"],
+        "runtime_integrity_failed"
+    );
     service.finish().await;
 }

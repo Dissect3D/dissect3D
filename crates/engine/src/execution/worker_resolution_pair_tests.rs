@@ -199,7 +199,10 @@ fn mismatched_sealed_inventory_refuses_instead_of_selecting_legacy_ceiling() {
         OwnedRoot::create_private(&temp.path().join("engine"), RootPurpose::EngineData).unwrap();
     let known = install_host(&root, "");
     install_host(&root, "\n# Mutation after sealing\n");
-    assert_eq!(sealed_host_digest(&root, &known), Err(()));
+    assert_eq!(
+        sealed_host_digest(&root, &known),
+        Err(dissect3d_api::ErrorCode::IntegrityCheckFailed)
+    );
 }
 
 #[test]
@@ -414,6 +417,7 @@ impl AttemptSource for LaunchRaceSource {
                     (&resolution, &known),
                     cancelled,
                 )
+                .map_err(|_| ())
             });
         Ok(PreparedAttempt {
             plan: AttemptPlan {

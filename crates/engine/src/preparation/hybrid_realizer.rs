@@ -608,7 +608,13 @@ pub(super) fn read_inventory(
     staging: &StagingDir<'_>,
     path: &RelativePath,
 ) -> Result<Vec<u8>, ErrorCode> {
-    let file = staging.root.open_read_only(path).map_err(platform_error)?;
+    let file = staging.root.open_read_only(path).map_err(|error| {
+        if matches!(error, dissect3d_platform::PlatformError::NotFound) {
+            INTEGRITY
+        } else {
+            platform_error(error)
+        }
+    })?;
     let mut bytes = Vec::new();
     file.take(MAX_INVENTORY_BYTES + 1)
         .read_to_end(&mut bytes)

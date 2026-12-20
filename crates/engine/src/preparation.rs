@@ -347,7 +347,7 @@ impl PreparationService {
                     kind,
                     resolved.target,
                     consent,
-                    coordinator.admission_guard(&work)?,
+                    work.guard()?,
                 )? {
                     PreparationAcceptance::Receipt(receipt) => receipt,
                     PreparationAcceptance::AlreadyPrepared => {
@@ -452,9 +452,9 @@ impl PreparationService {
         )>,
         ErrorCode,
     > {
-        let Some(coordinator) = &self.coordinator else {
+        if self.coordinator.is_none() {
             return Ok(None);
-        };
+        }
         let Some(active) = self
             .store
             .query_active_readiness(target.clone(), self.catalog.revision.clone())
@@ -470,16 +470,7 @@ impl PreparationService {
             return Ok(None);
         }
         let (host, scope) = self.host.observation(&self.store);
-        if !coordinator
-            .current_invalidations(
-                &self.catalog,
-                &active.installation,
-                record,
-                host,
-                profile,
-                scope,
-            )
-            .is_empty()
+        if !verify::readiness_scope_invalidations(record, host, profile, scope.as_ref()).is_empty()
         {
             return Ok(None);
         }

@@ -1,6 +1,7 @@
 //! Sealed module access shared by task admission and the production launcher.
 use super::PreparedExecution;
-use dissect3d_platform::{OwnedRoot, RelativePath};
+use dissect3d_api::ErrorCode;
+use dissect3d_platform::{OwnedRoot, PlatformError, RelativePath};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -20,7 +21,7 @@ const MODULE_MAX: u64 = 1 << 20;
 pub(crate) fn sealed_host_digest(
     root: &OwnedRoot,
     installation: &PreparedExecution,
-) -> Result<String, ()> {
+) -> Result<String, ErrorCode> {
     checked_host_digest(root, installation, &AtomicBool::new(false))
 }
 
@@ -28,13 +29,14 @@ pub(crate) fn checked_host_digest(
     root: &OwnedRoot,
     installation: &PreparedExecution,
     cancelled: &AtomicBool,
-) -> Result<String, ()> {
+) -> Result<String, ErrorCode> {
     let mut digest = Sha256::new();
     for name in HOST_FILES {
         if cancelled.load(Ordering::Acquire) {
-            return Err(());
+            return Err(ErrorCode::EngineStopping);
         }
-        let path = member_path(&installation.module_dir, &format!("{HOST_PACKAGE}/{name}"))?;
+        let path = member_path(&installation.module_dir, &format!("{HOST_PACKAGE}/{name}"))
+            .map_err(|()| ErrorCode::IntegrityCheckFailed)?;
         let (_, bytes) = read_module(root, installation, &path, None)?;
         digest.update(name.as_bytes());
         digest.update(b"\n");
@@ -49,26 +51,30 @@ pub(crate) fn read_module(
     installation: &PreparedExecution,
     path: &RelativePath,
     declaration: Option<&str>,
-) -> Result<(File, Vec<u8>), ()> {
+) -> Result<(File, Vec<u8>), ErrorCode> {
     let member = installation
         .runtime_files
         .iter()
         .find(|file| file.path() == path)
         .filter(|member| member.length() <= MODULE_MAX)
-        .ok_or(())?;
+        .ok_or(ErrorCode::IntegrityCheckFailed)?;
     if declaration.is_some_and(|expected| expected != member.sha256()) {
-        return Err(());
+        return Err(ErrorCode::IntegrityCheckFailed);
     }
-    let mut file = root.open_read_only(path).map_err(|_| ())?;
+    let mut file = root.open_read_only(path).map_err(|error| match error {
+        PlatformError::NotFound => ErrorCode::IntegrityCheckFailed,
+        other => super::coordinator::platform_error(other),
+    })?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(MODULE_MAX + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
+        .map_err(|_| ErrorCode::StorageUnavailable)?;
     if bytes.len() as u64 != member.length() || hex(&Sha256::digest(&bytes)) != member.sha256() {
-        return Err(());
+        return Err(ErrorCode::IntegrityCheckFailed);
     }
-    file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| ErrorCode::StorageUnavailable)?;
     Ok((file, bytes))
 }
 

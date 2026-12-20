@@ -12,7 +12,7 @@ use crate::domain::adapter_platform::{
     PartSetPublishContext, bounded_prepared_resolution, supports_host_python,
 };
 use crate::domain::preparation::{
-    DispatchReadiness, DispatchReadinessWitness, StoredReadinessScope,
+    DispatchReadiness, DispatchReadinessWitness, ReadinessInvalidationReason, StoredReadinessScope,
 };
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::domain::qualification_observation::{
@@ -26,7 +26,7 @@ use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::support::Catalog;
 use crate::support::declarations::evidence_attachment::{asset_digests, component_digests};
-use dissect3d_api::{AcceleratorKind, ResolvedJob};
+use dissect3d_api::{AcceleratorKind, ErrorCode, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath, WorkerCommand};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -155,11 +155,12 @@ impl ProductionAttemptSource {
         class: &str,
         adapter_digest: &str,
         scratch: &Path,
-    ) -> Result<WorkerCommand, ()> {
+    ) -> Result<WorkerCommand, ErrorCode> {
         let adapter = member_path(
             &installation.module_dir,
             &format!("{}.py", module.replace('.', "/")),
-        )?;
+        )
+        .map_err(|()| ErrorCode::IncompatibleProfile)?;
         let (source, _) = read_module(&self.root, installation, &adapter, Some(adapter_digest))?;
         let mut command = WorkerCommand::new(installation.interpreter.clone());
         command.guardian = self.guardian.clone();
@@ -187,7 +188,7 @@ impl ProductionAttemptSource {
         {
             let handle = command
                 .inherit_windows_adapter_source(&source)
-                .map_err(|_| ())?;
+                .map_err(|_| ErrorCode::StorageUnavailable)?;
             command
                 .args
                 .extend(["--adapter-source-handle".into(), handle.to_string().into()]);
@@ -198,7 +199,8 @@ impl ProductionAttemptSource {
             &installation.python_home,
             &self.root.path_for_native_vfs(&installation.module_dir),
             scratch,
-        )?;
+        )
+        .map_err(|()| ErrorCode::IncompatibleProfile)?;
         Ok(command)
     }
 
@@ -375,9 +377,11 @@ impl AttemptSource for ProductionAttemptSource {
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
         let resolved = self.captured(&record.resolved_json)?;
         let witness = record.readiness_witness.as_ref().ok_or(())?;
+        let check_runtime_error = |error| invalidate_runtime(&self.store, witness, error);
         let installation = self
             .preparation
             .prepared_dispatch_execution(&resolved, witness)
+            .inspect_err(|error| check_runtime_error(*error))
             .map_err(|_| ())?;
         let selected = &resolved.selection;
         let model = self.catalog.model(&selected.support_ref).ok_or(())?;
@@ -398,7 +402,9 @@ impl AttemptSource for ProductionAttemptSource {
                 required_features.push(feature.into());
             }
         }
-        let host_digest = sealed_host_digest(&self.root, &installation)?;
+        let host_digest = sealed_host_digest(&self.root, &installation)
+            .inspect_err(|error| check_runtime_error(*error))
+            .map_err(|_| ())?;
         let resolution = bounded_prepared_resolution(
             selected,
             task_shape,
@@ -406,13 +412,16 @@ impl AttemptSource for ProductionAttemptSource {
             &installation.asset_files,
             &host_digest,
         )?;
-        let mut command = self.command(
-            &installation,
-            &entry.module,
-            &entry.class_name,
-            &selected.adapter.sha256,
-            &self.root.path_for_native_vfs(&scratch),
-        )?;
+        let mut command = self
+            .command(
+                &installation,
+                &entry.module,
+                &entry.class_name,
+                &selected.adapter.sha256,
+                &self.root.path_for_native_vfs(&scratch),
+            )
+            .inspect_err(|error| check_runtime_error(*error))
+            .map_err(|_| ())?;
         let parameters = serde_json::to_vec(&resolved.effective_parameters).map_err(|_| ())?;
         let mut members = Vec::new();
         for (role, identities) in resolved.inputs {
@@ -521,6 +530,7 @@ impl AttemptSource for ProductionAttemptSource {
             command.split_diagnostics();
         }
         let preparation = Arc::clone(&self.preparation);
+        let store = Arc::clone(&self.store);
         let root = Arc::clone(&self.root);
         let bound_witness = Arc::clone(witness);
         let selection = selected.clone();
@@ -529,7 +539,7 @@ impl AttemptSource for ProductionAttemptSource {
         let launcher = PlatformLauncher::new(command)
             .with_start_gate(physical)
             .map_err(|_| ())?
-            .with_prelaunch_check(move |cancelled| {
+            .with_managed_installation_check(move |cancelled| {
                 // The Store bind fixes the witness and the captured selection for this attempt.
                 preparation
                     .recheck_bound_installation(&bound_witness, cancelled)
@@ -542,7 +552,13 @@ impl AttemptSource for ProductionAttemptSource {
                     &declared_cpu_fallbacks,
                     (&resolution, &prepared_host_digest),
                     cancelled,
-                )?;
+                )
+                .inspect_err(|error| {
+                    if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        invalidate_runtime(&store, &bound_witness, *error);
+                    }
+                })
+                .map_err(|_| ())?;
                 if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(());
                 }
@@ -597,6 +613,15 @@ impl AttemptSource for ProductionAttemptSource {
     }
 }
 
+fn invalidate_runtime(store: &Store, witness: &DispatchReadinessWitness, error: ErrorCode) {
+    if error == ErrorCode::IntegrityCheckFailed {
+        let _ = store.invalidate_bound_installation(
+            witness.clone(),
+            ReadinessInvalidationReason::RuntimeIntegrityFailed,
+        );
+    }
+}
+
 pub(super) fn recheck_prepared_resolution(
     root: &OwnedRoot,
     installation: &PreparedExecution,
@@ -605,18 +630,22 @@ pub(super) fn recheck_prepared_resolution(
     declared_cpu_fallbacks: &[String],
     (expected_bytes, expected_digest): (&[u8], &str),
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<(), ()> {
+) -> Result<(), ErrorCode> {
     let digest =
         crate::preparation::worker_resolution::checked_host_digest(root, installation, cancelled)?;
+    if digest != expected_digest {
+        return Err(ErrorCode::IntegrityCheckFailed);
+    }
     let resolution = bounded_prepared_resolution(
         selection,
         task_shape,
         declared_cpu_fallbacks,
         &installation.asset_files,
         &digest,
-    )?;
-    if digest != expected_digest || resolution != expected_bytes {
-        return Err(());
+    )
+    .map_err(|()| ErrorCode::IncompatibleProfile)?;
+    if resolution != expected_bytes {
+        return Err(ErrorCode::IntegrityCheckFailed);
     }
     Ok(())
 }

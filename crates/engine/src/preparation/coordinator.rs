@@ -476,20 +476,6 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn admission_guard(
-        &self,
-        work: &Work,
-    ) -> Result<ManagedPreparationGuard, SubmitError> {
-        let mut guard = work.guard()?;
-        if guard.expected.is_some()
-            && let Some(active) = self.store.query_active_installation(work.target.clone())?
-            && self.check_existing_installation(work, &active).is_err()
-        {
-            guard.expected = None;
-        }
-        Ok(guard)
-    }
-
     pub(super) fn work(
         &self,
         catalog: &Catalog,

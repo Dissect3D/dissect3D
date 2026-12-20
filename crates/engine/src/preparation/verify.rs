@@ -22,11 +22,11 @@ use dissect3d_api::{
     ErrorCode, ObservationReason, OperationId, PreparationOperationPhase as Phase, ResolvedJob,
 };
 
-use dissect3d_platform::RelativePath;
 use dissect3d_platform::preparation_files::{
     StagedPreparationFile, installation_exists, verify_installed_preparation_file,
     verify_installed_preparation_membership,
 };
+use dissect3d_platform::{PlatformError, RelativePath};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -202,12 +202,12 @@ impl Coordinator {
     ) -> Result<(), VerifyFailure> {
         for file in &installed.assets {
             verify_installed_preparation_file(&self.root, file, cancelled)
-                .map_err(platform_error)
+                .map_err(installed_member_error)
                 .map_err(VerifyFailure::asset)?;
         }
         for file in &installed.runtime.files {
             verify_installed_preparation_file(&self.root, file, cancelled)
-                .map_err(platform_error)
+                .map_err(installed_member_error)
                 .map_err(VerifyFailure::runtime)?;
         }
         verify_installed_preparation_membership(
@@ -216,59 +216,42 @@ impl Coordinator {
             installed.assets.iter().chain(&installed.runtime.files),
             cancelled,
         )
-        .map_err(platform_error)
+        .map_err(installed_member_error)
         .map_err(VerifyFailure::runtime)?;
         Ok(())
     }
+}
 
-    pub(super) fn current_invalidations(
-        &self,
-        catalog: &Catalog,
-        active: &PreparedRealizationRecord,
-        evidence: &ReadinessRecord,
-        host: super::HostFacts,
-        facts: &super::gate::ProfileFacts,
-        scope: Option<StoredReadinessScope>,
-    ) -> Vec<crate::domain::preparation::ReadinessInvalidationReason> {
-        use crate::domain::preparation::ReadinessInvalidationReason as Reason;
-        let Some(scope) = scope else {
-            return vec![Reason::HostEnvironmentChanged];
-        };
-        let mut reasons = evidence.scope.as_ref().map_or_else(
-            || vec![Reason::HostEnvironmentChanged],
-            |prior| scope.invalidations_from(prior),
-        );
-        if let Err(error) = compatibility(host, facts) {
-            if let Some(reason) = VerifyFailure::host(error).invalidation
-                && !reasons.contains(&reason)
-            {
-                reasons.push(reason);
-            }
-            return reasons;
-        }
-        let kind = match &active.target {
-            ResolvedPreparationTarget::Model { .. } => {
-                dissect3d_api::PreparationOperationKind::ModelsPrepare
-            }
-            ResolvedPreparationTarget::Runtime { .. } => {
-                dissect3d_api::PreparationOperationKind::RuntimesPrepare
-            }
-        };
-        let Ok(work) = self.work(catalog, active.target.clone(), kind, scope) else {
-            reasons.push(Reason::RuntimeIntegrityFailed);
-            return reasons;
-        };
-        if let Some(reason) = self
-            .installed_files(&work, active)
-            .and_then(|installed| self.check_installed_files(&installed, &self.cancel))
-            .err()
-            .and_then(|failure| failure.invalidation)
-            && !reasons.contains(&reason)
-        {
-            reasons.push(reason);
-        }
-        reasons
+fn installed_member_error(error: PlatformError) -> ErrorCode {
+    match error {
+        PlatformError::NotFound => ErrorCode::IntegrityCheckFailed,
+        other => platform_error(other),
     }
+}
+
+/// Request-time checks compare the recorded evidence with live host facts.
+/// Explicit verification and the bound launch check own file and namespace I/O.
+pub(super) fn readiness_scope_invalidations(
+    evidence: &ReadinessRecord,
+    host: super::HostFacts,
+    facts: &super::gate::ProfileFacts,
+    scope: Option<&StoredReadinessScope>,
+) -> Vec<ReadinessInvalidationReason> {
+    use ReadinessInvalidationReason as Reason;
+    let Some(scope) = scope else {
+        return vec![Reason::HostEnvironmentChanged];
+    };
+    let mut reasons = evidence.scope.as_ref().map_or_else(
+        || vec![Reason::HostEnvironmentChanged],
+        |prior| scope.invalidations_from(prior),
+    );
+    if let Err(error) = compatibility(host, facts)
+        && let Some(reason) = VerifyFailure::host(error).invalidation
+        && !reasons.contains(&reason)
+    {
+        reasons.push(reason);
+    }
+    reasons
 }
 struct InstalledFiles {
     path: RelativePath,
@@ -381,9 +364,10 @@ impl super::PreparationService {
             .find(|task| task.id == selection.task_binding_id)
             .and_then(|task| task.task_shape)
             .ok_or(ErrorCode::NotPrepared)?;
-        let digest =
-            super::worker_resolution::sealed_host_digest(&self.store.preparation_root(), installed)
-                .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+        let digest = super::worker_resolution::sealed_host_digest(
+            &self.store.preparation_root(),
+            installed,
+        )?;
         serialize_prepared_resolution(
             selection,
             shape,
@@ -489,11 +473,12 @@ impl super::PreparationService {
         }
     }
 
-    pub(crate) fn exact_prepared_execution(
+    pub(crate) fn check_exact_retry_readiness(
         &self,
         admitted: &ResolvedJob,
-    ) -> Result<PreparedExecution, ErrorCode> {
-        self.prepared_execution_for(admitted, &admitted.readiness)
+    ) -> Result<(), ErrorCode> {
+        let active = self.require_exact_readiness(admitted, &admitted.readiness)?;
+        self.check_task_resolution(&admitted.selection, &active)
     }
 
     /// The bind freezes the selected check. A later verification can rotate
@@ -532,7 +517,17 @@ impl super::PreparationService {
         coordinator
             .installed_files(&work, &active)
             .and_then(|installed| coordinator.check_installed_files(&installed, cancelled))
-            .map_err(|_| ErrorCode::IntegrityCheckFailed)
+            .map_err(|failure| {
+                if !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    && failure.code == ErrorCode::IntegrityCheckFailed
+                    && let Some(reason) = failure.invalidation
+                {
+                    let _ = self
+                        .store
+                        .invalidate_bound_installation(witness.clone(), reason);
+                }
+                failure.code
+            })
     }
 
     pub(crate) fn prepared_dispatch_execution(
@@ -546,16 +541,22 @@ impl super::PreparationService {
             runtime_realization: witness.realization_id.clone(),
             integrity_sha256: witness.realization_digest.clone(),
         };
-        self.prepared_execution_for(admitted, &readiness)
+        let active = self.require_exact_readiness(admitted, &readiness)?;
+        let scope = self
+            .host
+            .readiness_scope(&self.store)
+            .filter(|scope| scope == &witness.scope)
+            .ok_or(ErrorCode::NotPrepared)?;
+        self.execution_paths(&active, scope)
     }
 
-    fn prepared_execution_for(
+    pub(super) fn require_exact_readiness(
         &self,
         admitted: &ResolvedJob,
         expected: &dissect3d_api::PreparedReadiness,
-    ) -> Result<PreparedExecution, ErrorCode> {
+    ) -> Result<PreparedRealizationRecord, ErrorCode> {
         let selected = &admitted.selection;
-        let (host, scope) = self.host.observation(&self.store);
+        let host = self.host.facts();
         let resolved = super::profile::resolve(
             &self.catalog,
             &dissect3d_api::PreparationTarget::Model {
@@ -579,7 +580,7 @@ impl super::PreparationService {
         if readiness != *expected || active.target != resolved.target {
             return Err(ErrorCode::NotPrepared);
         }
-        self.execution_paths(&active, scope.ok_or(ErrorCode::NotPrepared)?)
+        Ok(active)
     }
 
     fn execution_paths(
@@ -595,7 +596,7 @@ impl super::PreparationService {
             .map_err(SubmitError::code)?;
         let installed = coordinator
             .installed_files(&work, active)
-            .map_err(|_| ErrorCode::IntegrityCheckFailed)?;
+            .map_err(|failure| failure.code)?;
         let context = StagingDir {
             root: &coordinator.root,
             path: &installed.path,
@@ -1039,19 +1040,7 @@ impl crate::support::ObservationSource for PreparationFacts {
         #[cfg(test)]
         let profile = service.profile_override.as_ref().unwrap_or(profile);
         let mut reasons = record.invalidation_reasons.clone();
-        let mut live = service
-            .coordinator
-            .as_ref()
-            .map_or_else(Vec::new, |coordinator| {
-                coordinator.current_invalidations(
-                    &service.catalog,
-                    &active,
-                    &record,
-                    host,
-                    profile,
-                    scope,
-                )
-            });
+        let mut live = readiness_scope_invalidations(&record, host, profile, scope.as_ref());
         if service.host.requires_current_physical_scope()
             && record.requires_physical_reverification()
             && !live.contains(&ReadinessInvalidationReason::HostEnvironmentChanged)

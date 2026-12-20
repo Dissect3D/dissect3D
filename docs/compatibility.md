@@ -91,6 +91,14 @@ endpoint. Check `run/diagnostics.json` for `discovery_unavailable`. Correct
 the deployment and restart the engine to load a new selection. Listing a
 declaration does not establish hardware support or preparation readiness.
 
+## Recorded verification and launch checks
+
+Discovery reports the last recorded integrity check and current host scope.
+Use `models verify` or `runtimes verify` to recheck installed files. An
+installed model with missing or invalid readiness returns `not_prepared` on
+fresh submission. Managed execution verifies the exact bound installed files
+and directory contents again before starting a worker.
+
 ## Model and runtime identities
 
 Part-set catalog declarations can select

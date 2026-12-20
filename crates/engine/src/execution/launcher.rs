@@ -44,12 +44,14 @@ impl Drop for CancelRead {
 pub(crate) struct PlatformLauncher {
     command: WorkerCommand,
     prelaunch_check: Option<InstallationCheck>,
+    managed_installation: bool,
 }
 impl PlatformLauncher {
     pub(crate) fn new(command: WorkerCommand) -> Self {
         Self {
             command,
             prelaunch_check: None,
+            managed_installation: false,
         }
     }
 
@@ -59,6 +61,14 @@ impl PlatformLauncher {
     ) -> Self {
         self.prelaunch_check = Some(Box::new(check));
         self
+    }
+
+    pub(super) fn with_managed_installation_check(
+        mut self,
+        check: impl FnOnce(&AtomicBool) -> Result<(), ()> + Send + 'static,
+    ) -> Self {
+        self.managed_installation = true;
+        self.with_prelaunch_check(check)
     }
 
     /// Hold the worker at its single-use start gate until the supervisor has
@@ -145,6 +155,11 @@ impl WorkerLauncher for PlatformLauncher {
     type Reader = tokio::fs::File;
     type Writer = tokio::fs::File;
     type Diagnostics = WorkerDiagnostics;
+
+    fn installation_check_budget(&self) -> Option<Duration> {
+        self.managed_installation
+            .then_some(Duration::from_secs(120))
+    }
 
     async fn preflight(mut self) -> Result<Self, ()> {
         if let Some(check) = self.prelaunch_check.take() {
