@@ -115,11 +115,14 @@ pub(super) fn run_verify_probes(
 // representative closure has a different ID even though it shares the reference.
 const PARTCRAFTER_PRODUCTION_RUNTIME_ID: &str =
     "rtp_cca152dd077d09bcdf3dccc6ab3f9fec8ed5a499142ab7b2e1b856c4dacc66f9";
+const PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID: &str =
+    "rtp_3efc13d284eacf0e89f1d8a13b84e762e17b727eab43c7855ff032954bcc78fb";
 
 fn staging_probe_timeout(target: &ResolvedPreparationTarget, probe: &VerifyProbe) -> Duration {
     if cfg!(windows)
         && matches!(target, ResolvedPreparationTarget::Runtime { runtime_id }
-            if runtime_id == PARTCRAFTER_PRODUCTION_RUNTIME_ID)
+            if matches!(runtime_id.as_str(),
+                PARTCRAFTER_PRODUCTION_RUNTIME_ID | PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID))
         && matches!(probe, VerifyProbe::ImportModule { module } if module == "torch")
     {
         Duration::from_secs(120)
@@ -238,6 +241,10 @@ fn run_verify_probes_with_timeout(
 #[cfg(test)]
 #[path = "staging_probe_timeout_tests.rs"]
 mod staging_probe_timeout_tests;
+
+#[cfg(test)]
+#[path = "staging_probe_timeout_successor_tests.rs"]
+mod staging_probe_timeout_successor_tests;
 
 /// The fixture has a flat component layout and a declared prebuilt launcher.
 /// Production archive formats, Python ABI and DLL layout are selected by the
