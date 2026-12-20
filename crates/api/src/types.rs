@@ -134,6 +134,9 @@ pub struct EngineInfo {
     /// Optional preparation contract advertised by an active preparation provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation: Option<crate::PreparationCapability>,
+    /// Optional storage-lifecycle deletion capability, absent on older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_lifecycle: Option<crate::StorageLifecycleCapability>,
 }
 
 pub const ADAPTER_PLATFORM_CONTRACT_VERSION: &str = "ap-1.0";

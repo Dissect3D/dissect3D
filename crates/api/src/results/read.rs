@@ -7,6 +7,7 @@ pub enum ResultAvailability {
     Available,
     Unavailable,
     IntegrityFault,
+    Deleted,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -433,11 +433,12 @@ fn show(
     Ok(record)
 }
 
-/// An operation of either kind, as its creator reads it.
+/// A maintenance operation as its creator reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoredOperation {
     Shutdown(OperationSnapshot),
     Unload(dissect3d_api::MaintenanceOperationSnapshot),
+    StorageDelete(dissect3d_api::StorageDeleteOperationSnapshot),
 }
 
 fn snapshot(record: MaintenanceOperationRecord) -> dissect3d_api::MaintenanceOperationSnapshot {
@@ -472,6 +473,10 @@ pub(super) fn show_maintenance(
         .optional()
         .map_err(|_| CoreError::StoreUnavailable)?;
     match kind.as_deref() {
+        Some(dissect3d_api::RESULTS_DELETE_KIND | dissect3d_api::STORAGE_INPUTS_DELETE_KIND) => {
+            super::storage_delete::show_operation(connection, &context, &operation_id)
+                .map(StoredOperation::StorageDelete)
+        }
         Some(UNLOAD_KIND) => {
             show(connection, &context, &operation_id).map(|r| StoredOperation::Unload(snapshot(r)))
         }
@@ -555,7 +560,7 @@ impl Store {
         })
     }
 
-    /// The caller's own operation of either kind.
+    /// The caller's own maintenance operation.
     pub(crate) fn show_maintenance_operation(
         &self,
         context: &AuthContext,

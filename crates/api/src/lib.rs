@@ -31,6 +31,13 @@ pub use resources::{
 };
 mod results;
 pub use results::*;
+mod storage_lifecycle;
+pub use storage_lifecycle::{
+    INPUTS_DELETE_GRANT, RESULTS_DELETE_GRANT, RESULTS_DELETE_KIND, STORAGE_DELETE_SCOPE,
+    STORAGE_INPUTS_DELETE_KIND, STORAGE_LIFECYCLE_CONTRACT, STORAGE_RETENTION_UPDATE_KIND,
+    StorageDeleteOperationReceipt, StorageDeleteOperationRequest, StorageDeleteOperationSnapshot,
+    StorageDeleteOptions, StorageDeleteTarget, StorageLifecycleCapability,
+};
 mod submission;
 mod types;
 

@@ -149,13 +149,15 @@ pub(crate) const SUBMISSION_GRANTS: [&str; 9] = [
 /// The native contract fixes these names; only the Store grants them.
 pub(crate) use dissect3d_api::EXECUTION_GRANTS;
 
-/// Closed native scope bundle IDs. Qualification is always a separate grant.
+/// Closed native scope bundle IDs. Qualification and storage deletion are always separate grants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum ScopeBundle {
     #[serde(rename = "preparation.v1")]
     Preparation,
     #[serde(rename = "evaluation.qualify")]
     Qualification,
+    #[serde(rename = "storage.delete.v1")]
+    StorageDelete,
 }
 
 impl ScopeBundle {
@@ -163,6 +165,7 @@ impl ScopeBundle {
         match self {
             Self::Preparation => "preparation.v1",
             Self::Qualification => "evaluation.qualify",
+            Self::StorageDelete => dissect3d_api::STORAGE_DELETE_SCOPE,
         }
     }
 
@@ -175,16 +178,44 @@ impl ScopeBundle {
                 "runtimes.verify",
             ],
             Self::Qualification => &["evaluation.qualify"],
+            Self::StorageDelete => &[
+                dissect3d_api::RESULTS_DELETE_GRANT,
+                dissect3d_api::INPUTS_DELETE_GRANT,
+            ],
         }
     }
 
     pub(crate) fn canonical(scopes: &[Self]) -> Option<&'static [Self]> {
-        use ScopeBundle::{Preparation, Qualification};
-        match scopes {
-            [Preparation] => Some(&[Preparation]),
-            [Preparation, Qualification] | [Qualification, Preparation] => {
-                Some(&[Preparation, Qualification])
+        use ScopeBundle::{Preparation, Qualification, StorageDelete};
+        let (mut prep, mut qual, mut storage_del) = (false, false, false);
+        for scope in scopes {
+            match scope {
+                Preparation => {
+                    if prep {
+                        return None;
+                    }
+                    prep = true;
+                }
+                Qualification => {
+                    if qual {
+                        return None;
+                    }
+                    qual = true;
+                }
+                StorageDelete => {
+                    if storage_del {
+                        return None;
+                    }
+                    storage_del = true;
+                }
             }
+        }
+        match (prep, qual, storage_del) {
+            (true, false, false) => Some(&[Preparation]),
+            (true, true, false) => Some(&[Preparation, Qualification]),
+            (false, false, true) => Some(&[StorageDelete]),
+            (true, false, true) => Some(&[Preparation, StorageDelete]),
+            (true, true, true) => Some(&[Preparation, Qualification, StorageDelete]),
             _ => None,
         }
     }

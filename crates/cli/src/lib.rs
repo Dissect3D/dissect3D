@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use args::{
     Cli, Command, ConfigCommand, JobsCommand, ModelsCommand, OperationsCommand, ResultsCommand,
-    RuntimesCommand, StorageCommand, TasksCommand,
+    RuntimesCommand, StorageCommand, StorageInputsCommand, TasksCommand,
 };
 use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
 use config::{ConfigEnvironment, ConfigFile, ConfigProblem, resolve_config};
@@ -571,6 +571,17 @@ pub fn run() -> i32 {
             json_output,
         ),
         Some(Command::Results { command }) => match command {
+            ResultsCommand::Delete(args) => run_connected_command(
+                "results delete",
+                commands::storage_delete::delete_result(
+                    args,
+                    cli.non_interactive,
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                json_output,
+            ),
             ResultsCommand::List { limit, cursor } => {
                 match commands::results::list(limit, cursor, &config, &config_path, client_limits) {
                     Ok(raw) => {
@@ -650,6 +661,22 @@ pub fn run() -> i32 {
                 }
             }
         },
+        Some(Command::Storage {
+            command:
+                StorageCommand::Inputs {
+                    command: StorageInputsCommand::Delete(args),
+                },
+        }) => run_connected_command(
+            "storage inputs delete",
+            commands::storage_delete::delete_input(
+                args,
+                cli.non_interactive,
+                &config,
+                &config_path,
+                client_limits,
+            ),
+            json_output,
+        ),
         Some(Command::Storage {
             command: StorageCommand::Show,
         }) => match commands::results::storage_show(&config, &config_path, client_limits) {

@@ -16,6 +16,10 @@ use std::{
 const RESULT: &str = "res_11111111111111111111111111111111";
 const FIRST: &str = "art_55555555555555555555555555555555";
 const SECOND: &str = "art_66666666666666666666666666666666";
+
+#[path = "operation_receipt_regressions.rs"]
+mod operation_receipt_regressions;
+
 pub(super) const INSTALLATION: &str = "ins_0123456789abcdef0123456789abcdef";
 pub(super) const CLIENT: &str = "cli_0123456789abcdef0123456789abcdef";
 

@@ -137,11 +137,18 @@ fn publication_schema(db: &Connection) -> Vec<(String, String)> {
 fn fresh_store_has_all_publication_tables_and_indexes() {
     let dir = tempfile::tempdir().unwrap();
     let fresh = store_at(&dir.path().join("fresh.sqlite3"));
-    assert_eq!(
-        publication_schema(&fresh).len(),
-        6,
-        "4 tables + 2 explicit indexes"
-    );
+    let schema = publication_schema(&fresh);
+    for name in [
+        "publication_allocations",
+        "publication_allocations_by_state",
+        "publication_sequence",
+        "result_files",
+        "result_files_one_manifest",
+        "results",
+        "results_pending_delete",
+    ] {
+        assert!(schema.iter().any(|(actual, _)| actual == name), "{name}");
+    }
     assert_eq!(
         fresh
             .query_row("SELECT value FROM publication_sequence", [], |row| row
@@ -373,7 +380,7 @@ fn only_terminal_unpublished_allocations_are_reclaimed_and_charge_follows_deleti
     )
     .unwrap();
     db.execute(
-        "INSERT INTO results VALUES(?1,?2,?3,1,'1.0',1)",
+        "INSERT INTO results(result_id,job_id,attempt_id,publication_sequence,manifest_version,published_at_ms) VALUES(?1,?2,?3,1,'1.0',1)",
         [&published.result_id, &pub_job, &pub_attempt],
     )
     .unwrap();
@@ -385,7 +392,7 @@ fn only_terminal_unpublished_allocations_are_reclaimed_and_charge_follows_deleti
     reserve(&mut db, &referenced).unwrap();
     mark_prepared(&mut db, &referenced.result_id).unwrap();
     db.execute(
-        "INSERT INTO results VALUES(?1,?2,?3,2,'1.0',1)",
+        "INSERT INTO results(result_id,job_id,attempt_id,publication_sequence,manifest_version,published_at_ms) VALUES(?1,?2,?3,2,'1.0',1)",
         [&referenced.result_id, &row_job, &row_attempt],
     )
     .unwrap();
@@ -579,13 +586,13 @@ fn a_result_row_must_name_its_allocations_job_and_attempt() {
     reserve(&mut db, &ids).unwrap();
     assert!(
         db.execute(
-            "INSERT INTO results VALUES(?1,?2,?3,1,'1.0',1)",
+            "INSERT INTO results(result_id,job_id,attempt_id,publication_sequence,manifest_version,published_at_ms) VALUES(?1,?2,?3,1,'1.0',1)",
             [&ids.result_id, &other_job, &other_attempt],
         )
         .is_err()
     );
     db.execute(
-        "INSERT INTO results VALUES(?1,?2,?3,1,'1.0',1)",
+        "INSERT INTO results(result_id,job_id,attempt_id,publication_sequence,manifest_version,published_at_ms) VALUES(?1,?2,?3,1,'1.0',1)",
         [&ids.result_id, &job, &attempt],
     )
     .unwrap();

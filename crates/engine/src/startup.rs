@@ -1043,7 +1043,14 @@ async fn run_engine_inner(
             tokio::task::spawn_blocking(move || completion_store.complete_shutdown(instance))
                 .await
                 .map_err(|_| StartupError::Runtime)
-                .and_then(|result| result.map_err(|_| StartupError::Store))
+                .and_then(|result| match result {
+                    Ok(()) => Ok(()),
+                    // The Store refused a clean commit because the actor reached
+                    // it after the shared deadline: report the unconfirmed
+                    // shutdown outcome and leave the session unclean.
+                    Err(crate::CoreError::Busy) => Err(StartupError::ShutdownDeadline),
+                    Err(_) => Err(StartupError::Store),
+                })
         }
         Err(error) => Err(error),
     };

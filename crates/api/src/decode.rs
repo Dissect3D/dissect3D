@@ -5,9 +5,10 @@
 //! one occurrence of a repeated object key, making signed or security-sensitive
 //! records ambiguous to different consumers.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
 use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserializer, de};
 use thiserror::Error;
 
 const MAX_JSON_DEPTH: usize = 32;
@@ -140,3 +141,87 @@ impl StrictValueVisitor {
         }
     }
 }
+
+// Serde's regular struct and internally tagged enum decoders accept
+// positional arrays. Keep the field definitions derived, but drive those
+// decoders only from a map at these wire boundaries.
+pub(crate) trait WireFields: Sized {
+    fn deserialize_fields<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error>;
+}
+
+pub(crate) fn deserialize_object<'de, D: Deserializer<'de>, T: WireFields>(
+    d: D,
+) -> Result<T, D::Error> {
+    struct ObjectVisitor<T>(PhantomData<T>);
+
+    impl<'de, T: WireFields> de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize_fields(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(ObjectVisitor(PhantomData))
+}
+
+macro_rules! object_wire {
+    ($record:ty, $wire:ty $(, $validate:ident)?) => {
+        impl $crate::decode::WireFields for $record {
+            fn deserialize_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                <$wire>::deserialize(d)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $record {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let record: Self = $crate::decode::deserialize_object(d)?;
+                $(record.$validate().map_err(serde::de::Error::custom)?;)?
+                Ok(record)
+            }
+        }
+
+        impl serde::Serialize for $record {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                $(self.$validate().map_err(serde::ser::Error::custom)?;)?
+                <$wire>::serialize(self, serializer)
+            }
+        }
+    };
+}
+
+// Each field list generates the public DTO and a private derived codec.
+// Only the map-checked traits are callable through the public DTO.
+macro_rules! wire_struct {
+    (
+        $(#[$record_attribute:meta])*
+        pub struct $record:ident as $wire:ident($remote:literal $(, $mode:meta)?)
+        $(=> $validate:ident)?
+        {
+            $(
+                $(#[doc = $doc:literal])*
+                $(#[serde($($field_attribute:tt)*)])*
+                pub $field:ident: $field_type:ty,
+            )*
+        }
+    ) => {
+        $(#[$record_attribute])*
+        pub struct $record {
+            $($(#[doc = $doc])* pub $field: $field_type,)*
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(remote = $remote $(, $mode)?)]
+        struct $wire {
+            $($(#[serde($($field_attribute)*)])* $field: $field_type,)*
+        }
+
+        $crate::decode::object_wire!($record, $wire $(, $validate)?);
+    };
+}
+
+pub(crate) use {object_wire, wire_struct};

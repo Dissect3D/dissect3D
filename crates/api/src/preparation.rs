@@ -1,67 +1,13 @@
 //! Managed preparation, verification and operation listing records.
 
 use serde::{Deserialize, Deserializer, Serialize, de};
-use std::{fmt, marker::PhantomData};
+
+use crate::decode::{object_wire, wire_struct};
 
 use crate::{
     MaintenanceOperationSnapshot, ObservationReason, OperationId, OperationSnapshot,
     OperationState, TimestampMs,
 };
-
-macro_rules! object_wire {
-    ($record:ty, $wire:ty $(, $validate:ident)?) => {
-        impl WireFields for $record {
-            fn deserialize_fields<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                <$wire>::deserialize(d)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $record {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                let record: Self = deserialize_object(d)?;
-                $(record.$validate().map_err(de::Error::custom)?;)?
-                Ok(record)
-            }
-        }
-
-        impl Serialize for $record {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                $(self.$validate().map_err(serde::ser::Error::custom)?;)?
-                <$wire>::serialize(self, serializer)
-            }
-        }
-    };
-}
-
-// Each field list generates the public DTO and a private derived codec.
-// Only the map-checked traits are callable through the public DTO.
-macro_rules! wire_struct {
-    (
-        $(#[$record_attribute:meta])*
-        pub struct $record:ident as $wire:ident($remote:literal $(, $mode:meta)?)
-        $(=> $validate:ident)?
-        {
-            $(
-                $(#[doc = $doc:literal])*
-                $(#[serde($($field_attribute:tt)*)])*
-                pub $field:ident: $field_type:ty,
-            )*
-        }
-    ) => {
-        $(#[$record_attribute])*
-        pub struct $record {
-            $($(#[doc = $doc])* pub $field: $field_type,)*
-        }
-
-        #[derive(Serialize, Deserialize)]
-        #[serde(remote = $remote $(, $mode)?)]
-        struct $wire {
-            $($(#[serde($($field_attribute)*)])* $field: $field_type,)*
-        }
-
-        object_wire!($record, $wire $(, $validate)?);
-    };
-}
 
 pub const ACQUISITION_AUTH_HEADER: &str = "Dissect3D-Acquisition-Auth";
 pub const PREPARATION_CONTRACT_VERSION: &str = "prep-1.0";
@@ -265,6 +211,7 @@ pub enum OperationListItem {
     Preparation(PreparationOperationSnapshot),
     Shutdown(OperationSnapshot),
     Unload(MaintenanceOperationSnapshot),
+    StorageDelete(crate::StorageDeleteOperationSnapshot),
 }
 
 impl<'de> Deserialize<'de> for OperationListItem {
@@ -275,6 +222,9 @@ impl<'de> Deserialize<'de> for OperationListItem {
         match wire.get("kind").and_then(serde_json::Value::as_str) {
             Some("engine.shutdown") => serde_json::from_value(wire).map(Self::Shutdown),
             Some(crate::MODELS_UNLOAD_KIND) => serde_json::from_value(wire).map(Self::Unload),
+            Some(crate::RESULTS_DELETE_KIND | crate::STORAGE_INPUTS_DELETE_KIND) => {
+                serde_json::from_value(wire).map(Self::StorageDelete)
+            }
             _ => serde_json::from_value(wire).map(Self::Preparation),
         }
         .map_err(|_| de::Error::custom("invalid operation list item"))
@@ -346,31 +296,6 @@ fn optional_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
-}
-
-// Serde's regular struct and internally tagged enum decoders accept
-// positional arrays. Keep the field definitions derived, but drive those
-// decoders only from a map at these wire boundaries.
-trait WireFields: Sized {
-    fn deserialize_fields<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error>;
-}
-
-fn deserialize_object<'de, D: Deserializer<'de>, T: WireFields>(d: D) -> Result<T, D::Error> {
-    struct ObjectVisitor<T>(PhantomData<T>);
-
-    impl<'de, T: WireFields> de::Visitor<'de> for ObjectVisitor<T> {
-        type Value = T;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a JSON object")
-        }
-
-        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-            T::deserialize_fields(de::value::MapAccessDeserializer::new(map))
-        }
-    }
-
-    d.deserialize_map(ObjectVisitor(PhantomData))
 }
 
 #[cfg(test)]

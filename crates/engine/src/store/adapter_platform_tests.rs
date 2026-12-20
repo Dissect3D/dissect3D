@@ -72,7 +72,7 @@ fn seed_publication_rows(db: &Connection) {
     }
     db.execute(
         &format!(
-            "INSERT INTO results VALUES('res_{h}','job_{h}','att_{h}',1,'1.0',3)",
+            "INSERT INTO results(result_id,job_id,attempt_id,publication_sequence,manifest_version,published_at_ms) VALUES('res_{h}','job_{h}','att_{h}',1,'1.0',3)",
             h = hex(1)
         ),
         [],

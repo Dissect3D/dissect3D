@@ -141,7 +141,13 @@ async fn list(
             let availabilities = raw
                 .rows
                 .iter()
-                .map(|row| check_result_availability_until(&root, row, deadline))
+                .map(|row| {
+                    if row.deleted {
+                        Ok(dissect3d_api::ResultAvailability::Deleted)
+                    } else {
+                        check_result_availability_until(&root, row, deadline)
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(raw.pack(&availabilities))
         })
@@ -423,6 +429,7 @@ pub(super) fn map_store_error(error: CoreError) -> Response {
     let (status, code, retryable) = match error {
         CoreError::Unauthorized => (StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, false),
         CoreError::NotFound => (StatusCode::NOT_FOUND, ErrorCode::NotFound, false),
+        CoreError::DataDeleted => (StatusCode::GONE, ErrorCode::DataDeleted, false),
         CoreError::Busy => (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy, true),
         CoreError::InvalidStore => (
             StatusCode::SERVICE_UNAVAILABLE,

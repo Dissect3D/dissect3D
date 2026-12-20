@@ -563,6 +563,9 @@ fn list(
                 operations::StoredOperation::Unload(snapshot) => {
                     OperationListItem::Unload(snapshot)
                 }
+                operations::StoredOperation::StorageDelete(snapshot) => {
+                    OperationListItem::StorageDelete(snapshot)
+                }
             }
         };
         items.push(item);

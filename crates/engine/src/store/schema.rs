@@ -1,4 +1,4 @@
-//! Open the database after preflight and initialize or reopen preparation format v3.
+//! Open the database after preflight and initialize or reopen storage lifecycle format v4.
 
 use super::*;
 
@@ -230,9 +230,15 @@ pub(super) fn initialize_schema_with_hook(
             .execute(
                 "UPDATE core_operations SET state='interrupted', updated_at_ms=?1,
                  phase='interrupted' WHERE state IN ('queued','running')
-                 AND kind IN ('engine.shutdown','models.unload')",
+                 AND kind IN ('engine.shutdown','models.unload','results.delete','storage.inputs.delete')",
                 [now_ms()?],
             )
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        // The exclusive authority lease means no other Phase-2 owner can be
+        // alive after reopening. A claim row that survived a crash must not
+        // block recovery from finishing the durable `deleting` target.
+        transaction
+            .execute("DELETE FROM storage_delete_claims", [])
             .map_err(|_| CoreError::StoreUnavailable)?;
         super::preparation::interrupt_unfinished(&transaction)?;
         transaction
@@ -302,7 +308,7 @@ pub(super) fn initialize_schema_with_hook(
                 operation_id TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL REFERENCES credentials(client_id),
                 idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload','models.prepare','models.verify','runtimes.prepare','runtimes.verify')),
+                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload','models.prepare','models.verify','runtimes.prepare','runtimes.verify','results.delete','storage.inputs.delete')),
                 instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
                 fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
                 state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
@@ -341,10 +347,21 @@ pub(super) fn initialize_schema_with_hook(
                 completed_at_ms INTEGER NOT NULL,
                 expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>completed_at_ms),
                 cleanup_state TEXT NOT NULL DEFAULT 'complete'
-                    CHECK(cleanup_state IN ('complete','deleting'))
+                    CHECK(cleanup_state IN ('complete','deleting','deleted')),
+                deleted_at_ms INTEGER,
+                deleting_operation_id TEXT REFERENCES core_operations(operation_id)
              );
              CREATE INDEX captured_inputs_owner_expiry
                 ON captured_inputs(client_id,expires_at_ms);
+             CREATE INDEX captured_inputs_pending_delete ON captured_inputs(input_id)
+                WHERE cleanup_state='deleting' AND deleting_operation_id IS NOT NULL;
+             CREATE TABLE storage_delete_claims (
+                target_kind TEXT NOT NULL CHECK(target_kind IN ('result','input')),
+                target_id TEXT NOT NULL,
+                claim_token TEXT NOT NULL,
+                claimed_at_ms INTEGER NOT NULL CHECK(claimed_at_ms>=0),
+                PRIMARY KEY (target_kind, target_id)
+             );
              CREATE TABLE engine_clock (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_observed_ms INTEGER NOT NULL CHECK(last_observed_ms>=0)

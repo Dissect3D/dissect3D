@@ -77,7 +77,9 @@ pub(super) fn read_state(
                 Ok(identity) => {
                     identities.insert(input.input_id.as_str().to_owned(), identity);
                 }
-                Err(e) if e.code == ErrorCode::InputUnavailable => {}
+                Err(e)
+                    if e.code == ErrorCode::InputUnavailable
+                        || e.code == ErrorCode::DataDeleted => {}
                 Err(e) => return Err(e),
             }
         }

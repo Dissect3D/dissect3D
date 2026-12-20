@@ -54,7 +54,7 @@ pub(super) fn add_execution_tables(tx: &Transaction<'_>) -> Result<(), CoreError
          CREATE TABLE client_authorizations (
             authorization_id TEXT NOT NULL,
             client_id TEXT NOT NULL REFERENCES credentials(client_id),
-            grant_policy TEXT NOT NULL CHECK(grant_policy IN ('execution-v1','resource-management-v1','preparation.v1','evaluation.qualify')),
+            grant_policy TEXT NOT NULL CHECK(grant_policy IN ('execution-v1','resource-management-v1','preparation.v1','evaluation.qualify','storage.delete.v1')),
             created_at_ms INTEGER NOT NULL,
             PRIMARY KEY(authorization_id,grant_policy)
          );

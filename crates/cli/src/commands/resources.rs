@@ -272,6 +272,11 @@ fn unload_error(error: ClientError) -> CommandError {
             "Earlier cleanup is unconfirmed on this device; retry after it recovers",
             19,
         ),
+        C::ReferenceProtected => failure(
+            "reference_protected",
+            "The target is still referenced by active work or a deletion in progress",
+            19,
+        ),
         C::IdempotencyConflict => failure(
             "idempotency_conflict",
             "The engine holds a different unload under this request key",
@@ -459,6 +464,7 @@ mod tests {
                 "active_execution_protected",
                 19,
             ),
+            (C::ReferenceProtected, "reference_protected", 19),
             (C::CleanupUnconfirmed, "cleanup_unconfirmed", 19),
             (C::IdempotencyConflict, "idempotency_conflict", 19),
             (C::Busy, "busy", 19),

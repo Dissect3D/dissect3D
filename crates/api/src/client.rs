@@ -38,6 +38,7 @@ mod preparation;
 mod preparation_tests;
 mod resources;
 mod results;
+mod storage_lifecycle;
 mod submission;
 #[cfg(test)]
 use discovery::*;

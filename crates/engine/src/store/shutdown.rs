@@ -333,6 +333,22 @@ pub(super) fn complete_shutdown(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| CoreError::StoreUnavailable)?;
+    // Publish clean completion only when no accepted deletion settled by this
+    // instance is still queued/running. A shutdown that could not drain them
+    // within the shared deadline is unconfirmed; the successor reconciles
+    // them as interrupted instead of marking the session clean.
+    let unsettled_deletions: i64 = transaction
+        .query_row(
+            "SELECT count(*) FROM core_operations
+             WHERE kind IN ('results.delete','storage.inputs.delete')
+               AND state IN ('queued','running')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    if unsettled_deletions != 0 {
+        return Err(CoreError::Busy);
+    }
     let ended_at_ms = now_ms()?;
     let changed = transaction
         .execute(

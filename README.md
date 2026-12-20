@@ -20,8 +20,9 @@ job metadata in SQLite. It keeps captured inputs and result files on disk.
   client's jobs. A new empty CLI profile can request queued-submission grants
   with `auth setup --submission-access`.
 - Read committed result metadata, manifests, artifacts and storage information
-  through the API or the CLI's `results` and `storage` commands. The engine serves committed
-  results read-only. A fresh data root has no results.
+  through the API or the CLI's `results` and `storage` commands. A fresh data
+  root has no results. The [storage lifecycle API](docs/compatibility.md#storage-lifecycle)
+  supports opt-in result and captured-input deletion.
 
 The explicit `test-support` host exercises CPU fixture execution. It schedules
 eligible queued jobs in FIFO order, supervises the worker, verifies cleanup and

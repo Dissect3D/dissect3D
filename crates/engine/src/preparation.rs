@@ -42,14 +42,15 @@ pub(crate) const SUPPORTED_KINDS: [PreparationOperationKind; 4] = [
     PreparationOperationKind::RuntimesVerify,
 ];
 
-/// Reserved replacement, repair and removal kinds return `operation_unavailable`.
-pub(crate) const DEFERRED_KINDS: [&str; 6] = [
+/// Reserved replacement, repair, removal, and retention kinds return `operation_unavailable`.
+pub(crate) const DEFERRED_KINDS: [&str; 7] = [
     "models.update",
     "models.repair",
     "models.remove",
     "runtimes.update",
     "runtimes.repair",
     "runtimes.remove",
+    dissect3d_api::STORAGE_RETENTION_UPDATE_KIND,
 ];
 
 /// An upstream acquisition credential parsed at the HTTP edge. It lives in

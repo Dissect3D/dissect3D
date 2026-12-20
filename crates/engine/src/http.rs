@@ -58,6 +58,7 @@ pub struct HttpServer {
     request_timeout: Duration,
     recovery_state: Arc<crate::inputs::InputService>,
     job_recovery_state: Arc<crate::jobs::JobsService>,
+    storage_lifecycle: Arc<crate::storage_lifecycle::StorageLifecycleService>,
     preparation: Arc<crate::preparation::PreparationService>,
     #[cfg(test)]
     result_read_slots: Arc<Semaphore>,
@@ -87,6 +88,8 @@ struct ServiceState {
     unload: Option<Arc<crate::execution::unload::UnloadService>>,
     /// Preparation admission and durable operation records.
     preparation: Arc<crate::preparation::PreparationService>,
+    /// Explicit result and captured-input deletion service and recovery drain.
+    storage_lifecycle: Arc<crate::storage_lifecycle::StorageLifecycleService>,
     discovery_reads: Arc<Semaphore>,
 }
 
@@ -428,6 +431,10 @@ impl HttpServer {
             });
         #[cfg(not(feature = "test-support"))]
         let unload = None;
+        let storage_lifecycle = Arc::new(crate::storage_lifecycle::StorageLifecycleService::new(
+            store.clone(),
+            diagnostic_root.clone(),
+        ));
         let state = Arc::new(ServiceState {
             #[cfg(test)]
             test_hooks: crate::submission::test_support::for_root(root.path()),
@@ -446,6 +453,7 @@ impl HttpServer {
             resources,
             unload,
             preparation,
+            storage_lifecycle: storage_lifecycle.clone(),
             discovery_reads: Arc::new(Semaphore::new(8)),
         });
         let recovery_state = state.inputs.clone();
@@ -464,6 +472,7 @@ impl HttpServer {
             request_timeout,
             recovery_state,
             job_recovery_state,
+            storage_lifecycle,
             preparation,
             #[cfg(test)]
             result_read_slots,
@@ -542,6 +551,12 @@ impl HttpServer {
         let (job_recovery_stop, job_recovery_shutdown) = oneshot::channel();
         let mut job_recovery_task =
             tokio::spawn(self.job_recovery_state.run_recovery(job_recovery_shutdown));
+        let (storage_recovery_stop, storage_recovery_shutdown) = oneshot::channel::<Instant>();
+        let mut storage_recovery_task = tokio::spawn(
+            self.storage_lifecycle
+                .clone()
+                .run_recovery(storage_recovery_shutdown),
+        );
         let acceptor = TlsAcceptor::from(self.tls);
         let request_timeout = self.request_timeout;
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -557,6 +572,7 @@ impl HttpServer {
                     tokio::select! {
                         _ = &mut recovery_task => {}
                         _ = &mut job_recovery_task => {}
+                        _ = &mut storage_recovery_task => {}
                     }
                 } => return Err(HttpError::Store),
                 accepted = self.listener.accept() => accepted.map_err(|_| HttpError::Accept)?,
@@ -604,6 +620,11 @@ impl HttpServer {
                 }
             });
         };
+        // Close storage-deletion admission at the moment shutdown starts, not
+        // after connection draining. The shared deadline is the same monotonic
+        // `Instant` the coordinator received from the Store actor.
+        self.storage_lifecycle.begin_shutdown(drain_deadline);
+        let _ = storage_recovery_stop.send(drain_deadline);
         self.preparation.begin_shutdown(drain_deadline);
         // Accepted requests share the intent deadline; no new stage receives
         // a fresh grace period after slow headers or bodies consume the budget.
@@ -622,10 +643,22 @@ impl HttpServer {
         while connections.join_next().await.is_some() {}
         let _ = recovery_stop.send(());
         let _ = job_recovery_stop.send(());
+        storage_recovery_task.await.map_err(|_| HttpError::Store)?;
         job_recovery_task.await.map_err(|_| HttpError::Store)?;
         recovery_task.await.map_err(|_| HttpError::Store)?;
+        // Hold the Store and its authority lease across active live and
+        // recovery file work. A blocked native removal can outlive the
+        // deadline; clean completion is then withheld by the coordinator's
+        // post-return deadline check, but the root cannot be handed to a
+        // successor until this wait observes quiescence.
+        self.storage_lifecycle.wait_quiescent().await;
+        if Instant::now() >= drain_deadline {
+            return Ok(());
+        }
         if !self.preparation.drain(drain_deadline).await {
-            return Err(HttpError::Store);
+            // The drain's own deadline expired; the coordinator reports the
+            // shared unconfirmed outcome from the same monotonic instant.
+            return Ok(());
         }
         Ok(())
     }
@@ -806,6 +839,7 @@ async fn engine_info(
         adapter_platform: None,
         attempt_observations: Some(dissect3d_api::AttemptObservationsAdvertisement::current()),
         preparation: None,
+        storage_lifecycle: None,
     }
 }
 
