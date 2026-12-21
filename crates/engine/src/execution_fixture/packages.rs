@@ -329,7 +329,8 @@ pub(crate) fn python_profiles(
                 continue;
             };
             for binding in &model.tasks {
-                let (Some(task_shape), Some(policy)) = (binding.task_shape, &binding.output_policy)
+                let (Some(task_shape), Some(policy)) =
+                    (binding.registered_shape(), &binding.output_policy)
                 else {
                     continue;
                 };

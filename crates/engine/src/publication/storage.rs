@@ -299,7 +299,7 @@ where
 fn prepare_publication_with(
     ledger: &impl ResultLedger,
     root: &OwnedRoot,
-    candidate: &ValidatedCandidate,
+    candidate: &dyn super::BufferedOutput,
     deadline: Instant,
     hook: &mut PrepareHook<'_>,
 ) -> Result<PreparedPublication, PublicationError> {
@@ -317,14 +317,15 @@ fn prepare_publication_with(
         version,
         bytes: manifest,
         sha256: manifest_sha256,
-    } = candidate.manifest(&result_id, &publication_id, &artifact_id, published_at_ms)?;
-    let artifact: Arc<[u8]> = candidate.bytes.clone();
+    } = candidate.build(&result_id, &publication_id, &artifact_id, published_at_ms)?;
+    let (job_id, attempt_id, filename, bytes) = candidate.artifact();
+    let artifact = bytes.clone();
     let files = [
         (
             ReservedFile {
                 object_name: artifact_id,
                 role: FileRole::Artifact,
-                filename: candidate.filename.clone(),
+                filename: filename.to_owned(),
                 media_type: "application/octet-stream".to_owned(),
                 byte_length: artifact.len() as u64,
                 sha256: digest(&artifact, deadline)?,
@@ -346,8 +347,8 @@ fn prepare_publication_with(
     let reservation = PublicationReservation {
         result_id,
         publication_id,
-        job_id: candidate.job_id.as_str().to_owned(),
-        attempt_id: candidate.attempt_id.clone(),
+        job_id: job_id.as_str().to_owned(),
+        attempt_id: attempt_id.to_owned(),
         limits_mode: PublicationLimitsMode::Rp01,
         files: files.iter().map(|(file, _)| file.clone()).collect(),
         available_space_bytes: root.available_space_bytes().map_err(storage)?,
@@ -369,8 +370,8 @@ pub(super) fn prepare_validated_publication(
     deadline: Instant,
 ) -> Result<PreparedPublication, PublicationError> {
     match candidate {
-        ValidatedPublication::Rp01(candidate) => {
-            prepare_publication(ledger, root, candidate, deadline)
+        ValidatedPublication::Buffered(candidate) => {
+            prepare_publication_with(ledger, root, candidate.as_ref(), deadline, &mut |_| Ok(()))
         }
         ValidatedPublication::PartSet10(candidate) => {
             prepare_part_set(ledger, root, candidate, deadline)

@@ -315,7 +315,7 @@ impl super::PreparationService {
             .tasks
             .iter()
             .find(|task| task.id == selection.task_binding_id)
-            .and_then(|task| task.task_shape)
+            .and_then(|task| task.registered_shape())
             .ok_or(ErrorCode::NotPrepared)?;
         let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
         let path = installation_path(&active.target, &active.realization_id)?;
@@ -362,7 +362,7 @@ impl super::PreparationService {
             .tasks
             .iter()
             .find(|task| task.id == selection.task_binding_id)
-            .and_then(|task| task.task_shape)
+            .and_then(|task| task.registered_shape())
             .ok_or(ErrorCode::NotPrepared)?;
         let digest = super::worker_resolution::sealed_host_digest(
             &self.store.preparation_root(),

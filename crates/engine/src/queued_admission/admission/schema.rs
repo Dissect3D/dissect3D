@@ -39,10 +39,20 @@ pub(super) fn fixture_schema_for_binding<'a>(
     schema_for_binding(binding, field)
 }
 
-pub(super) fn validate_known_schemas(
+#[cfg(test)]
+fn validate_known_schemas(
     input: &Value,
     parameters: &Value,
     output: &Value,
+) -> Result<(), AdmissionError> {
+    validate_buffered_schemas(input, parameters, output, "obj")
+}
+
+pub(super) fn validate_buffered_schemas(
+    input: &Value,
+    parameters: &Value,
+    output: &Value,
+    format: &str,
 ) -> Result<(), AdmissionError> {
     // This validator implements exactly these fixture schemas. Unknown keywords
     // must not silently add constraints that admission does not enforce.
@@ -65,7 +75,7 @@ pub(super) fn validate_known_schemas(
         "type": "object", "additionalProperties": false, "required": ["mesh"],
         "properties": {"mesh": {"type": "array", "items": {"type": "string"},
             "minItems": 1, "maxItems": 1,
-            "x-output-policy": {"mandatory": true, "partial_allowed": false, "formats": ["obj"]}}}
+            "x-output-policy": {"mandatory": true, "partial_allowed": false, "formats": [format]}}}
     });
     if input != &expected_input || parameters != &expected_parameters || output != &expected_output
     {

@@ -124,7 +124,7 @@ pub(crate) fn supports_host_python(version: &str) -> bool {
             .is_some_and(|minor| minor >= 10)
 }
 
-/// Closed `support.tasks[].task_shape` enum.
+/// The four wire shapes understood by the part-set geometry validator only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TaskShape {
     ImagePartCount,

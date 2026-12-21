@@ -157,7 +157,7 @@ pub(super) struct CapturedArtifact {
     pub(super) sha256: [u8; 32],
 }
 
-pub(super) struct ClosedPartSetCandidate {
+pub(crate) struct ClosedPartSetCandidate {
     pub(super) description: Vec<u8>,
     pub(super) files: BTreeMap<String, CapturedArtifact>,
 }
@@ -203,7 +203,7 @@ pub(super) fn capture_part_set_candidate(
     Ok(ClosedPartSetCandidate { description, files })
 }
 
-pub(super) struct VerifiedPartSetInputs(Vec<VerifiedAttemptInput>);
+pub(crate) struct VerifiedPartSetInputs(Vec<VerifiedAttemptInput>);
 
 impl VerifiedPartSetInputs {
     pub(super) fn entries(&self) -> &[VerifiedAttemptInput] {

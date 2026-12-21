@@ -107,6 +107,12 @@ pub(crate) struct PreparedAttempt<L> {
     pub(crate) part_set: Option<PartSetPublishContext>,
 }
 
+/// The binding is frozen before launch and stays outside the backend.
+pub(crate) type BoundAttempt<L> = (
+    PreparedAttempt<L>,
+    &'static crate::support::task_registry::TaskBinding,
+);
+
 /// Verified prepared support, readiness and captured inputs held outside
 /// the Store.
 pub(crate) trait AttemptSource: Send + Sync + 'static {
@@ -134,6 +140,23 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
         None
     }
+    #[cfg(not(test))]
+    /// Pin the trusted binding alongside preparation, before backend launch.
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()>;
+    #[cfg(test)]
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
+        use crate::support::task_registry::{COPY, builtin};
+        let prepared = self.prepare(record)?;
+        let binding = builtin(
+            prepared
+                .part_set
+                .as_ref()
+                .map_or(COPY, |p| p.task_shape.as_str()),
+        )
+        .ok_or(())?;
+        Ok((prepared, binding))
+    }
+
     /// Accelerator memory the attempt is tracked as holding from dispatch;
     /// zero when none is declared.
     fn memory_bytes(&self, _record: &DispatchRecord) -> u64 {
@@ -976,8 +999,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         }
     }
     let prepare_record = record.clone();
-    let prepared = tokio::task::spawn_blocking(move || source.prepare(&prepare_record)).await;
-    let Ok(Ok(prepared)) = prepared else {
+    let prepared = tokio::task::spawn_blocking(move || source.prepare_bound(&prepare_record)).await;
+    let Ok(Ok((prepared, binding))) = prepared else {
         let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
         // No process existed: the dispatch-time reservation held nothing.
         loaded.cleaned(&record.attempt_id);
@@ -1000,7 +1023,10 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     } else {
         PublicationLimitsMode::Rp01
     };
-    if plan.publication_mode != mode || !valid_attempt_inputs(&inputs, &plan.inputs, mode) {
+    if binding.policy() != mode
+        || plan.publication_mode != mode
+        || !valid_attempt_inputs(&inputs, &plan.inputs, mode)
+    {
         loaded.cleaned(&record.attempt_id);
         return finalize(
             store,
@@ -1129,7 +1155,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 #[cfg(feature = "test-support")]
                 evidence,
             };
-            let outcome = publish(store, root, request).await;
+            let publication = crate::publication::service::PinnedPublication { request, binding };
+            let outcome = publish(store, root, publication).await;
             if held_idle && !matches!(outcome, PublishOutcome::Published(_)) {
                 loaded.cleaned(&attempt_id);
             }

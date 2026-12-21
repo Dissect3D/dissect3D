@@ -79,8 +79,43 @@ pub(crate) struct ValidatedCandidate {
     input: InputIdentity,
 }
 
-enum ValidatedPublication {
-    Rp01(Box<ValidatedCandidate>),
+/// One bounded artifact and its typed manifest builder. Streaming results
+/// retain their own file handles through preparation.
+pub(crate) trait BufferedOutput {
+    fn schema(&self) -> &'static str;
+    fn artifact(&self) -> (&JobId, &str, &str, &Arc<[u8]>);
+    fn build(
+        &self,
+        result: &str,
+        publication: &str,
+        artifact: &str,
+        timestamp: u64,
+    ) -> Result<ManifestBytes, PublicationError>;
+}
+
+impl BufferedOutput for ValidatedCandidate {
+    fn schema(&self) -> &'static str {
+        RESULT_CONTRACT
+    }
+    fn artifact(&self) -> (&JobId, &str, &str, &Arc<[u8]>) {
+        (&self.job_id, &self.attempt_id, &self.filename, &self.bytes)
+    }
+    fn build(
+        &self,
+        result: &str,
+        publication: &str,
+        artifact: &str,
+        timestamp: u64,
+    ) -> Result<ManifestBytes, PublicationError> {
+        self.manifest(result, publication, artifact, timestamp)
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) mod surface_probe;
+
+pub(crate) enum ValidatedPublication {
+    Buffered(Box<dyn BufferedOutput>),
     PartSet10(Box<part_set::ValidatedPartSet>),
 }
 /// The canonical manifest, serialized once. Later reads serve these exact
@@ -322,6 +357,7 @@ mod part_set;
 pub(crate) mod policy;
 pub(crate) mod service;
 pub(crate) mod storage;
+pub(crate) mod validator;
 
 /// The `result_publication` capability advertised by `/v1/info`.
 pub(crate) fn capability() -> dissect3d_api::ResultPublicationCapability {

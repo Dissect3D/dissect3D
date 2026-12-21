@@ -1,5 +1,7 @@
 //! Bounded fresh-request admission facts retained through atomic acceptance.
 
+#[cfg(all(test, feature = "test-support"))]
+use dissect3d_api::{PART_SET_VALIDATOR_ID, PART_SET_VALIDATOR_REVISION};
 mod constraints;
 mod schema;
 
@@ -24,12 +26,11 @@ use constraints::{
 };
 use dissect3d_api::{
     AcceptanceReceipt, ErrorCode, InputIdentity, JobId, JobRequest, JobSnapshot, JobState,
-    JobSummary, PART_SET_VALIDATOR_ID, PART_SET_VALIDATOR_REVISION, PreparedReadiness, ResolvedJob,
-    StorageStatus, TimestampMs, ValidationEvidence,
+    JobSummary, PreparedReadiness, ResolvedJob, StorageStatus, TimestampMs, ValidationEvidence,
 };
 use schema::{
-    fixture_schema_for_binding, resolve_parameters, schema_for_binding, validate_fixture_inputs,
-    validate_known_schemas,
+    fixture_schema_for_binding, resolve_parameters, schema_for_binding, validate_buffered_schemas,
+    validate_fixture_inputs,
 };
 use serde::Serialize;
 #[cfg(all(test, feature = "test-support"))]
@@ -238,9 +239,13 @@ fn build_candidate_inner(
         .iter()
         .find(|binding| binding.task == resolved_selection.task)
         .ok_or(AdmissionError::UnsupportedSelection)?;
-    let validator = &task_binding.binding["validator"];
-    let part_set = validator["id"] == PART_SET_VALIDATOR_ID
-        && validator["revision"] == PART_SET_VALIDATOR_REVISION;
+    let binding = task_binding
+        .registered()
+        .filter(|b| b.identity() == resolved_selection.task_type)
+        .ok_or(AdmissionError::UnsupportedSelection)?;
+    let (validator_id, revision) = binding.validator().identity();
+    let part_set =
+        binding.policy() == crate::domain::publication_policy::PublicationLimitsMode::PartSet10;
     let effective_parameters = if part_set {
         if occurrence_count > PART_SET_ATTEMPT_INPUTS_MAX {
             return Err(AdmissionError::InvalidInput);
@@ -259,15 +264,17 @@ fn build_candidate_inner(
             || !task_binding.binding["preprocessing"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
-            || validator["id"] != dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
-            || validator["revision"] != dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION
         {
             return Err(AdmissionError::UnsupportedSelection);
         }
         let input = fixture_schema_for_binding(task_binding, "input_schema")?;
         let parameters = fixture_schema_for_binding(task_binding, "parameter_schema")?;
         let output = fixture_schema_for_binding(task_binding, "output_schema")?;
-        validate_known_schemas(input, parameters, output)?;
+        let format = binding
+            .validator()
+            .buffered_format()
+            .ok_or(AdmissionError::UnsupportedSelection)?;
+        validate_buffered_schemas(input, parameters, output, format)?;
         validate_fixture_inputs(request)?;
         resolve_parameters(request, parameters)?
     };
@@ -402,18 +409,8 @@ fn build_candidate_inner(
         inputs: resolved_inputs,
         readiness: prepared.readiness.clone(),
         validation: vec![ValidationEvidence {
-            validator_id: if part_set {
-                PART_SET_VALIDATOR_ID
-            } else {
-                dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
-            }
-            .to_owned(),
-            revision: if part_set {
-                PART_SET_VALIDATOR_REVISION
-            } else {
-                dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION
-            }
-            .to_owned(),
+            validator_id: validator_id.to_owned(),
+            revision: revision.to_owned(),
             status: "passed".to_owned(),
         }],
         evidence_scope: if model.test_only {

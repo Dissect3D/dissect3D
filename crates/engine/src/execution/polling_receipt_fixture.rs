@@ -9,7 +9,7 @@
 //! released for good once their file exists, and every wait gives up at a
 //! finite deadline so a vanished driver never wedges the host. Nothing here
 //! changes a job row, a reply body or the controller's ordering.
-use super::controller::{AttemptSource, PreparedAttempt};
+use super::controller::{AttemptSource, BoundAttempt, PreparedAttempt};
 use super::scheduler::Eligibility;
 use super::shutdown::ShutdownClock;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
@@ -150,12 +150,16 @@ impl<A: AttemptSource> AttemptSource for WorkerGated<A> {
 
     /// Runs on a blocking thread (the controller's `spawn_blocking`).
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
+        self.prepare_bound(record).map(|(prepared, _)| prepared)
+    }
+
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
         if let Some(root) = &self.gate
             && !wait_released(root, WORKER_GATE)
         {
             return Err(());
         }
-        self.inner.prepare(record)
+        self.inner.prepare_bound(record)
     }
 
     fn device_id(&self, record: &DispatchRecord) -> Option<String> {

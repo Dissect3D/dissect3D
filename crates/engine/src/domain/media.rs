@@ -38,3 +38,7 @@ fn non_degenerate([a, b, c]: [[f64; 3]; 3]) -> bool {
     ];
     cross.iter().all(|axis| axis.is_finite()) && cross.iter().any(|axis| *axis != 0.0)
 }
+
+#[cfg(test)]
+#[path = "media_properties.rs"]
+mod boundary_properties;

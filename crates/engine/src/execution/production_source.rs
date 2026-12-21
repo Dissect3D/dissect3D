@@ -1,7 +1,7 @@
 //! Prepared execution over the retained Store resolution and a sealed model tree.
 
 use super::attempt_files::{AttemptInput, attempt_folder, prepare_attempt_files_for_host};
-use super::controller::{AttemptSource, PreparedAttempt};
+use super::controller::{AttemptSource, BoundAttempt, PreparedAttempt};
 use super::launcher::PlatformLauncher;
 use super::legality::WorkerExpectation;
 use super::loaded::LoadedWorkers;
@@ -375,6 +375,10 @@ impl AttemptSource for ProductionAttemptSource {
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
+        self.prepare_bound(record).map(|(prepared, _)| prepared)
+    }
+
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
         let resolved = self.captured(&record.resolved_json)?;
         let witness = record.readiness_witness.as_ref().ok_or(())?;
         let check_runtime_error = |error| invalidate_runtime(&self.store, witness, error);
@@ -392,7 +396,8 @@ impl AttemptSource for ProductionAttemptSource {
             .iter()
             .find(|task| task.id == selected.task_binding_id)
             .ok_or(())?;
-        let task_shape = task.task_shape.ok_or(())?;
+        let binding = task.registered().ok_or(())?;
+        let task_shape = task.registered_shape().ok_or(())?;
         let output_policy = task.output_policy.clone().ok_or(())?;
         let folder = attempt_folder(&record.attempt_id).map_err(|_| ())?;
         let scratch = member_path(&folder, "scratch")?;
@@ -564,52 +569,55 @@ impl AttemptSource for ProductionAttemptSource {
                 }
                 Ok(())
             });
-        Ok(PreparedAttempt {
-            plan: AttemptPlan {
-                expectation: WorkerExpectation {
-                    worker_build_sha256: host_digest,
-                    adapter_id: selected.adapter.id.clone(),
-                    adapter_revision: selected.adapter.revision.clone(),
-                    required_features,
-                    resolution_sha256: handles.resolution_sha256,
+        Ok((
+            PreparedAttempt {
+                plan: AttemptPlan {
+                    expectation: WorkerExpectation {
+                        worker_build_sha256: host_digest,
+                        adapter_id: selected.adapter.id.clone(),
+                        adapter_revision: selected.adapter.revision.clone(),
+                        required_features,
+                        resolution_sha256: handles.resolution_sha256,
+                    },
+                    resolution_handle: handles.resolution_handle,
+                    inputs: handles.inputs,
+                    output_staging_handle: handles.output_staging_handle,
+                    effective_parameters_handle: handles.effective_parameters_handle,
+                    stage_policy: super::progress::StagePolicy::BoundedSafeCode,
+                    publication_mode: PublicationLimitsMode::PartSet10,
+                    limits: SupervisionLimits::CONTRACT,
+                    device_grant: device,
+                    qualification,
+                    #[cfg(feature = "test-support")]
+                    evidence: None,
                 },
-                resolution_handle: handles.resolution_handle,
-                inputs: handles.inputs,
-                output_staging_handle: handles.output_staging_handle,
-                effective_parameters_handle: handles.effective_parameters_handle,
-                stage_policy: super::progress::StagePolicy::BoundedSafeCode,
-                publication_mode: PublicationLimitsMode::PartSet10,
-                limits: SupervisionLimits::CONTRACT,
-                device_grant: device,
-                qualification,
-                #[cfg(feature = "test-support")]
-                evidence: None,
-            },
-            launcher,
-            staging: handles.staging,
-            inputs: members
-                .into_iter()
-                .map(|(role, identity, _, reader)| VerifiedAttemptInput {
-                    role,
-                    identity,
-                    reader,
-                })
-                .collect(),
-            part_set: Some(PartSetPublishContext {
-                task_shape,
-                output_policy,
-                declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
-                intentional_modifications: selected
-                    .code
-                    .patches
-                    .iter()
-                    .map(|patch| format!("patch:{}", patch.id))
+                launcher,
+                staging: handles.staging,
+                inputs: members
+                    .into_iter()
+                    .map(|(role, identity, _, reader)| VerifiedAttemptInput {
+                        role,
+                        identity,
+                        reader,
+                    })
                     .collect(),
-                conformance_kit_version,
-                #[cfg(feature = "test-support")]
-                extra_required_features: Vec::new(),
-            }),
-        })
+                part_set: Some(PartSetPublishContext {
+                    task_shape,
+                    output_policy,
+                    declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
+                    intentional_modifications: selected
+                        .code
+                        .patches
+                        .iter()
+                        .map(|patch| format!("patch:{}", patch.id))
+                        .collect(),
+                    conformance_kit_version,
+                    #[cfg(feature = "test-support")]
+                    extra_required_features: Vec::new(),
+                }),
+            },
+            binding,
+        ))
     }
 }
 

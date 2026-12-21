@@ -310,11 +310,20 @@ fn validate_support_inner(
             && validator_id == dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
             && validator["revision"] == dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION;
         let part_set = part_set_validator(validator);
-        let task_shape = binding
+        let registered = binding
             .get("task_shape")
             .and_then(Value::as_str)
-            .and_then(TaskShape::parse);
-        if task_shape.is_none() && (part_set || binding.get("task_shape").is_some()) {
+            .and_then(super::super::task_registry::builtin);
+        let task_shape = registered.and_then(|entry| TaskShape::parse(entry.alias()));
+        let buffered = test_only
+            && registered.is_some_and(|entry| {
+                let (id, revision) = entry.validator().identity();
+                id == validator_id
+                    && validator["revision"] == revision
+                    && entry.validator().buffered_format().is_some()
+                    && entry.alias() != super::super::task_registry::COPY
+            });
+        if !buffered && task_shape.is_none() && (part_set || binding.get("task_shape").is_some()) {
             unresolved.push(format!("tasks[{index}].task_shape"));
         }
         let output_policy = if part_set {
@@ -325,7 +334,7 @@ fn validate_support_inner(
         } else {
             None
         };
-        if !part_set && !legacy_validator {
+        if !part_set && !legacy_validator && !buffered {
             unresolved.push(format!("tasks[{index}].validator"));
         }
         validate_constraints(

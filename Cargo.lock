@@ -494,6 +494,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hyper",
  "hyper-util",
+ "proptest",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -515,6 +516,7 @@ name = "dissect3d-platform"
 version = "0.1.0-dev"
 dependencies = [
  "libc",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",

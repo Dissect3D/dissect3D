@@ -18,7 +18,7 @@ use super::preparation::PreparedExecutionFixture;
 use super::{ADAPTER_ID, ADAPTER_REVISION, FEATURES, FixtureParameters, STAGES};
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::execution::attempt_files::{AttemptInput, prepare_attempt_files};
-use crate::execution::controller::{AttemptSource, PreparedAttempt};
+use crate::execution::controller::{AttemptSource, BoundAttempt, PreparedAttempt};
 use crate::execution::launcher::PlatformLauncher;
 use crate::execution::legality::WorkerExpectation;
 use crate::execution::loaded::LoadedWorkers;
@@ -444,6 +444,15 @@ impl AttemptSource for FixtureAttempts {
             .unwrap_or(0)
     }
 
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
+        let selection = match self.profile(&record.resolved_json).ok_or(())? {
+            Profile::Fixture(_) => &self.fixture.resolved,
+            Profile::Python(profile, _) => &profile.readiness.resolved,
+        };
+        let binding = selection.task_type.binding().ok_or(())?;
+        Ok((self.prepare(record)?, binding))
+    }
+
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<PlatformLauncher>, ()> {
         let Captured { input, parameters } = match self.profile(&record.resolved_json).ok_or(())? {
             Profile::Fixture(captured) => captured,
@@ -453,6 +462,14 @@ impl AttemptSource for FixtureAttempts {
         };
         // Re-verifies the installed worker (and guardian) bytes first.
         let mut command = self.fixture.command(&self.root).map_err(|_| ())?;
+        if let Some((payload, fault)) = crate::publication::surface_probe::worker_input() {
+            command
+                .environment
+                .push(("D3D_SURFACE_PAYLOAD".into(), payload.into()));
+            command
+                .environment
+                .push(("D3D_SURFACE_FAULT".into(), fault.into()));
+        }
         // Consumed only once this attempt is fully prepared (below).
         let fail_code = parameters
             .fail_execution

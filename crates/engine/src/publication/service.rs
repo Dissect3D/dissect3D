@@ -19,13 +19,13 @@
 //! outcome is `Uncertain` and restart recovery reconciles it; nothing is
 //! guessed. The whole sequence runs on one blocking task that owns its
 //! inputs, so a caller that stops waiting cancels none of it.
+use super::PublicationError;
 use super::capture::{
     VerifiedAttemptInput, capture_candidate, capture_part_set_candidate, verified_input,
     verified_part_set_inputs,
 };
-use super::part_set::validate_part_set;
 use super::storage::{ResultLedger, prepare_validated_publication};
-use super::{PublicationError, ValidatedPublication, validate_candidate};
+use super::validator::{CapturedCandidate, ValidationContext};
 use crate::CoreError;
 use crate::domain::adapter_platform::{PartSetPublishContext, ValidationFindings};
 use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
@@ -39,6 +39,9 @@ use crate::store::finalize::{AttemptCleanup, AttemptFinalization, FinalizationRe
 use crate::store::results_commit::{
     CommitOutcome, CommitRefusal, PublicationCommit, PublicationReceipt,
 };
+#[cfg(test)]
+use crate::support::task_registry;
+use crate::support::task_registry::TaskBinding;
 use crate::worker_protocol::CandidateReport;
 use dissect3d_platform::{AttemptRoot, OwnedRoot};
 use std::sync::Arc;
@@ -182,12 +185,32 @@ fn finalize_with_findings(
     }
 }
 
+pub(crate) struct PinnedPublication {
+    pub(crate) request: PublishRequest,
+    pub(crate) binding: &'static TaskBinding,
+}
+
+#[cfg(test)]
+impl From<PublishRequest> for PinnedPublication {
+    fn from(request: PublishRequest) -> Self {
+        let alias = request
+            .part_set
+            .as_ref()
+            .map_or(task_registry::COPY, |p| p.task_shape.as_str());
+        Self {
+            binding: task_registry::builtin(alias).unwrap(),
+            request,
+        }
+    }
+}
+
 /// Run one publication to its outcome on the current (blocking) thread.
 pub(crate) fn publish_blocking(
     store: &impl PublicationStore,
     root: &OwnedRoot,
-    request: PublishRequest,
+    publication: impl Into<PinnedPublication>,
 ) -> PublishOutcome {
+    let PinnedPublication { request, binding } = publication.into();
     #[cfg(feature = "test-support")]
     let end = request.evidence.as_ref().map(|observer| {
         (
@@ -200,7 +223,7 @@ pub(crate) fn publish_blocking(
             },
         )
     });
-    let outcome = prepare_and_commit(store, root, request);
+    let outcome = prepare_and_commit(store, root, request, binding);
     #[cfg(feature = "test-support")]
     if let Some((observer, end)) = end {
         observer.observe(end);
@@ -212,6 +235,7 @@ fn prepare_and_commit(
     store: &impl PublicationStore,
     root: &OwnedRoot,
     request: PublishRequest,
+    binding: &TaskBinding,
 ) -> PublishOutcome {
     let PublishRequest {
         dispatch,
@@ -231,13 +255,14 @@ fn prepare_and_commit(
     let storage_error = |error| (error, Step::Storage, ValidationFindings::default());
     #[cfg(feature = "test-support")]
     let mut omitted_face = None;
-    let validated = if let Some(context) = part_set {
-        let limit =
-            Instant::now() + Duration::from_millis(u64::from(part_set_validation_budget_ms));
-        let deadline = dispatch
-            .timing
-            .deadline()
-            .map_or(limit, |deadline| limit.min(deadline));
+    let limit = Instant::now() + Duration::from_millis(u64::from(part_set_validation_budget_ms));
+    let deadline = dispatch
+        .timing
+        .deadline()
+        .map_or(limit, |deadline| limit.min(deadline));
+    let captured = if binding.policy()
+        == crate::domain::publication_policy::PublicationLimitsMode::PartSet10
+    {
         capture_part_set_candidate(&dispatch, &report, &cleanup, &staging, deadline)
             .map_err(candidate_error)
             .and_then(|closed| {
@@ -248,15 +273,7 @@ fn prepare_and_commit(
                         ValidationFindings::default(),
                     )
                 })?;
-                validate_part_set(&dispatch, closed, inputs, &context, deadline)
-                    .map(|validated| ValidatedPublication::PartSet10(Box::new(validated)))
-                    .map_err(|e| {
-                        #[cfg(feature = "test-support")]
-                        {
-                            omitted_face = e.lowest_omitted_face;
-                        }
-                        (e.cause, Step::Candidate, e.findings)
-                    })
+                Ok(CapturedCandidate::Streaming(closed, inputs))
             })
     } else {
         let attempt_inputs: Result<[_; 1], _> = inputs.try_into();
@@ -270,11 +287,26 @@ fn prepare_and_commit(
                     identity, reader, ..
                 } = input;
                 let inputs = verified_input(identity, reader).map_err(storage_error)?;
-                validate_candidate(&dispatch, &closed, &inputs)
-                    .map(|validated| ValidatedPublication::Rp01(Box::new(validated)))
-                    .map_err(candidate_error)
+                Ok(CapturedCandidate::Buffered(closed, inputs))
             })
     };
+    let validated = captured.and_then(|candidate| {
+        let context = ValidationContext {
+            dispatch: &dispatch,
+            part_set: part_set.as_ref(),
+            deadline,
+        };
+        binding
+            .validator()
+            .validate(candidate, &context)
+            .map_err(|e| {
+                #[cfg(feature = "test-support")]
+                {
+                    omitted_face = e.lowest_omitted_face;
+                }
+                (e.cause, Step::Candidate, e.findings)
+            })
+    });
     let validated = match validated {
         Ok(validated) => validated,
         Err((error, step, findings)) => {
@@ -300,6 +332,28 @@ fn prepare_and_commit(
             return finalize_with(store, &dispatch, cleanup, end);
         }
     };
+    // A successful validator cannot change the admission contract or allocation caps.
+    use crate::domain::publication_policy::PublicationLimitsMode;
+    let (policy, schema) = match &validated {
+        super::ValidatedPublication::Buffered(candidate) => {
+            (PublicationLimitsMode::Rp01, candidate.schema())
+        }
+        super::ValidatedPublication::PartSet10(_) => {
+            (PublicationLimitsMode::PartSet10, "part-set-1.0")
+        }
+    };
+    if binding.check_output(policy, schema).is_err() {
+        return finalize_with(
+            store,
+            &dispatch,
+            cleanup,
+            end_for(
+                PublicationError::InvalidCandidate,
+                Step::Candidate,
+                &dispatch,
+            ),
+        );
+    }
     let deadline = dispatch
         .timing
         .deadline()
@@ -350,7 +404,7 @@ fn prepare_and_commit(
 pub(crate) async fn publish<S>(
     store: S,
     root: Arc<OwnedRoot>,
-    request: PublishRequest,
+    request: impl Into<PinnedPublication> + Send + 'static,
 ) -> PublishOutcome
 where
     S: PublicationStore + Send + 'static,

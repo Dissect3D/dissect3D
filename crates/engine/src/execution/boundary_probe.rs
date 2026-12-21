@@ -45,12 +45,14 @@ enum Case {
     Cancel,
     Deadline,
     Integrity,
+    Publish,
 }
 
 impl Case {
     fn parse(operation: &str, input: &[u8]) -> Result<Self> {
         let v: Value = dissect3d_api::decode_json(input)?;
         match operation {
+            "publish" => Ok(Self::Publish),
             "attempt" if v["cancel_at"] == "running" => Ok(Self::Running {
                 tree: v["tree_confirmed"].as_bool().ok_or("missing cleanup")?,
                 reclaimed: v["reclaimed"].as_bool().ok_or("missing device reading")?,
@@ -108,7 +110,7 @@ pub(crate) fn verification(launcher: PlatformLauncher, root: &Arc<OwnedRoot>) ->
     let Some(observer) = OBSERVER.get() else {
         return launcher;
     };
-    if matches!(observer.case, Case::Running { .. }) {
+    if matches!(observer.case, Case::Running { .. } | Case::Publish) {
         return launcher;
     }
     let root = Arc::clone(root);
@@ -135,7 +137,7 @@ pub(crate) fn verification(launcher: PlatformLauncher, root: &Arc<OwnedRoot>) ->
     })
 }
 
-fn client(store: &Store, server: &HttpServer) -> Result<Client> {
+fn client(store: &Store, server: &HttpServer) -> Result<(Client, crate::AuthContext)> {
     let id = store.identity().map_err(|_| "Store identity")?;
     let mut secret = [0; 32];
     getrandom::fill(&mut secret).map_err(|_| "random credential unavailable")?;
@@ -157,23 +159,29 @@ fn client(store: &Store, server: &HttpServer) -> Result<Client> {
             installation_id: id.installation_id.clone(),
             instance_id: id.instance_id.clone(),
             client_id: client.clone(),
-            token_digest: digest,
+            token_digest: digest.clone(),
             authorization_id: format!("aut_{}", "21".repeat(16)),
         })
         .map_err(|_| "execution authorization")?;
     let (der, sha) = server.trust_anchor();
-    Ok(Client::new(
-        ConnectionMaterial::new(
-            server.base_url(),
-            id.installation_id,
-            id.instance_id,
-            client,
-            der.to_vec(),
-            *sha,
-            SecretToken::new(secret.to_vec())?,
-        ),
-        ClientLimits::default(),
-    )?)
+    let auth = store
+        .authenticate(client.clone(), digest)
+        .map_err(|_| "fixture authentication")?;
+    Ok((
+        Client::new(
+            ConnectionMaterial::new(
+                server.base_url(),
+                id.installation_id,
+                id.instance_id,
+                client,
+                der.to_vec(),
+                *sha,
+                SecretToken::new(secret.to_vec())?,
+            ),
+            ClientLimits::default(),
+        )?,
+        auth,
+    ))
 }
 
 async fn submit(client: &Client, key: &str, timeout: u64) -> Result<JobId> {
@@ -184,9 +192,9 @@ async fn submit(client: &Client, key: &str, timeout: u64) -> Result<JobId> {
     let body = json!({
         "api_version": dissect3d_api::API_VERSION,
         "support_ref": "test.mesh-copy@fixture-r2",
-        "task": {"id": "dissect3d.test.mesh-copy", "version": "1.0"},
+        "task": {"id": if key == "surface" { "fixture.surface" } else { "dissect3d.test.mesh-copy" }, "version": "1.0"},
         "inputs": {"mesh": [{"input_id": input.identity.input_id}]},
-        "parameters": {"hold_before_candidate": true},
+        "parameters": {"hold_before_candidate": key != "surface"},
         "required_features": [dissect3d_api::EXECUTION_FEATURE],
         "evaluation_consent": false,
         "execution": {"timeout_ms": timeout}
@@ -218,6 +226,13 @@ async fn until(description: &'static str, mut ready: impl FnMut() -> Result<bool
     clippy::disallowed_methods,
     reason = "independent read-only witness of committed Store transitions in the disposable fixture"
 )]
+fn witness(root: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        root.join("metadata.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+}
+
 async fn observe(
     client: &Client,
     handle: &ExecutionHandle,
@@ -226,10 +241,7 @@ async fn observe(
     observer: &Observer,
 ) -> Result<Value> {
     // Read persisted outcomes independently of the in-process event trace.
-    let db = Connection::open_with_flags(
-        root.join("metadata.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db = witness(root)?;
 
     let case = observer.case;
     let primary = submit(
@@ -392,6 +404,9 @@ pub async fn observe_execution_boundary(
         std::env::consts::EXE_SUFFIX
     ));
     let guardian = cfg!(unix).then(|| examples.with_file_name("dissect3d-worker-guardian"));
+    if case == Case::Publish {
+        crate::publication::surface_probe::install(&dissect3d_api::decode_json(input)?)?;
+    }
     let path = parent.join("engine");
     preparation::prepare_execution_fixture(&path, &worker, guardian.as_deref())
         .map_err(|e| e.safe_code())?;
@@ -405,6 +420,9 @@ pub async fn observe_execution_boundary(
     );
     let root = Arc::new(open()?);
     let mut fixture = preparation::load(&root).map_err(|e| e.safe_code())?;
+    if case == Case::Publish && crate::publication::surface_probe::selection().is_none() {
+        fixture.catalog = preparation::unresolved_surface_catalog().map_err(|e| e.safe_code())?;
+    }
     let catalog = Arc::new(std::mem::replace(
         &mut fixture.catalog,
         crate::support::Catalog::empty(),
@@ -469,15 +487,152 @@ pub async fn observe_execution_boundary(
     )
     .await
     .map_err(|e| format!("HTTP bind {e:?}"))?;
-    let client = client(&store, &server)?;
+    let (client, auth) = client(&store, &server)?;
+    if case == Case::Publish {
+        let reader = Arc::downgrade(&store);
+        let creator = auth.clone();
+        crate::publication::surface_probe::observe_visibility(move || {
+            Some(
+                reader
+                    .upgrade()?
+                    .list_results_raw(creator.clone(), Default::default())
+                    .ok()?
+                    .rows
+                    .len(),
+            )
+        })?;
+    }
     let (stop, stopped) = oneshot::channel();
     let http = tokio::spawn(server.run(stopped));
-    let result = observe(&client, &handle, &store, &path, observer).await;
+    let result = if case == Case::Publish {
+        observe_publication(&client, &path).await
+    } else {
+        observe(&client, &handle, &store, &path, observer).await
+    };
     observer.resume.store(true, Ordering::Release);
     let _ = stop.send(());
     handle
         .shutdown(Instant::now() + Duration::from_secs(8))
         .await;
     http.await?.map_err(|e| format!("HTTP shutdown {e:?}"))?;
+    if case == Case::Publish {
+        let mut observation = result?;
+        drop(handle);
+        drop(client);
+        // Shutdown drains attempts. Dropping the last handle closes the controller
+        // channel, then its recovery task drops the remaining Store references.
+        until("store owners still active", || {
+            Ok(Arc::strong_count(&store) == 1)
+        })
+        .await?;
+        drop(store);
+        let fresh = open()?;
+        let lease = AuthorityLease::acquire(&fresh).map_err(|_| "restart lease")?;
+        let reopened = Store::open(fresh, lease, &CorePolicy::default())
+            .map_err(|e| format!("restart {e:?}"))?;
+        read_publication(&mut observation, &reopened, &root, auth)?;
+        return Ok(observation);
+    }
     result
+}
+
+async fn observe_publication(client: &Client, path: &Path) -> Result<Value> {
+    use crate::publication::surface_probe;
+    let submitted = submit(client, "surface", 45000).await;
+    let db = witness(path)?;
+    if surface_probe::selection().is_none() {
+        let refusal = submitted.err().ok_or("unregistered task admitted")?;
+        let Some(dissect3d_api::SubmissionClientError::Rejected(response)) =
+            refusal.downcast_ref::<dissect3d_api::SubmissionClientError>()
+        else {
+            return Err(refusal);
+        };
+        if response.error.code != dissect3d_api::ErrorCode::RequiredFeatureUnsupported {
+            return Err(format!("unexpected refusal {:?}", response.error.code).into());
+        }
+        let commits: i64 = db.query_row("SELECT count(*) FROM results", [], |r| r.get(0))?;
+        let attempts: i64 = db.query_row("SELECT count(*) FROM job_attempts", [], |r| r.get(0))?;
+        if attempts != 0 || commits != 0 {
+            return Err("registration refusal created durable work".into());
+        }
+        let (calls, visible) = surface_probe::observations().ok_or("observer")?;
+        return Ok(
+            json!({"accepted_registration":false,"source_unchanged":attempts==0,"validator_calls":calls,
+            "visible_during_validation":visible,"commits":commits}),
+        );
+    }
+    let job = submitted?;
+    until("publication did not settle", || {
+        Ok(db.query_row(
+            "SELECT state IN ('succeeded','failed') FROM job_execution WHERE job_id=?1",
+            [job.as_str()],
+            |r| r.get(0),
+        )?)
+    })
+    .await?;
+    let attempt: String = db.query_row(
+        "SELECT attempt_id FROM job_attempts WHERE job_id=?1",
+        [job.as_str()],
+        |r| r.get(0),
+    )?;
+    let commits: i64 = db.query_row(
+        "SELECT count(*) FROM results WHERE attempt_id=?1",
+        [&attempt],
+        |r| r.get(0),
+    )?;
+    let (calls, visible) = surface_probe::observations().ok_or("missing observer")?;
+    let source = path
+        .join("execution/attempts")
+        .join(&attempt)
+        .join("staging")
+        .join(crate::execution_fixture::OUTPUT_NAME);
+    let (payload, _) = surface_probe::worker_input().ok_or("missing payload")?;
+    let unchanged = std::fs::read(source)? == payload.as_bytes();
+    Ok(
+        json!({"attempt":attempt,"commits":commits,"accepted_registration":surface_probe::selection().is_some(),
+        "source_unchanged":unchanged,"validator_calls":calls,"visible_during_validation":visible}),
+    )
+}
+
+fn read_publication(
+    observation: &mut Value,
+    store: &Store,
+    root: &OwnedRoot,
+    auth: crate::AuthContext,
+) -> Result<()> {
+    use crate::store::results::FileRole;
+    let page = store
+        .list_results_raw(auth, Default::default())
+        .map_err(|e| format!("result lookup {e:?}"))?;
+    observation["visible_after_restart"] = json!(page.rows.len());
+    if let [row] = page.rows.as_slice() {
+        if observation["attempt"] != row.attempt_id {
+            return Err("attempt mismatch".into());
+        }
+        let read = |role: FileRole| -> Result<(String, Vec<u8>)> {
+            let file = &row
+                .files
+                .iter()
+                .find(|record| record.file.role == role)
+                .ok_or("missing file")?
+                .file;
+            let bytes = crate::publication::storage::read_committed_until(
+                root,
+                file,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .map_err(|e| format!("result read {e:?}"))?;
+            Ok((file.object_name.clone(), bytes))
+        };
+        let (_, manifest) = read(FileRole::Manifest)?;
+        let doc: Value = dissect3d_api::decode_json(&manifest)?;
+        let (id, bytes) = read(FileRole::Artifact)?;
+        if doc["artifact_id"] != id || doc["sha256"] != crate::execution_fixture::sha256_hex(&bytes)
+        {
+            return Err("artifact mismatch".into());
+        }
+        observation["manifest_sha256"] = doc["sha256"].clone();
+        observation["downloaded"] = json!(String::from_utf8(bytes)?);
+    }
+    Ok(())
 }
