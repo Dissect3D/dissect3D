@@ -68,7 +68,7 @@ pub fn decode_execution_local_request(
     // Apply the shared closed request constraints without opening any paths.
     let wire = ExecutionJobRequest {
         request: JobRequest {
-            api_version: "1.0".into(),
+            api_version: crate::API_VERSION.into(),
             support_ref: request.model.clone(),
             task: request.task.clone().unwrap_or(crate::SubmittedTask {
                 id: "unspecified".into(),

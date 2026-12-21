@@ -801,7 +801,7 @@ async fn engine_info(
     limits.insert("bootstrap_connections".to_owned(), 1);
     let submission = Some(crate::inputs::policy::capability());
     EngineInfo {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
         installation_id: identity.installation_id,
         instance_id: identity.instance_id,
@@ -820,7 +820,7 @@ async fn engine_info(
             architecture: std::env::consts::ARCH.to_owned(),
         },
         discovery: Some(DiscoveryCapability {
-            version: "1.0".to_owned(),
+            version: dissect3d_api::DISCOVERY_CAPABILITY_VERSION.to_owned(),
             operations: vec![
                 "models.list".to_owned(),
                 "models.show".to_owned(),

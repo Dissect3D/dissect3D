@@ -9,6 +9,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::capabilities::ADAPTER_PLATFORM_CONTRACT_VERSION;
+
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("invalid value")]
 pub struct ValidationError;
@@ -139,7 +141,6 @@ pub struct EngineInfo {
     pub storage_lifecycle: Option<crate::StorageLifecycleCapability>,
 }
 
-pub const ADAPTER_PLATFORM_CONTRACT_VERSION: &str = "ap-1.0";
 pub const SUPPORTED_TASK_SHAPES: [&str; 4] = [
     "image_part_count",
     "image_part_mask",

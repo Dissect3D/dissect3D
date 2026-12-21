@@ -529,7 +529,7 @@ async fn info(
 async fn status(Extension(authorized): Extension<AuthorizedRequest>) -> Json<AuthStatus> {
     let granted_operations = authorized.context.granted_operations().to_vec();
     Json(AuthStatus {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         installation_id: authorized.identity.installation_id,
         instance_id: authorized.identity.instance_id,
         client_id: authorized.context.client_id().clone(),
@@ -574,7 +574,7 @@ async fn revoke(
         Ok(body) => body,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
     };
-    if body.api_version != "1.0" {
+    if body.api_version != dissect3d_api::API_VERSION {
         return error_response(StatusCode::CONFLICT, ErrorCode::IncompatibleContract, false);
     }
     if !body.required_features.is_empty() {
@@ -616,7 +616,7 @@ async fn method_not_allowed() -> Response {
 pub(super) fn error_response(status: StatusCode, code: ErrorCode, retryable: bool) -> Response {
     let correlation_id = correlation_id();
     let error = ApiError {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         error: ApiErrorBody {
             code,
             message: error_message(code).to_owned(),
@@ -631,7 +631,7 @@ pub(super) fn error_response(status: StatusCode, code: ErrorCode, retryable: boo
 
 pub(super) fn capacity_response(limit: &'static str) -> Response {
     let mut response = ApiError {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         error: ApiErrorBody {
             code: ErrorCode::CapacityExceeded,
             message: error_message(ErrorCode::CapacityExceeded).to_owned(),
@@ -664,7 +664,7 @@ pub(super) fn discovery_error_response(
     details: Option<serde_json::Value>,
 ) -> Response {
     let error = ApiError {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         error: ApiErrorBody {
             code,
             message: error_message(code).to_owned(),

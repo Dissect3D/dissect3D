@@ -321,7 +321,7 @@ fn snapshot(
     ).optional())?.ok_or(CoreError::NotFound)?;
     let (kind, target, state, phase, created, updated, error, findings, active, progress) = record;
     Ok(PreparationOperationSnapshot {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         operation_id: operation.clone(),
         kind: kind_from_text(&kind).ok_or(CoreError::InvalidStore)?,
         target: read_json(&target)?,

@@ -617,7 +617,7 @@ fn response_fit_bytes(resolved: &ResolvedJob) -> Result<usize, AdmissionError> {
     let timestamp =
         TimestampMs::new(i64::MAX as u64).map_err(|_| AdmissionError::CapacityExceeded)?;
     let receipt = AcceptanceReceipt {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         accepted: true,
         job_id: job_id.clone(),
         replayed: false,
@@ -629,7 +629,7 @@ fn response_fit_bytes(resolved: &ResolvedJob) -> Result<usize, AdmissionError> {
         .map_err(|_| AdmissionError::CapacityExceeded)?
         .len();
     let snapshot = JobSnapshot {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         summary: JobSummary {
             job_id,
             acceptance_sequence: i64::MAX,

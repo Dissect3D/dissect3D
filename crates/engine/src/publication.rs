@@ -18,7 +18,7 @@ const VALIDATION_BUDGET: Duration = Duration::from_millis(5_000);
 pub(crate) const OUTPUT_VALIDATOR_ID: &str = TEST_OUTPUT_VALIDATOR_ID;
 pub(crate) const OUTPUT_VALIDATOR_REVISION: &str = TEST_OUTPUT_VALIDATOR_REVISION;
 const OUTPUT_POLICY: &str = TEST_OUTPUT_POLICY;
-const MANIFEST_VERSION: &str = "1.0";
+use dissect3d_api::MANIFEST_VERSION;
 static OUTPUT_SLOT: AtomicBool = AtomicBool::new(false);
 struct ValidationSlot;
 impl ValidationSlot {
@@ -351,7 +351,7 @@ pub(crate) fn capability() -> dissect3d_api::ResultPublicationCapability {
     .map(|(key, value)| (key.to_owned(), value))
     .collect();
     dissect3d_api::ResultPublicationCapability {
-        contract_version: "rp-0.1".to_owned(),
+        contract_version: dissect3d_api::RESULT_CONTRACT.to_owned(),
         operations: [
             "results.list",
             "results.show",

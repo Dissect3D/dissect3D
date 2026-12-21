@@ -236,7 +236,7 @@ impl PreparationService {
         {
             return Err(SubmitError::Forbidden);
         }
-        if request.api_version != "1.0" {
+        if request.api_version != dissect3d_api::API_VERSION {
             return Err(SubmitError::IncompatibleContract);
         }
         if !request.required_features.is_empty() {

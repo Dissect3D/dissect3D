@@ -187,8 +187,8 @@ impl RawResultPage {
                 }
             };
             let page = ResultPage {
-                api_version: "1.0".to_owned(),
-                result_contract: "rp-0.1".to_owned(),
+                api_version: dissect3d_api::API_VERSION.to_owned(),
+                result_contract: dissect3d_api::RESULT_CONTRACT.to_owned(),
                 items: items.iter().map(|(_, summary)| summary.clone()).collect(),
                 next_cursor,
                 truncated: more,

@@ -60,7 +60,7 @@ async fn storage_delete(
     if request.kind != request.target.operation_kind() {
         return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
     }
-    if request.api_version != "1.0" {
+    if request.api_version != dissect3d_api::API_VERSION {
         return error_response(StatusCode::CONFLICT, ErrorCode::IncompatibleContract, false);
     }
     if !request.required_features.is_empty() {
@@ -104,7 +104,7 @@ async fn storage_delete(
             if retryable {
                 let correlation_id = super::access::correlation_id();
                 let body = dissect3d_api::ApiError {
-                    api_version: "1.0".to_owned(),
+                    api_version: dissect3d_api::API_VERSION.to_owned(),
                     error: dissect3d_api::ApiErrorBody {
                         code: ErrorCode::ReferenceProtected,
                         message: "Target deletion is already in progress.".to_owned(),
@@ -165,7 +165,7 @@ async fn unload(
     if !holds(&authorized, dissect3d_api::RESOURCE_MANAGEMENT_GRANT) {
         return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
     }
-    if request.api_version != "1.0" {
+    if request.api_version != dissect3d_api::API_VERSION {
         return error_response(StatusCode::CONFLICT, ErrorCode::IncompatibleContract, false);
     }
     if !request.required_features.is_empty() {
@@ -491,7 +491,7 @@ pub(super) async fn operation_create(
         Ok(body) => body,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false),
     };
-    if body.api_version != "1.0" {
+    if body.api_version != dissect3d_api::API_VERSION {
         return error_response(StatusCode::CONFLICT, ErrorCode::IncompatibleContract, false);
     }
     if !body.required_features.is_empty() {

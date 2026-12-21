@@ -4,6 +4,12 @@
 //! service state or translate private platform/SQLite failures into wire data.
 #![forbid(unsafe_code)]
 
+pub mod capabilities;
+pub use capabilities::{
+    API_VERSION, DISCOVERY_CAPABILITY_VERSION, MANIFEST_VERSION, RESULT_CONTRACT,
+    SUBMISSION_CAPABILITY_VERSION,
+};
+
 #[cfg(feature = "client")]
 mod client;
 mod decode;

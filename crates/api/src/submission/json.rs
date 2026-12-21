@@ -276,7 +276,7 @@ fn validate_job_request(value: &SubmissionValue) -> Result<(), SubmissionDecodeE
     if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
         return Err(SubmissionDecodeError::InvalidRequest);
     }
-    if string_field(object, "api_version")? != "1.0"
+    if string_field(object, "api_version")? != crate::API_VERSION
         || !bounded_string(string_field(object, "support_ref")?, 1, 1024)
     {
         return Err(SubmissionDecodeError::InvalidRequest);

@@ -9,7 +9,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const PART_SET_MANIFEST_FEATURE: &str = "result_publication.part-set-1.0";
+pub use crate::capabilities::PART_SET_MANIFEST_FEATURE;
+
 pub const PART_SET_VALIDATOR_ID: &str = "dissect3d.part_set.validator";
 pub const PART_SET_VALIDATOR_REVISION: &str = "1";
 pub const PART_SET_POLICY: &str = "part-set-declaration-v1";
@@ -337,7 +338,7 @@ impl PartSetManifest {
         self.provenance.resolved.validate().map_err(|_| invalid())?;
         let features: BTreeSet<&str> = self.required_features.iter().map(String::as_str).collect();
         require(
-            self.manifest_version == "1.0"
+            self.manifest_version == crate::MANIFEST_VERSION
                 && (1..=8).contains(&self.required_features.len())
                 && features.len() == self.required_features.len()
                 && features.contains(PART_SET_MANIFEST_FEATURE)
@@ -533,7 +534,7 @@ pub fn decode_any_result_manifest(
     if header
         .manifest_version
         .as_deref()
-        .is_some_and(|version| version != "1.0")
+        .is_some_and(|version| version != crate::MANIFEST_VERSION)
     {
         return Err(ManifestDecodeError::UnsupportedFeature);
     }

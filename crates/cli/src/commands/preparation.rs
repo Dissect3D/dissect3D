@@ -27,7 +27,7 @@ use dissect3d_platform::secret_file::{
     SecretBytes, SecretFileError, read_owner_private_secret, read_secret_line_from_stdin,
 };
 
-const API_VERSION: &str = "1.0";
+use dissect3d_api::API_VERSION;
 pub(super) mod handoff;
 pub(super) mod observe;
 

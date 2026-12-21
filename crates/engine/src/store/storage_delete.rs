@@ -486,7 +486,7 @@ fn check_existing_binding(
     let target: StorageDeleteTarget = dissect3d_api::decode_json(target_json.as_bytes())
         .map_err(|_| StorageDeleteError::InvalidStore)?;
     Ok(Some(StorageDeleteOperationReceipt {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: OperationId::parse(op_id).map_err(|_| StorageDeleteError::InvalidStore)?,
         kind: kind.to_owned(),
         target,
@@ -625,7 +625,7 @@ fn begin_result_delete(
     let ts = ts_from_i64(now)?;
     Ok(DeleteAccepted {
         receipt: StorageDeleteOperationReceipt {
-            api_version: "1.0".to_owned(),
+            api_version: dissect3d_api::API_VERSION.to_owned(),
             operation_id: op_id,
             kind: RESULTS_DELETE_KIND.to_owned(),
             target,
@@ -802,7 +802,7 @@ fn begin_input_delete(
     let ts = ts_from_i64(now)?;
     Ok(DeleteAccepted {
         receipt: StorageDeleteOperationReceipt {
-            api_version: "1.0".to_owned(),
+            api_version: dissect3d_api::API_VERSION.to_owned(),
             operation_id: op_id,
             kind: STORAGE_INPUTS_DELETE_KIND.to_owned(),
             target,
@@ -870,7 +870,7 @@ pub(super) fn show_operation(
     let target: StorageDeleteTarget =
         dissect3d_api::decode_json(target_json.as_bytes()).map_err(|_| CoreError::InvalidStore)?;
     Ok(StorageDeleteOperationSnapshot {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: operation_id.clone(),
         kind,
         target,

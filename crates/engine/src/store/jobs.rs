@@ -127,7 +127,7 @@ pub(super) fn show(
         .map_err(|_| storage())?;
     resolved.validate().map_err(|_| storage())?;
     let snapshot = JobSnapshot {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         summary: summary(id.as_str().to_owned(), sequence, created)?,
         resolved,
         storage_status: match status.as_str() {
@@ -192,7 +192,7 @@ pub(super) fn list(
             None
         };
         let page = JobPage {
-            api_version: "1.0".into(),
+            api_version: dissect3d_api::API_VERSION.into(),
             items: items.clone(),
             next_cursor,
             truncated: more,

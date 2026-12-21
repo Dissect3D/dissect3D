@@ -444,7 +444,7 @@ pub(crate) enum StoredOperation {
 fn snapshot(record: MaintenanceOperationRecord) -> dissect3d_api::MaintenanceOperationSnapshot {
     let target = record.target.wire();
     dissect3d_api::MaintenanceOperationSnapshot {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: record.operation_id,
         kind: UNLOAD_KIND.to_owned(),
         target,

@@ -239,7 +239,7 @@ impl<T> InventoryPage<T> {
     /// Checks the version, revision and continuation invariants.
     pub fn validate(&self) -> Result<(), &'static str> {
         let digest = self.catalog_revision.as_bytes();
-        if self.api_version != "1.0"
+        if self.api_version != crate::API_VERSION
             || digest.len() != 64
             || !digest
                 .iter()

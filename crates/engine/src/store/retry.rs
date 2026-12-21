@@ -232,7 +232,7 @@ fn acceptance(
     resolved: ResolvedJob,
 ) -> Result<ExecutionAcceptance> {
     let receipt = ExecutionAcceptance {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         accepted: true,
         job_id,
         replayed,

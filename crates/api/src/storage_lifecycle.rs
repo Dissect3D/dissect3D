@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::decode::{object_wire, wire_struct};
 use crate::{OperationId, OperationState, TimestampMs};
 
-/// Capability contract version advertised under `EngineInfo.storage_lifecycle`.
-pub const STORAGE_LIFECYCLE_CONTRACT: &str = "sl-0.1";
+pub use crate::capabilities::STORAGE_LIFECYCLE_CONTRACT;
+
 /// Opt-in native bootstrap scope bundle granting result and input deletion.
 pub const STORAGE_DELETE_SCOPE: &str = "storage.delete.v1";
 /// Grant string required to create `results.delete` operations.

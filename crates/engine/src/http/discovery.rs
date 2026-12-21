@@ -544,7 +544,7 @@ fn detail_response<T: Serialize>(catalog: &Catalog, item: T, detail_limit: usize
         return discovery_error(DiscoveryError::TransferLimit);
     }
     let envelope = InventoryDetail {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         catalog_revision: catalog.revision.clone(),
         item,
     };

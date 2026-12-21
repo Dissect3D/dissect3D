@@ -568,7 +568,7 @@ pub(super) fn complete_upload(
         .ok_or(CoreError::StoreUnavailable)?;
     let digest = digest_hex(&input.sha256);
     let receipt = InputReceipt {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         identity: InputIdentity {
             input_id: reservation.input_id.clone(),
             media_type: reservation.media_type,

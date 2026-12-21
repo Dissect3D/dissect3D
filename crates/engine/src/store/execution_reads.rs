@@ -249,7 +249,7 @@ fn decode_summary(
         _ => vec![],
     };
     let summary = ExecutionJobSummary {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         job_contract: dissect3d_api::JOB_CONTRACT.into(),
         job_id,
         acceptance_sequence: row.sequence,
@@ -450,7 +450,7 @@ fn pack_with(
             (true, None) => return Err(capacity()),
         };
         let page = ExecutionJobPage {
-            api_version: "1.0".into(),
+            api_version: dissect3d_api::API_VERSION.into(),
             job_contract: dissect3d_api::JOB_CONTRACT.into(),
             items: items.clone(),
             next_cursor,

@@ -220,7 +220,9 @@ pub(super) fn validate_discovery_capability(
     let Some(capability) = capability else {
         return Err(ClientError::Rejected(ErrorCode::OperationUnavailable));
     };
-    if capability.version != API_VERSION || capability.authorization_grant != "engine.info" {
+    if capability.version != crate::DISCOVERY_CAPABILITY_VERSION
+        || capability.authorization_grant != "engine.info"
+    {
         return Err(ClientError::Rejected(ErrorCode::IncompatibleContract));
     }
     if !capability

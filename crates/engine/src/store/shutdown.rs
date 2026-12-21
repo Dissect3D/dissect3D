@@ -301,7 +301,7 @@ pub(super) fn show_operation(
         return Err(CoreError::InvalidStore);
     }
     let snapshot = OperationSnapshot {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: OperationId::parse(operation).map_err(|_| CoreError::InvalidStore)?,
         kind,
         target: OperationTarget {
@@ -398,7 +398,7 @@ fn shutdown_receipt(
     replayed: bool,
 ) -> Result<ShutdownAcceptance, CoreError> {
     Ok(ShutdownAcceptance {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: OperationId::parse(operation).map_err(|_| CoreError::InvalidStore)?,
         instance_id,
         state,

@@ -3,8 +3,8 @@ use crate::{ContentDigest, InstallationId, InstanceId, JobId, ValidationError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const ATTEMPT_OBSERVATION_CONTRACT: &str = "ao-1.0";
-pub const ATTEMPT_OBSERVATION_VERSION: &str = "1.0";
+pub use crate::capabilities::{ATTEMPT_OBSERVATION_CONTRACT, ATTEMPT_OBSERVATION_VERSION};
+
 pub const ATTEMPT_OBSERVATION_MAX_BYTES: usize = 65_536;
 pub const ATTEMPT_OBSERVATION_RETENTION: usize = 256;
 
@@ -21,6 +21,7 @@ impl AttemptObservationsAdvertisement {
         }))
     }
 
+    #[cfg(feature = "client")]
     pub(crate) fn is_supported(&self) -> bool {
         let Some(block) = self.0.as_object() else {
             return false;

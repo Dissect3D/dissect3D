@@ -9,8 +9,9 @@ use crate::{
     OperationState, TimestampMs,
 };
 
+pub use crate::capabilities::PREPARATION_CONTRACT_VERSION;
+
 pub const ACQUISITION_AUTH_HEADER: &str = "Dissect3D-Acquisition-Auth";
-pub const PREPARATION_CONTRACT_VERSION: &str = "prep-1.0";
 const MAX_PROGRESS_BYTES: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

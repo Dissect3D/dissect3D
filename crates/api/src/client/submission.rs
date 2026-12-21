@@ -414,7 +414,7 @@ pub(super) fn validate_submission_capability(
     let Some(capability) = capability else {
         return Err(ClientError::Rejected(ErrorCode::OperationUnavailable));
     };
-    if capability.version != API_VERSION
+    if capability.version != crate::SUBMISSION_CAPABILITY_VERSION
         || capability.dispatch_enabled
         || capability.limits_source.is_empty()
         || capability.limits_source.len() > 128

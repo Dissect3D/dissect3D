@@ -239,7 +239,7 @@ pub(super) fn revoke_self(
         .commit()
         .map_err(|_| CoreError::StoreUnavailable)?;
     Ok(RevocationReceipt {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         client_id: context.client_id,
         revoked: true,
         revoked_at_ms: TimestampMs::new(revoked_at_ms as u64)
