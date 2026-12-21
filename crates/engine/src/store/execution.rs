@@ -556,6 +556,27 @@ pub(super) fn dispatch(
 ) -> Result<DispatchRecord, CoreError> {
     dispatch_with(db, live, request, None, None, false)
 }
+
+/// Check ownership and reserve the key in the same transaction as the attempt.
+pub(super) fn reserve_key(tx: &Transaction<'_>, attempt: &str, key: &str) -> Result<(), CoreError> {
+    let held: bool = sql(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)
+                 OR EXISTS(SELECT 1 FROM accelerator_allocations WHERE state<>'released'
+                     AND attempt_id IS NOT ?2 AND (device_key=?1
+                         OR (?1 LIKE 'cuda:%' AND memory_model='discrete_vram')))",
+        rusqlite::params![key, attempt],
+        |r| r.get(0),
+    ))?;
+    if held {
+        return Err(CoreError::Busy);
+    }
+    sql(tx.execute(
+        "INSERT INTO resource_reservations(attempt_id,resource_id) VALUES(?1,?2)",
+        rusqlite::params![attempt, key],
+    ))?;
+    Ok(())
+}
+
 /// One transaction for the attempt, its reservations and any allocation.
 pub(super) fn dispatch_with(
     db: &mut Connection,
@@ -661,21 +682,7 @@ pub(super) fn dispatch_with(
         super::preparation::validate_attempt_device(&tx, &attempt, scope)?;
     }
     for (_, key) in &allocation.keys {
-        let held: bool = sql(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)
-                 OR EXISTS(SELECT 1 FROM accelerator_allocations WHERE state<>'released'
-                     AND attempt_id IS NOT ?2 AND (device_key=?1
-                         OR (?1 LIKE 'cuda:%' AND memory_model='discrete_vram')))",
-            rusqlite::params![key, attempt],
-            |r| r.get(0),
-        ))?;
-        if held {
-            return Err(CoreError::Busy);
-        }
-        sql(tx.execute(
-            "INSERT INTO resource_reservations(attempt_id,resource_id) VALUES(?1,?2)",
-            rusqlite::params![attempt, key],
-        ))?;
+        reserve_key(&tx, &attempt, key)?;
     }
     sql(tx.execute(
         "UPDATE job_execution

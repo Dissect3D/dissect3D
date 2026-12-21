@@ -4,6 +4,11 @@
 use super::*;
 
 pub(super) enum Command {
+    #[cfg(feature = "test-support")]
+    StoreProbe(
+        probe::Probe,
+        SyncSender<Result<serde_json::Value, CoreError>>,
+    ),
     Before {
         command: Box<Command>,
         deadline: WriteDeadline,
@@ -294,6 +299,10 @@ pub(super) fn actor(
         let mut invalidates_preparation =
             command.preparation_effect() == PreparationEffect::Invalidates;
         match command {
+            #[cfg(feature = "test-support")]
+            Command::StoreProbe(probe, reply) => {
+                let _ = reply.send(probe.run(&mut connection, policy.allocations));
+            }
             Command::ExecutionRead(command) => {
                 command.handle(&connection, policy.control_response_bytes)
             }

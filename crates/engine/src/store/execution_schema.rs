@@ -37,7 +37,7 @@ pub(super) fn add_execution_tables(tx: &Transaction<'_>) -> Result<(), CoreError
             released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1)),
             PRIMARY KEY(attempt_id,resource_id)
          );
-         CREATE UNIQUE INDEX resource_reservation_exclusive ON resource_reservations(resource_id) WHERE released=0;
+         CREATE INDEX resource_reservation_exclusive ON resource_reservations(resource_id) WHERE released=0;
          CREATE TABLE job_events (
             job_id TEXT NOT NULL REFERENCES job_execution(job_id),
             snapshot_revision INTEGER NOT NULL CHECK(snapshot_revision>=1),
@@ -54,7 +54,7 @@ pub(super) fn add_execution_tables(tx: &Transaction<'_>) -> Result<(), CoreError
          CREATE TABLE client_authorizations (
             authorization_id TEXT NOT NULL,
             client_id TEXT NOT NULL REFERENCES credentials(client_id),
-            grant_policy TEXT NOT NULL CHECK(grant_policy IN ('execution-v1','resource-management-v1','preparation.v1','evaluation.qualify','storage.delete.v1')),
+            grant_policy TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL,
             PRIMARY KEY(authorization_id,grant_policy)
          );

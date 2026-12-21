@@ -400,7 +400,47 @@ pub async fn observe_execution_boundary(
         return super::resolution_probe::observe(operation, parent, input);
     }
     let case = Case::parse(operation, input)?;
-    let exe = std::env::current_exe()?;
+    run_case(
+        case,
+        parent,
+        parent.join("engine"),
+        input,
+        std::env::current_exe()?,
+    )
+    .await
+}
+
+/// Publish an actual retained result through the same controlled worker and
+/// HTTP submission path used by the standalone execution witness.
+pub(crate) async fn seed_store(path: &Path) -> Result<Value> {
+    let probe_executable = std::env::current_exe()?.with_file_name(format!(
+        "execution_boundary_probe{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+
+    let input =
+        br#"{"task":"fixture.surface@1","registration":"single","fault":"none","payload":"surface-v1"}"#;
+    let observed = run_case(
+        Case::Publish,
+        path,
+        path.to_owned(),
+        input,
+        probe_executable,
+    )
+    .await?;
+    if observed["commits"] != 1 || observed["visible_after_restart"] != 1 {
+        return Err("seed publication did not survive restart".into());
+    }
+    Ok(observed)
+}
+
+async fn run_case(
+    case: Case,
+    parent: &Path,
+    path: std::path::PathBuf,
+    input: &[u8],
+    exe: std::path::PathBuf,
+) -> Result<Value> {
     let examples = exe.parent().ok_or("missing example directory")?;
     let worker = examples.join(format!(
         "execution_fixture_worker{}",
@@ -410,7 +450,6 @@ pub async fn observe_execution_boundary(
     if case == Case::Publish {
         crate::publication::surface_probe::install(&dissect3d_api::decode_json(input)?)?;
     }
-    let path = parent.join("engine");
     preparation::prepare_execution_fixture(&path, &worker, guardian.as_deref())
         .map_err(|e| e.safe_code())?;
     let open = || OwnedRoot::open(&path, RootPurpose::EngineData).map_err(|_| "private root");

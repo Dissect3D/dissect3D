@@ -8,6 +8,7 @@ pub(crate) struct AllocationPolicy {
     pub(crate) standalone: NonZeroUsize,
     pub(crate) unload_members: NonZeroUsize,
 }
+
 impl AllocationPolicy {
     pub(crate) fn from_capacity(standalone: NonZeroUsize) -> Self {
         Self {

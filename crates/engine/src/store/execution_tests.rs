@@ -103,8 +103,10 @@ fn submission_bindings_accept_both_canonicalizations_with_one_key_space() {
         insert(job, 2).is_err(),
         "v2 cannot claim an existing v1 key"
     );
-    assert!(insert("new-key", 3).is_err(), "unknown canonicalization");
     assert_eq!(insert("new-key", 2).unwrap(), 1);
+    stored_policy::validate(&db).unwrap();
+    assert_eq!(insert("future", 3).unwrap(), 1);
+    assert_eq!(stored_policy::validate(&db), Err(CoreError::InvalidStore));
 }
 
 #[test]

@@ -20,7 +20,7 @@ const WAL: &str = "metadata.sqlite3-wal";
 const SHM: &str = "metadata.sqlite3-shm";
 const JOURNAL: &str = "metadata.sqlite3-journal";
 const APPLICATION_ID: i64 = 0x4433_4442;
-const CURRENT_VERSION: i64 = 4;
+const CURRENT_VERSION: i64 = 5;
 const DEV_ID: i64 = 0x4433_4431;
 
 struct Fixture {
@@ -203,13 +203,14 @@ async fn assert_refusal(label: &str, fixture: &Fixture) {
     assert_eq!(records[0]["code"], "persistence_unavailable");
 }
 
-const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 10] = [
+const INCOMPATIBLE_MARKERS: [(&str, i64, i64); 11] = [
     ("development v10", DEV_ID, 10),
     ("development v11", DEV_ID, 11),
     ("consolidated v1", APPLICATION_ID, 1),
     ("preparation v2", APPLICATION_ID, 2),
     ("preparation v3", APPLICATION_ID, 3),
-    ("future v5", APPLICATION_ID, 5),
+    ("development v4", APPLICATION_ID, 4),
+    ("future v6", APPLICATION_ID, 6),
     ("future v99", APPLICATION_ID, 99),
     ("version zero", APPLICATION_ID, 0),
     ("unidentified zero markers", 0, 0),
@@ -288,18 +289,18 @@ async fn malformed_main_or_wal_and_orphan_sidecars_are_refused_in_place() {
 }
 
 #[test]
-fn both_builds_initialize_and_reopen_the_current_v4_schema() {
+fn both_builds_initialize_and_reopen_the_current_v5_schema() {
     let fixture = Fixture::new();
-    let first = fixture.open_actor().expect("initialize v4");
+    let first = fixture.open_actor().expect("initialize v5");
     let first_id = first.identity().expect("initial identity");
     drop(first);
-    let next = fixture.open_actor().expect("reopen v4");
+    let next = fixture.open_actor().expect("reopen v5");
     let next_id = next.identity().expect("next identity");
     assert_eq!(first_id.installation_id, next_id.installation_id);
     assert_ne!(first_id.instance_id, next_id.instance_id);
     drop(next);
 
-    let db = Connection::open(fixture.path.join(DB)).expect("inspect store v4");
+    let db = Connection::open(fixture.path.join(DB)).expect("inspect store v5");
     assert_eq!(
         db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
             .unwrap(),
@@ -339,7 +340,7 @@ fn both_builds_initialize_and_reopen_the_current_v4_schema() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "v4 table {table}");
+        assert_eq!(count, 1, "v5 table {table}");
     }
     for index in [
         "captured_inputs_pending_delete",
@@ -353,7 +354,7 @@ fn both_builds_initialize_and_reopen_the_current_v4_schema() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "v4 index {index}");
+        assert_eq!(count, 1, "v5 index {index}");
     }
     assert!(!fixture.path.join("recovery").exists());
 }

@@ -87,6 +87,8 @@ pub use startup::{
     run_execution_test_engine_with_polling_fixture,
 };
 pub use startup::{StartupError, run_engine, run_engine_with_native_probe};
+#[cfg(feature = "test-support")]
+pub use store::probe::observe_store;
 pub use store::{CoreError, Store, StoreIdentity};
 #[cfg(feature = "test-support")]
 pub use submission_fixture::{

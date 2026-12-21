@@ -28,6 +28,7 @@ futures-util = "=0.3.34"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std", "hash"] }
+tempfile = "=3.27.0"
 tar = { version = "=0.4.46", default-features = false }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 aws-lc-rs = { version = "=1.19.0", default-features = false }
@@ -39,7 +40,6 @@ sha2 = "=0.11.1"
 [dev-dependencies]
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 dissect3d-api = { path = "../api", features = ["client"] }
-tempfile = "=3.27.0"
 # Paused-clock acquisition stall and retry tests.
 tokio = { version = "=1.54.1", default-features = false, features = ["test-util"] }
 
@@ -48,6 +48,10 @@ workspace = true
 
 [features]
 test-support = ["dep:dissect3d-connection", "dissect3d-api/client"]
+
+[[example]]
+name = "store_invariant_probe"
+required-features = ["test-support"]
 
 [[example]]
 name = "execution_boundary_probe"

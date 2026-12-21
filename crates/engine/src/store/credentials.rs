@@ -29,9 +29,31 @@ pub(super) fn enroll(
     {
         return Err(CoreError::Conflict);
     }
-    let existing:Option<ExistingCredential>=tx.query_row(
-        "SELECT client_id,enrollment_id,secret_digest,grant_policy,created_at_ms,revoked_at_ms,client_kind FROM credentials WHERE enrollment_id=?1 OR client_id=?2 LIMIT 1",
-        rusqlite::params![enrollment.enrollment_id.as_str(),enrollment.client_id.as_str()],|row|Ok(ExistingCredential {client_id:row.get(0)?,enrollment_id:row.get(1)?,digest:row.get(2)?,grant_policy:row.get(3)?,created_at_ms:row.get(4)?,revoked_at_ms:row.get(5)?,client_kind:row.get(6)?})).optional().map_err(|_|CoreError::StoreUnavailable)?;
+    let existing = tx
+        .query_row(
+            "SELECT client_id, enrollment_id, secret_digest, grant_policy,
+                    created_at_ms, revoked_at_ms, client_kind
+             FROM credentials
+             WHERE enrollment_id=?1 OR client_id=?2 LIMIT 1",
+            rusqlite::params![
+                enrollment.enrollment_id.as_str(),
+                enrollment.client_id.as_str(),
+            ],
+            |row| {
+                Ok(ExistingCredential {
+                    client_id: row.get(0)?,
+                    enrollment_id: row.get(1)?,
+                    digest: row.get(2)?,
+                    grant_policy: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                    revoked_at_ms: row.get(5)?,
+                    client_kind: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| CoreError::StoreUnavailable)?;
+
     // Execution enrollment uses the enrollment ID's disjoint namespace. A public
     // aut_ reauthorization can never impersonate an original enrollment policy.
     let enrollment_authority = enrollment.enrollment_id.as_str();
@@ -140,7 +162,8 @@ pub(super) fn authenticate(
     let identity = read_identity(&transaction)?;
     let credential: Option<(Vec<u8>, Option<i64>, String)> = transaction
         .query_row(
-            "SELECT secret_digest,revoked_at_ms,grant_policy FROM credentials WHERE client_id=?1 AND client_kind='cli'",
+            "SELECT secret_digest, revoked_at_ms, grant_policy
+             FROM credentials WHERE client_id=?1 AND client_kind='cli'",
             [client_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )

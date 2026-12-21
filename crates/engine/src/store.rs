@@ -152,14 +152,20 @@ use results_schema::add_result_tables;
 mod actor;
 mod credentials;
 mod ids;
+mod image;
+#[cfg(test)]
+mod image_regressions;
 mod preflight;
 pub(crate) mod preparation;
 #[cfg(test)]
 mod preparation_v3_tests;
+#[cfg(feature = "test-support")]
+pub(crate) mod probe;
 mod schema;
 mod shutdown;
 pub(crate) mod storage_delete;
 mod stored_policy;
+
 use actor::*;
 use credentials::*;
 pub(crate) use ids::random_id;
@@ -168,7 +174,7 @@ use schema::*;
 use shutdown::*;
 
 const APPLICATION_ID: i64 = 0x4433_4442;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const DATABASE_NAME: &str = "metadata.sqlite3";
 // Retain the existing limits response field for prior API clients.
 pub(crate) const RECOVERY_BACKUP_LIMIT_BYTES: i64 = 268_435_456;

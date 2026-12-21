@@ -54,9 +54,13 @@ pub(super) fn request_shutdown(
         return Err(CoreError::Unauthorized);
     }
     let fingerprint = shutdown_fingerprint(&requested_instance);
+    // Keep malformed receipts visible to the lookup. A NULL fingerprint fails
+    // decoding so an invalid shutdown target cannot be replayed as a new request.
     let existing: Option<(String, String, Vec<u8>, i64)> = transaction
         .query_row(
-            "SELECT operation_id,instance_id,CASE WHEN target_json IS NULL THEN fingerprint END,created_at_ms FROM core_operations
+            "SELECT operation_id, instance_id,
+                    CASE WHEN target_json IS NULL THEN fingerprint END, created_at_ms
+             FROM core_operations
              WHERE client_id=?1 AND kind='engine.shutdown' AND idempotency_key=?2",
             rusqlite::params![context.client_id.as_str(), key.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -261,7 +265,9 @@ pub(super) fn show_operation(
     }
     let record: Option<OperationRecord> = transaction
         .query_row(
-            "SELECT operation_id,CASE WHEN target_json IS NULL OR kind<>'engine.shutdown' THEN kind END,instance_id,state,phase,created_at_ms,updated_at_ms,error_code
+            "SELECT operation_id,
+                    CASE WHEN target_json IS NULL OR kind<>'engine.shutdown' THEN kind END,
+                    instance_id, state, phase, created_at_ms, updated_at_ms, error_code
              FROM core_operations WHERE operation_id=?1 AND client_id=?2",
             rusqlite::params![operation_id.as_str(), context.client_id.as_str()],
             |row| {

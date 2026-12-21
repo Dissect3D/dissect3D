@@ -1,6 +1,8 @@
-//! Open the database after preflight and initialize or reopen storage lifecycle format v4.
+//! Open the database after preflight and initialize or reopen the first supported baseline, v5.
 
 use super::*;
+
+pub(super) const BASELINE_STEP: &str = "baseline-v5";
 
 fn protected_sqlite_open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -218,6 +220,7 @@ pub(super) fn initialize_schema_with_hook(
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CoreError::StoreUnavailable)?;
+        super::image::validate_image(&transaction, &super::image::BASELINE)?;
         super::stored_policy::validate(&transaction)?;
         transaction
             .execute(
@@ -273,108 +276,11 @@ pub(super) fn initialize_schema_with_hook(
         .map_err(|_| CoreError::StoreUnavailable)?;
     // Schema and its SQLite ownership/version markers commit together; a crash
     // cannot advertise a version whose tables were only partly created.
-    transaction
-        .execute_batch(
-            "CREATE TABLE engine_identity (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                installation_id TEXT UNIQUE NOT NULL,
-                created_at_ms INTEGER NOT NULL
-             );
-             CREATE TABLE installation_secrets (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                hmac_key BLOB NOT NULL CHECK(typeof(hmac_key)='blob' AND length(hmac_key)=32)
-             );
-             CREATE TABLE service_sessions (
-                instance_id TEXT PRIMARY KEY,
-                started_at_ms INTEGER NOT NULL,
-                ended_at_ms INTEGER,
-                termination TEXT NOT NULL CHECK(termination IN ('active','clean','unclean'))
-             );
-             CREATE TABLE credentials (
-                client_id TEXT PRIMARY KEY,
-                enrollment_id TEXT UNIQUE NOT NULL,
-                secret_digest BLOB NOT NULL CHECK(length(secret_digest)=32),
-                client_kind TEXT NOT NULL CHECK(client_kind='cli'),
-                grant_policy TEXT NOT NULL DEFAULT 'core-v1'
-                    CHECK(grant_policy IN ('core-v1','submission-v1')),
-                created_at_ms INTEGER NOT NULL,
-                revoked_at_ms INTEGER
-             );
-             CREATE TABLE credential_grants (
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                operation TEXT NOT NULL,
-                PRIMARY KEY(client_id,operation)
-             );
-             CREATE TABLE core_operations (
-                operation_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload','models.prepare','models.verify','runtimes.prepare','runtimes.verify','results.delete','storage.inputs.delete')),
-                instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
-                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                error_code TEXT,
-                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
-                CHECK((kind='engine.shutdown')=(target_json IS NULL)),
-                UNIQUE(client_id,kind,idempotency_key)
-             );
-             CREATE TABLE internal_shutdowns (
-                operation_id TEXT PRIMARY KEY,
-                instance_id TEXT NOT NULL UNIQUE REFERENCES service_sessions(instance_id),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-             );
-             CREATE TABLE input_upload_reservations (
-                reservation_id TEXT PRIMARY KEY,
-                input_id TEXT NOT NULL UNIQUE,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                declared_length INTEGER NOT NULL CHECK(declared_length BETWEEN 1 AND 268435456),
-                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-                created_at_ms INTEGER NOT NULL
-             );
-             CREATE INDEX input_upload_reservations_owner
-                ON input_upload_reservations(client_id,created_at_ms);
-             CREATE TABLE captured_inputs (
-                input_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-                byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 268435456),
-                sha256 BLOB NOT NULL CHECK(length(sha256)=32),
-                completed_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>completed_at_ms),
-                cleanup_state TEXT NOT NULL DEFAULT 'complete'
-                    CHECK(cleanup_state IN ('complete','deleting','deleted')),
-                deleted_at_ms INTEGER,
-                deleting_operation_id TEXT REFERENCES core_operations(operation_id)
-             );
-             CREATE INDEX captured_inputs_owner_expiry
-                ON captured_inputs(client_id,expires_at_ms);
-             CREATE INDEX captured_inputs_pending_delete ON captured_inputs(input_id)
-                WHERE cleanup_state='deleting' AND deleting_operation_id IS NOT NULL;
-             CREATE TABLE storage_delete_claims (
-                target_kind TEXT NOT NULL CHECK(target_kind IN ('result','input')),
-                target_id TEXT NOT NULL,
-                claim_token TEXT NOT NULL,
-                claimed_at_ms INTEGER NOT NULL CHECK(claimed_at_ms>=0),
-                PRIMARY KEY (target_kind, target_id)
-             );
-             CREATE TABLE engine_clock (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                last_observed_ms INTEGER NOT NULL CHECK(last_observed_ms>=0)
-             );
-             ",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    add_job_tables(&transaction)?;
-    add_execution_tables(&transaction)?;
-    add_result_tables(&transaction)?;
-    super::preparation::add_tables(&transaction)?;
-    super::allocations::add_allocation_tables(&transaction)?;
+    create_layout(&transaction)?;
+    sql(transaction.execute(
+        "INSERT INTO schema_migrations(version,step_id) VALUES(?1,?2)",
+        rusqlite::params![SCHEMA_VERSION, BASELINE_STEP],
+    ))?;
     transaction
         .execute(
             "INSERT INTO engine_clock(singleton,last_observed_ms) VALUES(1,?1)",
@@ -410,10 +316,120 @@ pub(super) fn initialize_schema_with_hook(
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|_| CoreError::StoreUnavailable)?;
+    super::image::validate_image(&transaction, &super::image::BASELINE)?;
     before_commit()?;
     transaction
         .commit()
         .map_err(|_| CoreError::StoreUnavailable)?;
+    Ok(())
+}
+
+/// Fresh initialization and preflight both derive the schema from this layout.
+pub(super) fn create_layout(transaction: &Transaction<'_>) -> Result<(), CoreError> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                step_id TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE engine_identity (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                installation_id TEXT UNIQUE NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE installation_secrets (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                hmac_key BLOB NOT NULL CHECK(typeof(hmac_key)='blob' AND length(hmac_key)=32)
+             );
+             CREATE TABLE service_sessions (
+                instance_id TEXT PRIMARY KEY,
+                started_at_ms INTEGER NOT NULL,
+                ended_at_ms INTEGER,
+                termination TEXT NOT NULL CHECK(termination IN ('active','clean','unclean'))
+             );
+             CREATE TABLE credentials (
+                client_id TEXT PRIMARY KEY,
+                enrollment_id TEXT UNIQUE NOT NULL,
+                secret_digest BLOB NOT NULL CHECK(length(secret_digest)=32),
+                client_kind TEXT NOT NULL,
+                grant_policy TEXT NOT NULL DEFAULT 'core-v1',
+                created_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER
+             );
+             CREATE TABLE credential_grants (
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                operation TEXT NOT NULL,
+                PRIMARY KEY(client_id,operation)
+             );
+             CREATE TABLE core_operations (
+                operation_id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                idempotency_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
+                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
+                phase TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                error_code TEXT,
+                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
+                UNIQUE(client_id,kind,idempotency_key)
+             );
+             CREATE TABLE internal_shutdowns (
+                operation_id TEXT PRIMARY KEY,
+                instance_id TEXT NOT NULL UNIQUE REFERENCES service_sessions(instance_id),
+                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
+                phase TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE input_upload_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                input_id TEXT NOT NULL UNIQUE,
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                declared_length INTEGER NOT NULL CHECK(typeof(declared_length)='integer' AND declared_length>0),
+                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX input_upload_reservations_owner
+                ON input_upload_reservations(client_id,created_at_ms);
+             CREATE TABLE captured_inputs (
+                input_id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
+                byte_length INTEGER NOT NULL CHECK(typeof(byte_length)='integer' AND byte_length>0),
+                sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+                completed_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>completed_at_ms),
+                cleanup_state TEXT NOT NULL DEFAULT 'complete'
+                    CHECK(cleanup_state IN ('complete','deleting','deleted')),
+                deleted_at_ms INTEGER,
+                deleting_operation_id TEXT REFERENCES core_operations(operation_id)
+             );
+             CREATE INDEX captured_inputs_owner_expiry
+                ON captured_inputs(client_id,expires_at_ms);
+             CREATE INDEX captured_inputs_pending_delete ON captured_inputs(input_id)
+                WHERE cleanup_state='deleting' AND deleting_operation_id IS NOT NULL;
+             CREATE TABLE storage_delete_claims (
+                target_kind TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                claim_token TEXT NOT NULL,
+                claimed_at_ms INTEGER NOT NULL CHECK(claimed_at_ms>=0),
+                PRIMARY KEY (target_kind, target_id)
+             );
+             CREATE TABLE engine_clock (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                last_observed_ms INTEGER NOT NULL CHECK(last_observed_ms>=0)
+             );
+             ",
+        )
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    add_job_tables(transaction)?;
+    add_execution_tables(transaction)?;
+    add_result_tables(transaction)?;
+    super::preparation::add_tables(transaction)?;
+    super::allocations::add_allocation_tables(transaction)?;
     Ok(())
 }
 
@@ -487,7 +503,7 @@ pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreEr
             operation TEXT NOT NULL CHECK(operation='jobs.submit'),
             idempotency_key TEXT NOT NULL,
             job_id TEXT NOT NULL REFERENCES jobs(job_id),
-            canonicalization_version INTEGER NOT NULL CHECK(canonicalization_version IN (1,2)),
+            canonicalization_version INTEGER NOT NULL CHECK(typeof(canonicalization_version)='integer' AND canonicalization_version>0),
             fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
             original_inputs_json TEXT NOT NULL,
             PRIMARY KEY(client_id,operation,idempotency_key)
@@ -511,7 +527,7 @@ pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreEr
     ).map_err(|_| CoreError::StoreUnavailable)
 }
 
-pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, CoreError> {
+pub(super) fn read_installation_id(connection: &Connection) -> Result<InstallationId, CoreError> {
     let installation: String = connection
         .query_row(
             "SELECT installation_id FROM engine_identity WHERE singleton=1",
@@ -521,6 +537,10 @@ pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, Co
         .optional()
         .map_err(|_| CoreError::StoreUnavailable)?
         .ok_or(CoreError::InvalidStore)?;
+    InstallationId::parse(installation).map_err(|_| CoreError::InvalidStore)
+}
+
+pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, CoreError> {
     let instance: String = connection
         .query_row(
             "SELECT instance_id FROM service_sessions WHERE termination='active' ORDER BY started_at_ms DESC LIMIT 1",
@@ -531,8 +551,7 @@ pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, Co
         .map_err(|_| CoreError::StoreUnavailable)?
         .ok_or(CoreError::InvalidStore)?;
     Ok(StoreIdentity {
-        installation_id: InstallationId::parse(installation)
-            .map_err(|_| CoreError::InvalidStore)?,
+        installation_id: read_installation_id(connection)?,
         instance_id: InstanceId::parse(instance).map_err(|_| CoreError::InvalidStore)?,
     })
 }

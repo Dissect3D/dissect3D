@@ -38,7 +38,7 @@ pub(super) fn add_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
          );
          CREATE TABLE prepared_realizations (
             realization_id TEXT PRIMARY KEY NOT NULL,
-            target_kind TEXT NOT NULL CHECK(target_kind IN ('model','runtime')),
+            target_kind TEXT NOT NULL,
             target_id TEXT NOT NULL,
             target_json TEXT NOT NULL CHECK(length(CAST(target_json AS BLOB))<=4096),
             sha256 TEXT NOT NULL CHECK(length(sha256)=64),

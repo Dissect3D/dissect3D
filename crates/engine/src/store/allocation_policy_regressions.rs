@@ -1,6 +1,7 @@
 //! Store invariants on disposable databases, including malformed historical rows.
 use super::allocations::{DispatchEvidence, NewIdleAllocation};
 use super::retry_tests::db;
+
 use super::*;
 use crate::domain::resources::{DeviceSample, SampledMemory};
 
@@ -13,6 +14,7 @@ fn sample(slot: usize) -> DeviceSample {
         observed: now,
     }
 }
+
 fn idle(slot: usize) -> NewIdleAllocation {
     NewIdleAllocation {
         model_id: "model".into(),
@@ -44,7 +46,12 @@ fn invalid_memory_evidence_is_not_a_recovery_anchor() {
     ] {
         let f = Fixture::new();
         f.store.prepare_idle_allocation(idle(0)).expect("grant");
-        db(&f).execute_batch(&format!("PRAGMA ignore_check_constraints=ON; UPDATE accelerator_allocations SET {assignment}")).expect("seed");
+        db(&f)
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints=ON;
+                 UPDATE accelerator_allocations SET {assignment}"
+            ))
+            .expect("seed");
         assert!(
             matches!(
                 f.store.allocation_recovery_page(None, 2),
@@ -63,8 +70,15 @@ fn retained_attempt_blocks_a_second_grant_even_after_release() {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("transaction");
-    tx.execute("INSERT INTO job_attempts(attempt_id,job_id,instance_id,session_id,grant_id,dispatched_at_ms,cleanup_status)
-        SELECT 'attempt',?1,instance_id,'session','grant',1,'pending' FROM service_sessions WHERE termination='active'",[job.as_str()]).expect("attempt");
+    tx.execute(
+        "INSERT INTO job_attempts(attempt_id, job_id, instance_id, session_id, grant_id,
+             dispatched_at_ms, cleanup_status)
+         SELECT 'attempt', ?1, instance_id, 'session', 'grant', 1, 'pending'
+         FROM service_sessions
+         WHERE termination='active'",
+        [job.as_str()],
+    )
+    .expect("attempt");
     let grant = |slot| {
         allocations::grant_job(
             &tx,
@@ -81,7 +95,7 @@ fn retained_attempt_blocks_a_second_grant_even_after_release() {
     };
     grant(0).expect("first");
     tx.execute_batch(
-        "UPDATE accelerator_allocations SET state='released',disposition='never_launched'",
+        "UPDATE accelerator_allocations SET state='released', disposition='never_launched'",
     )
     .expect("release");
     assert!(matches!(grant(1), Err(CoreError::Busy)));
@@ -92,11 +106,27 @@ fn unsupported_policy_refuses_recovery_before_session_mutation() {
     for statement in [
         "INSERT INTO storage_delete_claims VALUES('future','id','claim',0)",
         "UPDATE credentials SET grant_policy='execution-v1'",
-        "INSERT INTO client_authorizations SELECT 'auth',client_id,'future',0 FROM credentials",
-        "INSERT INTO captured_inputs(input_id,client_id,media_type,byte_length,sha256,completed_at_ms,expires_at_ms) SELECT 'i',client_id,'mesh',268435457,zeroblob(32),1,2 FROM credentials",
-        "INSERT INTO input_upload_reservations SELECT 'r','i',client_id,268435457,'mesh',1 FROM credentials",
-        "INSERT INTO core_operations(operation_id,client_id,idempotency_key,kind,instance_id,fingerprint,state,phase,created_at_ms,updated_at_ms,target_json) SELECT 'op',client_id,'key','engine.shutdown',instance_id,zeroblob(32),'queued','queued',1,1,'{}' FROM credentials,service_sessions",
-        "INSERT INTO core_operations(operation_id,client_id,idempotency_key,kind,instance_id,fingerprint,state,phase,created_at_ms,updated_at_ms) SELECT 'op',client_id,'key','future',instance_id,zeroblob(32),'queued','queued',1,1 FROM credentials,service_sessions",
+        "INSERT INTO client_authorizations
+         SELECT 'auth', client_id, 'future', 0
+         FROM credentials",
+        "INSERT INTO captured_inputs(input_id, client_id, media_type, byte_length, sha256,
+             completed_at_ms, expires_at_ms)
+         SELECT 'i', client_id, 'mesh', 268435457, zeroblob(32), 1, 2
+         FROM credentials",
+        "INSERT INTO input_upload_reservations
+         SELECT 'r', 'i', client_id, 268435457, 'mesh', 1
+         FROM credentials",
+        "INSERT INTO core_operations(operation_id, client_id, idempotency_key, kind,
+             instance_id, fingerprint, state, phase, created_at_ms, updated_at_ms,
+             target_json)
+         SELECT 'op', client_id, 'key', 'engine.shutdown', instance_id, zeroblob(32),
+             'queued', 'queued', 1, 1, '{}'
+         FROM credentials, service_sessions",
+        "INSERT INTO core_operations(operation_id, client_id, idempotency_key, kind,
+             instance_id, fingerprint, state, phase, created_at_ms, updated_at_ms)
+         SELECT 'op', client_id, 'key', 'future', instance_id, zeroblob(32), 'queued',
+             'queued', 1, 1
+         FROM credentials, service_sessions",
     ] {
         let f = Fixture::new();
         let mut conn = db(&f);
@@ -166,7 +196,14 @@ fn finite_capacity_preserves_all_members_through_interruption() {
         CorePolicy::default().allocations,
     );
     assert!(matches!(overflow, Err(CoreError::LimitReached)));
-    let counts:(i64,i64)=connection.query_row("SELECT (SELECT count(*) FROM core_operations),(SELECT count(*) FROM unload_operation_allocations)",[],|r|Ok((r.get(0)?,r.get(1)?))).expect("rollback");
+    let counts: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM core_operations),
+                    (SELECT count(*) FROM unload_operation_allocations)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("rollback");
     assert_eq!(counts, (0, 0));
     drop(connection);
     let receipt = f
@@ -180,7 +217,16 @@ fn finite_capacity_preserves_all_members_through_interruption() {
         .expect("unload");
     assert!(matches!(receipt,UnloadAcceptance::Created{started,..} if started.len()==3));
     let f = execution_page_tests::reopen(f);
-    let count:i64=db(&f).query_row("SELECT count(*) FROM unload_operation_allocations JOIN core_operations USING(operation_id) WHERE state='interrupted'",[],|r|r.get(0)).expect("members");
+    let count: i64 = db(&f)
+        .query_row(
+            "SELECT count(*)
+             FROM unload_operation_allocations
+             JOIN core_operations USING(operation_id)
+             WHERE state='interrupted'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("members");
     assert_eq!(count, 3);
     let page = f.store.allocation_recovery_page(None, 2).expect("first");
     assert_eq!(page.len(), 2);
@@ -309,7 +355,17 @@ fn a_late_resource_collision_rolls_back_the_attempt_grant_and_earlier_keys() {
     );
     assert!(matches!(result, Err(CoreError::Busy)));
     let f = execution_page_tests::reopen(f);
-    let state:(i64,i64,i64,String)=db(&f).query_row("SELECT (SELECT count(*) FROM accelerator_allocations),(SELECT count(*) FROM job_attempts),(SELECT count(*) FROM resource_reservations),state FROM job_execution WHERE job_id=?1",[job.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).expect("state");
+    let state: (i64, i64, i64, String) = db(&f)
+        .query_row(
+            "SELECT (SELECT count(*) FROM accelerator_allocations),
+                    (SELECT count(*) FROM job_attempts),
+                    (SELECT count(*) FROM resource_reservations), state
+             FROM job_execution
+             WHERE job_id=?1",
+            [job.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("state");
     assert_eq!(state, (0, 1, 1, "queued".into()));
 }
 
@@ -320,7 +376,13 @@ fn a_reservation_and_an_unrelated_standalone_hold_cannot_own_the_same_key_on_res
     retry_tests::dispatch(&f, &job);
     f.store.prepare_idle_allocation(idle(1)).expect("idle");
     let mut conn = db(&f);
-    conn.execute("INSERT INTO resource_reservations(attempt_id,resource_id) SELECT attempt_id,'mps:1' FROM job_attempts",[]).expect("conflicting durable owner");
+    conn.execute(
+        "INSERT INTO resource_reservations(attempt_id, resource_id)
+         SELECT attempt_id, 'mps:1'
+         FROM job_attempts",
+        [],
+    )
+    .expect("conflicting durable owner");
     assert_eq!(
         initialize_schema_with_hook(&mut conn, || Ok(())),
         Err(CoreError::InvalidStore)
@@ -368,10 +430,14 @@ fn an_extra_physical_key_cannot_take_an_existing_standalone_grant() {
     );
     assert!(matches!(result, Err(CoreError::Busy)));
     let f = execution_page_tests::reopen(f);
-    let counts:(i64,i64)=db(&f).query_row(
-        "SELECT (SELECT count(*) FROM job_attempts),(SELECT count(*) FROM resource_reservations)",
-        [],|r|Ok((r.get(0)?,r.get(1)?)),
-    ).expect("no partial writes");
+    let counts: (i64, i64) = db(&f)
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_attempts),
+                    (SELECT count(*) FROM resource_reservations)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("no partial writes");
     assert_eq!(counts, (0, 0));
     let held = f.store.allocation_recovery_page(None, 2).expect("holds");
     assert_eq!(held.len(), 1);
