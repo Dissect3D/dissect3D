@@ -36,6 +36,17 @@ fn insert_policy(
     policy: &str,
     now: i64,
 ) -> Result<(), CoreError> {
+    if ![
+        EXECUTION_POLICY,
+        RESOURCE_POLICY,
+        ScopeBundle::Preparation.policy(),
+        ScopeBundle::Qualification.policy(),
+        ScopeBundle::StorageDelete.policy(),
+    ]
+    .contains(&policy)
+    {
+        return Err(CoreError::Conflict);
+    }
     let count: i64 = tx
         .query_row("SELECT count(*) FROM client_authorizations", [], |r| {
             r.get(0)

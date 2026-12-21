@@ -442,8 +442,9 @@ pub(crate) fn claim_reclaim(connection: &mut Connection) -> Result<ReclaimBatch,
             if !objects.is_empty() && bytes >= RECLAIM_BYTES_PER_TURN {
                 break;
             }
-            bytes =
-                bytes.saturating_add(u64::try_from(length).map_err(|_| CoreError::InvalidStore)?);
+            bytes = bytes
+                .checked_add(super::stored_policy::file_length(length, false)?)
+                .ok_or(CoreError::InvalidStore)?;
             objects.push(name);
         }
     }

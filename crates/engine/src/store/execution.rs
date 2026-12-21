@@ -662,8 +662,11 @@ pub(super) fn dispatch_with(
     }
     for (_, key) in &allocation.keys {
         let held: bool = sql(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)",
-            [key],
+            "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_id=?1 AND released=0)
+                 OR EXISTS(SELECT 1 FROM accelerator_allocations WHERE state<>'released'
+                     AND attempt_id IS NOT ?2 AND (device_key=?1
+                         OR (?1 LIKE 'cuda:%' AND memory_model='discrete_vram')))",
+            rusqlite::params![key, attempt],
             |r| r.get(0),
         ))?;
         if held {

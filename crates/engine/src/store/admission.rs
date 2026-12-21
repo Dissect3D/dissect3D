@@ -244,7 +244,7 @@ pub(super) fn input_identity(
     Ok(InputIdentity {
         input_id: id.clone(),
         media_type,
-        byte_length: u64::try_from(length).map_err(|_| invalid_store())?,
+        byte_length: super::stored_policy::input_length(length).ok_or(invalid_store())?,
         sha256: ContentDigest::parse(digest_hex(&digest)).map_err(|_| invalid_store())?,
     })
 }

@@ -51,9 +51,13 @@ pub(super) fn read_active(
     let blobs = refs
         .map(|row| ContentDigest::parse(sql(row)?).map_err(|_| CoreError::InvalidStore))
         .collect::<Result<Vec<_>, _>>()?;
+    let persisted: ResolvedPreparationTarget = read_json(&target_json)?;
+    if persisted.key() != (kind, id) {
+        return Err(CoreError::InvalidStore);
+    }
     Ok(Some(PreparedRealizationRecord {
         realization_id,
-        target: read_json(&target_json)?,
+        target: persisted,
         digest: ContentDigest::parse(digest).map_err(|_| CoreError::InvalidStore)?,
         blobs,
     }))

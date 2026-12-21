@@ -309,9 +309,13 @@ pub(super) fn actor(
                 live_attempts.handle(&mut connection, command, stopping, deadline.as_ref())
             }
             Command::Results(command) => results::handle(&mut connection, command, stopping),
-            Command::Allocation(command) => {
-                allocations::handle(&mut connection, command, stopping, deadline.as_ref())
-            }
+            Command::Allocation(command) => allocations::handle(
+                &mut connection,
+                command,
+                policy.allocations,
+                stopping,
+                deadline.as_ref(),
+            ),
             Command::AuthorizeResourceManagement(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)
@@ -323,9 +327,13 @@ pub(super) fn actor(
             Command::Preparation(command) => {
                 preparation::handle(&mut connection, command, &live_attempts, stopping)
             }
-            Command::Operations(command) => {
-                operations::handle(&mut connection, command, stopping, deadline.as_ref())
-            }
+            Command::Operations(command) => operations::handle(
+                &mut connection,
+                command,
+                policy.allocations,
+                stopping,
+                deadline.as_ref(),
+            ),
             Command::StorageDelete(command) => {
                 let shutdown_expired =
                     shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline);

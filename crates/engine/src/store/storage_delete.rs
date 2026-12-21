@@ -411,6 +411,20 @@ impl Store {
     }
 }
 
+pub(super) fn stored_target(kind: &str, json: &str) -> Result<StorageDeleteTarget, CoreError> {
+    let target: StorageDeleteTarget =
+        dissect3d_api::decode_json(json.as_bytes()).map_err(|_| CoreError::InvalidStore)?;
+    if target.operation_kind() != kind
+        || !match &target {
+            StorageDeleteTarget::Result { result_id } => generated_name(result_id, "res_"),
+            StorageDeleteTarget::Input { input_id } => InputId::parse(input_id).is_ok(),
+        }
+    {
+        return Err(CoreError::InvalidStore);
+    }
+    Ok(target)
+}
+
 fn result_delete_fingerprint(result_id: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"results-delete-v1\n");
@@ -483,8 +497,7 @@ fn check_existing_binding(
         return Err(StorageDeleteError::IdempotencyConflict);
     }
     let target_json = target_json.ok_or(StorageDeleteError::InvalidStore)?;
-    let target: StorageDeleteTarget = dissect3d_api::decode_json(target_json.as_bytes())
-        .map_err(|_| StorageDeleteError::InvalidStore)?;
+    let target = stored_target(kind, &target_json).map_err(|_| StorageDeleteError::InvalidStore)?;
     Ok(Some(StorageDeleteOperationReceipt {
         api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: OperationId::parse(op_id).map_err(|_| StorageDeleteError::InvalidStore)?,
@@ -867,8 +880,7 @@ pub(super) fn show_operation(
         return Err(CoreError::NotFound);
     };
     let target_json = target_json.ok_or(CoreError::InvalidStore)?;
-    let target: StorageDeleteTarget =
-        dissect3d_api::decode_json(target_json.as_bytes()).map_err(|_| CoreError::InvalidStore)?;
+    let target = stored_target(&kind, &target_json)?;
     Ok(StorageDeleteOperationSnapshot {
         api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: operation_id.clone(),

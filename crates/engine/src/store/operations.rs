@@ -63,6 +63,7 @@ pub(super) enum OperationCommand {
 pub(super) fn handle(
     connection: &mut Connection,
     command: OperationCommand,
+    policy: crate::policy::AllocationPolicy,
     stopping: bool,
     deadline: Option<&WriteDeadline>,
 ) {
@@ -91,7 +92,13 @@ pub(super) fn handle(
             reply,
         } => {
             let _ = reply.send(super::unload_release::accept(
-                connection, &context, &key, &target, &matching, stopping, deadline,
+                connection,
+                &context,
+                &key,
+                &target,
+                &matching,
+                (stopping, deadline),
+                policy,
             ));
         }
         OperationCommand::Binding {
@@ -153,22 +160,30 @@ fn target_json(target: &UnloadTargetRecord) -> String {
     .to_string()
 }
 
-fn parse_target(json: &str) -> Result<UnloadTargetRecord, CoreError> {
+pub(super) fn parse_target(json: &str) -> Result<UnloadTargetRecord, CoreError> {
+    if json.len() > TARGET_JSON_MAX {
+        return Err(CoreError::InvalidStore);
+    }
     let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|_| CoreError::InvalidStore)?;
+        dissect3d_api::decode_json(json.as_bytes()).map_err(|_| CoreError::InvalidStore)?;
     let text = |key: &str| {
         value
             .get(key)
             .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or(CoreError::InvalidStore)
     };
     match value.get("kind").and_then(serde_json::Value::as_str) {
-        Some("model") => Ok(UnloadTargetRecord::Model {
-            model_id: text("model_id")?,
-            selector: text("selector")?,
-        }),
-        Some("all_loaded") => Ok(UnloadTargetRecord::AllLoaded),
+        Some("model") if value.as_object().is_some_and(|o| o.len() == 3) => {
+            Ok(UnloadTargetRecord::Model {
+                model_id: text("model_id")?,
+                selector: text("selector")?,
+            })
+        }
+        Some("all_loaded") if value.as_object().is_some_and(|o| o.len() == 1) => {
+            Ok(UnloadTargetRecord::AllLoaded)
+        }
         _ => Err(CoreError::InvalidStore),
     }
 }
@@ -322,6 +337,7 @@ fn create(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| CoreError::StoreUnavailable)?;
     authorize(&tx, context, dissect3d_api::RESOURCE_MANAGEMENT_GRANT)?;
+    parse_target(&json).map_err(|_| CoreError::Conflict)?;
     let fingerprint = unload_fingerprint(target);
     if let Some(record) = existing(&tx, context, key, &fingerprint)? {
         tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
@@ -347,6 +363,7 @@ pub(super) fn insert_unload(
     if json.len() > TARGET_JSON_MAX {
         return Err(CoreError::CapacityExceeded("target_bytes"));
     }
+    parse_target(&json).map_err(|_| CoreError::Conflict)?;
     let fingerprint = unload_fingerprint(target);
     let total: i64 = tx
         .query_row("SELECT count(*) FROM core_operations", [], |row| row.get(0))

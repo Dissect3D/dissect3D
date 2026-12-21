@@ -159,6 +159,7 @@ mod preparation_v3_tests;
 mod schema;
 mod shutdown;
 pub(crate) mod storage_delete;
+mod stored_policy;
 use actor::*;
 use credentials::*;
 pub(crate) use ids::random_id;

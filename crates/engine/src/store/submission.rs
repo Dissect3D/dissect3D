@@ -55,6 +55,12 @@ fn binding(db: &Connection, auth: &AuthContext, key: &IdempotencyKey) -> Result<
             },
         )
         .optional())?;
+    if binding
+        .as_ref()
+        .is_some_and(|b| !matches!(b.version, 1 | 2))
+    {
+        return Err(invalid_store());
+    }
     Ok(binding)
 }
 pub(super) fn read_state(

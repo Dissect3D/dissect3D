@@ -11,7 +11,7 @@
 //! ([`settle_operations`]): an unfinished receipt fails as soon as one of its
 //! members faults and succeeds only when every member is released. Terminal
 //! receipts, including those restart interrupted, are never settled again.
-use super::allocations::{AllocationId, MAX_UNLOAD_MEMBERS, bind_unload_members};
+use super::allocations::{AllocationId, bind_unload_members};
 use super::operations::{authorize, existing, insert_unload, read_record};
 use super::*;
 use crate::domain::operations::unload_fingerprint;
@@ -69,8 +69,8 @@ pub(super) fn accept(
     key: &IdempotencyKey,
     target: &UnloadTargetRecord,
     matching: &UnloadMatch,
-    stopping: bool,
-    deadline: Option<&WriteDeadline>,
+    (stopping, deadline): (bool, Option<&WriteDeadline>),
+    policy: crate::policy::AllocationPolicy,
 ) -> Result<UnloadAcceptance, CoreError> {
     let tx = control_sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     authorize(&tx, context, dissect3d_api::RESOURCE_MANAGEMENT_GRANT)?;
@@ -97,7 +97,7 @@ pub(super) fn accept(
     let (mut seeded, mut unbacked) = (Vec::new(), Vec::new());
     #[cfg(any(test, feature = "test-support"))]
     for hold in &matching.accounting {
-        match super::allocations::seed_accounting(&tx, &hold.attempt_id)? {
+        match super::allocations::seed_accounting(&tx, &hold.attempt_id, policy)? {
             Some(id) => seeded.push((hold.attempt_id.clone(), id)),
             None if !hold.device_memory
                 && super::allocations::attempt_cleanup_confirmed(&tx, &hold.attempt_id)? =>
@@ -111,14 +111,14 @@ pub(super) fn accept(
     if !matching.accounting.is_empty() {
         return Err(CoreError::Conflict);
     }
-    let mut members = held_members(&tx, matching)?;
+    let mut members = held_members(&tx, matching, policy.unload_members.get())?;
     // A retained accounting hold is always this receipt's member.
     for (_, id) in &seeded {
         if !members.iter().any(|(member, _)| member == id) {
             members.push((id.clone(), false));
         }
     }
-    if members.len() > MAX_UNLOAD_MEMBERS {
+    if members.len() > policy.unload_members.get() {
         return Err(CoreError::LimitReached);
     }
     let (state, phase) = if members.is_empty() && unbacked.is_empty() {
@@ -299,6 +299,7 @@ fn unconfirmed(tx: &Transaction<'_>, matching: &UnloadMatch) -> Result<bool, Cor
 fn held_members(
     tx: &Transaction<'_>,
     matching: &UnloadMatch,
+    limit: usize,
 ) -> Result<Vec<(AllocationId, bool)>, CoreError> {
     let mut statement = sql(tx.prepare(
         "SELECT a.allocation_id, EXISTS(SELECT 1 FROM unload_operation_allocations m
@@ -310,7 +311,10 @@ fn held_members(
     let rows = sql(statement.query_map(
         rusqlite::params![
             matching.model_id.as_deref(),
-            (MAX_UNLOAD_MEMBERS + 1) as i64
+            limit
+                .checked_add(1)
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or(CoreError::LimitReached)?
         ],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
     ))?;

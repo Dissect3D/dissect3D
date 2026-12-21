@@ -409,7 +409,10 @@ fn list_results(
                         "manifest" => FileRole::Manifest,
                         _ => return Err(CoreError::InvalidStore.into()),
                     },
-                    byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+                    byte_length: super::stored_policy::file_length(
+                        byte_length,
+                        role == "manifest",
+                    )?,
                     sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
                 },
                 filename,
@@ -475,7 +478,7 @@ fn read_manifest_file(
         file: CommittedFile {
             object_name,
             role: FileRole::Manifest,
-            byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+            byte_length: super::stored_policy::file_length(byte_length, true)?,
             sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
         },
         filename,
@@ -521,7 +524,7 @@ fn read_artifact_file(
     if deletion_state != "active" {
         return Err(CoreError::DataDeleted);
     }
-    let byte_length = u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?;
+    let byte_length = super::stored_policy::file_length(byte_length, false)?;
     let extended_artifact_profile = if byte_length > ARTIFACT_BYTES_PER_ATTEMPT_MAX {
         let manifest: Option<(String, i64, Vec<u8>)> = sql(tx
             .query_row(
@@ -539,7 +542,7 @@ fn read_artifact_file(
                 CommittedFile {
                     object_name,
                     role: FileRole::Manifest,
-                    byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+                    byte_length: super::stored_policy::file_length(byte_length, true)?,
                     sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
                 },
             )),

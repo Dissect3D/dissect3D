@@ -218,6 +218,7 @@ pub(super) fn initialize_schema_with_hook(
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CoreError::StoreUnavailable)?;
+        super::stored_policy::validate(&transaction)?;
         transaction
             .execute(
                 "UPDATE service_sessions SET termination='unclean', ended_at_ms=?1

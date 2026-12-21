@@ -143,7 +143,8 @@ pub(super) fn pin_inputs(
             InputIdentity {
                 input_id: input_id.clone(),
                 media_type,
-                byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+                byte_length: super::stored_policy::input_length(byte_length)
+                    .ok_or(CoreError::InvalidStore)?,
                 sha256: ContentDigest::parse(digest_hex(&digest))
                     .map_err(|_| CoreError::InvalidStore)?,
             },
@@ -530,7 +531,9 @@ pub(super) fn complete_upload(
     reservation: UploadReservation,
     input: DurableInput,
 ) -> Result<InputReceipt, CoreError> {
-    if input.file.length() != reservation.declared_length {
+    if !(1..=MAX_INPUT_BYTES).contains(&reservation.declared_length)
+        || input.file.length() != reservation.declared_length
+    {
         return Err(CoreError::Platform(PlatformError::InvalidFile));
     }
     let expected_path =

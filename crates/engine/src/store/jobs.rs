@@ -62,7 +62,7 @@ pub(super) fn audit_batch(connection: &Connection, after: String) -> Result<Vec<
             (Some(media_type), Some(length), Some(digest)) => Some(dissect3d_api::InputIdentity {
                 input_id: id.clone(),
                 media_type,
-                byte_length: u64::try_from(length).map_err(|_| storage())?,
+                byte_length: super::stored_policy::input_length(length).ok_or(storage())?,
                 sha256: dissect3d_api::ContentDigest::parse(digest_hex(
                     digest.as_slice().try_into().map_err(|_| storage())?,
                 ))

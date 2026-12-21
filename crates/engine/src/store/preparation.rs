@@ -304,6 +304,25 @@ fn timestamp(value: i64) -> Result<TimestampMs, CoreError> {
         .map_err(|_| CoreError::InvalidStore)
 }
 
+pub(super) fn stored_target(
+    kind: &str,
+    json: &str,
+) -> Result<dissect3d_api::PreparationTarget, CoreError> {
+    use dissect3d_api::PreparationTarget;
+    let target = read_json(json)?;
+    match (kind_from_text(kind), &target) {
+        (
+            Some(Kind::ModelsPrepare | Kind::ModelsVerify),
+            PreparationTarget::Model { selector, .. },
+        )
+        | (
+            Some(Kind::RuntimesPrepare | Kind::RuntimesVerify),
+            PreparationTarget::Runtime { selector },
+        ) if !selector.is_empty() => Ok(target),
+        _ => Err(CoreError::InvalidStore),
+    }
+}
+
 fn snapshot(
     db: &Connection,
     operation: &OperationId,
@@ -324,7 +343,7 @@ fn snapshot(
         api_version: dissect3d_api::API_VERSION.into(),
         operation_id: operation.clone(),
         kind: kind_from_text(&kind).ok_or(CoreError::InvalidStore)?,
-        target: read_json(&target)?,
+        target: stored_target(&kind, &target)?,
         state: operations::parse_state(&state)?,
         phase: parse_phase(&phase)?,
         created_at_ms: timestamp(created)?,
