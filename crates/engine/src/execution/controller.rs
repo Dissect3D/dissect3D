@@ -25,13 +25,16 @@
 //! attempt's cleanup is confirmed.
 use super::cleanup_proof::NeverLaunched;
 use super::stops::StopRegistry;
-use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher, WorkerSupervisor};
+use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher};
 use crate::CoreError;
 use crate::domain::attempt_observation::{AttemptPhase, ObservationUpdate};
 use crate::domain::{
     adapter_platform::PartSetPublishContext,
     publication_policy::{DEFAULT_PART_SET_VALIDATION_BUDGET_MS, PublicationLimitsMode},
     resources::DeviceSample,
+};
+use crate::execution::backend::{
+    CleanupConfirmation, ExecutionBackend, LaunchRequest, ManagedPython, Reclamation,
 };
 use crate::execution::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
 use crate::execution::loaded::{LoadedProfile, LoadedWorkers, Reservation};
@@ -1017,22 +1020,22 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     #[cfg(feature = "test-support")]
     let evidence = plan.evidence.clone();
     let mut occupied = None;
-    let exit = WorkerSupervisor::run_until(
-        &record,
+    let run = ManagedPython.launch(LaunchRequest {
+        record: &record,
         plan,
         launcher,
-        Arc::clone(&store),
+        ledger: Arc::clone(&store),
         stop,
-        &observed,
-        Supervision {
+        observations: &observed,
+        supervision: Supervision {
             shutdown: &owned.clock,
             occupied: owned
                 .resources
                 .as_ref()
                 .map(|resources| (resources, &mut occupied)),
         },
-    )
-    .await;
+    });
+    let exit = ManagedPython.monitor(run).await;
     // The last observation lands before the outcome is written.
     drop(observed);
     let _ = persisting.await;
@@ -1043,80 +1046,72 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     let mut unresolved = None;
     let exit = match (&owned.resources, loaded.reservation(&record.attempt_id)) {
         (Some(resources), Some(reservation)) => {
-            let exit = if let Some(grant) = &reservation.allocation {
-                if let Some(sample) = occupied.clone() {
-                    let store = Arc::clone(&store);
-                    let id = grant.allocation_id.clone();
-                    if !matches!(
-                        tokio::task::spawn_blocking(move || store.seal_occupied(id, sample)).await,
-                        Ok(Ok(()))
-                    ) {
-                        occupied = None;
-                    }
+            if let (Some(grant), Some(sample)) = (&reservation.allocation, occupied.clone()) {
+                let store = Arc::clone(&store);
+                let id = grant.allocation_id.clone();
+                if !matches!(
+                    tokio::task::spawn_blocking(move || store.seal_occupied(id, sample)).await,
+                    Ok(Ok(()))
+                ) {
+                    occupied = None;
                 }
-                let (exit, established) = crate::execution::reclamation::gate_evidenced_cleanup(
-                    resources,
-                    grant,
-                    occupied.as_ref(),
-                    &owned.clock,
-                    &record.timing,
+            }
+            let (exit, established) = ManagedPython
+                .health(
+                    Reclamation {
+                        resources,
+                        reservation: &reservation,
+                        occupied: occupied.as_ref(),
+                        clock: &owned.clock,
+                        timing: &record.timing,
+                    },
                     exit,
                 )
                 .await;
-                if let (
-                    Some(evidence),
-                    AttemptExit::Ended {
-                        cleanup: AttemptCleanup::Fault(reason),
-                        ..
-                    },
-                ) = (established, &exit)
-                {
-                    unresolved = Some(UnresolvedHold {
-                        target: HoldTarget::Job(AttemptRef::from(&record)),
-                        evidence,
-                        grant: grant.clone(),
-                        occupied_free: occupied.as_ref().and_then(|sample| match sample.memory {
-                            crate::domain::resources::SampledMemory::Discrete {
-                                free_bytes,
-                                ..
-                            } => Some(free_bytes),
-                            _ => None,
-                        }),
-                        reason: Some((*reason).to_owned()),
-                        profile: None,
-                    });
-                }
-                exit
-            } else {
-                let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-                crate::execution::reclamation::gate_cleanup(
-                    resources,
-                    &reservation,
-                    owned.clock.cap(bound),
-                    exit,
-                )
-                .await
-            };
-            crate::execution::reclamation::mark_device_fault(resources, &reservation, &exit);
+            if let (
+                Some(evidence),
+                Some(grant),
+                AttemptExit::Ended {
+                    cleanup: AttemptCleanup::Fault(reason),
+                    ..
+                },
+            ) = (established, reservation.allocation, &exit)
+            {
+                unresolved = Some(UnresolvedHold {
+                    target: HoldTarget::Job(AttemptRef::from(&record)),
+                    evidence,
+                    grant,
+                    occupied_free: occupied.as_ref().and_then(|sample| match sample.memory {
+                        crate::domain::resources::SampledMemory::Discrete {
+                            free_bytes, ..
+                        } => Some(free_bytes),
+                        _ => None,
+                    }),
+                    reason: Some((*reason).to_owned()),
+                    profile: None,
+                });
+            }
             exit
         }
         _ => exit,
     };
-    // Loaded state clears only with established cleanup. A host holding idle
-    // workers keeps a candidate loaded, set before the commit (never active).
     let held_idle =
         matches!(exit, AttemptExit::Candidate { .. }) && loaded.hold_idle(&record.attempt_id);
-    match &exit {
-        AttemptExit::Candidate { .. } if held_idle => {}
-        AttemptExit::Candidate { .. } => loaded.cleaned(&record.attempt_id),
-        AttemptExit::Ended {
-            cleanup: AttemptCleanup::Confirmed(_) | AttemptCleanup::NeverLaunched(_),
-            ..
-        } => loaded.cleaned(&record.attempt_id),
-        AttemptExit::Ended {
-            cleanup: AttemptCleanup::Fault(_),
-            ..
-        } => loaded.cleanup_unconfirmed(&record.attempt_id),
+    match ManagedPython.cleanup(&exit) {
+        CleanupConfirmation::Confirmed(evidence) => {
+            debug_assert!(evidence.confirmed_at() <= Instant::now());
+            if !held_idle {
+                loaded.cleaned(&record.attempt_id);
+            }
+        }
+        CleanupConfirmation::NeverLaunched(proof) => {
+            debug_assert!(proof.covers(&record.attempt_id));
+            loaded.cleaned(&record.attempt_id);
+        }
+        CleanupConfirmation::Fault(reason) => {
+            debug_assert!(!reason.is_empty());
+            loaded.cleanup_unconfirmed(&record.attempt_id);
+        }
     }
     match exit {
         AttemptExit::Candidate {

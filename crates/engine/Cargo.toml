@@ -46,7 +46,11 @@ tokio = { version = "=1.54.1", default-features = false, features = ["test-util"
 workspace = true
 
 [features]
-test-support = ["dep:dissect3d-connection"]
+test-support = ["dep:dissect3d-connection", "dissect3d-api/client"]
+
+[[example]]
+name = "execution_boundary_probe"
+required-features = ["test-support"]
 
 [[example]]
 name = "discovery_test_host"

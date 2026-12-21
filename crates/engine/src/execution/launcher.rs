@@ -97,9 +97,12 @@ impl SupervisedProcess for PlatformProcess {
         self.0.identity()
     }
     fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupEvidence, CleanupFault> {
-        self.0
-            .terminate_tree(deadline)
-            .map(CleanupEvidence::from_witness)
+        let proof = self.0.terminate_tree(deadline)?;
+        #[cfg(feature = "test-support")]
+        if super::boundary_probe::withhold_confirmation() {
+            return Err(CleanupFault::OwnershipLost);
+        }
+        Ok(CleanupEvidence::from_witness(proof))
     }
     fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
         self.0.open_start_gate().map_err(|_| StartGateFailed)
@@ -242,6 +245,8 @@ impl PlatformLauncher {
                 // ownership; the platform's drop fallback runs, holds stay.
                 _ => LaunchFailure::Uncertain,
             })?;
+        #[cfg(feature = "test-support")]
+        super::boundary_probe::native_launch(&session.session_id);
         let channels = process.take_channels().ok_or(LaunchFailure::Uncertain)?;
         let (diagnostics, stdout) = if let Some(stdout) = channels.stdout {
             (

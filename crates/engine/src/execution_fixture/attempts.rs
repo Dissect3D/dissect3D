@@ -518,7 +518,10 @@ impl AttemptSource for FixtureAttempts {
         }
         Ok(PreparedAttempt {
             plan,
-            launcher: PlatformLauncher::new(command),
+            launcher: crate::execution::boundary_probe::verification(
+                PlatformLauncher::new(command),
+                &self.root,
+            ),
             staging: handles.staging,
             inputs: vec![crate::execution::types::VerifiedAttemptInput {
                 role: MESH_ROLE.into(),

@@ -54,6 +54,8 @@ mod worker_protocol;
 pub use bootstrap::{BootstrapServeError, serve_bootstrap_once};
 pub use credentials::{AuthContext, VerifiedEnrollment};
 #[cfg(feature = "test-support")]
+pub use execution::boundary_probe::observe_execution_boundary;
+#[cfg(feature = "test-support")]
 pub use execution::controller::ExecutionTestHolds;
 #[cfg(feature = "test-support")]
 pub use execution::polling_refresh::{

@@ -9,7 +9,11 @@
 //! loaded, `shutdown` the shared shutdown deadline, `reclamation` the
 //! post-exit accelerator memory gate, and `control` job cancellation. Store
 //! finalization lives in `store::finalize`.
+
 pub(crate) mod attempt_files;
+pub(crate) mod backend;
+#[cfg(feature = "test-support")]
+pub(crate) mod boundary_probe;
 pub(crate) mod control;
 pub(crate) mod holds;
 pub(crate) mod launcher;

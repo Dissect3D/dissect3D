@@ -1,6 +1,7 @@
 //! Stop handles registered before launching a worker.
 
 use crate::domain::attempt_outcome::StopIntent;
+use crate::execution::backend::{ExecutionBackend, ManagedPython, StopHandle};
 use crate::store::execution::DispatchRecord;
 use dissect3d_api::JobId;
 use std::{collections::HashMap, sync::Mutex};
@@ -8,7 +9,7 @@ use tokio::sync::watch;
 
 /// Stop handles of running attempts, keyed by attempt ID.
 #[derive(Default)]
-pub(crate) struct StopRegistry(Mutex<HashMap<String, (JobId, watch::Sender<StopIntent>)>>);
+pub(crate) struct StopRegistry(Mutex<HashMap<String, (JobId, StopHandle)>>);
 impl StopRegistry {
     /// Register before launch; `None` if this attempt is already registered.
     pub(super) fn register(&self, record: &DispatchRecord) -> Option<watch::Receiver<StopIntent>> {
@@ -32,13 +33,7 @@ impl StopRegistry {
         for (job, sender) in map.values() {
             if job == job_id {
                 found = true;
-                sender.send_if_modified(|current| {
-                    let first = *current == StopIntent::Continue && intent != StopIntent::Continue;
-                    if first {
-                        *current = intent;
-                    }
-                    first
-                });
+                ManagedPython.cancel(sender, intent);
             }
         }
         found
@@ -48,13 +43,7 @@ impl StopRegistry {
     pub(super) fn signal_all(&self, intent: StopIntent) {
         let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for (_, sender) in map.values() {
-            sender.send_if_modified(|current| {
-                let first = *current == StopIntent::Continue && intent != StopIntent::Continue;
-                if first {
-                    *current = intent;
-                }
-                first
-            });
+            ManagedPython.cancel(sender, intent);
         }
     }
     #[cfg(feature = "test-support")]
