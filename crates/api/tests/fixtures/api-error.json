@@ -1,0 +1,9 @@
+{
+  "api_version": "1.0",
+  "error": {
+    "code": "unauthorized",
+    "message": "Access denied",
+    "correlation_id": "corr_0123456789abcdef0123456789abcdef",
+    "retryable": false
+  }
+}
