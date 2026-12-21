@@ -19,6 +19,8 @@ pub(crate) mod holds;
 pub(crate) mod launcher;
 pub(crate) mod legality;
 pub(crate) mod loaded;
+#[cfg(feature = "test-support")]
+mod resolution_probe;
 // Inventory refresh request for the polling-contract host.
 #[cfg(feature = "test-support")]
 pub(crate) mod polling_refresh;

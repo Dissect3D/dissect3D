@@ -11,16 +11,34 @@ use std::path::PathBuf;
 pub(crate) const LEGACY_RESOLUTION_BYTES_MAX: usize = 65_536;
 pub(crate) const EFFECTIVE_PARAMETERS_BYTES_MAX: usize = 65_536;
 
-/// Six-file host closure digests for releases verified to read 1 MiB.
-pub(crate) const COMPATIBLE_HOST_1MIB_ALLOWLIST: &[&str] =
-    &["66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2"];
+use super::publication_policy::CandidatePolicy;
+
+#[derive(Clone, Copy)]
+pub(crate) struct HostCapabilities {
+    pub(crate) resolution_bytes: usize,
+    pub(crate) candidate_limit_field: bool,
+}
+
+/// Reviewed six-file closure identities. A worker report cannot grant capabilities.
+pub(crate) fn host_capabilities(digest: &str) -> HostCapabilities {
+    match digest {
+        "d112561950ed417d730657dece502582a3ca6962c4c84b5d56e1e84b92cb88b5" => HostCapabilities {
+            resolution_bytes: 1_048_576,
+            candidate_limit_field: true,
+        },
+        "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2" => HostCapabilities {
+            resolution_bytes: 1_048_576,
+            candidate_limit_field: false,
+        },
+        _ => HostCapabilities {
+            resolution_bytes: LEGACY_RESOLUTION_BYTES_MAX,
+            candidate_limit_field: false,
+        },
+    }
+}
 
 pub(crate) fn resolution_byte_ceiling_for_host_digest(digest: &str) -> usize {
-    if COMPATIBLE_HOST_1MIB_ALLOWLIST.contains(&digest) {
-        1_048_576
-    } else {
-        LEGACY_RESOLUTION_BYTES_MAX
-    }
+    host_capabilities(digest).resolution_bytes
 }
 
 /// Serialize the exact handle document, retaining the existing key order.
@@ -31,6 +49,7 @@ pub(crate) fn bounded_prepared_resolution(
     declared_cpu_fallbacks: &[String],
     asset_files: &BTreeMap<String, Vec<PathBuf>>,
     verified_host_digest: &str,
+    policy: CandidatePolicy,
 ) -> Result<Vec<u8>, ()> {
     serialize_prepared_resolution(
         selection,
@@ -38,6 +57,7 @@ pub(crate) fn bounded_prepared_resolution(
         declared_cpu_fallbacks,
         asset_files,
         verified_host_digest,
+        policy,
     )
     .map_err(|_| ())
 }
@@ -46,6 +66,7 @@ pub(crate) fn bounded_prepared_resolution(
 pub(crate) enum ResolutionError {
     TooLarge,
     Encoding,
+    UnsupportedPolicy,
 }
 
 pub(crate) fn serialize_prepared_resolution(
@@ -54,10 +75,13 @@ pub(crate) fn serialize_prepared_resolution(
     declared_cpu_fallbacks: &[String],
     asset_files: &BTreeMap<String, Vec<PathBuf>>,
     verified_host_digest: &str,
+    policy: CandidatePolicy,
 ) -> Result<Vec<u8>, ResolutionError> {
     #[derive(serde::Serialize)]
     struct PreparedResolution<'a> {
         asset_files: &'a BTreeMap<String, Vec<PathBuf>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidate_file_limit: Option<std::num::NonZeroU16>,
         declared_cpu_fallbacks: &'a [String],
         resolution_version: &'static str,
         runtime_ref: &'a str,
@@ -67,14 +91,21 @@ pub(crate) fn serialize_prepared_resolution(
         variant: &'a str,
     }
 
+    let capabilities = host_capabilities(verified_host_digest);
+    if !capabilities.candidate_limit_field && policy.artifact_limit.get() > 64 {
+        return Err(ResolutionError::UnsupportedPolicy);
+    }
     let mut writer = ResolutionWriter {
         bytes: Vec::new(),
-        ceiling: resolution_byte_ceiling_for_host_digest(verified_host_digest),
+        ceiling: capabilities.resolution_bytes,
     };
     serde_json::to_writer(
         &mut writer,
         &PreparedResolution {
             asset_files,
+            candidate_file_limit: capabilities
+                .candidate_limit_field
+                .then_some(policy.artifact_limit),
             declared_cpu_fallbacks,
             resolution_version: "ap-prepared-1.0",
             runtime_ref: &selection.runtime_ref,

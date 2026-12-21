@@ -14,7 +14,6 @@ use crate::domain::adapter_platform::{
 use crate::domain::preparation::{
     DispatchReadiness, DispatchReadinessWitness, ReadinessInvalidationReason, StoredReadinessScope,
 };
-use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::domain::qualification_observation::{
     AdapterIdentity, CandidateIdentity, QualificationTarget,
 };
@@ -397,6 +396,7 @@ impl AttemptSource for ProductionAttemptSource {
             .find(|task| task.id == selected.task_binding_id)
             .ok_or(())?;
         let binding = task.registered().ok_or(())?;
+        let candidate_policy = binding.policy().candidate_policy();
         let task_shape = task.registered_shape().ok_or(())?;
         let output_policy = task.output_policy.clone().ok_or(())?;
         let folder = attempt_folder(&record.attempt_id).map_err(|_| ())?;
@@ -416,6 +416,7 @@ impl AttemptSource for ProductionAttemptSource {
             &runtime.declared_cpu_fallbacks,
             &installation.asset_files,
             &host_digest,
+            candidate_policy,
         )?;
         let mut command = self
             .command(
@@ -555,7 +556,7 @@ impl AttemptSource for ProductionAttemptSource {
                     &selection,
                     task_shape,
                     &declared_cpu_fallbacks,
-                    (&resolution, &prepared_host_digest),
+                    (&resolution, &prepared_host_digest, candidate_policy),
                     cancelled,
                 )
                 .inspect_err(|error| {
@@ -584,7 +585,7 @@ impl AttemptSource for ProductionAttemptSource {
                     output_staging_handle: handles.output_staging_handle,
                     effective_parameters_handle: handles.effective_parameters_handle,
                     stage_policy: super::progress::StagePolicy::BoundedSafeCode,
-                    publication_mode: PublicationLimitsMode::PartSet10,
+                    publication_mode: binding.policy(),
                     limits: SupervisionLimits::CONTRACT,
                     device_grant: device,
                     qualification,
@@ -636,7 +637,11 @@ pub(super) fn recheck_prepared_resolution(
     selection: &dissect3d_api::SelectionSnapshot,
     task_shape: crate::domain::adapter_platform::TaskShape,
     declared_cpu_fallbacks: &[String],
-    (expected_bytes, expected_digest): (&[u8], &str),
+    (expected_bytes, expected_digest, policy): (
+        &[u8],
+        &str,
+        crate::domain::publication_policy::CandidatePolicy,
+    ),
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), ErrorCode> {
     let digest =
@@ -650,6 +655,7 @@ pub(super) fn recheck_prepared_resolution(
         declared_cpu_fallbacks,
         &installation.asset_files,
         &digest,
+        policy,
     )
     .map_err(|()| ErrorCode::IncompatibleProfile)?;
     if resolution != expected_bytes {

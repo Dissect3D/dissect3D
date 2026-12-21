@@ -32,7 +32,7 @@ use crate::store::launch_identity::LaunchRecord;
 use crate::store::{CoreError, Store};
 use crate::worker_protocol::{
     Assignment, CancelReason, CandidateReport, DiagnosticCapture, DiagnosticCategory, FrameDecoder,
-    ProtocolViolation, decode_inbound,
+    ProtocolViolation, decode_for_attempt,
 };
 use dissect3d_platform::{CleanupFault, WorkerIdentity};
 use std::sync::{Arc, Mutex};
@@ -411,7 +411,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                         // Exit or closed control before a final report.
                         Inbound::Eof | Inbound::ReadError => return Verdict::End(AttemptEnd::WorkerFailed),
                     };
-                    let observation = match decode_inbound(&frame)
+                    let observation = match decode_for_attempt(&frame, self.plan.publication_mode.candidate_policy())
                         .and_then(|frame| self.session.accept(frame))
                     {
                         Ok(observation) => observation,
@@ -502,7 +502,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                         return Verdict::End(AttemptEnd::WorkerFailed);
                     }
                 };
-                match decode_inbound(&frame).and_then(|frame| self.session.accept(frame)) {
+                match decode_for_attempt(&frame, self.plan.publication_mode.candidate_policy())
+                    .and_then(|frame| self.session.accept(frame))
+                {
                     Ok(Observation::Released) if !released => released = true,
                     Ok(Observation::ReleaseFailed) if !released => {
                         return Verdict::End(AttemptEnd::ReleaseNetworkDenied);
@@ -577,7 +579,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
             tokio::time::timeout_at(deadline, self.control.next()).await
         {
             // Termination follows regardless; stopping traffic stays bounded.
-            if let Ok(observation) = decode_inbound(&text).and_then(|f| self.session.accept(f))
+            if let Ok(observation) =
+                decode_for_attempt(&text, self.plan.publication_mode.candidate_policy())
+                    .and_then(|f| self.session.accept(f))
                 && wanted(&observation)
             {
                 return tokio::time::Instant::now() < deadline;

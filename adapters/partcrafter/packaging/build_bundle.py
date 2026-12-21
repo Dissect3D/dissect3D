@@ -245,7 +245,8 @@ def main():
     parser.add_argument("--artifact-origin")
     args = parser.parse_args()
     source = PACKAGING.parent
-    host = source.parents[1] / "dissect3d_adapter_host"
+    # runtime-lock.json pins the unmodified six modules from 67c0e94.
+    host = PACKAGING / "bytes_only" / "dissect3d_adapter_host"
     closure = host_digest(host_members(host))
     if closure != CONFIG["host-closure-sha256"]:
         raise SystemExit(f"Shared host does not match the compatible sealed closure: {closure}")

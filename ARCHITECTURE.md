@@ -146,7 +146,7 @@ http ──▶ services (submission, inputs, jobs, execution, publication, prepa
   `dissect3d-api`, `dissect3d-platform` and `rusqlite`.
 - Keep `domain` below the Store and services. Move a shared type there only
   if the move preserves its behavior and construction rules.
-- `worker_protocol` is a codec. Its [message layer](crates/engine/src/worker_protocol/message.rs) uses `domain::resources::DeviceGrant` for worker grants and `domain::publication_policy::PART_SET_FILES_PER_ATTEMPT_MAX` to bound part-set candidates. `execution` may use the codec.
+- `worker_protocol` is a codec. Its [message layer](crates/engine/src/worker_protocol/message.rs) uses `domain::resources::DeviceGrant` for worker grants and `domain::publication_policy::CandidatePolicy` to bound the candidate file count for each attempt. `execution` may use the codec.
 - `submission_fixture` and `execution_fixture` may use anything. Production
   modules may refer to them only behind `#[cfg(feature = "test-support")]`.
 - Tests (`*_tests.rs`, `*_regressions.rs`, inline `mod tests`) may reach across

@@ -311,12 +311,17 @@ impl super::PreparationService {
         if super::profile::incompatible_declaration(&self.catalog, runtime, Some(model)) {
             return Err(ErrorCode::IncompatibleProfile);
         }
-        let shape = model
+        let task = model
             .tasks
             .iter()
             .find(|task| task.id == selection.task_binding_id)
-            .and_then(|task| task.registered_shape())
             .ok_or(ErrorCode::NotPrepared)?;
+        let shape = task.registered_shape().ok_or(ErrorCode::NotPrepared)?;
+        let policy = task
+            .registered()
+            .ok_or(ErrorCode::NotPrepared)?
+            .policy()
+            .candidate_policy();
         let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
         let path = installation_path(&active.target, &active.realization_id)?;
         let context = StagingDir {
@@ -331,10 +336,11 @@ impl super::PreparationService {
             &runtime.declared_cpu_fallbacks,
             &paths,
             "",
+            policy,
         ) {
             Ok(_) => return Ok(()),
             Err(ResolutionError::Encoding) => return Err(ErrorCode::IntegrityCheckFailed),
-            Err(ResolutionError::TooLarge) => {}
+            Err(ResolutionError::TooLarge | ResolutionError::UnsupportedPolicy) => {}
         }
         let scope = self
             .host
@@ -358,12 +364,17 @@ impl super::PreparationService {
             .catalog
             .runtime(&selection.runtime_ref)
             .ok_or(ErrorCode::NotPrepared)?;
-        let shape = model
+        let task = model
             .tasks
             .iter()
             .find(|task| task.id == selection.task_binding_id)
-            .and_then(|task| task.registered_shape())
             .ok_or(ErrorCode::NotPrepared)?;
+        let shape = task.registered_shape().ok_or(ErrorCode::NotPrepared)?;
+        let policy = task
+            .registered()
+            .ok_or(ErrorCode::NotPrepared)?
+            .policy()
+            .candidate_policy();
         let digest = super::worker_resolution::sealed_host_digest(
             &self.store.preparation_root(),
             installed,
@@ -374,10 +385,13 @@ impl super::PreparationService {
             &runtime.declared_cpu_fallbacks,
             &installed.asset_files,
             &digest,
+            policy,
         )
         .map(|_| ())
         .map_err(|error| match error {
-            ResolutionError::TooLarge => ErrorCode::IncompatibleProfile,
+            ResolutionError::TooLarge | ResolutionError::UnsupportedPolicy => {
+                ErrorCode::IncompatibleProfile
+            }
             ResolutionError::Encoding => ErrorCode::IntegrityCheckFailed,
         })
     }

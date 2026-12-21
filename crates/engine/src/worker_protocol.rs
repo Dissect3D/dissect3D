@@ -15,7 +15,8 @@ pub(crate) use frame::FrameDecoder;
 pub(crate) use message::CandidateFile;
 pub(crate) use message::{
     Assignment, CancelReason, CandidateReport, EngineCommand, ExecuteInput, InboundFrame,
-    WorkerFailureCode, WorkerReport, decode_inbound, encode_command, random_id,
+    WorkerFailureCode, WorkerReport, decode_inbound as decode_for_attempt, encode_command,
+    random_id,
 };
 
 pub(crate) const PROTOCOL_VERSION: &str = "d3d-worker/1";
@@ -51,3 +52,14 @@ pub(crate) enum ProtocolViolation {
 #[cfg(test)]
 #[path = "worker_protocol_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolation> {
+    decode_for_attempt(
+        frame,
+        crate::domain::publication_policy::PublicationLimitsMode::PartSet10.candidate_policy(),
+    )
+}
+
+#[cfg(test)]
+mod policy_properties;

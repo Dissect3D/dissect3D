@@ -17,7 +17,7 @@ use super::{
 };
 use crate::submission_fixture::{FixtureError, PreparedReadiness, selection_snapshot_value};
 use crate::support::{Catalog, ControlledPackage, DiscoveryLimits, ResolvedSelection, Selection};
-use crate::worker_protocol::{WorkerReport, decode_inbound, random_id};
+use crate::worker_protocol::{WorkerReport, decode_for_attempt, random_id};
 use dissect3d_api::{ContentDigest, PreparedReadiness as PreparedReadinessDto, TaskKey};
 use dissect3d_platform::{
     AuthorityLease, OwnedRoot, RelativePath, RootPurpose, WorkerCommand, WorkerProcess,
@@ -740,7 +740,11 @@ fn probe(root: &OwnedRoot, report: &Report) -> Result<(), FixtureError> {
     drop(channels.diagnostics);
     let cleanup = worker.terminate_tree(Instant::now() + Duration::from_secs(5));
     let line = hello.ok_or(FixtureError::Probe)?;
-    let frame = decode_inbound(line.trim_end_matches('\n')).map_err(|_| FixtureError::Probe)?;
+    let frame = decode_for_attempt(
+        line.trim_end_matches('\n'),
+        crate::domain::publication_policy::PublicationLimitsMode::Rp01.candidate_policy(),
+    )
+    .map_err(|_| FixtureError::Probe)?;
     let WorkerReport::Hello(hello) = frame.report else {
         return Err(FixtureError::Probe);
     };

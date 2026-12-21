@@ -396,6 +396,9 @@ pub async fn observe_execution_boundary(
     parent: &Path,
     input: &[u8],
 ) -> Result<Value> {
+    if matches!(operation, "candidate" | "resolution") {
+        return super::resolution_probe::observe(operation, parent, input);
+    }
     let case = Case::parse(operation, input)?;
     let exe = std::env::current_exe()?;
     let examples = exe.parent().ok_or("missing example directory")?;

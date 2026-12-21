@@ -7,9 +7,7 @@ use super::legality::WorkerExpectation;
 use super::production_source::{recheck_prepared_resolution, sealed_host_digest};
 use super::scheduler::Eligibility;
 use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
-use crate::domain::adapter_platform::{
-    TaskShape, bounded_prepared_resolution, resolution_byte_ceiling_for_host_digest,
-};
+use crate::domain::adapter_platform::{TaskShape, resolution_byte_ceiling_for_host_digest};
 use crate::domain::preparation::ResolvedPreparationTarget;
 use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::policy::CorePolicy;
@@ -31,32 +29,62 @@ const KNOWN: &str = "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b0
 const HOST_PACKAGE: &str = "runtime/dissect3d_adapter_host";
 const OLD_OR_UNKNOWN_CEILING: usize = 65_536;
 const KNOWN_CEILING: usize = 1_048_576;
+// Frozen bytes-only release from 67c0e94. The shipping host has its own pair matrix.
 const HOST: &[(&str, &str)] = &[
     (
         "__init__.py",
-        include_str!("../../../../dissect3d_adapter_host/__init__.py"),
+        include_str!(
+            "../../../../adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/__init__.py"
+        ),
     ),
     (
         "__main__.py",
-        include_str!("../../../../dissect3d_adapter_host/__main__.py"),
+        include_str!(
+            "../../../../adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/__main__.py"
+        ),
     ),
     (
         "context.py",
-        include_str!("../../../../dissect3d_adapter_host/context.py"),
+        include_str!(
+            "../../../../adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/context.py"
+        ),
     ),
     (
         "gate.py",
-        include_str!("../../../../dissect3d_adapter_host/gate.py"),
+        include_str!(
+            "../../../../adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/gate.py"
+        ),
     ),
     (
         "host.py",
-        include_str!("../../../../dissect3d_adapter_host/host.py"),
+        include_str!(
+            "../../../../adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/host.py"
+        ),
     ),
     (
         "protocol.py",
-        include_str!("../../../../dissect3d_adapter_host/protocol.py"),
+        include_str!(
+            "../../../../adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/protocol.py"
+        ),
     ),
 ];
+
+fn bounded_prepared_resolution(
+    selection: &SelectionSnapshot,
+    shape: TaskShape,
+    fallbacks: &[String],
+    assets: &BTreeMap<String, Vec<PathBuf>>,
+    digest: &str,
+) -> Result<Vec<u8>, ()> {
+    crate::domain::adapter_platform::bounded_prepared_resolution(
+        selection,
+        shape,
+        fallbacks,
+        assets,
+        digest,
+        PublicationLimitsMode::PartSet10.candidate_policy(),
+    )
+}
 
 fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -414,7 +442,11 @@ impl AttemptSource for LaunchRaceSource {
                     &selection,
                     TaskShape::ImagePartCount,
                     &[],
-                    (&resolution, &known),
+                    (
+                        &resolution,
+                        &known,
+                        PublicationLimitsMode::PartSet10.candidate_policy(),
+                    ),
                     cancelled,
                 )
                 .map_err(|_| ())
