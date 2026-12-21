@@ -178,7 +178,7 @@ selection has a verified installation and an executable catalog entry.
 | --- | --- |
 | `dissect3d_adapter_host/` | The shared Python adapter host, run as `python -m dissect3d_adapter_host --adapter-module M --adapter-class C`. It speaks `d3d-worker/1` over inherited handles (or its own stdin/stdout when launched directly), keeps adapter output off the protocol pipe, and drives the adapter lifecycle (`describe`, `validate`, `load`, `execute`, `release`) with cooperative cancel, ordered role members and Python network and CPU fallback guards. A gated launch waits at its start gate (`gate.py`) before any driver or adapter work; a granted CUDA device is bound as the only visible device and verified before the adapter is imported. The engine checks its build digest (SHA-256 over `__init__.py`, `__main__.py`, `context.py`, `gate.py`, `host.py`, `protocol.py`) at the worker handshake. |
 | `adapters/reference/` | Three CPU reference adapter packages (`image-part-count`, `image-part-mask`, `mesh-part-processing`): an adapter module plus controlled support, runtime and schema documents listed by digest in `index.json`. They produce synthetic geometry and honor deterministic test faults. Line endings are pinned to LF in `.gitattributes`. |
-| `dissect3d_conformance/` | The versioned conformance kit 1.3 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
+| `dissect3d_conformance/` | The versioned conformance kit 1.4 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
 
 On Windows the test-support engine hashes the declared entrypoint from a
 regular file. The platform launcher inherits a read-only source handle
@@ -206,7 +206,7 @@ and `DISSECT3D_NETWORK_DENIED=1`. Adapters use local assets and
 connections in the adapter process. Native process containment has separate
 cleanup evidence.
 
-Kit 1.3 decides `offline_network_denied` from one attempt. While its network
+Kit 1.4 decides `offline_network_denied` from one attempt. While its network
 guard is active, the adapter host writes one guard line to its diagnostics:
 which of the four offline variables stayed set, and how many Python socket
 connects it intercepted. `domain/conformance.rs` parses the line, and only the

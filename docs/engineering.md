@@ -100,3 +100,19 @@ affected hosts before handing off changes to public behavior, durable state,
 process lifetime, or the verification scripts. Use `scripts/verify-windows.ps1`
 from an independent PowerShell terminal for detached Windows engine tests and
 `scripts/verify-unix.sh` on Linux or macOS.
+
+## Testing pyramid and DevSecOps standards
+
+Keep the local verifier scripts (`scripts/verify-unix.sh`,
+`scripts/verify-windows.ps1`) 100% offline and deterministic (`--locked`).
+Layer additional test and security gates by scope so fast PR checks stay quick
+and network-dependent scans never break offline development:
+
+| Layer | Standard / Tool | Scope and cadence |
+| --- | --- | --- |
+| **TDD unit & contract tests** | `cargo test --locked`, `unittest` | Every change (Red → Green → Refactor). Add defect regressions in new `*_regressions.rs` files without rewriting protected suites. |
+| **Store migration & rollback tests** | `crates/engine/tests/` | Required for every schema cutover (`vN → vN+1`): populated forward upgrade, simulated mid-migration crash preservation, and read-only zero-write refusal on foreign/corrupt/future stores. |
+| **Wire & manifest golden tests** | `crates/api/tests/` | Golden JSON fixtures for `/v1/info`, `ApiError`, and Result Manifest `1.0` proving additive compatibility and fail-closed `required_features` handling. Treat golden diffs with code-review rigor. |
+| **Boundary property & fuzz testing** | `proptest` (deterministic PR), `cargo-fuzz` (nightly/async CI) | Target untrusted parsers and boundaries: strict `decode_json`, `domain/media.rs` (OBJ/GLB/PNG), `worker_protocol` framing, and `AttemptRoot` path confinement. |
+| **Supply-chain & secret scanning** | `cargo-deny` (`deny.toml` v2: advisories, SPDX licenses, bans, sources), `cargo-audit`, `gitleaks` | Separate CI workflow (PR + weekly schedule) and opt-in local hook; never required by offline `scripts/verify-*`. |
+| **CI hardening & release SBOM** | SHA-pinned GitHub Actions, `permissions: contents: read`, `persist-credentials: false`, CycloneDX SBOM + SHA-256 + Ed25519 | Enforced on all workflows; CycloneDX SBOM and signed checksums generated on every release bundle. |
