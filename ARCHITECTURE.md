@@ -88,7 +88,7 @@ and Windows.
 | `worker_protocol` | The private engine–worker frame and message codec. |
 | `publication` | Validates result candidates, publishes durable files, and serves committed reads. `publication/part_set.rs` validates declared part-set structure and OBJ/GLB geometry and builds the manifest independently of the worker. Publication requires checked cleanup evidence and durable file barriers before Store commit. Committed reads use finite permits and deadlines, including streamed chunk verification. |
 | [`storage_lifecycle`](crates/engine/src/storage_lifecycle.rs) | Coordinates scoped deletion and restart recovery. The Store owns intents and claims, and the platform crate owns durable file removal. |
-| `store` | The `Store` handle and its sole SQLite actor retain the authority lease. The actor owns all durable records. `store/preflight.rs` reads the SQLite header and committed WAL before a writable open. `store/schema.rs` opens and initializes Store v4 (`0x44334442`, schema version `4`) in both normal and `test-support` builds. `store/actor.rs` contains the command enum and actor loop, `store/credentials.rs` handles credentials, `store/shutdown.rs` owns shutdown records, `store/operations.rs` owns durable `models.unload` operations, `store/allocations.rs` owns accelerator allocation and unload membership, and `store/unload_release.rs` owns atomic unload acceptance and release settlement. `store/preparation.rs` owns preparation operations, verified blob metadata, installation and readiness transactions. `store/reauthorization.rs` handles same-client native scope reauthorization and `store/ids.rs` contains ID and time helpers. The other files in `store/` own individual record families. |
+| `store` | The `Store` handle and its sole SQLite actor retain the authority lease. The actor owns all durable records. `store/preflight.rs` validates the effective committed SQLite image before a writable open. `store/schema.rs` initializes fresh Store v5 (`0x44334442`, schema version `5`) in both normal and `test-support` builds and records `baseline-v5` in `schema_migrations`. `store/actor.rs` contains the command enum and actor loop, `store/credentials.rs` handles credentials, `store/shutdown.rs` owns shutdown records, `store/operations.rs` owns durable `models.unload` operations, `store/allocations.rs` owns accelerator allocation and unload membership, and `store/unload_release.rs` owns atomic unload acceptance and release settlement. `store/preparation.rs` owns preparation operations, verified blob metadata, installation and readiness transactions. `store/reauthorization.rs` handles same-client native scope reauthorization and `store/ids.rs` contains ID and time helpers. The other files in `store/` own individual record families. |
 | `diagnostics` | Bounded startup diagnostics with fixed codes. No paths, request data or secrets. |
 | `domain` | Shared vocabulary below the store: `SubmissionError`, the enforced input-capture and publication storage limits, resource policy and reclamation arithmetic (`domain/resources.rs`), unload operation records (`domain/operations.rs`), preparation identities and readiness records (`domain/preparation.rs`), attempt observations and outcomes (`domain/attempt_observation.rs`, `domain/attempt_outcome.rs`), request canonicalization (`domain/equivalence.rs`), pure OBJ/GLB parsers (`domain/media.rs`), and adapter-platform vocabulary (`domain/adapter_platform.rs`: task shapes, output policies and validation findings). Depends on the standard library and `dissect3d-api`. The old paths (`submission::SubmissionError`, `inputs::policy`) re-export these items. |
 | `policy` | `CorePolicy`, the engine-wide bounds. |
@@ -99,9 +99,18 @@ HTTP handles, catalog check report types, and feature-gated fixture functions.
 Integration tests call those exports. Review their callers before changing
 an exported name or signature.
 
+[The migration runner](crates/engine/src/store/migrations.rs) executes a
+registered migration chain under the authority lease before readiness. It
+validates and durably publishes a backup that includes committed WAL data,
+then validates and commits the entire chain in one transaction. The shipping
+plan contains zero upgrade steps. The test-support Store driver uses synthetic
+v5-to-v6 and v6-to-v7 steps to exercise failure, retry, and restart.
+
 ### Earlier development stores
 
-If an earlier, foreign, malformed, or unsupported future store prevents startup
+Store v5 refuses development Store v4 and earlier without writing to the
+protected Store files. If a development, foreign, malformed, or unsupported
+future store prevents startup
 (`StoreIncompatible`), stop any active engine (`dissect3d engine stop`) and
 preserve the entire data root together as one unit, including SQLite sidecars
 (`-wal`, `-shm`, `-journal`), recovery images, inputs, results, and any prepared
