@@ -3,10 +3,10 @@
 use super::*;
 
 pub(super) struct SchemaDescriptor {
-    application: i64,
-    version: i64,
-    history: &'static [(i64, &'static str)],
-    layout: fn(&Transaction<'_>) -> Result<(), CoreError>,
+    pub(super) application: i64,
+    pub(super) version: i64,
+    pub(super) history: &'static [(i64, &'static str)],
+    pub(super) layout: fn(&Transaction<'_>) -> Result<(), CoreError>,
 }
 
 pub(super) const BASELINE: SchemaDescriptor = SchemaDescriptor {

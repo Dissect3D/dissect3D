@@ -155,6 +155,7 @@ mod ids;
 mod image;
 #[cfg(test)]
 mod image_regressions;
+mod migrations;
 mod preflight;
 pub(crate) mod preparation;
 #[cfg(test)]
@@ -170,6 +171,8 @@ use actor::*;
 use credentials::*;
 pub(crate) use ids::random_id;
 use ids::*;
+#[cfg(feature = "test-support")]
+pub use migrations::probes::observe_migration;
 use schema::*;
 use shutdown::*;
 
@@ -270,6 +273,16 @@ impl Store {
         policy: &CorePolicy,
         shutdown: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
     ) -> Result<Self, CoreError> {
+        Self::start(root, lease, policy, shutdown, migrations::Plan::default())
+    }
+
+    fn start(
+        root: OwnedRoot,
+        lease: AuthorityLease,
+        policy: &CorePolicy,
+        shutdown: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
+        plan: migrations::Plan,
+    ) -> Result<Self, CoreError> {
         // Startup is acknowledged only after the database has been opened,
         // validated, and initialized; callers never receive a half-ready store.
         let (sender, receiver) = mpsc::sync_channel(policy.queue_capacity);
@@ -288,7 +301,10 @@ impl Store {
                 actor(
                     root,
                     actor_lease,
-                    policy,
+                    ActorConfig {
+                        policy,
+                        migrations: plan,
+                    },
                     receiver,
                     ready_tx,
                     shutdown,

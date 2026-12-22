@@ -163,7 +163,7 @@ fn cancel_transport_after_send_exits_19_with_job_id_and_before_send_exits_3() {
 }
 
 #[test]
-fn capacity_and_storage_rejections_map_to_exit_7_like_feat_03() {
+fn capacity_and_storage_rejections_map_to_exit_code_7() {
     let id = source_job_id();
     let sub_id = SubmissionId::parse("sub_11111111111111111111111111111111").unwrap();
     let key = IdempotencyKey::parse("retry-exact-key-1").unwrap();

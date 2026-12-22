@@ -17,7 +17,7 @@ pub const INPUTS_DELETE_GRANT: &str = "inputs.delete";
 pub const RESULTS_DELETE_KIND: &str = "results.delete";
 /// Operation kind for explicit captured-input deletion.
 pub const STORAGE_INPUTS_DELETE_KIND: &str = "storage.inputs.delete";
-/// Deferred `storage.retention.update` operation kind (rejected `503` until `FEAT-09b`).
+/// Reserved operation kind for retention updates. The engine currently returns HTTP 503.
 pub const STORAGE_RETENTION_UPDATE_KIND: &str = "storage.retention.update";
 
 /// Additive `EngineInfo.storage_lifecycle` capability block.

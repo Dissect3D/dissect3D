@@ -1,4 +1,4 @@
-//! Exercise Store invariants on disposable roots with the test-support actor.
+//! Exercise Store invariants and migration recovery on disposable data roots.
 
 use std::{env, path::PathBuf};
 
@@ -9,6 +9,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("missing root".into());
     }
     let root = PathBuf::from(args.next().ok_or("missing root")?);
+
+    if operation == "migrate" {
+        let result = migrate(&root, args)?;
+        println!("{result}");
+        return Ok(());
+    }
+
     let case = match args.next() {
         Some(flag) if flag == "--case" => Some(
             args.next()
@@ -34,4 +41,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))?;
     println!("{result}");
     Ok(())
+}
+
+fn migrate(
+    root: &std::path::Path,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--target-version")) {
+        return Err("missing target".into());
+    }
+    let target = args.next().ok_or("target")?;
+    let (fault, pause) = match args.next() {
+        Some(flag) if flag == "--fault" => (
+            Some(
+                args.next()
+                    .ok_or("fault")?
+                    .into_string()
+                    .map_err(|_| "fault")?,
+            ),
+            None,
+        ),
+        Some(flag) if flag == "--pause-after-first-write" => {
+            (None, Some(PathBuf::from(args.next().ok_or("pause")?)))
+        }
+        None => (None, None),
+        _ => return Err("invalid migration arguments".into()),
+    };
+    if args.next().is_some() {
+        return Err("extra arguments".into());
+    }
+    dissect3d_engine::observe_migration(root, target.to_str().ok_or("target")?, fault, pause)
 }

@@ -327,6 +327,16 @@ impl OwnedRoot {
             exhausted: false,
         })
     }
+
+    /// Limit the recovery writer to the size of the verified database snapshot.
+    pub fn begin_recovery_snapshot(
+        &self,
+        staged: &RelativePath,
+        length: u64,
+    ) -> Result<PrivateInputWriter, PlatformError> {
+        self.begin_bounded_input(staged, length)
+    }
+
     pub fn begin_input(
         &self,
         relative: &RelativePath,

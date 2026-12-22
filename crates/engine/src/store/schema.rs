@@ -1,4 +1,4 @@
-//! Open the database after preflight and initialize or reopen the first supported baseline, v5.
+//! Initialize a fresh Store or validate and upgrade an existing database before recovery.
 
 use super::*;
 
@@ -27,11 +27,20 @@ const INIT_STAGING_SIDECARS: [&str; 4] = [
 const MAX_FRESH_INIT_DB_BYTES: usize = 4 * 1024 * 1024;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+pub(super) fn open_with_plan(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    plan: &migrations::Plan,
+) -> Result<Connection, CoreError> {
+    open_database_inner(root, policy, plan, || Ok(()))
+}
+
+#[cfg(test)]
 pub(super) fn open_database(
     root: &OwnedRoot,
     policy: &CorePolicy,
 ) -> Result<Connection, CoreError> {
-    open_database_inner(root, policy, || Ok(()))
+    open_with_plan(root, policy, &migrations::Plan::default())
 }
 
 #[cfg(test)]
@@ -40,35 +49,50 @@ pub(super) fn open_database_with_init_hook(
     policy: &CorePolicy,
     after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<Connection, CoreError> {
-    open_database_inner(root, policy, after_wal_before_commit)
+    open_database_inner(
+        root,
+        policy,
+        &migrations::Plan::default(),
+        after_wal_before_commit,
+    )
 }
 
 fn open_database_inner(
     root: &OwnedRoot,
     policy: &CorePolicy,
+    plan: &migrations::Plan,
     after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<Connection, CoreError> {
-    use super::preflight::{PreflightStatus, verify_store_format};
+    use super::preflight::PreflightStatus;
 
-    let status = verify_store_format(root, APPLICATION_ID, SCHEMA_VERSION)?;
+    let status = preflight::inspect(root, plan)?;
     let database = RelativePath::parse(DATABASE_NAME).map_err(CoreError::Platform)?;
-    if status == PreflightStatus::Compatible {
-        remove_init_staging(root)?;
-        // The fixed path is inside the private root held under the authority lease.
-        // SQLite's standard VFS also rejects a final-component symlink.
-        let path = root.path_for_native_vfs(&database);
-        let mut connection = open_configured_connection(&path, policy)?;
-        let journal_mode: String = connection
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .map_err(|_| CoreError::StoreUnavailable)?;
-        if !journal_mode.eq_ignore_ascii_case("wal") {
+    if matches!(
+        status,
+        PreflightStatus::FreshMissing | PreflightStatus::FreshEmpty
+    ) {
+        if plan.target().version != SCHEMA_VERSION {
             return Err(CoreError::StoreIncompatible);
         }
-        initialize_schema(&mut connection)?;
-        verify_pragmas(&connection)?;
-        return Ok(connection);
+        return initialize_fresh_database(root, policy, &database, after_wal_before_commit);
     }
-    initialize_fresh_database(root, policy, &database, after_wal_before_commit)
+    remove_init_staging(root)?;
+    // The fixed path is inside the private root held under the authority lease.
+    // SQLite's standard VFS also rejects a final-component symlink.
+    let path = root.path_for_native_vfs(&database);
+    let mut connection = open_configured_connection(&path, policy)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(CoreError::StoreIncompatible);
+    }
+    if let PreflightStatus::Migratable { from } = status {
+        plan.migrate(&mut connection, root, from)?;
+    }
+    initialize_for(&mut connection, plan.target(), || Ok(()))?;
+    verify_pragmas(&connection)?;
+    Ok(connection)
 }
 
 fn open_configured_connection(path: &Path, policy: &CorePolicy) -> Result<Connection, CoreError> {
@@ -207,20 +231,24 @@ pub(super) fn initialize_schema_with_hook(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
-    let app_id: i64 = connection
-        .query_row("PRAGMA application_id", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    if app_id == APPLICATION_ID && version == SCHEMA_VERSION {
+    initialize_for(connection, &image::BASELINE, before_commit)
+}
+
+fn initialize_for(
+    connection: &mut Connection,
+    target: &image::SchemaDescriptor,
+    before_commit: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let app_id: i64 = sql(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
+    let version: i64 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if app_id == APPLICATION_ID && version == target.version {
         let _key = read_installation_key(connection)?;
         // Reconcile prior active sessions under the exclusive lease in the
         // same transaction that creates the new session.
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CoreError::StoreUnavailable)?;
-        super::image::validate_image(&transaction, &super::image::BASELINE)?;
+        image::validate_image(&transaction, target)?;
         super::stored_policy::validate(&transaction)?;
         transaction
             .execute(

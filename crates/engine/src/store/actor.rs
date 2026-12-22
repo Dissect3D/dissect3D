@@ -244,18 +244,24 @@ impl Command {
     }
 }
 
+pub(super) struct ActorConfig {
+    pub(super) policy: CorePolicy,
+    pub(super) migrations: migrations::Plan,
+}
+
 pub(super) fn actor(
     root: Arc<OwnedRoot>,
     // Keep the lease in this stack frame until after the SQLite connection has
     // closed; declaration/drop order alone is not used as the lifetime proof.
     _lease: Arc<AuthorityLease>,
-    policy: CorePolicy,
+    config: ActorConfig,
     receiver: Receiver<Command>,
     ready: SyncSender<Result<(), CoreError>>,
     shutdown: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
     stopping_flag: Arc<AtomicBool>,
 ) {
-    let mut connection = match open_database(&root, &policy) {
+    let policy = config.policy;
+    let mut connection = match open_with_plan(&root, &policy, &config.migrations) {
         Ok(connection) => connection,
         Err(error) => {
             let _ = ready.send(Err(error));
