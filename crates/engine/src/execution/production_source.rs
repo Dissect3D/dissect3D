@@ -402,7 +402,7 @@ impl AttemptSource for ProductionAttemptSource {
         let folder = attempt_folder(&record.attempt_id).map_err(|_| ())?;
         let scratch = member_path(&folder, "scratch")?;
         let mut required_features = selected.adapter.required_worker_features.clone();
-        for feature in ["cooperative_cancel", "release_outcome"] {
+        for feature in crate::worker_protocol::MANAGED_REQUIRED_FEATURES {
             if !required_features.iter().any(|required| required == feature) {
                 required_features.push(feature.into());
             }

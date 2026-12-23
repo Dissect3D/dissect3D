@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::support::digest;
+use crate::worker_protocol::MANAGED_REQUIRED_FEATURES;
 
 fn parse_entrypoint(value: &Value) -> Result<AdapterEntrypoint, CatalogError> {
     require_keys(value, &["module", "class"])?;
@@ -108,9 +109,10 @@ fn validate_support_inner(
     nonempty_text(&adapter["revision"], 128).ok_or(CatalogError::InvalidPackage)?;
     digest_value(&adapter["sha256"])?;
     ident(&adapter["interface_version"])?;
-    if !strings(&adapter["required_worker_features"])
+    if strings(&adapter["required_worker_features"])
         .ok_or(CatalogError::InvalidPackage)?
-        .is_empty()
+        .iter()
+        .any(|feature| !MANAGED_REQUIRED_FEATURES.contains(&feature.as_str()))
     {
         unresolved_paths.push("adapter.required_worker_features".to_owned());
     }

@@ -20,6 +20,7 @@ pub(crate) use message::{
 };
 
 pub(crate) const PROTOCOL_VERSION: &str = "d3d-worker/1";
+pub(crate) const MANAGED_REQUIRED_FEATURES: [&str; 2] = ["cooperative_cancel", "release_outcome"];
 /// Control frame bound, including its LF.
 pub(crate) const FRAME_BYTES_MAX: usize = 65_536;
 /// Decoded control frames waiting for the supervisor.
