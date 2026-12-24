@@ -35,6 +35,7 @@ pub(super) enum Command {
     #[cfg(all(test, feature = "test-support"))]
     FailNextStorageDeleteSettle(mpsc::SyncSender<Result<(), CoreError>>),
     Identity(mpsc::SyncSender<Result<StoreIdentity, CoreError>>),
+    HasActiveJobs(mpsc::SyncSender<Result<bool, CoreError>>),
     Enroll(
         VerifiedEnrollment,
         mpsc::SyncSender<Result<EnrollmentReceipt, CoreError>>,
@@ -200,6 +201,7 @@ impl Command {
         match self {
             // Read-only commands.
             Command::Identity(_)
+            | Command::HasActiveJobs(_)
             | Command::Authenticate(..)
             | Command::Snapshot(..)
             | Command::ShowOperation(..)
@@ -393,6 +395,17 @@ pub(super) fn actor(
             }
             Command::Identity(response) => {
                 let _ = response.send(read_identity(&connection));
+            }
+            Command::HasActiveJobs(response) => {
+                let active = connection
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM job_execution WHERE state IN ('queued','running','cancel_requested'))",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map(|exists| exists != 0)
+                    .map_err(|_| CoreError::StoreUnavailable);
+                let _ = response.send(active);
             }
             Command::Enroll(enrollment, response) => {
                 let result = if stopping {

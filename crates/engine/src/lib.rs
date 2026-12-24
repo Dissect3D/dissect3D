@@ -6,6 +6,7 @@
 
 mod bootstrap;
 mod credentials;
+mod deployment;
 mod diagnostics;
 mod domain;
 #[expect(
@@ -30,6 +31,7 @@ mod preparation;
 )]
 mod publication;
 mod queued_admission;
+mod release_check;
 mod resources;
 mod startup;
 mod storage_lifecycle;
@@ -53,6 +55,7 @@ mod worker_protocol;
 
 pub use bootstrap::{BootstrapServeError, serve_bootstrap_once};
 pub use credentials::{AuthContext, VerifiedEnrollment};
+pub use deployment::{DeploymentVerifyError, verify_deployment};
 #[cfg(feature = "test-support")]
 pub use execution::boundary_probe::observe_execution_boundary;
 #[cfg(feature = "test-support")]

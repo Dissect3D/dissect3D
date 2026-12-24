@@ -2,14 +2,27 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // A probe child queries the driver and exits before any runtime exists.
+    // Handle probe and offline identity/deployment flags before creating a Tokio runtime.
     let mut args = std::env::args_os().skip(1);
-    if args
-        .next()
-        .is_some_and(|flag| flag == dissect3d_engine::INTERNAL_DEVICE_PROBE_FLAG)
+    if let Some(flag) = args.next()
         && args.next().is_none()
     {
-        return dissect3d_engine::run_internal_device_probe();
+        if flag == dissect3d_engine::INTERNAL_DEVICE_PROBE_FLAG {
+            return dissect3d_engine::run_internal_device_probe();
+        }
+        if flag == "--version" {
+            println!("dissect3d-engine {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        if flag == "--verify-deployment" {
+            return match dissect3d_engine::verify_deployment() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("deployment verification failed: {}", error.safe_code());
+                    ExitCode::FAILURE
+                }
+            };
+        }
     }
     serve()
 }
@@ -22,7 +35,9 @@ async fn serve() -> ExitCode {
         return ExitCode::from(2);
     };
     if flag == "--help" {
-        println!("Usage: dissect3d-engine --data-root ABSOLUTE_PATH");
+        println!(
+            "Usage: dissect3d-engine [--version | --verify-deployment | --data-root ABSOLUTE_PATH]"
+        );
         return ExitCode::SUCCESS;
     }
     if flag != "--data-root" {

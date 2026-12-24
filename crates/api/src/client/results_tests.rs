@@ -31,6 +31,8 @@ fn base_info(
         attempt_observations: None,
         preparation: None,
         storage_lifecycle: None,
+        has_active_jobs: None,
+        update_status: None,
     }
 }
 

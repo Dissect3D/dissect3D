@@ -31,7 +31,8 @@ pub(super) fn start(
         });
     }
     let binary = engine_binary(config).ok_or_else(unconfigured)?;
-    let _launched = launch_engine(&binary, &root).map_err(|error| CommandError {
+    let no_update_check = crate::commands::updates::should_disable_engine_update_check(config_path);
+    let _launched = launch_engine_with_options(&binary, &root, no_update_check).map_err(|error| CommandError {
         category: "engine_start_failed",
         message: if error == dissect3d_platform::PlatformError::LaunchRestricted {
             "The launcher restricts independent engine lifetime; run the installed CLI directly outside its Job Object"

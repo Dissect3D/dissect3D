@@ -16,6 +16,7 @@ use dissect3d_platform::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const PROFILE_FILE: &str = "credential.json";
@@ -509,6 +510,11 @@ impl DiscoveredEngine {
             ),
             self.client_limits,
         )
+        .map(|client| {
+            client.with_info_observer(Arc::new(
+                crate::commands::version_warning::observe_engine_info,
+            ))
+        })
         .map_err(|_| ConnectionError::Invalid)
     }
 

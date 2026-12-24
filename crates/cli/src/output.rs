@@ -291,28 +291,42 @@ pub(crate) fn write_stderr_line(line: &str) {
 /// human failure to stderr. Return encoding and stream write failures so
 /// callers can report command-specific recovery information.
 pub(crate) fn render_checked(outcome: &CommandOutcome, json: bool) -> std::io::Result<()> {
+    use crate::commands::version_warning::{CLI_ENGINE_VERSION_MISMATCH, merge_warning};
     use std::io::Write;
+    let effective_warnings = merge_warning(&outcome.warnings);
+    let has_version_mismatch = effective_warnings
+        .iter()
+        .any(|warning| warning == CLI_ENGINE_VERSION_MISMATCH);
     if json {
-        let encoded = serde_json::to_string(outcome).map_err(std::io::Error::other)?;
+        let encoded = encode_json(outcome, &effective_warnings)?;
         writeln!(stream(StreamKind::Stdout), "{encoded}")
     } else if outcome.ok {
         writeln!(
             stream(StreamKind::Stdout),
             "{}",
             safe_terminal_text(&human_success(outcome))
-        )
+        )?;
+        if has_version_mismatch {
+            write_stderr_line(&format!("warning: {CLI_ENGINE_VERSION_MISMATCH}"));
+        }
+        Ok(())
     } else if outcome.error.is_some() {
         writeln!(
             stream(StreamKind::Stderr),
             "{}",
-            safe_terminal_text(&human_failure(outcome))
+            safe_terminal_text(&human_failure_with_warnings(outcome, &effective_warnings))
         )
     } else {
         Ok(())
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn human_failure(outcome: &CommandOutcome) -> String {
+    human_failure_with_warnings(outcome, &outcome.warnings)
+}
+
+fn human_failure_with_warnings(outcome: &CommandOutcome, warnings: &[String]) -> String {
     let mut lines = Vec::new();
     if let Some(error) = &outcome.error {
         lines.push(format!(
@@ -334,8 +348,7 @@ fn human_failure(outcome: &CommandOutcome) -> String {
         lines.push(human_data(data));
     }
     lines.extend(
-        outcome
-            .warnings
+        warnings
             .iter()
             .map(|warning| format!("warning: {}", escape_terminal_field(warning))),
     );
@@ -343,6 +356,7 @@ fn human_failure(outcome: &CommandOutcome) -> String {
 }
 
 fn human_success(outcome: &CommandOutcome) -> String {
+    use crate::commands::version_warning::CLI_ENGINE_VERSION_MISMATCH;
     let mut lines = Vec::new();
     if let Some(summary) = &outcome.human_summary {
         lines.push(summary.clone());
@@ -380,6 +394,7 @@ fn human_success(outcome: &CommandOutcome) -> String {
         outcome
             .warnings
             .iter()
+            .filter(|warning| warning.as_str() != CLI_ENGINE_VERSION_MISMATCH)
             .map(|warning| format!("warning: {}", escape_terminal_field(warning))),
     );
     lines.join("\n")
@@ -686,3 +701,81 @@ mod tests;
 #[cfg(test)]
 #[path = "resource_probe_output_regressions.rs"]
 mod resource_probe_output_regressions;
+
+fn encode_json(outcome: &CommandOutcome, effective_warnings: &[String]) -> std::io::Result<String> {
+    let encoded = if effective_warnings.len() == outcome.warnings.len() {
+        serde_json::to_string(outcome).map_err(std::io::Error::other)?
+    } else {
+        #[derive(Serialize)]
+        struct RenderedOutcome<'a> {
+            cli_output_version: &'static str,
+            command: &'a str,
+            ok: bool,
+            accepted: &'a Option<serde_json::Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            operation_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            job_id: &'a Option<String>,
+            data: &'a Option<OutputData>,
+            warnings: &'a [String],
+            error: &'a Option<ErrorInfo>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            observation: &'a Option<ObservationMetadata>,
+        }
+        let rendered = RenderedOutcome {
+            cli_output_version: outcome.cli_output_version,
+            command: &outcome.command,
+            ok: outcome.ok,
+            accepted: &outcome.accepted,
+            operation_id: &outcome.operation_id,
+            job_id: &outcome.job_id,
+            data: &outcome.data,
+            warnings: effective_warnings,
+            error: &outcome.error,
+            observation: &outcome.observation,
+        };
+        serde_json::to_string(&rendered).map_err(std::io::Error::other)?
+    };
+    Ok(escape_json_controls(encoded))
+}
+
+// RawValue bypasses serde's string formatter. Process the complete encoded envelope
+// so raw snapshots and ordinary fields follow the same wire rule. Consume escape
+// pairs together to distinguish a newline from a literal backslash followed by n.
+fn escape_json_controls(encoded: String) -> String {
+    use std::fmt::Write;
+    let mut result = String::new();
+    let mut start = 0;
+    let mut chars = encoded.char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        let (code, end) = match ch {
+            '\\' => {
+                let code = match chars.next() {
+                    Some((_, 'b')) => 8,
+                    Some((_, 'f')) => 12,
+                    Some((_, 'n')) => 10,
+                    Some((_, 'r')) => 13,
+                    Some((_, 't')) => 9,
+                    _ => continue,
+                };
+                (code, offset + 2)
+            }
+            '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                (ch as u32, offset + ch.len_utf8())
+            }
+            _ => continue,
+        };
+        result.push_str(&encoded[start..offset]);
+        let _ = write!(result, "\\u{code:04X}");
+        start = end;
+    }
+    if start == 0 {
+        return encoded;
+    }
+    result.push_str(&encoded[start..]);
+    result
+}
+
+#[cfg(test)]
+#[path = "output_json_regressions.rs"]
+mod output_json_regressions;

@@ -317,7 +317,7 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 
 /// Independent of `build.rs`: the closure lists exactly every file of the
-/// workspace crates the worker links (engine, api, platform, connection) plus
+/// workspace crates the worker links (engine, api, platform, connection, release-metadata) plus
 /// the workspace manifest, lockfile and toolchain file, each with its current
 /// digest, then the rustc release, target, profile, features and rustflags.
 #[test]
@@ -327,7 +327,13 @@ fn the_recorded_closure_is_every_file_the_worker_is_built_from() {
         .and_then(Path::parent)
         .unwrap();
     let mut files = Vec::new();
-    for name in ["engine", "api", "platform", "connection"] {
+    for name in [
+        "engine",
+        "api",
+        "platform",
+        "connection",
+        "release-metadata",
+    ] {
         walk(&workspace.join("crates").join(name), &mut files);
     }
     for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {

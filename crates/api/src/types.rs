@@ -139,6 +139,39 @@ pub struct EngineInfo {
     /// Optional storage-lifecycle deletion capability, absent on older engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_lifecycle: Option<crate::StorageLifecycleCapability>,
+    /// Whether any client has a queued, running, or cancellation-requested job.
+    /// An absent field means the engine did not report activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_active_jobs: Option<bool>,
+    /// An absent status is distinct from [`UpdateCheckState::Unchecked`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<UpdateStatus>,
+}
+
+/// State of the engine's most recent release check, including why checks are disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCheckState {
+    DisabledDev,
+    DisabledOptOut,
+    Unchecked,
+    UpToDate,
+    UpdateAvailable,
+    UnavailableForPlatform,
+    CheckFailed,
+}
+
+/// Release information returned by `GET /v1/info` without contacting the release server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub check_state: UpdateCheckState,
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes_url: Option<String>,
 }
 
 pub const SUPPORTED_TASK_SHAPES: [&str; 4] = [

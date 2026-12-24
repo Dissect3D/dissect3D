@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -148,6 +149,8 @@ pub enum SubmissionClientError {
     },
 }
 
+type InfoObserver = Arc<dyn Fn(&EngineInfo) + Send + Sync>;
+
 /// Shared typed client. It owns no profile discovery or filesystem behavior.
 pub struct Client {
     http: reqwest::Client,
@@ -158,6 +161,7 @@ pub struct Client {
     client_id: ClientId,
     credential: SecretToken,
     limits: ClientLimits,
+    info_observer: Option<InfoObserver>,
 }
 
 impl Client {
@@ -223,7 +227,22 @@ impl Client {
             client_id: material.client_id,
             credential: material.credential,
             limits,
+            info_observer: None,
         })
+    }
+
+    /// Attach a read-only observer invoked whenever `info()` or
+    /// `execution_info()` receives a validated [`EngineInfo`] payload.
+    #[must_use]
+    pub fn with_info_observer(mut self, observer: Arc<dyn Fn(&EngineInfo) + Send + Sync>) -> Self {
+        self.info_observer = Some(observer);
+        self
+    }
+
+    pub(crate) fn notify_info_observer(&self, info: &EngineInfo) {
+        if let Some(observer) = &self.info_observer {
+            observer(info);
+        }
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {

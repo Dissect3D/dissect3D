@@ -90,6 +90,7 @@ fn create_request_routes_the_canary_only_in_the_sensitive_header() {
         client_id: ClientId::parse("cli_0123456789abcdef0123456789abcdef").unwrap(),
         credential: SecretToken::new(vec![0xa5; 32]).unwrap(),
         limits: ClientLimits::default(),
+        info_observer: None,
     };
     let canary = RedactedString::from("wire-credential-canary");
     let mut body: crate::PreparationOperationRequest = decode_json(

@@ -481,6 +481,12 @@ pub(crate) enum EngineCommand {
     Info,
     /// Stop the selected engine after the durable stop operation is available.
     Stop,
+    /// Check for a newer Dissect3D release without modifying the installation.
+    CheckUpdates {
+        /// Bypass the 24-hour cache and 15-minute failure backoff (never bypasses opt-out or -dev).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

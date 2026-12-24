@@ -15,6 +15,7 @@ impl Client {
         {
             return Err(ClientError::Incompatible);
         }
+        self.notify_info_observer(&info);
         Ok(info)
     }
 

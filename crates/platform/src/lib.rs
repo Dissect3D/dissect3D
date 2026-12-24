@@ -10,6 +10,7 @@ mod deployment_files;
 mod files;
 mod identity;
 mod input_files;
+mod install_paths;
 mod ipc;
 mod lease;
 #[cfg(feature = "native-test-hooks")]
@@ -44,6 +45,7 @@ pub use identity::{OwnerIdentity, current_owner_identity};
 pub use input_files::{
     DurableFile, OwnedFileBatch, OwnedInputScan, PrivateInputReader, PrivateInputWriter,
 };
+pub use install_paths::{canonical_bin_dir, canonical_install_root};
 pub use ipc::connect as connect_bootstrap;
 pub use ipc::{BootstrapEndpoint, BootstrapListener, MAX_BOOTSTRAP_FRAME_BYTES, PeerChannel};
 pub use lease::AuthorityLease;
@@ -55,7 +57,7 @@ pub use probe::{
 pub use process::{
     AdapterWorkerCensus, AdapterWorkerSelector, CensusCounts, MANAGED_HOST_BOOTSTRAP,
     ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,
-    launch_engine, process_matches, wait_for_process_exit,
+    launch_engine, launch_engine_with_options, process_matches, wait_for_process_exit,
 };
 pub use root::{OwnedRoot, PlatformError, RootPurpose};
 pub use worker::{

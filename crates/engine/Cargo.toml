@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 dissect3d-api = { path = "../api" }
 dissect3d-platform = { path = "../platform" }
+dissect3d-release-metadata = { path = "../release-metadata" }
 dissect3d-connection = { path = "../connection", optional = true }
 base64 = "=0.22.1"
 getrandom = "=0.4.3"

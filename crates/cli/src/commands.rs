@@ -12,6 +12,8 @@ pub(crate) mod preparation;
 pub(crate) mod results;
 pub(crate) mod storage_delete;
 pub(crate) mod submission;
+pub(crate) mod updates;
+pub(crate) mod version_warning;
 
 use crate::args::{AuthCommand, EngineCommand};
 use crate::config::ConfigFile;
@@ -19,7 +21,9 @@ use crate::connection::{
     ConnectionError, PendingStop, Profile, ProfileCredential, connection_binding,
 };
 use dissect3d_api::{ClientId, ClientLimits, EnrollmentId, IdempotencyKey};
-use dissect3d_platform::{ProcessIdentity, ProcessWatcher, launch_engine, process_matches};
+use dissect3d_platform::{
+    ProcessIdentity, ProcessWatcher, launch_engine_with_options, process_matches,
+};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -244,6 +248,7 @@ pub(crate) fn engine(
             Duration::from_millis(stop_timeout_ms),
             client_limits,
         ),
+        EngineCommand::CheckUpdates { force } => updates::check_updates(config_path, force),
     }
 }
 
@@ -530,18 +535,46 @@ fn data_root(config: &ConfigFile, config_path: &Path) -> Option<PathBuf> {
     Some(root)
 }
 
+const ENGINE_BINARY_NAME: &str = if cfg!(windows) {
+    "dissect3d-engine.exe"
+} else {
+    "dissect3d-engine"
+};
+
 fn engine_binary(config: &ConfigFile) -> Option<PathBuf> {
-    if let Some(binary) = config.connection_value("engine_binary") {
+    let current = std::env::current_exe().ok();
+    let canonical_bin = dissect3d_platform::canonical_bin_dir().ok();
+    resolve_engine_binary(
+        config.connection_value("engine_binary"),
+        current.as_deref(),
+        canonical_bin.as_deref(),
+    )
+}
+
+fn resolve_engine_binary(
+    configured: Option<&str>,
+    current_exe: Option<&Path>,
+    canonical_bin: Option<&Path>,
+) -> Option<PathBuf> {
+    // Never start a different engine when the configured path is invalid.
+    if let Some(binary) = configured {
         let path = PathBuf::from(binary);
         return (path.is_absolute() && path.is_file()).then_some(path);
     }
-    let current = std::env::current_exe().ok()?;
-    let candidate = current.parent()?.join(if cfg!(windows) {
-        "dissect3d-engine.exe"
-    } else {
-        "dissect3d-engine"
-    });
-    candidate.is_file().then_some(candidate)
+
+    // Resolve symlinks so a launcher can find the engine installed beside the CLI.
+    if let Some(exe) = current_exe {
+        let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        if let Some(parent) = resolved.parent() {
+            let sibling = parent.join(ENGINE_BINARY_NAME);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    let canonical = canonical_bin?.join(ENGINE_BINARY_NAME);
+    canonical.is_file().then_some(canonical)
 }
 
 #[expect(
@@ -744,6 +777,75 @@ fn api_error(error: dissect3d_api::ClientError) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_engine_binary_follows_explicit_then_sibling_then_canonical_precedence() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let explicit_dir = root.path().join("explicit");
+        let sibling_dir = root.path().join("sibling");
+        let canonical_dir = root.path().join("canonical");
+        std::fs::create_dir_all(&explicit_dir).expect("create explicit dir");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling dir");
+        std::fs::create_dir_all(&canonical_dir).expect("create canonical dir");
+
+        let explicit_engine = explicit_dir.join(ENGINE_BINARY_NAME);
+        let sibling_cli = sibling_dir.join(if cfg!(windows) {
+            "dissect3d.exe"
+        } else {
+            "dissect3d"
+        });
+        let sibling_engine = sibling_dir.join(ENGINE_BINARY_NAME);
+        let canonical_engine = canonical_dir.join(ENGINE_BINARY_NAME);
+        std::fs::write(&explicit_engine, b"explicit").expect("write explicit");
+        std::fs::write(&sibling_cli, b"cli").expect("write cli");
+        std::fs::write(&sibling_engine, b"sibling").expect("write sibling");
+        std::fs::write(&canonical_engine, b"canonical").expect("write canonical");
+
+        // An explicit path takes precedence over both installed copies.
+        assert_eq!(
+            resolve_engine_binary(
+                Some(explicit_engine.to_str().expect("utf8")),
+                Some(&sibling_cli),
+                Some(&canonical_dir),
+            ),
+            Some(explicit_engine.clone())
+        );
+
+        // Invalid configuration must not silently select an installed copy.
+        let missing_explicit = explicit_dir.join("missing-engine");
+        assert_eq!(
+            resolve_engine_binary(
+                Some(missing_explicit.to_str().expect("utf8")),
+                Some(&sibling_cli),
+                Some(&canonical_dir),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_engine_binary(
+                Some("relative/dissect3d-engine"),
+                Some(&sibling_cli),
+                Some(&canonical_dir),
+            ),
+            None
+        );
+
+        // Prefer the engine installed beside the CLI.
+        let resolved_sibling =
+            resolve_engine_binary(None, Some(&sibling_cli), Some(&canonical_dir))
+                .expect("sibling resolves");
+        assert_eq!(
+            std::fs::canonicalize(&resolved_sibling).expect("canonicalize resolved"),
+            std::fs::canonicalize(&sibling_engine).expect("canonicalize sibling")
+        );
+
+        // Fall back to the per-user installation directory.
+        std::fs::remove_file(&sibling_engine).expect("remove sibling");
+        assert_eq!(
+            resolve_engine_binary(None, Some(&sibling_cli), Some(&canonical_dir)),
+            Some(canonical_engine)
+        );
+    }
 
     #[test]
     fn repeated_opt_in_reaches_connection_without_replacing_its_pending_identity() {

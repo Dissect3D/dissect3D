@@ -344,6 +344,14 @@ pub fn current_process_identity() -> Result<ProcessIdentity, PlatformError> {
 
 /// Launch one explicitly selected engine binary without inheriting terminal I/O.
 pub fn launch_engine(binary: &Path, data_root: &Path) -> Result<ProcessIdentity, PlatformError> {
+    launch_engine_with_options(binary, data_root, false)
+}
+
+pub fn launch_engine_with_options(
+    binary: &Path,
+    data_root: &Path,
+    no_update_check: bool,
+) -> Result<ProcessIdentity, PlatformError> {
     if !binary.is_absolute() || !data_root.is_absolute() || !binary.is_file() {
         return Err(PlatformError::InvalidPath);
     }
@@ -362,6 +370,9 @@ pub fn launch_engine(binary: &Path, data_root: &Path) -> Result<ProcessIdentity,
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
+    }
+    if no_update_check {
+        command.env("DISSECT3D_NO_UPDATE_CHECK", "1");
     }
     #[cfg(unix)]
     {

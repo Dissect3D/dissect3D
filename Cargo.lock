@@ -457,13 +457,17 @@ dependencies = [
  "dissect3d-api",
  "dissect3d-connection",
  "dissect3d-platform",
+ "dissect3d-release-metadata",
  "getrandom 0.4.3",
+ "rcgen",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 
@@ -489,6 +493,7 @@ dependencies = [
  "dissect3d-api",
  "dissect3d-connection",
  "dissect3d-platform",
+ "dissect3d-release-metadata",
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
@@ -523,6 +528,15 @@ dependencies = [
  "sha2",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dissect3d-release-metadata"
+version = "0.1.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

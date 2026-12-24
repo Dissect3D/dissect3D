@@ -505,6 +505,19 @@ async fn info(
     if info.resources.is_none() {
         info.resource_probe_status = Some(dissect3d_api::ResourceProbeStatus::Pending);
     }
+    let store = state.store.clone();
+    let has_active_jobs = match tokio::task::spawn_blocking(move || store.has_active_jobs()).await {
+        Ok(Ok(active)) => active,
+        Ok(Err(_)) | Err(_) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::StoreUnavailable,
+                true,
+            );
+        }
+    };
+    info.has_active_jobs = Some(has_active_jobs);
+    info.update_status = Some(state.release_check.status());
     if state.execution.is_some() {
         // Submission-only clients refuse an engine that dispatches jobs.
         if let Some(submission) = info.submission.as_mut() {

@@ -7,8 +7,21 @@ mod guardian_macos;
 #[cfg(target_os = "macos")]
 #[path = "../worker/spawn_macos.rs"]
 mod spawn_macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn maybe_print_version() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--version") && args.next().is_none() {
+        println!("dissect3d-worker-guardian {}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn main() {
+    if maybe_print_version() {
+        return;
+    }
     guardian_macos::main();
 }
 #[cfg(target_os = "linux")]
@@ -16,6 +29,9 @@ fn main() {
 mod exec_linux;
 #[cfg(target_os = "linux")]
 fn main() {
+    if maybe_print_version() {
+        return;
+    }
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};

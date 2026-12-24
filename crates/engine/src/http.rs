@@ -60,6 +60,7 @@ pub struct HttpServer {
     job_recovery_state: Arc<crate::jobs::JobsService>,
     storage_lifecycle: Arc<crate::storage_lifecycle::StorageLifecycleService>,
     preparation: Arc<crate::preparation::PreparationService>,
+    release_check: Arc<crate::release_check::ReleaseChecker>,
     #[cfg(test)]
     result_read_slots: Arc<Semaphore>,
 }
@@ -90,6 +91,8 @@ struct ServiceState {
     preparation: Arc<crate::preparation::PreparationService>,
     /// Explicit result and captured-input deletion service and recovery drain.
     storage_lifecycle: Arc<crate::storage_lifecycle::StorageLifecycleService>,
+    /// Non-blocking release update status reader.
+    release_check: Arc<crate::release_check::ReleaseChecker>,
     discovery_reads: Arc<Semaphore>,
 }
 
@@ -435,6 +438,10 @@ impl HttpServer {
             store.clone(),
             diagnostic_root.clone(),
         ));
+        let release_check = crate::release_check::ReleaseChecker::new(
+            diagnostic_root.clone(),
+            crate::release_check::ReleaseCheckConfig::production(),
+        );
         let state = Arc::new(ServiceState {
             #[cfg(test)]
             test_hooks: crate::submission::test_support::for_root(root.path()),
@@ -454,6 +461,7 @@ impl HttpServer {
             unload,
             preparation,
             storage_lifecycle: storage_lifecycle.clone(),
+            release_check: release_check.clone(),
             discovery_reads: Arc::new(Semaphore::new(8)),
         });
         let recovery_state = state.inputs.clone();
@@ -474,6 +482,7 @@ impl HttpServer {
             job_recovery_state,
             storage_lifecycle,
             preparation,
+            release_check,
             #[cfg(test)]
             result_read_slots,
         })
@@ -557,6 +566,9 @@ impl HttpServer {
                 .clone()
                 .run_recovery(storage_recovery_shutdown),
         );
+        let (release_stop, release_shutdown) = oneshot::channel::<()>();
+        let release_task =
+            tokio::spawn(self.release_check.clone().run_background(release_shutdown));
         let acceptor = TlsAcceptor::from(self.tls);
         let request_timeout = self.request_timeout;
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -620,17 +632,15 @@ impl HttpServer {
                 }
             });
         };
-        // Close storage-deletion admission at the moment shutdown starts, not
-        // after connection draining. The shared deadline is the same monotonic
-        // `Instant` the coordinator received from the Store actor.
+        // Close admission before awaiting any background task. All services
+        // share the shutdown deadline established by the Store.
         self.storage_lifecycle.begin_shutdown(drain_deadline);
         let _ = storage_recovery_stop.send(drain_deadline);
         self.preparation.begin_shutdown(drain_deadline);
-        // Accepted requests share the intent deadline; no new stage receives
-        // a fresh grace period after slow headers or bodies consume the budget.
-        // Idle
-        // keep-alive connections are disabled, and a final deadline bounds
-        // the process lifetime if a peer stalls at the TLS or HTTP boundary.
+        let _ = release_stop.send(());
+        let _ = tokio::time::timeout(Duration::from_millis(250), release_task).await;
+
+        // Slow headers or bodies consume the same budget as connection draining.
         while !connections.is_empty() {
             tokio::select! {
                 _ = tokio::time::sleep_until(drain_deadline.into()) => {
@@ -840,6 +850,8 @@ async fn engine_info(
         attempt_observations: Some(dissect3d_api::AttemptObservationsAdvertisement::current()),
         preparation: None,
         storage_lifecycle: None,
+        has_active_jobs: None,
+        update_status: None,
     }
 }
 

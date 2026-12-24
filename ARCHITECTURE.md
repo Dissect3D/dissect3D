@@ -29,7 +29,7 @@ CLI -- HTTPS/JSON --> HTTP handlers --> engine services --> Store
 
 ## Crates
 
-The workspace has five crates under `crates/`. Arrows show allowed project
+The workspace has six crates under `crates/`. Arrows show allowed project
 dependencies. Nothing depends on `dissect3d-engine` or `dissect3d-cli`.
 
 ```text
@@ -37,9 +37,9 @@ dissect3d-cli ──▶ dissect3d-connection ──▶ dissect3d-api
       │                    │
       │                    └──────────────▶ dissect3d-platform
       ├──▶ dissect3d-api (feature "client")
-      └──▶ dissect3d-platform
+      └──▶ dissect3d-platform, dissect3d-release-metadata
 
-dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
+dissect3d-engine ──▶ dissect3d-api, dissect3d-platform, dissect3d-release-metadata
                  ──▶ dissect3d-connection (only with feature "test-support")
 ```
 
@@ -48,6 +48,7 @@ dissect3d-engine ──▶ dissect3d-api, dissect3d-platform
 | `dissect3d-api` | `crates/api/` | Shared wire types, public error codes and strict JSON decoding. The optional `client` feature adds the HTTP client (`Client`) that the CLI and tests use. It has no project dependencies. |
 | `dissect3d-platform` | `crates/platform/` | Owns native handles and OS operations for files, authority leases, private bootstrap IPC, process lifetime, worker containment, console input and device probes. [`deployment_files`](crates/platform/src/deployment_files.rs) confines bounded reads beneath an opened deployment directory. The worker launcher holds a single-use start gate until the Store binds the launch. The macOS guardian retains a nonce-bound cleanup verdict for restart reconciliation. This crate builds the `dissect3d-worker-guardian` binary and has no project dependencies. |
 | `dissect3d-connection` | `crates/connection/` | Engine discovery validation, process identity checks and native readiness probes shared by the CLI and engine test hosts. |
+| `dissect3d-release-metadata` | [`crates/release-metadata/`](crates/release-metadata/src/lib.rs) | Validates release manifests and cache records, compares stable versions and formats upgrade guidance. The [CLI](crates/cli/src/commands/updates.rs) owns explicit checks and terminal hints. The [engine](crates/engine/src/release_check.rs) schedules background checks. |
 | `dissect3d-engine` | `crates/engine/` | The engine library and `dissect3d-engine` binary own authenticated HTTP routes, discovery, durable state, preparation, submission, worker supervision and result publication. |
 | `dissect3d-cli` | `crates/cli/` | The `dissect3d` client declares arguments in [`args.rs`](crates/cli/src/args.rs) and parses and dispatches them in [`lib.rs`](crates/cli/src/lib.rs). [`commands.rs`](crates/cli/src/commands.rs) and `commands/` orchestrate connected requests, polling, downloads and job control. Authorization lives in `connection/` and pending recovery records in `submissions.rs` and `submissions/`. The observation modules share polling, reconnect and signal handling across foreground run, jobs watch and jobs wait. Output code renders human and JSON command results. |
 

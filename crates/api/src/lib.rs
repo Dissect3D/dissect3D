@@ -83,5 +83,5 @@ pub use types::{
     InstanceId, MAX_DISCOVERY_BYTES, MAX_TRUST_ANCHOR_DER_BYTES, OperationId, OperationReceipt,
     OperationSnapshot, OperationState, OperationTarget, PlatformInfo, ProcessReference,
     RevocationReceipt, SecretToken, ShutdownOptions, ShutdownRequest, TimestampMs, TokenDigest,
-    ValidationError,
+    UpdateCheckState, UpdateStatus, ValidationError,
 };

@@ -10,7 +10,27 @@ mod qualification_admission;
 mod submissions;
 
 #[doc(hidden)]
+pub use commands::updates::UpdateCheckRuntime;
+#[doc(hidden)]
 pub use qualification_admission::run_qualification_admission;
+
+#[doc(hidden)]
+pub fn run_update_check_for_test(
+    config_path: &std::path::Path,
+    force: bool,
+    runtime: &UpdateCheckRuntime,
+) -> (i32, serde_json::Value) {
+    match commands::updates::check_updates_with_runtime(config_path, force, runtime) {
+        Ok(data) => (0, data),
+        Err(error) => (
+            error.exit_code,
+            serde_json::json!({
+                "category": error.category,
+                "message": error.message,
+            }),
+        ),
+    }
+}
 
 #[cfg(test)]
 mod output_fault_tests;
@@ -61,6 +81,8 @@ where
 /// or engine-connected command. Write the requested output and return the
 /// command's exit status, including usage and operational failures.
 pub fn run() -> i32 {
+    commands::version_warning::reset();
+    commands::updates::reset_observed_update();
     let raw_args = std::env::args_os().collect::<Vec<_>>();
     let explicit_json = raw_args.iter().any(|arg| arg == "--json");
     let environment = ConfigEnvironment::capture();
@@ -198,7 +220,9 @@ pub fn run() -> i32 {
         ..Default::default()
     };
 
-    match cli.command {
+    let hint_eligible = hint_eligible(cli.command.as_ref());
+
+    let exit_code = match cli.command {
         Some(Command::Config { command }) => {
             match run_config(command, &config, &preferences, &config_path) {
                 Ok(data) => {
@@ -220,6 +244,10 @@ pub fn run() -> i32 {
             }
         }
         Some(Command::Engine { command }) => {
+            let command_name = match &command {
+                args::EngineCommand::CheckUpdates { .. } => "engine check-updates",
+                _ => "engine",
+            };
             let show_summary = !json_output
                 && matches!(
                     command,
@@ -238,7 +266,7 @@ pub fn run() -> i32 {
             } else {
                 None
             };
-            run_connected_command_with_summary("engine", result, json_output, summary)
+            run_connected_command_with_summary(command_name, result, json_output, summary)
         }
         Some(Command::Auth { command }) => {
             let name = match &command {
@@ -726,7 +754,14 @@ pub fn run() -> i32 {
             render(&outcome, json_output);
             2
         }
-    }
+    };
+    commands::updates::maybe_emit_tty_hint(
+        &config_path,
+        json_output,
+        cli.non_interactive,
+        hint_eligible,
+    );
+    exit_code
 }
 
 fn preflight_command(
@@ -1065,17 +1100,52 @@ fn run_config(
     preferences: &config::EffectivePreferences,
     path: &std::path::Path,
 ) -> Result<serde_json::Value, ConfigProblem> {
+    let env_disabled = commands::updates::no_update_check_env_active();
     match command {
-        ConfigCommand::Show => Ok(serde_json::json!({
-            "effective": preferences.as_json(),
-            "connection": config.connection_json(),
-        })),
+        ConfigCommand::Show => {
+            let update_prefs = commands::updates::effective_update_preferences(path, env_disabled)?;
+            let mut effective = preferences.as_json();
+            if let Some(map) = effective.as_object_mut() {
+                for (key, value, source) in update_prefs {
+                    map.insert(
+                        key,
+                        serde_json::json!({
+                            "value": value,
+                            "source": source.as_str(),
+                        }),
+                    );
+                }
+            }
+            Ok(serde_json::json!({
+                "effective": effective,
+                "connection": config.connection_json(),
+            }))
+        }
         ConfigCommand::Get { key } => {
+            if commands::updates::is_update_preference_key(&key) {
+                let update_prefs =
+                    commands::updates::effective_update_preferences(path, env_disabled)?;
+                let (_, value, source) = update_prefs
+                    .into_iter()
+                    .find(|(k, _, _)| k == &key)
+                    .ok_or(ConfigProblem::UnknownKey)?;
+                return Ok(serde_json::json!({
+                    "key": key,
+                    "value": value,
+                    "source": source.as_str(),
+                }));
+            }
+            commands::updates::load_preferences(path)?;
             let (value, source) = config.get_value(&key, preferences)?;
             Ok(serde_json::json!({"key": key, "value": value, "source": source.as_str()}))
         }
         ConfigCommand::Set { key, value } => {
             let _lock = config::lock_mutation(path)?;
+            if commands::updates::is_update_preference_key(&key) {
+                let stored = commands::updates::set_update_preference(path, &key, &value)?;
+                return Ok(serde_json::json!({"key": key, "value": stored}));
+            }
+            commands::updates::load_preferences(path)?;
             let latest = ConfigFile::load(path, false, true)?;
             let updated = latest.with_override(&key, &value)?;
             updated.save(path)?;
@@ -1083,6 +1153,11 @@ fn run_config(
         }
         ConfigCommand::Unset { key } => {
             let _lock = config::lock_mutation(path)?;
+            if commands::updates::is_update_preference_key(&key) {
+                commands::updates::unset_update_preference(path, &key)?;
+                return Ok(serde_json::json!({"key": key, "removed": true}));
+            }
+            commands::updates::load_preferences(path)?;
             let latest = ConfigFile::load(path, false, false)?;
             let updated = latest.without_override(&key)?;
             updated.save(path)?;
@@ -1090,3 +1165,20 @@ fn run_config(
         }
     }
 }
+
+fn hint_eligible(command: Option<&Command>) -> bool {
+    match command {
+        Some(Command::Run(args)) => args.detach,
+        None
+        | Some(Command::Jobs {
+            command: JobsCommand::Watch { .. } | JobsCommand::Wait { .. },
+        })
+        | Some(Command::Engine {
+            command: args::EngineCommand::CheckUpdates { .. },
+        }) => false,
+        Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod hint_regressions;

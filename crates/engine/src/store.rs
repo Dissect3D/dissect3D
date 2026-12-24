@@ -460,6 +460,11 @@ impl Store {
         self.request(|response| Command::InputFileKnown(input_id, response))
     }
 
+    /// True if any client currently has a queued, running, or cancel_requested job.
+    pub(crate) fn has_active_jobs(&self) -> Result<bool, CoreError> {
+        self.request(Command::HasActiveJobs)
+    }
+
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn fail_next_job_commit(&self) -> Result<(), CoreError> {
         self.request(Command::FailNextJobCommit)

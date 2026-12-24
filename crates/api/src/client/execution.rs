@@ -40,6 +40,7 @@ impl Client {
                 return Err(ClientError::Rejected(ErrorCode::IncompatibleContract));
             }
         }
+        self.notify_info_observer(&info.core);
         Ok(info)
     }
 
