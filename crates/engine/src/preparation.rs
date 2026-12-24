@@ -6,6 +6,8 @@ mod coordinator;
 pub(crate) mod gate;
 mod host;
 mod hybrid_realizer;
+#[cfg(windows)]
+mod installed_readers;
 mod profile;
 mod realizer;
 pub(crate) mod recovery;

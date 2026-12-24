@@ -205,11 +205,15 @@ impl Coordinator {
                 .map_err(installed_member_error)
                 .map_err(VerifyFailure::asset)?;
         }
-        for file in &installed.runtime.files {
-            verify_installed_preparation_file(&self.root, file, cancelled)
-                .map_err(installed_member_error)
-                .map_err(VerifyFailure::runtime)?;
-        }
+        let files = &installed.runtime.files;
+        let check = |i: usize| verify_installed_preparation_file(&self.root, &files[i], cancelled);
+        #[cfg(windows)]
+        let verified = super::installed_readers::verify_members(files.len(), cancelled, check);
+        #[cfg(not(windows))]
+        let verified = (0..files.len()).try_for_each(check);
+        verified
+            .map_err(installed_member_error)
+            .map_err(VerifyFailure::runtime)?;
         verify_installed_preparation_membership(
             &self.root,
             &installed.path,
@@ -851,7 +855,7 @@ pub(super) fn settle(
             return Err(failure.code);
         }
         record.status = ReadinessStatus::Invalid;
-        record.freshness = ReadinessFreshness::Fresh;
+        record.freshness = failure.freshness();
         record.findings.push(failure.finding);
         record.invalidation_reasons.extend(failure.invalidation);
         Some(failure.code)
@@ -876,6 +880,14 @@ pub(super) struct VerifyFailure {
 }
 
 impl VerifyFailure {
+    fn freshness(&self) -> ReadinessFreshness {
+        if self.invalidation.is_some() {
+            ReadinessFreshness::Invalidated
+        } else {
+            ReadinessFreshness::Fresh
+        }
+    }
+
     pub(super) fn runtime(code: ErrorCode) -> Self {
         Self {
             code,
@@ -921,6 +933,10 @@ impl VerifyFailure {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "verification_freshness_tests.rs"]
+mod verification_freshness_tests;
 
 fn finding(code: &str, field: &str, guidance: &str) -> ObservationReason {
     ObservationReason {

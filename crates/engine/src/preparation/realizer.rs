@@ -117,12 +117,16 @@ const PARTCRAFTER_PRODUCTION_RUNTIME_ID: &str =
     "rtp_cca152dd077d09bcdf3dccc6ab3f9fec8ed5a499142ab7b2e1b856c4dacc66f9";
 const PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID: &str =
     "rtp_3efc13d284eacf0e89f1d8a13b84e762e17b727eab43c7855ff032954bcc78fb";
+const PARTCRAFTER_FP16_PRODUCTION_RUNTIME_ID: &str =
+    "rtp_a7728455fca5978ae355e8bc90794115ef8b86c7bc85db49ba26016029235d78";
 
 fn staging_probe_timeout(target: &ResolvedPreparationTarget, probe: &VerifyProbe) -> Duration {
     if cfg!(windows)
         && matches!(target, ResolvedPreparationTarget::Runtime { runtime_id }
             if matches!(runtime_id.as_str(),
-                PARTCRAFTER_PRODUCTION_RUNTIME_ID | PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID))
+                PARTCRAFTER_PRODUCTION_RUNTIME_ID
+                    | PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID
+                    | PARTCRAFTER_FP16_PRODUCTION_RUNTIME_ID))
         && matches!(probe, VerifyProbe::ImportModule { module } if module == "torch")
     {
         Duration::from_secs(120)
@@ -245,6 +249,10 @@ mod staging_probe_timeout_tests;
 #[cfg(test)]
 #[path = "staging_probe_timeout_successor_tests.rs"]
 mod staging_probe_timeout_successor_tests;
+
+#[cfg(test)]
+#[path = "staging_probe_timeout_fp16_tests.rs"]
+mod staging_probe_timeout_fp16_tests;
 
 /// The fixture has a flat component layout and a declared prebuilt launcher.
 /// Production archive formats, Python ABI and DLL layout are selected by the

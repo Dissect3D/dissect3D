@@ -219,3 +219,7 @@ pub(super) mod evidence_tests;
 #[cfg(test)]
 #[path = "profile_g02_tests.rs"]
 mod profile_g02_tests;
+
+#[cfg(test)]
+#[path = "receipt_only_tests.rs"]
+mod receipt_only_tests;
