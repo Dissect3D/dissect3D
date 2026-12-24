@@ -17,6 +17,7 @@ third-party notices in the retained source accompany this copy.
 | M5 | The valid-alpha branch in `src/utils/image_utils.py` is implemented over captured PNG bytes with area resize, histogram, foreground crop, white composite and padding. Invalid alpha is refused. |
 | M6 | The pipeline's decoder swallows all exceptions and the object CLI supplies dummy geometry. The adapter reports indexed failed slots, preserves typed infrastructure failures and exits cooperatively at step and decode boundaries. Its step callback keeps the live latents path and removes lookups of undefined scene embeddings. |
 | M7 | `src/models/autoencoders/autoencoder_kl_triposg.py` imports `torch_cluster.fps` at module scope. The maintained copy imports it only in the encoder. |
+| M8 | Upstream `scripts/inference_partcrafter.py:105` transfers the pipeline with an explicit dtype (inspected 2026-12-24). After loading FP16 weights, the adapter also converts the VAE's floating buffers to FP16 before device transfer. This keeps the nonpersistent frequencies in `src/models/embeddings.py` at the same precision as the decoder query projection. |
 | C-03 | At `src/pipelines/pipeline_partcrafter.py:319`, the upstream preimage calls `self.vae.set_flash_decoder()` unconditionally. The maintained copy guards that call. A fresh FP16 decoder retains its ordinary last-block processor across fixed-off calls. |
 
 The remaining module edits restrict imports to this package or to the

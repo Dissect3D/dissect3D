@@ -75,6 +75,8 @@ def load_pipeline(root, device, context):
         feature_extractor_dinov2=load(BitImageProcessor, "feature_extractor_dinov2"),
     )
     checkpoint(context)
+    # Checkpoint loading leaves the VAE's nonpersistent frequency buffer in FP32.
+    pipeline.vae.to(dtype=torch.float16)
     pipeline.to(device)
     pipeline.set_progress_bar_config(disable=True)
     return pipeline, lambda seed: torch.Generator(device=device).manual_seed(seed)
