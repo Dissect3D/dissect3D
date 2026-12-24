@@ -14,7 +14,7 @@ use crate::{
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use std::collections::VecDeque;
 
-const RESULT_CONTRACT: &str = "rp-0.1";
+use crate::RESULT_CONTRACT;
 const ARTIFACT_STREAM_CHUNK_BYTES: usize = 65_536;
 const X_CONTENT_SHA256: &str = "x-content-sha256";
 
@@ -502,7 +502,7 @@ fn has_unsupported_manifest_feature(bytes: &[u8]) -> bool {
     if header
         .manifest_version
         .as_deref()
-        .is_some_and(|version| version != "1.0")
+        .is_some_and(|version| version != crate::MANIFEST_VERSION)
     {
         return true;
     }

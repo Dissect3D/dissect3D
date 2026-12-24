@@ -306,7 +306,7 @@ class DownloadEvidenceTests(unittest.TestCase):
                         "materials": {"status": "none", "artifact_ids": []},
                         "provenance": {"resolved": resolved, "input_identities": [captured], "effective_seed": None,
                                        "preprocessing_path": "input-as-provided", "declared_cpu_fallbacks": [],
-                                       "intentional_modifications": [], "conformance_kit_version": "1.3",
+                                       "intentional_modifications": [], "conformance_kit_version": "1.4",
                                        "transformations": [], "reproducibility_limits": []},
                         "validation": {"validator_id": "dissect3d.part_set.validator", "validator_revision": "1",
                                        "policy": "part-set-declaration-v1", "geometry_valid": True,

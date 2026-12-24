@@ -257,7 +257,7 @@ pub(crate) fn execution_send_error(
                 ),
                 ErrorCode::NotPrepared => (
                     "not_prepared",
-                    "The selected model or runtime is not prepared",
+                    "Prepare the selected profile, or run models verify if it is already installed",
                     6,
                 ),
                 ErrorCode::CapacityExceeded | ErrorCode::Busy => (

@@ -24,7 +24,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub(super) struct PartSetValidationError {
+pub(crate) struct PartSetValidationError {
     pub(super) cause: PublicationError,
     pub(super) findings: ValidationFindings,
     #[cfg(feature = "test-support")]
@@ -68,7 +68,7 @@ fn finding(
 
 type ValidationResult<T> = Result<T, PartSetValidationError>;
 
-pub(super) struct ValidatedPartSet {
+pub(crate) struct ValidatedPartSet {
     pub(super) manifest: PartSetManifest,
     pub(super) artifacts: Vec<CapturedArtifact>,
 }
@@ -139,7 +139,7 @@ fn encode_manifest(manifest: &PartSetManifest) -> Result<ManifestBytes, Publicat
     }
     let sha256 = Sha256::digest(&bytes).into();
     Ok(ManifestBytes {
-        version: "1.0",
+        version: dissect3d_api::MANIFEST_VERSION,
         bytes,
         sha256,
     })
@@ -187,7 +187,7 @@ pub(super) fn validate_part_set(
         .chain(context.extra_required_features.iter().cloned())
         .collect();
     let manifest = PartSetManifest {
-        manifest_version: "1.0".into(),
+        manifest_version: dissect3d_api::MANIFEST_VERSION.into(),
         required_features,
         result_id: "res_00000000000000000000000000000000".into(),
         job_id: dispatch.job_id.clone(),

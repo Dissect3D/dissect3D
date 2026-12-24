@@ -59,7 +59,10 @@ impl PublicationCommit {
             && self.files.iter().all(|file| {
                 (generated_name(&file.object_name, "art_")
                     || generated_name(&file.object_name, "pub_"))
-                    && i64::try_from(file.byte_length).is_ok()
+                    && i64::try_from(file.byte_length).is_ok_and(|n| {
+                        super::stored_policy::file_length(n, file.role == FileRole::Manifest)
+                            .is_ok()
+                    })
             });
         if bounded {
             Ok(())
@@ -200,9 +203,23 @@ fn stored_files(tx: &Transaction<'_>, result_id: &str) -> Result<Vec<CommittedFi
                 "manifest" => FileRole::Manifest,
                 _ => return Err(CoreError::InvalidStore),
             },
-            byte_length: u64::try_from(byte_length).map_err(|_| CoreError::InvalidStore)?,
+            byte_length: super::stored_policy::file_length(byte_length, role == "manifest")?,
             sha256: sha256.try_into().map_err(|_| CoreError::InvalidStore)?,
         });
+    }
+    let charge: i64 = sql(tx.query_row(
+        "SELECT reserved_bytes FROM publication_allocations WHERE result_id=?1",
+        [result_id],
+        |r| r.get(0),
+    ))?;
+    let bytes = files
+        .iter()
+        .try_fold(0u64, |n, f| n.checked_add(f.byte_length))
+        .ok_or(CoreError::InvalidStore)?;
+    if bytes > crate::domain::publication_policy::PART_SET_ATTEMPT_BYTES_MAX
+        || u64::try_from(charge) != Ok(bytes)
+    {
+        return Err(CoreError::InvalidStore);
     }
     Ok(files)
 }

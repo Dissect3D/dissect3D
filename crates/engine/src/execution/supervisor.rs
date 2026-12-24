@@ -32,7 +32,7 @@ use crate::store::launch_identity::LaunchRecord;
 use crate::store::{CoreError, Store};
 use crate::worker_protocol::{
     Assignment, CancelReason, CandidateReport, DiagnosticCapture, DiagnosticCategory, FrameDecoder,
-    ProtocolViolation, decode_inbound,
+    ProtocolViolation, decode_for_attempt,
 };
 use dissect3d_platform::{CleanupFault, WorkerIdentity};
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,10 @@ pub(crate) trait WorkerLauncher: Send + 'static {
     type Reader: AsyncRead + Unpin + Send + 'static;
     type Writer: AsyncWrite + Unpin + Send + 'static;
     type Diagnostics: AsyncRead + Unpin + Send + 'static;
+    /// A managed installation check has its own bound before native launch.
+    fn installation_check_budget(&self) -> Option<Duration> {
+        None
+    }
     /// Dropping this future must revoke launch. Only a returned launcher
     /// may enter native process creation.
     fn preflight(self) -> impl Future<Output = Result<Self, ()>> + Send
@@ -407,7 +411,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                         // Exit or closed control before a final report.
                         Inbound::Eof | Inbound::ReadError => return Verdict::End(AttemptEnd::WorkerFailed),
                     };
-                    let observation = match decode_inbound(&frame)
+                    let observation = match decode_for_attempt(&frame, self.plan.publication_mode.candidate_policy())
                         .and_then(|frame| self.session.accept(frame))
                     {
                         Ok(observation) => observation,
@@ -498,7 +502,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                         return Verdict::End(AttemptEnd::WorkerFailed);
                     }
                 };
-                match decode_inbound(&frame).and_then(|frame| self.session.accept(frame)) {
+                match decode_for_attempt(&frame, self.plan.publication_mode.candidate_policy())
+                    .and_then(|frame| self.session.accept(frame))
+                {
                     Ok(Observation::Released) if !released => released = true,
                     Ok(Observation::ReleaseFailed) if !released => {
                         return Verdict::End(AttemptEnd::ReleaseNetworkDenied);
@@ -573,7 +579,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
             tokio::time::timeout_at(deadline, self.control.next()).await
         {
             // Termination follows regardless; stopping traffic stays bounded.
-            if let Ok(observation) = decode_inbound(&text).and_then(|f| self.session.accept(f))
+            if let Ok(observation) =
+                decode_for_attempt(&text, self.plan.publication_mode.candidate_policy())
+                    .and_then(|f| self.session.accept(f))
                 && wanted(&observation)
             {
                 return tokio::time::Instant::now() < deadline;
@@ -710,7 +718,9 @@ impl WorkerSupervisor {
             },
         };
         let launch_identity = identity.clone();
-        let launch_deadline = tokio::time::Instant::now() + limits.launch;
+        let start = tokio::time::Instant::now();
+        let installation_budget = launcher.installation_check_budget();
+        let preflight_deadline = start + installation_budget.unwrap_or(limits.launch);
         // Until preflight completes we alone own the launcher. Revoking it
         // establishes non-start even if an in-flight file read finishes late.
         let mut interrupt = stop.clone();
@@ -719,7 +729,7 @@ impl WorkerSupervisor {
             _ = interrupt.wait_for(|intent| *intent != StopIntent::Continue) => Err(()),
             _ = shutdown.started() => Err(()),
             () = sleep_until(dispatch.timing.deadline()) => Err(()),
-            () = tokio::time::sleep_until(launch_deadline) => Err(()),
+            () = tokio::time::sleep_until(preflight_deadline) => Err(()),
             result = launcher.preflight() => result,
         };
         let intent = *stop.borrow();
@@ -735,7 +745,7 @@ impl WorkerSupervisor {
         };
         let Some(launcher) = checked
             .ok()
-            .filter(|_| interrupted.is_none() && tokio::time::Instant::now() < launch_deadline)
+            .filter(|_| interrupted.is_none() && tokio::time::Instant::now() < preflight_deadline)
         else {
             return ended(
                 interrupted.unwrap_or_else(|| {
@@ -746,6 +756,18 @@ impl WorkerSupervisor {
                 &capture,
             );
         };
+        let launch_start = if installation_budget.is_some() {
+            tokio::time::Instant::now()
+        } else {
+            start
+        };
+        let launch_deadline = launch_start + limits.launch;
+        let launch_deadline = dispatch
+            .timing
+            .deadline()
+            .map_or(launch_deadline, |deadline| {
+                launch_deadline.min(tokio::time::Instant::from_std(deadline))
+            });
         let launch = tokio::task::spawn_blocking(move || {
             launcher.launch_before(&launch_identity, launch_deadline.into_std())
         });

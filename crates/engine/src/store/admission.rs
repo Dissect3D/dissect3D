@@ -14,6 +14,7 @@ impl From<CoreError> for SubmissionError {
         match error {
             CoreError::Unauthorized => ErrorCode::Unauthorized.into(),
             CoreError::NotFound => ErrorCode::InputUnavailable.into(),
+            CoreError::DataDeleted => ErrorCode::DataDeleted.into(),
             CoreError::Busy => ErrorCode::Busy.into(),
             CoreError::CapacityExceeded(limit) => Self {
                 code: ErrorCode::CapacityExceeded,
@@ -190,23 +191,60 @@ pub(super) fn input_identity(
     id: &InputId,
     now: i64,
 ) -> Result<InputIdentity> {
-    let row: Option<(String, i64, Vec<u8>)> = sql(connection
+    struct IdentityRow {
+        cleanup_state: String,
+        deleting_operation_id: Option<String>,
+        media_type: String,
+        length: i64,
+        digest: Vec<u8>,
+        expires_at_ms: i64,
+        retained: bool,
+    }
+    let row: Option<IdentityRow> = sql(connection
         .query_row(
-            "SELECT media_type,byte_length,sha256 FROM captured_inputs
-             WHERE input_id=?1 AND client_id=?2 AND cleanup_state='complete'
-               AND (expires_at_ms>?3 OR EXISTS(SELECT 1 FROM job_inputs
-                                               WHERE job_inputs.input_id=captured_inputs.input_id))",
-            rusqlite::params![id.as_str(), context.client_id.as_str(), now],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            "SELECT cleanup_state,deleting_operation_id,media_type,byte_length,sha256,expires_at_ms,
+                    EXISTS(SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)
+             FROM captured_inputs
+             WHERE input_id=?1 AND client_id=?2",
+            rusqlite::params![id.as_str(), context.client_id.as_str()],
+            |row| {
+                Ok(IdentityRow {
+                    cleanup_state: row.get(0)?,
+                    deleting_operation_id: row.get(1)?,
+                    media_type: row.get(2)?,
+                    length: row.get(3)?,
+                    digest: row.get(4)?,
+                    expires_at_ms: row.get(5)?,
+                    retained: row.get(6)?,
+                })
+            },
         )
         .optional())?;
-    let (media_type, length, digest) =
-        row.ok_or_else(|| SubmissionError::from(ErrorCode::InputUnavailable))?;
+    let Some(IdentityRow {
+        cleanup_state,
+        deleting_operation_id,
+        media_type,
+        length,
+        digest,
+        expires_at_ms,
+        retained,
+    }) = row
+    else {
+        return Err(SubmissionError::from(ErrorCode::InputUnavailable));
+    };
+    if cleanup_state == "deleted"
+        || (cleanup_state == "deleting" && deleting_operation_id.is_some())
+    {
+        return Err(SubmissionError::from(ErrorCode::DataDeleted));
+    }
+    if cleanup_state != "complete" || (expires_at_ms <= now && !retained) {
+        return Err(SubmissionError::from(ErrorCode::InputUnavailable));
+    }
     let digest: [u8; 32] = digest.try_into().map_err(|_| invalid_store())?;
     Ok(InputIdentity {
         input_id: id.clone(),
         media_type,
-        byte_length: u64::try_from(length).map_err(|_| invalid_store())?,
+        byte_length: super::stored_policy::input_length(length).ok_or(invalid_store())?,
         sha256: ContentDigest::parse(digest_hex(&digest)).map_err(|_| invalid_store())?,
     })
 }
@@ -243,8 +281,9 @@ pub(super) fn check_growth_capacity<'i>(
         return Err(CoreError::CapacityExceeded("submission_bindings_max").into());
     }
     let captured: i64 = sql(transaction.query_row(
-        "SELECT coalesce(sum(byte_length),0) FROM captured_inputs WHERE EXISTS
-         (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
+        "SELECT coalesce(sum(byte_length),0) FROM captured_inputs
+         WHERE cleanup_state<>'deleted'
+           AND EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)",
         [],
         |row| row.get(0),
     ))?;

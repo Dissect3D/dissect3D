@@ -32,8 +32,8 @@ pub(super) fn add_result_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
             attempt_id TEXT NOT NULL UNIQUE REFERENCES job_attempts(attempt_id),
             instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
             state TEXT NOT NULL
-                CHECK(state IN ('preparing','prepared','failed','published','reclaiming')),
-            reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes BETWEEN 1 AND 17180131328),
+                CHECK(state IN ('preparing','prepared','failed','published','reclaiming','deleting','deleted')),
+            reserved_bytes INTEGER NOT NULL CHECK(typeof(reserved_bytes)='integer' AND reserved_bytes>0),
             created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0),
             updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=created_at_ms),
             UNIQUE(result_id,job_id,attempt_id)
@@ -47,7 +47,7 @@ pub(super) fn add_result_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
             role TEXT NOT NULL CHECK(role IN ('manifest','artifact')),
             filename TEXT NOT NULL CHECK(length(filename) BETWEEN 1 AND 255),
             media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-            byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 268435456),
+            byte_length INTEGER NOT NULL CHECK(typeof(byte_length)='integer' AND byte_length>0),
             sha256 BLOB NOT NULL CHECK(length(sha256)=32),
             UNIQUE(result_id,filename COLLATE NOCASE)
          );
@@ -60,9 +60,13 @@ pub(super) fn add_result_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
             publication_sequence INTEGER NOT NULL UNIQUE CHECK(publication_sequence>=1),
             manifest_version TEXT NOT NULL CHECK(length(manifest_version) BETWEEN 1 AND 16),
             published_at_ms INTEGER NOT NULL CHECK(published_at_ms>=0),
+            deletion_state TEXT NOT NULL DEFAULT 'active'
+                CHECK(deletion_state IN ('active','deleting','deleted')),
+            deleted_at_ms INTEGER,
             FOREIGN KEY(result_id,job_id,attempt_id)
                 REFERENCES publication_allocations(result_id,job_id,attempt_id)
          );
+         CREATE INDEX results_pending_delete ON results(result_id) WHERE deletion_state='deleting';
          CREATE TABLE publication_sequence (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             value INTEGER NOT NULL CHECK(value>=0)

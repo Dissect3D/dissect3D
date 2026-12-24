@@ -24,6 +24,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub(crate) mod operation;
 pub(crate) mod reconnect;
 pub(crate) mod renderer;
 pub(crate) mod signals;

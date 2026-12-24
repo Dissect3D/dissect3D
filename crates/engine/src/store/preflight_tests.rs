@@ -75,7 +75,7 @@ fn snapshot(path: &Path) -> Snapshot {
 }
 
 fn check(root: &OwnedRoot) -> Result<PreflightStatus, CoreError> {
-    verify_store_format(root, V1_APP, V1)
+    verify_store_format_within(root, V1_APP, V1, MAX_PREFLIGHT_WAL_BYTES)
 }
 
 /// Run the check and prove it changed nothing in the root or its parent.

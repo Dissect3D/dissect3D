@@ -13,7 +13,7 @@ pub(super) fn recovery_page(
 ) -> Result<Vec<AllocationRecovery>, CoreError> {
     type Raw = (
         (String, String, Option<String>, String, String, String),
-        (Option<String>, Option<String>, Option<i64>),
+        (Option<String>, Option<String>, Option<i64>, Option<i64>),
         (
             String,
             Option<i64>,
@@ -27,7 +27,7 @@ pub(super) fn recovery_page(
         let mut statement = sql(db.prepare(
             "SELECT allocation_id,origin,attempt_id,device_id,memory_model,state,launch_nonce,
                     launch_identity_json,occupied_free_bytes,device_key,baseline_total_bytes,
-                    baseline_free_bytes,tracked_bytes,reason,profile_ref
+                    baseline_free_bytes,tracked_bytes,reason,profile_ref,occupied_total_bytes
              FROM accelerator_allocations
              WHERE state<>'released' AND allocation_id>?1 AND (?3 IS NULL OR allocation_id=?3)
              ORDER BY allocation_id LIMIT ?2",
@@ -35,7 +35,7 @@ pub(super) fn recovery_page(
         let rows = sql(statement.query_map(
             rusqlite::params![
                 after.map_or("", AllocationId::as_str),
-                limit as i64,
+                i64::try_from(limit).map_err(|_| CoreError::Conflict)?,
                 exact.map(AllocationId::as_str)
             ],
             |r| {
@@ -48,7 +48,7 @@ pub(super) fn recovery_page(
                         r.get(4)?,
                         r.get(5)?,
                     ),
-                    (r.get(6)?, r.get(7)?, r.get(8)?),
+                    (r.get(6)?, r.get(7)?, r.get(8)?, r.get(15)?),
                     (
                         r.get(9)?,
                         r.get(10)?,
@@ -66,12 +66,17 @@ pub(super) fn recovery_page(
         .map(
             |(
                 (id, origin, attempt, device, model, state),
-                (nonce, launch, occupied),
+                (nonce, launch, occupied, occupied_total),
                 (key, total, free, tracked, reason, profile_ref),
             )| {
                 let allocation_id = AllocationId::parse(&id).ok_or(CoreError::InvalidStore)?;
                 let grant =
                     stored_grant(&id, device.clone(), &key, &model, (total, free), tracked)?;
+                match (occupied_total, occupied) {
+                    (None, None) => (),
+                    (Some(t), Some(f)) if Some(t) == total && (0..=t).contains(&f) => (),
+                    _ => return Err(CoreError::InvalidStore),
+                }
                 let occupied_free = occupied
                     .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
                     .transpose()?;

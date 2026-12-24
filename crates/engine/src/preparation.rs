@@ -6,6 +6,8 @@ mod coordinator;
 pub(crate) mod gate;
 mod host;
 mod hybrid_realizer;
+#[cfg(windows)]
+mod installed_readers;
 mod profile;
 mod realizer;
 pub(crate) mod recovery;
@@ -42,14 +44,15 @@ pub(crate) const SUPPORTED_KINDS: [PreparationOperationKind; 4] = [
     PreparationOperationKind::RuntimesVerify,
 ];
 
-/// Reserved replacement, repair and removal kinds return `operation_unavailable`.
-pub(crate) const DEFERRED_KINDS: [&str; 6] = [
+/// Reserved replacement, repair, removal, and retention kinds return `operation_unavailable`.
+pub(crate) const DEFERRED_KINDS: [&str; 7] = [
     "models.update",
     "models.repair",
     "models.remove",
     "runtimes.update",
     "runtimes.repair",
     "runtimes.remove",
+    dissect3d_api::STORAGE_RETENTION_UPDATE_KIND,
 ];
 
 /// An upstream acquisition credential parsed at the HTTP edge. It lives in
@@ -235,7 +238,7 @@ impl PreparationService {
         {
             return Err(SubmitError::Forbidden);
         }
-        if request.api_version != "1.0" {
+        if request.api_version != dissect3d_api::API_VERSION {
             return Err(SubmitError::IncompatibleContract);
         }
         if !request.required_features.is_empty() {
@@ -347,7 +350,7 @@ impl PreparationService {
                     kind,
                     resolved.target,
                     consent,
-                    coordinator.admission_guard(&work)?,
+                    work.guard()?,
                 )? {
                     PreparationAcceptance::Receipt(receipt) => receipt,
                     PreparationAcceptance::AlreadyPrepared => {
@@ -452,9 +455,9 @@ impl PreparationService {
         )>,
         ErrorCode,
     > {
-        let Some(coordinator) = &self.coordinator else {
+        if self.coordinator.is_none() {
             return Ok(None);
-        };
+        }
         let Some(active) = self
             .store
             .query_active_readiness(target.clone(), self.catalog.revision.clone())
@@ -470,16 +473,7 @@ impl PreparationService {
             return Ok(None);
         }
         let (host, scope) = self.host.observation(&self.store);
-        if !coordinator
-            .current_invalidations(
-                &self.catalog,
-                &active.installation,
-                record,
-                host,
-                profile,
-                scope,
-            )
-            .is_empty()
+        if !verify::readiness_scope_invalidations(record, host, profile, scope.as_ref()).is_empty()
         {
             return Ok(None);
         }

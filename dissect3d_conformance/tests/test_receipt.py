@@ -38,8 +38,11 @@ class ReceiptTests(unittest.TestCase):
 
     def test_complete_connected_checks_match_the_rust_intake_fixture(self):
         args = (self.report, self.package, self.host, self.observed_at)
-        self.assertEqual(build_conformance_receipt(*args), self.wire)
-        self.assertEqual(encode_conformance_receipt(*args), self.wire_bytes)
+        self.assertEqual(build_conformance_receipt(*args),
+                         dict(self.wire, conformance_kit_version="1.4"))
+        expected = self.wire_bytes.replace(b'"conformance_kit_version":"1.3"',
+                                           b'"conformance_kit_version":"1.4"', 1)
+        self.assertEqual(encode_conformance_receipt(*args), expected)
 
     def test_refuses_fixture_scope_and_detached_reports(self):
         detached = checks.build_report({}, self.report.checks)
@@ -56,6 +59,7 @@ class ReceiptTests(unittest.TestCase):
             replace(self.report, checks=(*self.report.checks[:-1], failed)),
             replace(self.report, checks=(*self.report.checks[:-1], self.report.checks[0])),
             replace(self.report, conformance_kit_version="1.2"),
+            replace(self.report, conformance_kit_version="1.3"),
         )
         for report in alternatives:
             with self.subTest(report=report), self.assertRaises(ReceiptError):

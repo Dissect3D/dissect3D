@@ -10,7 +10,7 @@ import time
 
 from dissect3d_adapter_host.protocol import decode
 from . import KIT_VERSION, checks, wire_schema
-from .qualify import require
+from .qualify import execution_seconds, require
 from .receipt import ReceiptError
 from .target import _open_regular, _read_bounded, confined_path, sha256
 
@@ -58,8 +58,16 @@ class OrdinaryCli:
                 require(raw is not None and 0 < len(raw) <= MAX_FRAME_BYTES,
                         "ordinary CLI returned invalid or oversized output")
                 reply = decode(raw)
-                require(process.wait(timeout=_remaining(end, cap)) == 0 and reply["ok"] is True,
-                        f"ordinary CLI refused {' '.join(map(str, args[:2]))}")
+                status = process.wait(timeout=_remaining(end, cap))
+                if status != 0 or reply["ok"] is not True:
+                    # Never relay arbitrary error strings, arguments or profile paths.
+                    if args[:2] == ("models", "prepare"):
+                        error = reply.get("error") if isinstance(reply, dict) else None
+                        timeout = (status == 14 and isinstance(error, dict)
+                                   and error.get("category") == "observation_timeout")
+                        detail = ", observation_timeout" if timeout else ""
+                        raise ReceiptError(f"ordinary CLI refused models prepare (exit {status}{detail})")
+                    raise ReceiptError(f"ordinary CLI refused {' '.join(map(str, args[:2]))}")
                 return reply["data"]
             except (queue.Empty, subprocess.TimeoutExpired) as error:
                 raise ReceiptError("ordinary CLI did not respond within its deadline") from error
@@ -205,7 +213,7 @@ class AdmissionVectors:
             "runtime_ref": target.runtime_ref, "variant": target.variant,
             "inputs": {role: [{"input_id": input_id} for input_id in ids] for role, ids in inputs.items()},
             "parameters": parameters, "required_features": ["job_execution.we-0.1"],
-            "evaluation_consent": self.consent, "execution": {"timeout_ms": 120_000},
+            "evaluation_consent": self.consent, "execution": {"timeout_ms": execution_seconds(target) * 1000},
         })
         return self.request("POST", "/v1/jobs", body, "application/json")
 

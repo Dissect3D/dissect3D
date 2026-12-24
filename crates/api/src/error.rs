@@ -59,6 +59,8 @@ pub enum ErrorCode {
     AcquisitionPrerequisiteMissing,
     AlreadyPrepared,
     IntegrityCheckFailed,
+    /// Deletion refused while a referencing job, cleanup hold, pin, or active delete protects the target.
+    ReferenceProtected,
 }
 
 /// Bounded public error details. Fields contain categories, never source strings.

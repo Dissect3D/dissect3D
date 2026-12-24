@@ -58,8 +58,39 @@ pub(crate) struct PublicationLimits {
     pub(crate) published_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CandidatePolicy {
+    pub(crate) artifact_limit: std::num::NonZeroU16,
+}
+
+impl CandidatePolicy {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn new(limit: u16) -> Option<Self> {
+        Some(Self {
+            artifact_limit: std::num::NonZeroU16::new(limit)?,
+        })
+    }
+}
+
 impl PublicationLimitsMode {
-    pub(crate) fn limits(self) -> PublicationLimits {
+    pub(crate) fn candidate_policy(self) -> CandidatePolicy {
+        const fn checked(mode: PublicationLimitsMode) -> CandidatePolicy {
+            let limit = mode.limits().artifact_files;
+            assert!(limit <= u16::MAX as usize);
+            CandidatePolicy {
+                artifact_limit: match std::num::NonZeroU16::new(limit as u16) {
+                    Some(value) => value,
+                    None => panic!("publication requires a positive artifact limit"),
+                },
+            }
+        }
+        match self {
+            Self::Rp01 => const { checked(PublicationLimitsMode::Rp01) },
+            Self::PartSet10 => const { checked(PublicationLimitsMode::PartSet10) },
+        }
+    }
+
+    pub(crate) const fn limits(self) -> PublicationLimits {
         match self {
             Self::Rp01 => PublicationLimits {
                 file_bytes: ARTIFACT_BYTES_PER_ATTEMPT_MAX,

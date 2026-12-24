@@ -8,6 +8,7 @@ struct ExistingCredential {
     enrollment_id: String,
     digest: Vec<u8>,
     grant_policy: String,
+    client_kind: String,
     created_at_ms: i64,
     revoked_at_ms: Option<i64>,
 }
@@ -28,15 +29,40 @@ pub(super) fn enroll(
     {
         return Err(CoreError::Conflict);
     }
-    let existing:Option<ExistingCredential>=tx.query_row(
-        "SELECT client_id,enrollment_id,secret_digest,grant_policy,created_at_ms,revoked_at_ms FROM credentials WHERE enrollment_id=?1 OR client_id=?2 LIMIT 1",
-        rusqlite::params![enrollment.enrollment_id.as_str(),enrollment.client_id.as_str()],|row|Ok(ExistingCredential {client_id:row.get(0)?,enrollment_id:row.get(1)?,digest:row.get(2)?,grant_policy:row.get(3)?,created_at_ms:row.get(4)?,revoked_at_ms:row.get(5)?})).optional().map_err(|_|CoreError::StoreUnavailable)?;
+    let existing = tx
+        .query_row(
+            "SELECT client_id, enrollment_id, secret_digest, grant_policy,
+                    created_at_ms, revoked_at_ms, client_kind
+             FROM credentials
+             WHERE enrollment_id=?1 OR client_id=?2 LIMIT 1",
+            rusqlite::params![
+                enrollment.enrollment_id.as_str(),
+                enrollment.client_id.as_str(),
+            ],
+            |row| {
+                Ok(ExistingCredential {
+                    client_id: row.get(0)?,
+                    enrollment_id: row.get(1)?,
+                    digest: row.get(2)?,
+                    grant_policy: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                    revoked_at_ms: row.get(5)?,
+                    client_kind: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| CoreError::StoreUnavailable)?;
+
     // Execution enrollment uses the enrollment ID's disjoint namespace. A public
     // aut_ reauthorization can never impersonate an original enrollment policy.
     let enrollment_authority = enrollment.enrollment_id.as_str();
     let base_policy = enrollment.grant_policy.storage_policy();
     if let Some(existing) = existing {
         use subtle::ConstantTimeEq as _;
+        if existing.client_kind != "cli" {
+            return Err(CoreError::InvalidStore);
+        }
         let stored_policy =
             GrantPolicy::parse(&existing.grant_policy).ok_or(CoreError::InvalidStore)?;
         if existing.client_id != enrollment.client_id.as_str()
@@ -136,7 +162,8 @@ pub(super) fn authenticate(
     let identity = read_identity(&transaction)?;
     let credential: Option<(Vec<u8>, Option<i64>, String)> = transaction
         .query_row(
-            "SELECT secret_digest,revoked_at_ms,grant_policy FROM credentials WHERE client_id=?1",
+            "SELECT secret_digest, revoked_at_ms, grant_policy
+             FROM credentials WHERE client_id=?1 AND client_kind='cli'",
             [client_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -239,7 +266,7 @@ pub(super) fn revoke_self(
         .commit()
         .map_err(|_| CoreError::StoreUnavailable)?;
     Ok(RevocationReceipt {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         client_id: context.client_id,
         revoked: true,
         revoked_at_ms: TimestampMs::new(revoked_at_ms as u64)
@@ -268,7 +295,7 @@ pub(super) fn read_validated_grants(
 ) -> Result<Vec<String>, CoreError> {
     let policy: String = connection
         .query_row(
-            "SELECT grant_policy FROM credentials WHERE client_id=?1",
+            "SELECT grant_policy FROM credentials WHERE client_id=?1 AND client_kind='cli'",
             [client_id.as_str()],
             |row| row.get(0),
         )

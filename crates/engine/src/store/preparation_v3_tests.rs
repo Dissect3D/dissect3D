@@ -33,12 +33,12 @@ fn fresh_v3_keeps_one_private_installation_key_across_reopen() {
     let root = private_root(&parent);
     let policy = CorePolicy::default();
     let db = schema::open_database(&root, &policy).unwrap();
-    assert_eq!(version(&db), 3);
+    assert_eq!(version(&db), 5);
     let key = installation_key(&db);
     assert_eq!(key.len(), 32);
     drop(db);
     let reopened = schema::open_database(&root, &policy).unwrap();
-    assert_eq!(version(&reopened), 3);
+    assert_eq!(version(&reopened), 5);
     assert!(installation_key(&reopened) == key);
     drop(reopened);
     let lease = AuthorityLease::acquire(&root).unwrap();
@@ -56,7 +56,7 @@ fn expected_v2_preflight_refuses_a_real_v3_without_changing_database_or_sidecars
     let parent = tempfile::tempdir().unwrap();
     let root = private_root(&parent);
     let db = schema::open_database(&root, &CorePolicy::default()).unwrap();
-    assert_eq!(version(&db), 3);
+    assert_eq!(version(&db), 5);
     let snapshot = || {
         STORE_FILES.map(|name| {
             let path = root.path_for_native_vfs(&RelativePath::parse(name).unwrap());

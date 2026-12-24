@@ -153,7 +153,7 @@ impl super::ResolvedJob {
 impl super::AcceptanceReceipt {
     /// Validate a queued acceptance independently of its transport status code.
     pub fn validate(&self) -> Result<(), crate::ValidationError> {
-        if self.api_version != "1.0"
+        if self.api_version != crate::API_VERSION
             || !self.accepted
             || self.acceptance_sequence < 1
             || self.snapshot_revision != 1

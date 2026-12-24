@@ -551,3 +551,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "artifact_files_properties.rs"]
+mod boundary_properties;

@@ -1,6 +1,8 @@
-//! Open the database after preflight and initialize or reopen preparation format v3.
+//! Initialize a fresh Store or validate and upgrade an existing database before recovery.
 
 use super::*;
+
+pub(super) const BASELINE_STEP: &str = "baseline-v5";
 
 fn protected_sqlite_open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -25,11 +27,20 @@ const INIT_STAGING_SIDECARS: [&str; 4] = [
 const MAX_FRESH_INIT_DB_BYTES: usize = 4 * 1024 * 1024;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+pub(super) fn open_with_plan(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    plan: &migrations::Plan,
+) -> Result<Connection, CoreError> {
+    open_database_inner(root, policy, plan, || Ok(()))
+}
+
+#[cfg(test)]
 pub(super) fn open_database(
     root: &OwnedRoot,
     policy: &CorePolicy,
 ) -> Result<Connection, CoreError> {
-    open_database_inner(root, policy, || Ok(()))
+    open_with_plan(root, policy, &migrations::Plan::default())
 }
 
 #[cfg(test)]
@@ -38,35 +49,50 @@ pub(super) fn open_database_with_init_hook(
     policy: &CorePolicy,
     after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<Connection, CoreError> {
-    open_database_inner(root, policy, after_wal_before_commit)
+    open_database_inner(
+        root,
+        policy,
+        &migrations::Plan::default(),
+        after_wal_before_commit,
+    )
 }
 
 fn open_database_inner(
     root: &OwnedRoot,
     policy: &CorePolicy,
+    plan: &migrations::Plan,
     after_wal_before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<Connection, CoreError> {
-    use super::preflight::{PreflightStatus, verify_store_format};
+    use super::preflight::PreflightStatus;
 
-    let status = verify_store_format(root, APPLICATION_ID, SCHEMA_VERSION)?;
+    let status = preflight::inspect(root, plan)?;
     let database = RelativePath::parse(DATABASE_NAME).map_err(CoreError::Platform)?;
-    if status == PreflightStatus::Compatible {
-        remove_init_staging(root)?;
-        // The fixed path is inside the private root held under the authority lease.
-        // SQLite's standard VFS also rejects a final-component symlink.
-        let path = root.path_for_native_vfs(&database);
-        let mut connection = open_configured_connection(&path, policy)?;
-        let journal_mode: String = connection
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .map_err(|_| CoreError::StoreUnavailable)?;
-        if !journal_mode.eq_ignore_ascii_case("wal") {
+    if matches!(
+        status,
+        PreflightStatus::FreshMissing | PreflightStatus::FreshEmpty
+    ) {
+        if plan.target().version != SCHEMA_VERSION {
             return Err(CoreError::StoreIncompatible);
         }
-        initialize_schema(&mut connection)?;
-        verify_pragmas(&connection)?;
-        return Ok(connection);
+        return initialize_fresh_database(root, policy, &database, after_wal_before_commit);
     }
-    initialize_fresh_database(root, policy, &database, after_wal_before_commit)
+    remove_init_staging(root)?;
+    // The fixed path is inside the private root held under the authority lease.
+    // SQLite's standard VFS also rejects a final-component symlink.
+    let path = root.path_for_native_vfs(&database);
+    let mut connection = open_configured_connection(&path, policy)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(CoreError::StoreIncompatible);
+    }
+    if let PreflightStatus::Migratable { from } = status {
+        plan.migrate(&mut connection, root, from)?;
+    }
+    initialize_for(&mut connection, plan.target(), || Ok(()))?;
+    verify_pragmas(&connection)?;
+    Ok(connection)
 }
 
 fn open_configured_connection(path: &Path, policy: &CorePolicy) -> Result<Connection, CoreError> {
@@ -205,19 +231,25 @@ pub(super) fn initialize_schema_with_hook(
     connection: &mut Connection,
     before_commit: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
-    let app_id: i64 = connection
-        .query_row("PRAGMA application_id", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    if app_id == APPLICATION_ID && version == SCHEMA_VERSION {
+    initialize_for(connection, &image::BASELINE, before_commit)
+}
+
+fn initialize_for(
+    connection: &mut Connection,
+    target: &image::SchemaDescriptor,
+    before_commit: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let app_id: i64 = sql(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
+    let version: i64 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if app_id == APPLICATION_ID && version == target.version {
         let _key = read_installation_key(connection)?;
         // Reconcile prior active sessions under the exclusive lease in the
         // same transaction that creates the new session.
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| CoreError::StoreUnavailable)?;
+        image::validate_image(&transaction, target)?;
+        super::stored_policy::validate(&transaction)?;
         transaction
             .execute(
                 "UPDATE service_sessions SET termination='unclean', ended_at_ms=?1
@@ -230,9 +262,15 @@ pub(super) fn initialize_schema_with_hook(
             .execute(
                 "UPDATE core_operations SET state='interrupted', updated_at_ms=?1,
                  phase='interrupted' WHERE state IN ('queued','running')
-                 AND kind IN ('engine.shutdown','models.unload')",
+                 AND kind IN ('engine.shutdown','models.unload','results.delete','storage.inputs.delete')",
                 [now_ms()?],
             )
+            .map_err(|_| CoreError::StoreUnavailable)?;
+        // The exclusive authority lease means no other Phase-2 owner can be
+        // alive after reopening. A claim row that survived a crash must not
+        // block recovery from finishing the durable `deleting` target.
+        transaction
+            .execute("DELETE FROM storage_delete_claims", [])
             .map_err(|_| CoreError::StoreUnavailable)?;
         super::preparation::interrupt_unfinished(&transaction)?;
         transaction
@@ -266,97 +304,11 @@ pub(super) fn initialize_schema_with_hook(
         .map_err(|_| CoreError::StoreUnavailable)?;
     // Schema and its SQLite ownership/version markers commit together; a crash
     // cannot advertise a version whose tables were only partly created.
-    transaction
-        .execute_batch(
-            "CREATE TABLE engine_identity (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                installation_id TEXT UNIQUE NOT NULL,
-                created_at_ms INTEGER NOT NULL
-             );
-             CREATE TABLE installation_secrets (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                hmac_key BLOB NOT NULL CHECK(typeof(hmac_key)='blob' AND length(hmac_key)=32)
-             );
-             CREATE TABLE service_sessions (
-                instance_id TEXT PRIMARY KEY,
-                started_at_ms INTEGER NOT NULL,
-                ended_at_ms INTEGER,
-                termination TEXT NOT NULL CHECK(termination IN ('active','clean','unclean'))
-             );
-             CREATE TABLE credentials (
-                client_id TEXT PRIMARY KEY,
-                enrollment_id TEXT UNIQUE NOT NULL,
-                secret_digest BLOB NOT NULL CHECK(length(secret_digest)=32),
-                client_kind TEXT NOT NULL CHECK(client_kind='cli'),
-                grant_policy TEXT NOT NULL DEFAULT 'core-v1'
-                    CHECK(grant_policy IN ('core-v1','submission-v1')),
-                created_at_ms INTEGER NOT NULL,
-                revoked_at_ms INTEGER
-             );
-             CREATE TABLE credential_grants (
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                operation TEXT NOT NULL,
-                PRIMARY KEY(client_id,operation)
-             );
-             CREATE TABLE core_operations (
-                operation_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                idempotency_key TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('engine.shutdown','models.unload','models.prepare','models.verify','runtimes.prepare','runtimes.verify')),
-                instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
-                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                error_code TEXT,
-                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
-                CHECK((kind='engine.shutdown')=(target_json IS NULL)),
-                UNIQUE(client_id,kind,idempotency_key)
-             );
-             CREATE TABLE internal_shutdowns (
-                operation_id TEXT PRIMARY KEY,
-                instance_id TEXT NOT NULL UNIQUE REFERENCES service_sessions(instance_id),
-                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
-                phase TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-             );
-             CREATE TABLE input_upload_reservations (
-                reservation_id TEXT PRIMARY KEY,
-                input_id TEXT NOT NULL UNIQUE,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                declared_length INTEGER NOT NULL CHECK(declared_length BETWEEN 1 AND 268435456),
-                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-                created_at_ms INTEGER NOT NULL
-             );
-             CREATE INDEX input_upload_reservations_owner
-                ON input_upload_reservations(client_id,created_at_ms);
-             CREATE TABLE captured_inputs (
-                input_id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL REFERENCES credentials(client_id),
-                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
-                byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 268435456),
-                sha256 BLOB NOT NULL CHECK(length(sha256)=32),
-                completed_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>completed_at_ms),
-                cleanup_state TEXT NOT NULL DEFAULT 'complete'
-                    CHECK(cleanup_state IN ('complete','deleting'))
-             );
-             CREATE INDEX captured_inputs_owner_expiry
-                ON captured_inputs(client_id,expires_at_ms);
-             CREATE TABLE engine_clock (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                last_observed_ms INTEGER NOT NULL CHECK(last_observed_ms>=0)
-             );
-             ",
-        )
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    add_job_tables(&transaction)?;
-    add_execution_tables(&transaction)?;
-    add_result_tables(&transaction)?;
-    super::preparation::add_tables(&transaction)?;
-    super::allocations::add_allocation_tables(&transaction)?;
+    create_layout(&transaction)?;
+    sql(transaction.execute(
+        "INSERT INTO schema_migrations(version,step_id) VALUES(?1,?2)",
+        rusqlite::params![SCHEMA_VERSION, BASELINE_STEP],
+    ))?;
     transaction
         .execute(
             "INSERT INTO engine_clock(singleton,last_observed_ms) VALUES(1,?1)",
@@ -392,10 +344,120 @@ pub(super) fn initialize_schema_with_hook(
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|_| CoreError::StoreUnavailable)?;
+    super::image::validate_image(&transaction, &super::image::BASELINE)?;
     before_commit()?;
     transaction
         .commit()
         .map_err(|_| CoreError::StoreUnavailable)?;
+    Ok(())
+}
+
+/// Fresh initialization and preflight both derive the schema from this layout.
+pub(super) fn create_layout(transaction: &Transaction<'_>) -> Result<(), CoreError> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                step_id TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE engine_identity (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                installation_id TEXT UNIQUE NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE installation_secrets (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                hmac_key BLOB NOT NULL CHECK(typeof(hmac_key)='blob' AND length(hmac_key)=32)
+             );
+             CREATE TABLE service_sessions (
+                instance_id TEXT PRIMARY KEY,
+                started_at_ms INTEGER NOT NULL,
+                ended_at_ms INTEGER,
+                termination TEXT NOT NULL CHECK(termination IN ('active','clean','unclean'))
+             );
+             CREATE TABLE credentials (
+                client_id TEXT PRIMARY KEY,
+                enrollment_id TEXT UNIQUE NOT NULL,
+                secret_digest BLOB NOT NULL CHECK(length(secret_digest)=32),
+                client_kind TEXT NOT NULL,
+                grant_policy TEXT NOT NULL DEFAULT 'core-v1',
+                created_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER
+             );
+             CREATE TABLE credential_grants (
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                operation TEXT NOT NULL,
+                PRIMARY KEY(client_id,operation)
+             );
+             CREATE TABLE core_operations (
+                operation_id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                idempotency_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                instance_id TEXT NOT NULL REFERENCES service_sessions(instance_id),
+                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
+                phase TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                error_code TEXT,
+                target_json TEXT CHECK(target_json IS NULL OR length(target_json)<=4096),
+                UNIQUE(client_id,kind,idempotency_key)
+             );
+             CREATE TABLE internal_shutdowns (
+                operation_id TEXT PRIMARY KEY,
+                instance_id TEXT NOT NULL UNIQUE REFERENCES service_sessions(instance_id),
+                state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','interrupted')),
+                phase TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE input_upload_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                input_id TEXT NOT NULL UNIQUE,
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                declared_length INTEGER NOT NULL CHECK(typeof(declared_length)='integer' AND declared_length>0),
+                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX input_upload_reservations_owner
+                ON input_upload_reservations(client_id,created_at_ms);
+             CREATE TABLE captured_inputs (
+                input_id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL REFERENCES credentials(client_id),
+                media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 1 AND 128),
+                byte_length INTEGER NOT NULL CHECK(typeof(byte_length)='integer' AND byte_length>0),
+                sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+                completed_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>completed_at_ms),
+                cleanup_state TEXT NOT NULL DEFAULT 'complete'
+                    CHECK(cleanup_state IN ('complete','deleting','deleted')),
+                deleted_at_ms INTEGER,
+                deleting_operation_id TEXT REFERENCES core_operations(operation_id)
+             );
+             CREATE INDEX captured_inputs_owner_expiry
+                ON captured_inputs(client_id,expires_at_ms);
+             CREATE INDEX captured_inputs_pending_delete ON captured_inputs(input_id)
+                WHERE cleanup_state='deleting' AND deleting_operation_id IS NOT NULL;
+             CREATE TABLE storage_delete_claims (
+                target_kind TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                claim_token TEXT NOT NULL,
+                claimed_at_ms INTEGER NOT NULL CHECK(claimed_at_ms>=0),
+                PRIMARY KEY (target_kind, target_id)
+             );
+             CREATE TABLE engine_clock (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                last_observed_ms INTEGER NOT NULL CHECK(last_observed_ms>=0)
+             );
+             ",
+        )
+        .map_err(|_| CoreError::StoreUnavailable)?;
+    add_job_tables(transaction)?;
+    add_execution_tables(transaction)?;
+    add_result_tables(transaction)?;
+    super::preparation::add_tables(transaction)?;
+    super::allocations::add_allocation_tables(transaction)?;
     Ok(())
 }
 
@@ -469,7 +531,7 @@ pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreEr
             operation TEXT NOT NULL CHECK(operation='jobs.submit'),
             idempotency_key TEXT NOT NULL,
             job_id TEXT NOT NULL REFERENCES jobs(job_id),
-            canonicalization_version INTEGER NOT NULL CHECK(canonicalization_version IN (1,2)),
+            canonicalization_version INTEGER NOT NULL CHECK(typeof(canonicalization_version)='integer' AND canonicalization_version>0),
             fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
             original_inputs_json TEXT NOT NULL,
             PRIMARY KEY(client_id,operation,idempotency_key)
@@ -493,7 +555,7 @@ pub(super) fn add_job_tables(transaction: &Transaction<'_>) -> Result<(), CoreEr
     ).map_err(|_| CoreError::StoreUnavailable)
 }
 
-pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, CoreError> {
+pub(super) fn read_installation_id(connection: &Connection) -> Result<InstallationId, CoreError> {
     let installation: String = connection
         .query_row(
             "SELECT installation_id FROM engine_identity WHERE singleton=1",
@@ -503,6 +565,10 @@ pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, Co
         .optional()
         .map_err(|_| CoreError::StoreUnavailable)?
         .ok_or(CoreError::InvalidStore)?;
+    InstallationId::parse(installation).map_err(|_| CoreError::InvalidStore)
+}
+
+pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, CoreError> {
     let instance: String = connection
         .query_row(
             "SELECT instance_id FROM service_sessions WHERE termination='active' ORDER BY started_at_ms DESC LIMIT 1",
@@ -513,8 +579,7 @@ pub(super) fn read_identity(connection: &Connection) -> Result<StoreIdentity, Co
         .map_err(|_| CoreError::StoreUnavailable)?
         .ok_or(CoreError::InvalidStore)?;
     Ok(StoreIdentity {
-        installation_id: InstallationId::parse(installation)
-            .map_err(|_| CoreError::InvalidStore)?,
+        installation_id: read_installation_id(connection)?,
         instance_id: InstanceId::parse(instance).map_err(|_| CoreError::InvalidStore)?,
     })
 }

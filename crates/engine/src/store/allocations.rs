@@ -14,10 +14,7 @@ use dissect3d_api::MemoryModel;
 mod recovery;
 use recovery::recovery_page;
 
-/// Concurrently held standalone idle grants per isolated host.
-pub(crate) const MAX_STANDALONE_ALLOCATIONS: i64 = 2;
-/// Allocations bound to one unload receipt.
-pub(crate) const MAX_UNLOAD_MEMBERS: usize = 2;
+use crate::policy::AllocationPolicy;
 /// Most rows one recovery read returns.
 pub(crate) const RECOVERY_PAGE: usize = 32;
 
@@ -31,19 +28,24 @@ pub(super) fn add_allocation_tables(tx: &Transaction<'_>) -> Result<(), CoreErro
             attempt_id TEXT REFERENCES job_attempts(attempt_id),
             model_id TEXT NOT NULL CHECK(length(model_id) BETWEEN 1 AND 128),
             profile_ref TEXT CHECK(profile_ref IS NULL OR length(profile_ref) BETWEEN 1 AND 512),
-            device_id TEXT NOT NULL CHECK(length(device_id) BETWEEN 1 AND 16),
+            device_id TEXT NOT NULL CHECK(length(device_id)>0),
             device_key TEXT NOT NULL CHECK(length(device_key) BETWEEN 1 AND 64),
-            memory_model TEXT NOT NULL CHECK(memory_model IN ('discrete_vram','unified_memory')),
-            baseline_total_bytes INTEGER CHECK(baseline_total_bytes IS NULL OR baseline_total_bytes>0),
+            memory_model TEXT NOT NULL,
+            baseline_total_bytes INTEGER CHECK(baseline_total_bytes IS NULL
+                OR (typeof(baseline_total_bytes)='integer' AND baseline_total_bytes>0)),
             baseline_free_bytes INTEGER CHECK(baseline_free_bytes IS NULL
-                OR baseline_free_bytes BETWEEN 0 AND baseline_total_bytes),
-            tracked_bytes INTEGER CHECK(tracked_bytes IS NULL OR tracked_bytes>=0),
+                OR (typeof(baseline_free_bytes)='integer' AND baseline_free_bytes>=0)),
+            tracked_bytes INTEGER CHECK(tracked_bytes IS NULL
+                OR (typeof(tracked_bytes)='integer' AND tracked_bytes>=0)),
             launch_nonce TEXT CHECK(launch_nonce IS NULL OR length(launch_nonce)=32),
             launch_identity_json TEXT
                 CHECK(launch_identity_json IS NULL OR length(launch_identity_json)<=1024),
-            occupied_total_bytes INTEGER,
-            occupied_free_bytes INTEGER,
-            reclaimed_free_bytes INTEGER CHECK(reclaimed_free_bytes IS NULL OR reclaimed_free_bytes>=0),
+            occupied_total_bytes INTEGER CHECK(occupied_total_bytes IS NULL
+                OR (typeof(occupied_total_bytes)='integer' AND occupied_total_bytes>0)),
+            occupied_free_bytes INTEGER CHECK(occupied_free_bytes IS NULL
+                OR (typeof(occupied_free_bytes)='integer' AND occupied_free_bytes>=0)),
+            reclaimed_free_bytes INTEGER CHECK(reclaimed_free_bytes IS NULL
+                OR (typeof(reclaimed_free_bytes)='integer' AND reclaimed_free_bytes>=0)),
             state TEXT NOT NULL CHECK(state IN ('held','fault','released')),
             reason TEXT CHECK(reason IS NULL OR length(reason) BETWEEN 1 AND 128),
             disposition TEXT CHECK(disposition IS NULL
@@ -54,19 +56,11 @@ pub(super) fn add_allocation_tables(tx: &Transaction<'_>) -> Result<(), CoreErro
             CHECK(origin='standalone' OR launch_identity_json IS NULL),
             CHECK((origin='standalone')=(profile_ref IS NOT NULL)),
             CHECK((state='released')=(disposition IS NOT NULL)),
-            CHECK(state<>'fault' OR reason IS NOT NULL),
-            CHECK(memory_model='unified_memory'
-                OR (baseline_total_bytes IS NOT NULL AND baseline_free_bytes IS NOT NULL
-                    AND substr(device_key,1,9)='physical:')),
-            CHECK(memory_model='discrete_vram' OR (baseline_total_bytes IS NULL
-                AND baseline_free_bytes IS NULL AND device_key=device_id)),
-            CHECK((occupied_total_bytes IS NULL)=(occupied_free_bytes IS NULL)),
-            CHECK(occupied_total_bytes IS NULL OR
-                (occupied_total_bytes>0 AND occupied_free_bytes BETWEEN 0 AND occupied_total_bytes))
+            CHECK(state<>'fault' OR reason IS NOT NULL)
          );
-         CREATE UNIQUE INDEX accelerator_allocations_held
+         CREATE INDEX accelerator_allocations_held
             ON accelerator_allocations(device_key) WHERE state<>'released';
-         CREATE UNIQUE INDEX accelerator_allocations_job
+         CREATE INDEX accelerator_allocations_job
             ON accelerator_allocations(attempt_id) WHERE origin='job';
          CREATE INDEX accelerator_allocations_attempt ON accelerator_allocations(attempt_id);
          CREATE TABLE unload_operation_allocations (
@@ -196,7 +190,7 @@ fn stored_grant(
             .transpose()
     };
     let (memory_model, physical_id, baseline) = match model {
-        "discrete_vram" => {
+        "discrete_vram" if has_device_ordinal(&device_id, "cuda:") => {
             let physical = key
                 .strip_prefix("physical:")
                 .and_then(PhysicalDeviceId::parse)
@@ -204,9 +198,18 @@ fn stored_grant(
             let baseline = unsigned(baseline.0)?
                 .zip(unsigned(baseline.1)?)
                 .ok_or(CoreError::InvalidStore)?;
+            if baseline.0 == 0 || baseline.1 > baseline.0 {
+                return Err(CoreError::InvalidStore);
+            }
             (MemoryModel::DiscreteVram, Some(physical), Some(baseline))
         }
-        "unified_memory" => (MemoryModel::UnifiedMemory, None, None),
+        "unified_memory"
+            if has_device_ordinal(&device_id, "mps:")
+                && key == device_id
+                && baseline == (None, None) =>
+        {
+            (MemoryModel::UnifiedMemory, None, None)
+        }
         _ => return Err(CoreError::InvalidStore),
     };
     Ok(AllocationGrant {
@@ -236,19 +239,23 @@ struct Keyed {
     memory_model: MemoryModel,
     baseline: Option<(u64, u64)>,
 }
+
+fn has_device_ordinal(device: &str, kind: &str) -> bool {
+    device
+        .strip_prefix(kind)
+        .is_some_and(|i| !i.is_empty() && i.len() <= 3 && i.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn keyed(sample: &DeviceSample) -> Result<Keyed, CoreError> {
-    let ordinal = |kind: &str| {
-        sample
-            .device_id
-            .strip_prefix(kind)
-            .is_some_and(|i| !i.is_empty() && i.len() <= 3 && i.bytes().all(|b| b.is_ascii_digit()))
-    };
     match &sample.memory {
         SampledMemory::Discrete {
             physical_id,
             total_bytes,
             free_bytes,
-        } if ordinal("cuda:") && *total_bytes > 0 && free_bytes <= total_bytes => {
+        } if has_device_ordinal(&sample.device_id, "cuda:")
+            && *total_bytes > 0
+            && free_bytes <= total_bytes =>
+        {
             i64::try_from(*total_bytes).map_err(|_| CoreError::Conflict)?;
             Ok(Keyed {
                 physical_id: Some(physical_id.clone()),
@@ -259,7 +266,7 @@ fn keyed(sample: &DeviceSample) -> Result<Keyed, CoreError> {
                 baseline: Some((*total_bytes, *free_bytes)),
             })
         }
-        SampledMemory::Unified if ordinal("mps:") => Ok(Keyed {
+        SampledMemory::Unified if has_device_ordinal(&sample.device_id, "mps:") => Ok(Keyed {
             physical_id: None,
             tracked_bytes: None,
             device_id: sample.device_id.clone(),
@@ -277,46 +284,53 @@ fn model_name(model: MemoryModel) -> &'static str {
     }
 }
 
-/// Every hold the new grant could collide with, independent of any
-/// inventory or loaded-worker projection.
-fn check_free(tx: &Transaction<'_>, keyed: &Keyed) -> Result<(), CoreError> {
+/// Check durable holds even if the device has disappeared from live inventory.
+fn check_free(tx: &Transaction<'_>, key: &str, discrete: bool) -> Result<(), CoreError> {
+    // An unbound CUDA ordinal could refer to any physical GPU.
     let held: bool = sql(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM accelerator_allocations WHERE device_key=?1 AND state<>'released')",
-        [&keyed.key],
-        |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM accelerator_allocations WHERE device_key=?1 AND state<>'released')
+         OR EXISTS(SELECT 1 FROM resource_reservations WHERE released=0
+                   AND (resource_id=?1 OR (?2 AND resource_id LIKE 'cuda:%')))",
+        rusqlite::params![key, discrete],
+        |row| row.get(0),
     ))?;
-    // A held ordinal cannot be mapped to a GPU: every CUDA device stays
-    // excluded while an accounting-only reservation holds it.
-    let ordinal_conflict: bool = match keyed.memory_model {
-        MemoryModel::DiscreteVram => sql(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resource_reservations
-                           WHERE released=0 AND resource_id LIKE 'cuda:%')",
-            [],
-            |r| r.get(0),
-        ))?,
-        MemoryModel::UnifiedMemory => sql(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE released=0 AND resource_id=?1)",
-            [&keyed.key],
-            |r| r.get(0),
-        ))?,
-    };
-    if held || ordinal_conflict {
-        Err(CoreError::Busy)
-    } else {
-        Ok(())
+    if held {
+        return Err(CoreError::Busy);
     }
+    Ok(())
 }
 
 fn insert_allocation(
     tx: &Transaction<'_>,
-    origin: &str,
+    id: AllocationId,
     attempt: Option<&str>,
     model_id: &str,
     profile_ref: Option<&str>,
     nonce: Option<&str>,
     keyed: &Keyed,
 ) -> Result<AllocationGrant, CoreError> {
-    let id = AllocationId(random_id("alc_")?);
+    check_free(
+        tx,
+        &keyed.key,
+        keyed.memory_model == MemoryModel::DiscreteVram,
+    )?;
+    if let Some(attempt) = attempt {
+        // Releasing a device does not let a retained attempt claim a second grant.
+        let used: bool = sql(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accelerator_allocations
+                           WHERE origin='job' AND attempt_id=?1)",
+            [attempt],
+            |row| row.get(0),
+        ))?;
+        if used {
+            return Err(CoreError::Busy);
+        }
+    }
+    let origin = if attempt.is_some() {
+        "job"
+    } else {
+        "standalone"
+    };
     let (total, free) = keyed
         .baseline
         .map(|(t, f)| (Some(t as i64), Some(f as i64)))
@@ -356,6 +370,19 @@ fn insert_allocation(
     })
 }
 
+/// Exercise the same insertion guard with preassigned contender identities.
+#[cfg(feature = "test-support")]
+pub(super) fn claim_for_probe(
+    tx: &Transaction<'_>,
+    id: AllocationId,
+    attempt: &str,
+    sample: &DeviceSample,
+) -> Result<(), CoreError> {
+    let device = keyed(sample)?;
+    insert_allocation(tx, id, Some(attempt), "fixture", None, None, &device)?;
+    super::execution::reserve_key(tx, attempt, &device.key)
+}
+
 /// The reservation key and allocation of a job dispatch, inside its
 /// transaction. Without evidence the existing ordinal reservations are kept
 /// (accounting-only), but never beside a held evidence-backed grant.
@@ -371,26 +398,8 @@ pub(super) fn grant_job(
     evidence: Option<&DispatchEvidence>,
 ) -> Result<DispatchGrant, CoreError> {
     let Some(evidence) = evidence else {
-        for resource in resources {
-            let held: bool = if resource.starts_with("cuda:") {
-                sql(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM accelerator_allocations
-                       WHERE state<>'released' AND memory_model='discrete_vram')",
-                    [],
-                    |r| r.get(0),
-                ))?
-            } else {
-                sql(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM accelerator_allocations
-                       WHERE state<>'released' AND device_key=?1)",
-                    [resource],
-                    |r| r.get(0),
-                ))?
-            };
-            if held {
-                return Err(CoreError::Busy);
-            }
-        }
+        // Dispatch checks each mapped key at reservation time, including
+        // accounting-only ordinals that could alias a held physical device.
         return Ok(DispatchGrant {
             keys: resources.iter().map(|r| (r.clone(), r.clone())).collect(),
             grant: None,
@@ -412,10 +421,9 @@ pub(super) fn grant_job(
     if !model_text(&evidence.model_id, 128) || accelerators != [&keyed.device_id] {
         return Err(CoreError::Conflict);
     }
-    check_free(tx, &keyed)?;
     let grant = insert_allocation(
         tx,
-        "job",
+        AllocationId(random_id("alc_")?),
         Some(attempt),
         &evidence.model_id,
         None,
@@ -450,45 +458,37 @@ pub(super) fn settle_for_cleanup(
     attempt: &AttemptRef,
     basis: CleanupBasis<'_>,
 ) -> Result<(), CoreError> {
-    type Held = (
-        String,
-        String,
-        String,
-        String,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    );
-    let rows: Vec<Held> = {
-        let mut statement = sql(tx.prepare(
-            "SELECT allocation_id,origin,device_key,memory_model,baseline_total_bytes,
-                    baseline_free_bytes,occupied_free_bytes,tracked_bytes
-             FROM accelerator_allocations
-             WHERE attempt_id=?1 AND state<>'released' ORDER BY allocation_id",
-        ))?;
-        let rows = sql(statement.query_map([attempt.attempt_id.as_str()], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        }))?;
-        sql(rows.collect::<rusqlite::Result<_>>())?
-    };
-    for (id, origin, key, model, total, free, occupied, tracked) in rows {
+    let mut statement = sql(tx.prepare(
+        "SELECT allocation_id FROM accelerator_allocations WHERE attempt_id=?1 AND state<>'released' LIMIT 2",
+    ))?;
+    let mut rows = sql(statement.query([attempt.attempt_id.as_str()]))?;
+    if let Some(record) = sql(rows.next())? {
+        let id: String = sql(record.get(0))?;
+        if sql(rows.next())?.is_some() {
+            return Err(CoreError::InvalidStore);
+        }
+        drop(rows);
+        let row = read_row(
+            tx,
+            &AllocationId::parse(&id).ok_or(CoreError::InvalidStore)?,
+        )?;
+        let Row {
+            origin,
+            device_key: key,
+            memory_model: model,
+            baseline_total: total,
+            baseline_free: free,
+            tracked,
+            ..
+        } = row;
+        let occupied = row.occupied.map(|(_, free)| free);
         let (disposition, reclaimed) = match (basis, origin.as_str(), model.as_str()) {
             (CleanupBasis::Fault(reason), _, _) => {
                 sql(tx.execute(
                     "UPDATE accelerator_allocations SET state='fault',reason=?2 WHERE allocation_id=?1",
                     rusqlite::params![id, reason],
                 ))?;
-                continue;
+                return Ok(());
             }
             (CleanupBasis::NeverLaunched, _, _) => ("never_launched", None),
             (CleanupBasis::Confirmed(evidence), _, "discrete_vram") => {
@@ -589,8 +589,7 @@ pub(super) enum AllocationCommand {
 }
 
 impl Store {
-    /// Grant a standalone idle allocation from a fresh sample. At most
-    /// [`MAX_STANDALONE_ALLOCATIONS`] are held at once.
+    /// Grant a standalone idle allocation from a fresh sample within the host policy.
     pub(crate) fn prepare_idle_allocation(
         &self,
         request: NewIdleAllocation,
@@ -694,6 +693,7 @@ impl Store {
 pub(super) fn handle(
     db: &mut Connection,
     command: AllocationCommand,
+    policy: crate::policy::AllocationPolicy,
     stopping: bool,
     deadline: Option<&WriteDeadline>,
 ) {
@@ -702,7 +702,8 @@ pub(super) fn handle(
             let result = if stopping {
                 Err(CoreError::Busy)
             } else {
-                prepare_idle(db, &request)
+                random_id("alc_")
+                    .and_then(|id| prepare_idle(db, &request, policy, AllocationId(id)))
             };
             let _ = reply.send(result);
         }
@@ -728,7 +729,25 @@ pub(super) fn handle(
     }
 }
 
-fn prepare_idle(db: &mut Connection, request: &NewIdleAllocation) -> Result<IdleGrant, CoreError> {
+fn check_capacity(tx: &Transaction<'_>, policy: AllocationPolicy) -> Result<(), CoreError> {
+    let standalone: i64 = sql(tx.query_row(
+        "SELECT count(*) FROM accelerator_allocations WHERE origin='standalone' AND state<>'released'",
+        [],
+        |r| r.get(0),
+    ))?;
+    if usize::try_from(standalone).map_err(|_| CoreError::InvalidStore)? >= policy.standalone.get()
+    {
+        return Err(CoreError::LimitReached);
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_idle(
+    db: &mut Connection,
+    request: &NewIdleAllocation,
+    policy: AllocationPolicy,
+    id: AllocationId,
+) -> Result<IdleGrant, CoreError> {
     let mut keyed = keyed(&request.sample)?;
     if request.tracked_bytes.is_some_and(|required| {
         keyed
@@ -742,21 +761,13 @@ fn prepare_idle(db: &mut Connection, request: &NewIdleAllocation) -> Result<Idle
         return Err(CoreError::Conflict);
     }
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
-    let standalone: i64 = sql(tx.query_row(
-        "SELECT count(*) FROM accelerator_allocations WHERE origin='standalone' AND state<>'released'",
-        [],
-        |r| r.get(0),
-    ))?;
-    if standalone >= MAX_STANDALONE_ALLOCATIONS {
-        return Err(CoreError::LimitReached);
-    }
-    check_free(&tx, &keyed)?;
+    check_capacity(&tx, policy)?;
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| CoreError::StoreUnavailable)?;
     let hex = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let grant = insert_allocation(
         &tx,
-        "standalone",
+        id,
         None,
         &request.model_id,
         Some(&request.profile_ref),
@@ -783,8 +794,8 @@ struct Row {
     tracked: Option<i64>,
     state: String,
 }
-fn read_row(tx: &Transaction<'_>, id: &AllocationId) -> Result<Row, CoreError> {
-    sql(tx
+fn read_row(tx: &Connection, id: &AllocationId) -> Result<Row, CoreError> {
+    let row = sql(tx
         .query_row(
             "SELECT origin,device_key,memory_model,baseline_total_bytes,baseline_free_bytes,
                     launch_nonce,launch_identity_json,occupied_total_bytes,occupied_free_bytes,
@@ -801,7 +812,17 @@ fn read_row(tx: &Transaction<'_>, id: &AllocationId) -> Result<Row, CoreError> {
                     baseline_free: r.get(4)?,
                     nonce: r.get(5)?,
                     launch: r.get(6)?,
-                    occupied: occupied.0.zip(occupied.1),
+                    occupied: match occupied {
+                        (None, None) => None,
+                        (Some(total), Some(free))
+                            if total > 0
+                                && (0..=total).contains(&free)
+                                && Some(total) == r.get::<_, Option<i64>>(3)? =>
+                        {
+                            Some((total, free))
+                        }
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    },
                     state: r.get(9)?,
                     tracked: r.get(10)?,
                     device_id: r.get(11)?,
@@ -809,7 +830,29 @@ fn read_row(tx: &Transaction<'_>, id: &AllocationId) -> Result<Row, CoreError> {
             },
         )
         .optional())?
-    .ok_or(CoreError::NotFound)
+    .ok_or(CoreError::NotFound)?;
+    stored_grant(
+        id.as_str(),
+        row.device_id.clone(),
+        &row.device_key,
+        &row.memory_model,
+        (row.baseline_total, row.baseline_free),
+        row.tracked,
+    )?;
+    Ok(row)
+}
+
+/// Recovery must decode every grant before any hold can be released.
+pub(super) fn validate_ledger(db: &Connection) -> Result<(), CoreError> {
+    let mut statement = sql(db.prepare("SELECT allocation_id FROM accelerator_allocations"))?;
+    let ids = sql(statement.query_map([], |r| r.get::<_, String>(0)))?;
+    for id in ids {
+        read_row(
+            db,
+            &AllocationId::parse(&sql(id)?).ok_or(CoreError::InvalidStore)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn decode_nonce(hex: &str) -> Option<[u8; 16]> {
@@ -1002,52 +1045,36 @@ pub(super) fn held_job_grant(
     db: &Connection,
     attempt_id: &str,
 ) -> Result<Option<super::recovery::HeldGrant>, CoreError> {
-    type Raw = (
-        String,
-        String,
-        String,
-        String,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-        String,
-    );
-    let raw: Option<Raw> = sql(db
+    let raw: Option<(String, Option<String>, String)> = sql(db
         .query_row(
-            "SELECT l.allocation_id,l.device_id,l.device_key,l.memory_model,
-                    l.baseline_total_bytes,l.baseline_free_bytes,l.tracked_bytes,
-                    l.occupied_free_bytes,l.reason,j.resolved_json
-             FROM accelerator_allocations l
-             JOIN job_attempts a ON a.attempt_id=l.attempt_id
-             JOIN jobs j ON j.job_id=a.job_id
-             WHERE l.attempt_id=?1 AND l.origin='job' AND l.state<>'released'",
+            "SELECT l.allocation_id,l.reason,j.resolved_json
+         FROM accelerator_allocations l
+         JOIN job_attempts a ON a.attempt_id=l.attempt_id
+         JOIN jobs j ON j.job_id=a.job_id
+         WHERE l.attempt_id=?1 AND l.origin='job' AND l.state<>'released'",
             [attempt_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional())?;
-    let Some((id, device_id, key, model, total, free, tracked, occupied, reason, resolved)) = raw
-    else {
+    let Some((id, reason, resolved)) = raw else {
         return Ok(None);
     };
+    let row = read_row(
+        db,
+        &AllocationId::parse(&id).ok_or(CoreError::InvalidStore)?,
+    )?;
     Ok(Some(super::recovery::HeldGrant {
-        grant: stored_grant(&id, device_id, &key, &model, (total, free), tracked)?,
-        occupied_free: occupied
-            .map(|v| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
+        grant: stored_grant(
+            &id,
+            row.device_id,
+            &row.device_key,
+            &row.memory_model,
+            (row.baseline_total, row.baseline_free),
+            row.tracked,
+        )?,
+        occupied_free: row
+            .occupied
+            .map(|(_, v)| u64::try_from(v).map_err(|_| CoreError::InvalidStore))
             .transpose()?,
         reason,
         resolved_json: resolved,
@@ -1062,7 +1089,13 @@ pub(super) fn bind_unload_members(
     operation_id: &str,
     members: &[AllocationId],
 ) -> Result<(), CoreError> {
-    if members.len() > MAX_UNLOAD_MEMBERS {
+    if members
+        .iter()
+        .map(AllocationId::as_str)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != members.len()
+    {
         return Err(CoreError::Conflict);
     }
     let unload: bool = sql(tx.query_row(
@@ -1100,50 +1133,27 @@ pub(super) fn bind_unload_members(
 pub(super) fn seed_accounting(
     tx: &Transaction<'_>,
     attempt_id: &str,
+    policy: AllocationPolicy,
 ) -> Result<Option<AllocationId>, CoreError> {
-    type Grant = (
-        String,
-        String,
-        String,
-        String,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        String,
-    );
-    let grant: Option<Grant> = sql(tx
+    let source: Option<(String, String, String)> = sql(tx
         .query_row(
-            "SELECT al.model_id,al.device_id,al.device_key,al.memory_model,al.baseline_total_bytes,
-                    al.baseline_free_bytes,al.tracked_bytes,a.native_identity_json
-             FROM accelerator_allocations al JOIN job_attempts a ON a.attempt_id=al.attempt_id
-             WHERE al.attempt_id=?1 AND al.origin='job' AND al.state='released'
-               AND a.cleanup_status='confirmed' AND a.native_identity_json IS NOT NULL",
+            "SELECT al.allocation_id,al.model_id,a.native_identity_json
+         FROM accelerator_allocations al JOIN job_attempts a ON a.attempt_id=al.attempt_id
+         WHERE al.attempt_id=?1 AND al.origin='job' AND al.state='released'
+           AND a.cleanup_status='confirmed' AND a.native_identity_json IS NOT NULL",
             [attempt_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional())?;
-    let Some((model, device, key, memory, total, free, tracked, identity)) = grant else {
+    let Some((source, model, identity)) = source else {
         return Ok(None);
     };
-    let standalone: i64 = sql(tx.query_row(
-        "SELECT count(*) FROM accelerator_allocations WHERE origin='standalone' AND state<>'released'",
-        [],
-        |r| r.get(0),
-    ))?;
-    if standalone >= MAX_STANDALONE_ALLOCATIONS {
-        return Err(CoreError::LimitReached);
-    }
+    check_capacity(tx, policy)?;
+    let row = read_row(
+        tx,
+        &AllocationId::parse(&source).ok_or(CoreError::InvalidStore)?,
+    )?;
+    check_free(tx, &row.device_key, row.memory_model == "discrete_vram")?;
     let decoded = super::launch_identity::decode(&identity).ok_or(CoreError::InvalidStore)?;
     let nonce = decoded
         .session_nonce
@@ -1160,12 +1170,12 @@ pub(super) fn seed_accounting(
             id.as_str(),
             model,
             format!("accounting:{attempt_id}"),
-            device,
-            key,
-            memory,
-            total,
-            free,
-            tracked,
+            row.device_id,
+            row.device_key,
+            row.memory_model,
+            row.baseline_total,
+            row.baseline_free,
+            row.tracked,
             nonce,
             identity,
             now_ms()?,

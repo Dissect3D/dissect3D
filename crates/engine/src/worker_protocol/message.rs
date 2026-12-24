@@ -5,7 +5,7 @@
 //! record with exact field names and bounds. A kind the engine sends, or one the
 //! schema does not define, is an unknown kind when it arrives from a worker.
 use super::{FRAME_BYTES_MAX, PROTOCOL_VERSION, ProtocolViolation};
-use crate::domain::publication_policy::PART_SET_FILES_PER_ATTEMPT_MAX;
+use crate::domain::publication_policy::CandidatePolicy;
 use crate::domain::resources::DeviceGrant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -219,7 +219,10 @@ const fn shape(reply: bool, assignment: bool) -> Shape {
 }
 
 /// Decode one complete frame (without its LF). Rejects before trusting any field.
-pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolation> {
+pub(crate) fn decode_inbound(
+    frame: &str,
+    policy: CandidatePolicy,
+) -> Result<InboundFrame, ProtocolViolation> {
     let value: Value = dissect3d_api::decode_json(frame.as_bytes()).map_err(|e| match e {
         dissect3d_api::DecodeError::Json(_) => ProtocolViolation::MalformedFrame,
         dissect3d_api::DecodeError::Record(_) => ProtocolViolation::InvalidRecord,
@@ -291,7 +294,8 @@ pub(crate) fn decode_inbound(frame: &str) -> Result<InboundFrame, ProtocolViolat
         "candidate" => {
             decode_as::<CandidatePayload>(value, shape(false, true)).and_then(|(c, p)| {
                 // Publication checks file sizes against the selected attempt mode.
-                let files_ok = (1..=PART_SET_FILES_PER_ATTEMPT_MAX).contains(&p.files.len())
+                let files_ok = (1..=usize::from(policy.artifact_limit.get()))
+                    .contains(&p.files.len())
                     && p.files.iter().all(|f| {
                         bounded(&f.relative_name, 256) && f.byte_length >= 1 && is_sha256(&f.sha256)
                     });

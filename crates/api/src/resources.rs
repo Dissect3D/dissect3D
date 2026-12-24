@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ClientId, InstallationId, TimestampMs, ValidationError};
 
+pub use crate::capabilities::RESOURCE_MANAGEMENT_CAPABILITY_VERSION;
+
 /// Native bootstrap authorization contract for `models.unload`.
 pub const RESOURCE_MANAGEMENT_CONTRACT: &str = "resource-management-v1";
 /// The dedicated grant checked by `POST /v1/operations` for `models.unload`.
 pub const RESOURCE_MANAGEMENT_GRANT: &str = "models.unload";
-/// `GET /v1/info` `resource_management.contract_version`.
-pub const RESOURCE_MANAGEMENT_CAPABILITY_VERSION: &str = "rm-0.1";
 
 /// Most devices one probe report may describe.
 const MAX_PROBE_DEVICES: usize = 64;

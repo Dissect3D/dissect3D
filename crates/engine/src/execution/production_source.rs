@@ -1,7 +1,7 @@
 //! Prepared execution over the retained Store resolution and a sealed model tree.
 
 use super::attempt_files::{AttemptInput, attempt_folder, prepare_attempt_files_for_host};
-use super::controller::{AttemptSource, PreparedAttempt};
+use super::controller::{AttemptSource, BoundAttempt, PreparedAttempt};
 use super::launcher::PlatformLauncher;
 use super::legality::WorkerExpectation;
 use super::loaded::LoadedWorkers;
@@ -12,9 +12,8 @@ use crate::domain::adapter_platform::{
     PartSetPublishContext, bounded_prepared_resolution, supports_host_python,
 };
 use crate::domain::preparation::{
-    DispatchReadiness, DispatchReadinessWitness, StoredReadinessScope,
+    DispatchReadiness, DispatchReadinessWitness, ReadinessInvalidationReason, StoredReadinessScope,
 };
-use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::domain::qualification_observation::{
     AdapterIdentity, CandidateIdentity, QualificationTarget,
 };
@@ -26,7 +25,7 @@ use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
 use crate::support::Catalog;
 use crate::support::declarations::evidence_attachment::{asset_digests, component_digests};
-use dissect3d_api::{AcceleratorKind, ResolvedJob};
+use dissect3d_api::{AcceleratorKind, ErrorCode, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath, WorkerCommand};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -155,11 +154,12 @@ impl ProductionAttemptSource {
         class: &str,
         adapter_digest: &str,
         scratch: &Path,
-    ) -> Result<WorkerCommand, ()> {
+    ) -> Result<WorkerCommand, ErrorCode> {
         let adapter = member_path(
             &installation.module_dir,
             &format!("{}.py", module.replace('.', "/")),
-        )?;
+        )
+        .map_err(|()| ErrorCode::IncompatibleProfile)?;
         let (source, _) = read_module(&self.root, installation, &adapter, Some(adapter_digest))?;
         let mut command = WorkerCommand::new(installation.interpreter.clone());
         command.guardian = self.guardian.clone();
@@ -187,7 +187,7 @@ impl ProductionAttemptSource {
         {
             let handle = command
                 .inherit_windows_adapter_source(&source)
-                .map_err(|_| ())?;
+                .map_err(|_| ErrorCode::StorageUnavailable)?;
             command
                 .args
                 .extend(["--adapter-source-handle".into(), handle.to_string().into()]);
@@ -198,7 +198,8 @@ impl ProductionAttemptSource {
             &installation.python_home,
             &self.root.path_for_native_vfs(&installation.module_dir),
             scratch,
-        )?;
+        )
+        .map_err(|()| ErrorCode::IncompatibleProfile)?;
         Ok(command)
     }
 
@@ -373,11 +374,17 @@ impl AttemptSource for ProductionAttemptSource {
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
+        self.prepare_bound(record).map(|(prepared, _)| prepared)
+    }
+
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
         let resolved = self.captured(&record.resolved_json)?;
         let witness = record.readiness_witness.as_ref().ok_or(())?;
+        let check_runtime_error = |error| invalidate_runtime(&self.store, witness, error);
         let installation = self
             .preparation
             .prepared_dispatch_execution(&resolved, witness)
+            .inspect_err(|error| check_runtime_error(*error))
             .map_err(|_| ())?;
         let selected = &resolved.selection;
         let model = self.catalog.model(&selected.support_ref).ok_or(())?;
@@ -388,31 +395,39 @@ impl AttemptSource for ProductionAttemptSource {
             .iter()
             .find(|task| task.id == selected.task_binding_id)
             .ok_or(())?;
-        let task_shape = task.task_shape.ok_or(())?;
+        let binding = task.registered().ok_or(())?;
+        let candidate_policy = binding.policy().candidate_policy();
+        let task_shape = task.registered_shape().ok_or(())?;
         let output_policy = task.output_policy.clone().ok_or(())?;
         let folder = attempt_folder(&record.attempt_id).map_err(|_| ())?;
         let scratch = member_path(&folder, "scratch")?;
         let mut required_features = selected.adapter.required_worker_features.clone();
-        for feature in ["cooperative_cancel", "release_outcome"] {
+        for feature in crate::worker_protocol::MANAGED_REQUIRED_FEATURES {
             if !required_features.iter().any(|required| required == feature) {
                 required_features.push(feature.into());
             }
         }
-        let host_digest = sealed_host_digest(&self.root, &installation)?;
+        let host_digest = sealed_host_digest(&self.root, &installation)
+            .inspect_err(|error| check_runtime_error(*error))
+            .map_err(|_| ())?;
         let resolution = bounded_prepared_resolution(
             selected,
             task_shape,
             &runtime.declared_cpu_fallbacks,
             &installation.asset_files,
             &host_digest,
+            candidate_policy,
         )?;
-        let mut command = self.command(
-            &installation,
-            &entry.module,
-            &entry.class_name,
-            &selected.adapter.sha256,
-            &self.root.path_for_native_vfs(&scratch),
-        )?;
+        let mut command = self
+            .command(
+                &installation,
+                &entry.module,
+                &entry.class_name,
+                &selected.adapter.sha256,
+                &self.root.path_for_native_vfs(&scratch),
+            )
+            .inspect_err(|error| check_runtime_error(*error))
+            .map_err(|_| ())?;
         let parameters = serde_json::to_vec(&resolved.effective_parameters).map_err(|_| ())?;
         let mut members = Vec::new();
         for (role, identities) in resolved.inputs {
@@ -521,6 +536,7 @@ impl AttemptSource for ProductionAttemptSource {
             command.split_diagnostics();
         }
         let preparation = Arc::clone(&self.preparation);
+        let store = Arc::clone(&self.store);
         let root = Arc::clone(&self.root);
         let bound_witness = Arc::clone(witness);
         let selection = selected.clone();
@@ -529,7 +545,7 @@ impl AttemptSource for ProductionAttemptSource {
         let launcher = PlatformLauncher::new(command)
             .with_start_gate(physical)
             .map_err(|_| ())?
-            .with_prelaunch_check(move |cancelled| {
+            .with_managed_installation_check(move |cancelled| {
                 // The Store bind fixes the witness and the captured selection for this attempt.
                 preparation
                     .recheck_bound_installation(&bound_witness, cancelled)
@@ -540,60 +556,78 @@ impl AttemptSource for ProductionAttemptSource {
                     &selection,
                     task_shape,
                     &declared_cpu_fallbacks,
-                    (&resolution, &prepared_host_digest),
+                    (&resolution, &prepared_host_digest, candidate_policy),
                     cancelled,
-                )?;
+                )
+                .inspect_err(|error| {
+                    if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        invalidate_runtime(&store, &bound_witness, *error);
+                    }
+                })
+                .map_err(|_| ())?;
                 if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(());
                 }
                 Ok(())
             });
-        Ok(PreparedAttempt {
-            plan: AttemptPlan {
-                expectation: WorkerExpectation {
-                    worker_build_sha256: host_digest,
-                    adapter_id: selected.adapter.id.clone(),
-                    adapter_revision: selected.adapter.revision.clone(),
-                    required_features,
-                    resolution_sha256: handles.resolution_sha256,
+        Ok((
+            PreparedAttempt {
+                plan: AttemptPlan {
+                    expectation: WorkerExpectation {
+                        worker_build_sha256: host_digest,
+                        adapter_id: selected.adapter.id.clone(),
+                        adapter_revision: selected.adapter.revision.clone(),
+                        required_features,
+                        resolution_sha256: handles.resolution_sha256,
+                    },
+                    resolution_handle: handles.resolution_handle,
+                    inputs: handles.inputs,
+                    output_staging_handle: handles.output_staging_handle,
+                    effective_parameters_handle: handles.effective_parameters_handle,
+                    stage_policy: super::progress::StagePolicy::BoundedSafeCode,
+                    publication_mode: binding.policy(),
+                    limits: SupervisionLimits::CONTRACT,
+                    device_grant: device,
+                    qualification,
+                    #[cfg(feature = "test-support")]
+                    evidence: None,
                 },
-                resolution_handle: handles.resolution_handle,
-                inputs: handles.inputs,
-                output_staging_handle: handles.output_staging_handle,
-                effective_parameters_handle: handles.effective_parameters_handle,
-                stage_policy: super::progress::StagePolicy::BoundedSafeCode,
-                publication_mode: PublicationLimitsMode::PartSet10,
-                limits: SupervisionLimits::CONTRACT,
-                device_grant: device,
-                qualification,
-                #[cfg(feature = "test-support")]
-                evidence: None,
-            },
-            launcher,
-            staging: handles.staging,
-            inputs: members
-                .into_iter()
-                .map(|(role, identity, _, reader)| VerifiedAttemptInput {
-                    role,
-                    identity,
-                    reader,
-                })
-                .collect(),
-            part_set: Some(PartSetPublishContext {
-                task_shape,
-                output_policy,
-                declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
-                intentional_modifications: selected
-                    .code
-                    .patches
-                    .iter()
-                    .map(|patch| format!("patch:{}", patch.id))
+                launcher,
+                staging: handles.staging,
+                inputs: members
+                    .into_iter()
+                    .map(|(role, identity, _, reader)| VerifiedAttemptInput {
+                        role,
+                        identity,
+                        reader,
+                    })
                     .collect(),
-                conformance_kit_version,
-                #[cfg(feature = "test-support")]
-                extra_required_features: Vec::new(),
-            }),
-        })
+                part_set: Some(PartSetPublishContext {
+                    task_shape,
+                    output_policy,
+                    declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
+                    intentional_modifications: selected
+                        .code
+                        .patches
+                        .iter()
+                        .map(|patch| format!("patch:{}", patch.id))
+                        .collect(),
+                    conformance_kit_version,
+                    #[cfg(feature = "test-support")]
+                    extra_required_features: Vec::new(),
+                }),
+            },
+            binding,
+        ))
+    }
+}
+
+fn invalidate_runtime(store: &Store, witness: &DispatchReadinessWitness, error: ErrorCode) {
+    if error == ErrorCode::IntegrityCheckFailed {
+        let _ = store.invalidate_bound_installation(
+            witness.clone(),
+            ReadinessInvalidationReason::RuntimeIntegrityFailed,
+        );
     }
 }
 
@@ -603,20 +637,29 @@ pub(super) fn recheck_prepared_resolution(
     selection: &dissect3d_api::SelectionSnapshot,
     task_shape: crate::domain::adapter_platform::TaskShape,
     declared_cpu_fallbacks: &[String],
-    (expected_bytes, expected_digest): (&[u8], &str),
+    (expected_bytes, expected_digest, policy): (
+        &[u8],
+        &str,
+        crate::domain::publication_policy::CandidatePolicy,
+    ),
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<(), ()> {
+) -> Result<(), ErrorCode> {
     let digest =
         crate::preparation::worker_resolution::checked_host_digest(root, installation, cancelled)?;
+    if digest != expected_digest {
+        return Err(ErrorCode::IntegrityCheckFailed);
+    }
     let resolution = bounded_prepared_resolution(
         selection,
         task_shape,
         declared_cpu_fallbacks,
         &installation.asset_files,
         &digest,
-    )?;
-    if digest != expected_digest || resolution != expected_bytes {
-        return Err(());
+        policy,
+    )
+    .map_err(|()| ErrorCode::IncompatibleProfile)?;
+    if resolution != expected_bytes {
+        return Err(ErrorCode::IntegrityCheckFailed);
     }
     Ok(())
 }

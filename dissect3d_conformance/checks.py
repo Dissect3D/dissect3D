@@ -885,19 +885,20 @@ def _admission_vectors(run, host):
                 skipped.append(f"{kind}:{index}")
                 continue
             values = dict(parameters, **{option: "alpha_crop"})
-            representations = target.input_schema["properties"][role]["x-representations"]
+            representations = set(target.input_schema["properties"][role]["x-representations"])
+            flexible_png = bool(representations & {"png", inputs.PNG_TRUECOLOR})
             control = (dict(valid, **{role: available[role]}), values)
-            if "rgb" in representations or "png" in representations:
+            if "rgb" in representations or flexible_png:
                 submit_constraint(
                     f"alpha_valid:rgb:{role}",
                     dict(valid, **{role: [*available[role][:-1],
                                          run.upload(host, "rgb", "image/png")[0]]}), values, control)
-            if "rgba" in representations or "png" in representations:
+            if "rgba" in representations or flexible_png:
                 transparent = run.upload(host, "rgba", "image/png", alpha="transparent")[0]
                 submit_constraint(f"alpha_valid:transparent:{role}",
                                   dict(valid, **{role: [*available[role][:-1], transparent]}),
                                   values, control)
-            if not set(representations) & {"rgb", "rgba", "png"}:
+            if not (flexible_png or representations & {"rgb", "rgba"}):
                 skipped.append(f"{kind}:{index}")
         elif kind == "alignment" and len(roles) >= 2:
             role = roles[-1]

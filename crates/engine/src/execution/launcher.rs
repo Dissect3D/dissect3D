@@ -44,12 +44,14 @@ impl Drop for CancelRead {
 pub(crate) struct PlatformLauncher {
     command: WorkerCommand,
     prelaunch_check: Option<InstallationCheck>,
+    managed_installation: bool,
 }
 impl PlatformLauncher {
     pub(crate) fn new(command: WorkerCommand) -> Self {
         Self {
             command,
             prelaunch_check: None,
+            managed_installation: false,
         }
     }
 
@@ -59,6 +61,14 @@ impl PlatformLauncher {
     ) -> Self {
         self.prelaunch_check = Some(Box::new(check));
         self
+    }
+
+    pub(super) fn with_managed_installation_check(
+        mut self,
+        check: impl FnOnce(&AtomicBool) -> Result<(), ()> + Send + 'static,
+    ) -> Self {
+        self.managed_installation = true;
+        self.with_prelaunch_check(check)
     }
 
     /// Hold the worker at its single-use start gate until the supervisor has
@@ -87,9 +97,12 @@ impl SupervisedProcess for PlatformProcess {
         self.0.identity()
     }
     fn terminate_tree(&mut self, deadline: Instant) -> Result<CleanupEvidence, CleanupFault> {
-        self.0
-            .terminate_tree(deadline)
-            .map(CleanupEvidence::from_witness)
+        let proof = self.0.terminate_tree(deadline)?;
+        #[cfg(feature = "test-support")]
+        if super::boundary_probe::withhold_confirmation() {
+            return Err(CleanupFault::OwnershipLost);
+        }
+        Ok(CleanupEvidence::from_witness(proof))
     }
     fn open_start_gate(&mut self) -> Result<(), StartGateFailed> {
         self.0.open_start_gate().map_err(|_| StartGateFailed)
@@ -145,6 +158,11 @@ impl WorkerLauncher for PlatformLauncher {
     type Reader = tokio::fs::File;
     type Writer = tokio::fs::File;
     type Diagnostics = WorkerDiagnostics;
+
+    fn installation_check_budget(&self) -> Option<Duration> {
+        self.managed_installation
+            .then_some(Duration::from_secs(120))
+    }
 
     async fn preflight(mut self) -> Result<Self, ()> {
         if let Some(check) = self.prelaunch_check.take() {
@@ -227,6 +245,8 @@ impl PlatformLauncher {
                 // ownership; the platform's drop fallback runs, holds stay.
                 _ => LaunchFailure::Uncertain,
             })?;
+        #[cfg(feature = "test-support")]
+        super::boundary_probe::native_launch(&session.session_id);
         let channels = process.take_channels().ok_or(LaunchFailure::Uncertain)?;
         let (diagnostics, stdout) = if let Some(stdout) = channels.stdout {
             (

@@ -1,5 +1,6 @@
 //! Provider-independent handoff from verified content to a staged runtime.
 
+use crate::domain::preparation::ResolvedPreparationTarget;
 use crate::resources::probe::probe_environment;
 use crate::support::declarations::{RealizationDescriptor, RealizationKind, VerifyProbe};
 use dissect3d_api::ErrorCode;
@@ -105,6 +106,54 @@ pub(super) fn run_verify_probes(
     declared_cpu_fallbacks: &[String],
     timeout: Duration,
 ) -> Result<(), PreparationError> {
+    run_verify_probes_with_timeout(staging, runtime, probes, declared_cpu_fallbacks, |_| {
+        timeout.min(Duration::from_secs(60))
+    })
+}
+
+// The public runtime ID binds the reference and the declaration digest. The
+// representative closure has a different ID even though it shares the reference.
+const PARTCRAFTER_PRODUCTION_RUNTIME_ID: &str =
+    "rtp_cca152dd077d09bcdf3dccc6ab3f9fec8ed5a499142ab7b2e1b856c4dacc66f9";
+const PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID: &str =
+    "rtp_3efc13d284eacf0e89f1d8a13b84e762e17b727eab43c7855ff032954bcc78fb";
+const PARTCRAFTER_FP16_PRODUCTION_RUNTIME_ID: &str =
+    "rtp_a7728455fca5978ae355e8bc90794115ef8b86c7bc85db49ba26016029235d78";
+
+fn staging_probe_timeout(target: &ResolvedPreparationTarget, probe: &VerifyProbe) -> Duration {
+    if cfg!(windows)
+        && matches!(target, ResolvedPreparationTarget::Runtime { runtime_id }
+            if matches!(runtime_id.as_str(),
+                PARTCRAFTER_PRODUCTION_RUNTIME_ID
+                    | PARTCRAFTER_AMENDED_PRODUCTION_RUNTIME_ID
+                    | PARTCRAFTER_FP16_PRODUCTION_RUNTIME_ID))
+        && matches!(probe, VerifyProbe::ImportModule { module } if module == "torch")
+    {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+pub(super) fn run_staged_verify_probes(
+    staging: &StagingDir<'_>,
+    runtime: &StagedRuntime,
+    probes: &[VerifyProbe],
+    declared_cpu_fallbacks: &[String],
+    target: &ResolvedPreparationTarget,
+) -> Result<(), PreparationError> {
+    run_verify_probes_with_timeout(staging, runtime, probes, declared_cpu_fallbacks, |probe| {
+        staging_probe_timeout(target, probe)
+    })
+}
+
+fn run_verify_probes_with_timeout(
+    staging: &StagingDir<'_>,
+    runtime: &StagedRuntime,
+    probes: &[VerifyProbe],
+    declared_cpu_fallbacks: &[String],
+    timeout: impl Fn(&VerifyProbe) -> Duration,
+) -> Result<(), PreparationError> {
     for probe in probes {
         check_cancelled(staging.cancelled)?;
         let mut args: Vec<OsString> = ["-I", "-B", "-c"].into_iter().map(Into::into).collect();
@@ -164,7 +213,7 @@ pub(super) fn run_verify_probes(
             .map(|(key, value)| (key.into(), value.into()))
             .chain(probe_environment())
             .collect(),
-            timeout: timeout.min(Duration::from_secs(60)),
+            timeout: timeout(probe),
             max_stdout_bytes: 4096,
             max_stderr_bytes: 0,
         };
@@ -192,6 +241,18 @@ pub(super) fn run_verify_probes(
     }
     check_cancelled(staging.cancelled)
 }
+
+#[cfg(test)]
+#[path = "staging_probe_timeout_tests.rs"]
+mod staging_probe_timeout_tests;
+
+#[cfg(test)]
+#[path = "staging_probe_timeout_successor_tests.rs"]
+mod staging_probe_timeout_successor_tests;
+
+#[cfg(test)]
+#[path = "staging_probe_timeout_fp16_tests.rs"]
+mod staging_probe_timeout_fp16_tests;
 
 /// The fixture has a flat component layout and a declared prebuilt launcher.
 /// Production archive formats, Python ABI and DLL layout are selected by the

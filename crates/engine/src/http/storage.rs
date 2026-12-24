@@ -58,8 +58,8 @@ async fn show(
                 StorageMeasurementStatus::Stale
             };
             StorageSnapshot {
-                api_version: "1.0".to_owned(),
-                storage_contract: "rp-0.1".to_owned(),
+                api_version: dissect3d_api::API_VERSION.to_owned(),
+                storage_contract: dissect3d_api::RESULT_CONTRACT.to_owned(),
                 usage: StorageUsage {
                     retained_input_bytes: Some(usage.retained_input_bytes),
                     published_output_bytes: Some(usage.published_output_bytes),
@@ -91,8 +91,8 @@ async fn show(
             );
         }
         Err(_) => StorageSnapshot {
-            api_version: "1.0".to_owned(),
-            storage_contract: "rp-0.1".to_owned(),
+            api_version: dissect3d_api::API_VERSION.to_owned(),
+            storage_contract: dissect3d_api::RESULT_CONTRACT.to_owned(),
             usage: StorageUsage {
                 retained_input_bytes: None,
                 published_output_bytes: None,

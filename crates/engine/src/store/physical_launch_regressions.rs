@@ -164,12 +164,18 @@ async fn s_g03_02_fresh_probe_after_cached_eligibility_blocks_dispatch_without_a
         module: "controlled_mesh".into(),
         class_name: "MeshAdapter".into(),
     });
-    model
+    let task = model
         .tasks
         .iter_mut()
         .find(|task| task.id == resolved.selection.task_binding_id)
-        .unwrap()
-        .task_shape = Some(crate::domain::adapter_platform::TaskShape::MeshPartSegmentation);
+        .unwrap();
+    task.task_shape = Some(crate::domain::adapter_platform::TaskShape::MeshPartSegmentation);
+    task.binding["validator"] = json!({
+        "id": dissect3d_api::PART_SET_VALIDATOR_ID,
+        "revision": dissect3d_api::PART_SET_VALIDATOR_REVISION,
+    })
+    .into();
+    assert_eq!(task.registered_shape(), task.task_shape);
     let runtime = catalog
         .runtimes
         .get_mut(&resolved.selection.runtime_ref)

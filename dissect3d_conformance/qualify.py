@@ -22,6 +22,13 @@ from .receipt import (
 )
 from .target import _open_regular, _read_bounded, _regular, confined_path, load_installed_catalog, sha256
 
+# Cold preparation includes acquisition, staging and verification. Keep the
+# existing ten minutes for other collector work and a separate teardown.
+PREPARE_SECONDS = 1_800
+QUALIFICATION_SECONDS = PREPARE_SECONDS + 600
+DEFAULT_EXECUTION_SECONDS = 120
+PARTCRAFTER_EXECUTION_SECONDS = 1_800
+
 NEGATIVE_CHECKS = (
     "offline_failure_settlement_and_zero_publication",
     "offline_dependency_readiness_invalidation",
@@ -422,6 +429,22 @@ def _expected_candidate(catalog, digest):
             "worker_build_sha256": digest}
 
 
+def execution_seconds(target):
+    if (target.support_ref, target.task_id, target.task_version, target.runtime_ref, target.variant) == (
+        "partcrafter.object@1.0", "partcrafter.object", "1.0", "partcrafter.win-cuda@1.0", "cuda-fp16"
+    ):
+        return PARTCRAFTER_EXECUTION_SECONDS
+    return DEFAULT_EXECUTION_SECONDS
+
+
+def qualification_seconds(target):
+    seconds = execution_seconds(target)
+    if seconds == DEFAULT_EXECUTION_SECONDS:
+        return QUALIFICATION_SECONDS
+    # Alpha companion, valid admission control, quiet publication and cancellation.
+    return QUALIFICATION_SECONDS + 4 * seconds
+
+
 def _job_request(root, target, consent):
     from .production_admission import _encode
     available = {role: (media, representation)
@@ -443,7 +466,8 @@ def _job_request(root, target, consent):
                                  "task": {"id": target.task_id, "version": target.task_version},
                                  "runtime": target.runtime_ref, "variant": target.variant, "inputs": roles,
                                  "parameters": parameters, "required_features": ["job_execution.we-0.1"],
-                                 "evaluation_consent": consent, "execution": {"timeout_ms": 120_000}}))
+                                 "evaluation_consent": consent,
+                                 "execution": {"timeout_ms": execution_seconds(target) * 1000}}))
     return request, captured, dict(target.default_parameters(), **parameters)
 
 
@@ -453,6 +477,11 @@ def _check_captured(snapshot, captured, parameters):
               for role, members in resolved["inputs"].items()}
     require(actual == captured and resolved["effective_parameters"] == parameters,
             "engine-captured inputs or effective parameters differ from the deterministic qualification request")
+
+
+def _prepare_model(cli, support_ref, options):
+    return cli.call("models", "prepare", support_ref, *options,
+                    "--observe-timeout-ms", str(PREPARE_SECONDS * 1000), cap=PREPARE_SECONDS + 5)
 
 
 def _activate(cli, engine, helper_path, work, args, catalog, hardware):
@@ -479,7 +508,7 @@ def _activate(cli, engine, helper_path, work, args, catalog, hardware):
         options = ["--runtime", target.runtime_ref, "--variant", target.variant]
         if args.allow_evaluation:
             options.append("--allow-evaluation")
-        prepared = cli.call("models", "prepare", target.support_ref, *options, "--observe-timeout-ms", "600000", cap=605)
+        prepared = _prepare_model(cli, target.support_ref, options)
         require(prepared["state"] == "succeeded", "ordinary preparation did not activate the selected model")
         realization = prepared["active_realization_id"]
         interpreter, site, worker, inventory = _prepared_host(args.data_root, model_id, realization, target, cli.deadline)
@@ -593,7 +622,7 @@ def _fresh_destinations(args):
 def run_qualification(args, command):
     from .production_admission import OrdinaryCli, _encode
 
-    deadline = time.monotonic() + 1_200
+    deadline = time.monotonic() + qualification_seconds(args)
     for schema in wire_schema.PINNED:
         wire_schema.load(schema)
     args.data_root, args.config_file = args.data_root.absolute(), args.config_file.absolute()

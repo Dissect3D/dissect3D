@@ -12,6 +12,14 @@ pub(crate) const ACCEPTED_INPUT_MEDIA_TYPES: [&str; 7] = [
 ];
 
 pub(crate) const MAX_INPUT_BYTES: u64 = 268_435_456;
+pub(crate) const OPENCV_PNG_ALPHA_VALIDATOR_ID: &str = "dissect3d.png-alpha.opencv-4-11";
+pub(crate) const OPENCV_PNG_ALPHA_VALIDATOR_REVISION: &str = "1";
+
+pub(crate) fn opencv_png_alpha_validator(validator: &dissect3d_api::DeclarationValue) -> bool {
+    validator["id"] == OPENCV_PNG_ALPHA_VALIDATOR_ID
+        && validator["revision"] == OPENCV_PNG_ALPHA_VALIDATOR_REVISION
+}
+
 /// Part-set worker input members and manifest provenance identities per attempt.
 pub(crate) const PART_SET_ATTEMPT_INPUTS_MAX: usize = 16;
 pub(crate) const MAX_UPLOADS: i64 = 2;

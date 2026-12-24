@@ -14,6 +14,7 @@ UNDECLARED = "__conformance_undeclared__"
 IMAGE_SIZE = 64
 MISALIGNED_SIZE = 32
 CONSTRAINT_VECTORS_MAX = 128
+PNG_TRUECOLOR = "png_truecolor"
 TETRAHEDRON_OBJ = (
     b"v 0.0 0.0 0.0\nv 1.0 0.0 0.0\nv 0.0 1.0 0.0\nv 0.0 0.0 1.0\n"
     b"f 1 2 3\nf 1 2 4\nf 2 3 4\nf 1 3 4\n"
@@ -21,6 +22,7 @@ TETRAHEDRON_OBJ = (
 MEDIA_FOR_REPRESENTATION = {
     "rgb": "image/png",
     "rgba": "image/png",
+    PNG_TRUECOLOR: "image/png",
     "labels": "image/x-exr",
     "obj": "model/obj",
 }
@@ -58,7 +60,7 @@ def exr(width, height):
 
 
 def role_bytes(representation, size=IMAGE_SIZE):
-    if representation == "rgba":
+    if representation in ("rgba", PNG_TRUECOLOR):
         return png(size, size, alpha="foreground")
     if representation == "rgb":
         return png(size, size)
@@ -72,12 +74,13 @@ def role_bytes(representation, size=IMAGE_SIZE):
 def input_plan(input_schema):
     """``[(role, media_type, representation)]`` for every declared role.
 
-    RGBA is preferred where declared so alpha-dependent options stay valid.
+    Prefer representations we can generate with valid foreground alpha.
     """
     plan = []
     for role, entry in input_schema["properties"].items():
         representations = entry["x-representations"]
-        chosen = "rgba" if "rgba" in representations else representations[0]
+        chosen = next((name for name in ("rgba", PNG_TRUECOLOR) if name in representations),
+                      representations[0])
         media = MEDIA_FOR_REPRESENTATION.get(chosen)
         if media not in entry["x-media-types"]:
             media = entry["x-media-types"][0]

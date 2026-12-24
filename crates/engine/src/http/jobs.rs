@@ -95,7 +95,7 @@ async fn json_body(request: Request<Body>) -> Result<axum::body::Bytes, Submissi
 fn control_body(bytes: &[u8]) -> Result<(), SubmissionError> {
     let body: ExecutionControlRequest = dissect3d_api::decode_submission_json(bytes, 65_536)
         .map_err(|_| SubmissionError::from(ErrorCode::InvalidRequest))?;
-    if body.api_version != "1.0" {
+    if body.api_version != dissect3d_api::API_VERSION {
         return Err(ErrorCode::IncompatibleContract.into());
     }
     if !body.required_features.is_empty() {
@@ -429,6 +429,7 @@ pub(super) fn error(problem: SubmissionError) -> Response {
         ErrorCode::Unauthorized => (StatusCode::UNAUTHORIZED, false),
         ErrorCode::Forbidden => (StatusCode::FORBIDDEN, false),
         ErrorCode::NotFound | ErrorCode::InputUnavailable => (StatusCode::NOT_FOUND, false),
+        ErrorCode::DataDeleted => (StatusCode::GONE, false),
         ErrorCode::IdempotencyConflict
         | ErrorCode::JobNotTerminal
         | ErrorCode::RetryPrerequisiteUnavailable

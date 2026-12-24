@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
+#[path = "bounded_readiness_regressions.rs"]
+mod bounded_readiness_regressions;
 #[path = "fallback_policy_regressions.rs"]
 mod fallback_policy_regressions;
 #[path = "outside_in_provider.rs"]
@@ -969,23 +971,26 @@ async fn explicit_verify_checks_installed_runtime_without_fetching() {
     set_sealed(runtime, true);
     let (_, added) = host.get(0x44, &discovery_path).await;
     let added = &added["item"]["observations"][0]["readiness"];
-    assert_eq!(
-        added["invalidation_reasons"][0]["code"],
-        "runtime_integrity_failed"
-    );
+    assert_eq!(added, &observed["readiness"]);
+    let (status, verify) = host
+        .prepare(
+            0x41,
+            "verify-extra-member",
+            "runtimes.verify",
+            target.clone(),
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(status, 201);
+    let rejected = settled(&host, &verify).await;
+    assert_eq!(rejected["findings"][0]["code"], "runtime_integrity_failed");
     set_sealed(runtime, false);
     std::fs::remove_file(&extra).unwrap();
     set_sealed(runtime, true);
     set_sealed(&path, false);
     std::fs::write(&path, b"changed content").unwrap();
     set_sealed(&path, true);
-    let (_, changed) = host.get(0x44, &discovery_path).await;
-    let changed = &changed["item"]["observations"][0]["readiness"];
-    assert_eq!(changed["status"], "invalid", "{changed}");
-    assert_eq!(
-        changed["invalidation_reasons"][0]["code"],
-        "runtime_integrity_failed"
-    );
     let (status, repeat) = host
         .prepare(
             0x41,
@@ -1012,6 +1017,13 @@ async fn explicit_verify_checks_installed_runtime_without_fetching() {
     let rejected = settled(&host, &verify).await;
     assert_eq!(rejected["phase"], "failed");
     assert_eq!(rejected["findings"][0]["code"], "runtime_integrity_failed");
+    let (_, changed) = host.get(0x44, &discovery_path).await;
+    let changed = &changed["item"]["observations"][0]["readiness"];
+    assert_eq!(changed["status"], "invalid", "{changed}");
+    assert_eq!(
+        changed["invalidation_reasons"][0]["code"],
+        "runtime_integrity_failed"
+    );
     assert_eq!(
         rejected["active_realization_id"],
         activated["active_realization_id"]
@@ -1700,12 +1712,15 @@ async fn live_discovery_marks_legacy_readiness_invalid_without_replacing_evidenc
     let model = catalog.model(MODEL).unwrap();
     let (scope, _, _) =
         crate::support::for_model_binding(&catalog, model, &model.tasks[0], None).unwrap();
-    let (controlled, _) = controlled_host();
-    let controlled = Arc::new(PreparationService::new(
-        host.store.clone(),
-        catalog.clone(),
-        HostSource::Fixed(controlled),
-    ));
+    let (controlled, profile) = controlled_host();
+    let controlled = Arc::new(
+        PreparationService::new(
+            host.store.clone(),
+            catalog.clone(),
+            HostSource::Fixed(controlled),
+        )
+        .with_profile_override(profile),
+    );
     let live = Arc::new(PreparationService::new(
         host.store.clone(),
         catalog.clone(),

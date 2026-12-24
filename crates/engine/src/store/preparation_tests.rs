@@ -1363,6 +1363,8 @@ mod unload_service_tests;
 #[path = "unload_routes_tests.rs"]
 mod unload_routes_tests;
 
+#[path = "allocation_policy_regressions.rs"]
+mod allocations_policy;
 #[path = "allocations_tests.rs"]
 mod allocations_tests;
 

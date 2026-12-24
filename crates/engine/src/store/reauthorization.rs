@@ -36,6 +36,17 @@ fn insert_policy(
     policy: &str,
     now: i64,
 ) -> Result<(), CoreError> {
+    if ![
+        EXECUTION_POLICY,
+        RESOURCE_POLICY,
+        ScopeBundle::Preparation.policy(),
+        ScopeBundle::Qualification.policy(),
+        ScopeBundle::StorageDelete.policy(),
+    ]
+    .contains(&policy)
+    {
+        return Err(CoreError::Conflict);
+    }
     let count: i64 = tx
         .query_row("SELECT count(*) FROM client_authorizations", [], |r| {
             r.get(0)
@@ -55,8 +66,12 @@ fn insert_policy(
 
 /// Which native authorizations a client holds; an unknown stored policy is
 /// store corruption.
-fn policies(db: &Connection, client: &ClientId) -> Result<(bool, bool, bool, bool), CoreError> {
-    let (execution, resources, preparation, qualification, invalid): (
+fn policies(
+    db: &Connection,
+    client: &ClientId,
+) -> Result<(bool, bool, bool, bool, bool), CoreError> {
+    let (execution, resources, preparation, qualification, storage_delete, invalid): (
+        bool,
         bool,
         bool,
         bool,
@@ -69,22 +84,39 @@ fn policies(db: &Connection, client: &ClientId) -> Result<(bool, bool, bool, boo
                EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?3),
                EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?4),
                EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?5),
+               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?6),
                EXISTS(SELECT 1 FROM client_authorizations
-                      WHERE client_id=?1 AND grant_policy NOT IN (?2,?3,?4,?5))",
+                      WHERE client_id=?1 AND grant_policy NOT IN (?2,?3,?4,?5,?6))",
             rusqlite::params![
                 client.as_str(),
                 EXECUTION_POLICY,
                 RESOURCE_POLICY,
                 ScopeBundle::Preparation.policy(),
-                ScopeBundle::Qualification.policy()
+                ScopeBundle::Qualification.policy(),
+                ScopeBundle::StorageDelete.policy()
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .map_err(|_| CoreError::StoreUnavailable)?;
     if invalid {
         return Err(CoreError::InvalidStore);
     }
-    Ok((execution, resources, preparation, qualification))
+    Ok((
+        execution,
+        resources,
+        preparation,
+        qualification,
+        storage_delete,
+    ))
 }
 
 /// The enrollment-policy grants after `execution-v1` authorization only:
@@ -110,7 +142,7 @@ pub(super) fn effective_grants(
     client: &ClientId,
     base: Vec<String>,
 ) -> Result<Vec<String>, CoreError> {
-    let (execution, resources, preparation, qualification) = policies(db, client)?;
+    let (execution, resources, preparation, qualification, storage_delete) = policies(db, client)?;
     let mut grants = if execution {
         crate::credentials::EXECUTION_GRANTS
             .iter()
@@ -126,6 +158,7 @@ pub(super) fn effective_grants(
     for (enabled, scope) in [
         (preparation, ScopeBundle::Preparation),
         (qualification, ScopeBundle::Qualification),
+        (storage_delete, ScopeBundle::StorageDelete),
     ] {
         if enabled {
             grants.extend(scope.grants().iter().map(|grant| (*grant).to_owned()));

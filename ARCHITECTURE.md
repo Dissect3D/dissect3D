@@ -87,7 +87,8 @@ and Windows.
 | `execution/unload.rs` | Resolves retained allocation bindings, stops owned workers, observes reclamation and settles through the Store. Only the explicit `test-support` host composes this service. |
 | `worker_protocol` | The private engine–worker frame and message codec. |
 | `publication` | Validates result candidates, publishes durable files, and serves committed reads. `publication/part_set.rs` validates declared part-set structure and OBJ/GLB geometry and builds the manifest independently of the worker. Publication requires checked cleanup evidence and durable file barriers before Store commit. Committed reads use finite permits and deadlines, including streamed chunk verification. |
-| `store` | The `Store` handle and the sole SQLite actor, which owns the authority lease and all durable records. `store/preflight.rs` reads the SQLite header and committed WAL before a writable open. `store/schema.rs` opens and initializes preparation format v3 (`0x44334442`, schema version `3`) in both normal and `test-support` builds. `store/actor.rs` contains the command enum and actor loop, `store/credentials.rs` handles credentials, `store/shutdown.rs` owns shutdown records, `store/operations.rs` owns durable `models.unload` operations, `store/allocations.rs` owns accelerator allocation and unload membership, and `store/unload_release.rs` owns atomic unload acceptance and release settlement. `store/preparation.rs` owns preparation operations, verified blob metadata, installation and readiness transactions. `store/reauthorization.rs` handles same-client native scope reauthorization and `store/ids.rs` contains ID and time helpers. The other files in `store/` own individual record families. |
+| [`storage_lifecycle`](crates/engine/src/storage_lifecycle.rs) | Coordinates scoped deletion and restart recovery. The Store owns intents and claims, and the platform crate owns durable file removal. |
+| `store` | The `Store` handle and its sole SQLite actor retain the authority lease. The actor owns all durable records. `store/preflight.rs` validates the effective committed SQLite image before a writable open. `store/schema.rs` initializes fresh Store v5 (`0x44334442`, schema version `5`) in both normal and `test-support` builds and records `baseline-v5` in `schema_migrations`. `store/actor.rs` contains the command enum and actor loop, `store/credentials.rs` handles credentials, `store/shutdown.rs` owns shutdown records, `store/operations.rs` owns durable `models.unload` operations, `store/allocations.rs` owns accelerator allocation and unload membership, and `store/unload_release.rs` owns atomic unload acceptance and release settlement. `store/preparation.rs` owns preparation operations, verified blob metadata, installation and readiness transactions. `store/reauthorization.rs` handles same-client native scope reauthorization and `store/ids.rs` contains ID and time helpers. The other files in `store/` own individual record families. |
 | `diagnostics` | Bounded startup diagnostics with fixed codes. No paths, request data or secrets. |
 | `domain` | Shared vocabulary below the store: `SubmissionError`, the enforced input-capture and publication storage limits, resource policy and reclamation arithmetic (`domain/resources.rs`), unload operation records (`domain/operations.rs`), preparation identities and readiness records (`domain/preparation.rs`), attempt observations and outcomes (`domain/attempt_observation.rs`, `domain/attempt_outcome.rs`), request canonicalization (`domain/equivalence.rs`), pure OBJ/GLB parsers (`domain/media.rs`), and adapter-platform vocabulary (`domain/adapter_platform.rs`: task shapes, output policies and validation findings). Depends on the standard library and `dissect3d-api`. The old paths (`submission::SubmissionError`, `inputs::policy`) re-export these items. |
 | `policy` | `CorePolicy`, the engine-wide bounds. |
@@ -98,9 +99,18 @@ HTTP handles, catalog check report types, and feature-gated fixture functions.
 Integration tests call those exports. Review their callers before changing
 an exported name or signature.
 
+[The migration runner](crates/engine/src/store/migrations.rs) executes a
+registered migration chain under the authority lease before readiness. It
+validates and durably publishes a backup that includes committed WAL data,
+then validates and commits the entire chain in one transaction. The shipping
+plan contains zero upgrade steps. The test-support Store driver uses synthetic
+v5-to-v6 and v6-to-v7 steps to exercise failure, retry, and restart.
+
 ### Earlier development stores
 
-If an earlier, foreign, malformed, or unsupported future store prevents startup
+Store v5 refuses development Store v4 and earlier without writing to the
+protected Store files. If a development, foreign, malformed, or unsupported
+future store prevents startup
 (`StoreIncompatible`), stop any active engine (`dissect3d engine stop`) and
 preserve the entire data root together as one unit, including SQLite sidecars
 (`-wal`, `-shm`, `-journal`), recovery images, inputs, results, and any prepared
@@ -145,7 +155,7 @@ http ──▶ services (submission, inputs, jobs, execution, publication, prepa
   `dissect3d-api`, `dissect3d-platform` and `rusqlite`.
 - Keep `domain` below the Store and services. Move a shared type there only
   if the move preserves its behavior and construction rules.
-- `worker_protocol` is a codec. Its [message layer](crates/engine/src/worker_protocol/message.rs) uses `domain::resources::DeviceGrant` for worker grants and `domain::publication_policy::PART_SET_FILES_PER_ATTEMPT_MAX` to bound part-set candidates. `execution` may use the codec.
+- `worker_protocol` is a codec. Its [message layer](crates/engine/src/worker_protocol/message.rs) uses `domain::resources::DeviceGrant` for worker grants and `domain::publication_policy::CandidatePolicy` to bound the candidate file count for each attempt. `execution` may use the codec.
 - `submission_fixture` and `execution_fixture` may use anything. Production
   modules may refer to them only behind `#[cfg(feature = "test-support")]`.
 - Tests (`*_tests.rs`, `*_regressions.rs`, inline `mod tests`) may reach across
@@ -177,7 +187,7 @@ selection has a verified installation and an executable catalog entry.
 | --- | --- |
 | `dissect3d_adapter_host/` | The shared Python adapter host, run as `python -m dissect3d_adapter_host --adapter-module M --adapter-class C`. It speaks `d3d-worker/1` over inherited handles (or its own stdin/stdout when launched directly), keeps adapter output off the protocol pipe, and drives the adapter lifecycle (`describe`, `validate`, `load`, `execute`, `release`) with cooperative cancel, ordered role members and Python network and CPU fallback guards. A gated launch waits at its start gate (`gate.py`) before any driver or adapter work; a granted CUDA device is bound as the only visible device and verified before the adapter is imported. The engine checks its build digest (SHA-256 over `__init__.py`, `__main__.py`, `context.py`, `gate.py`, `host.py`, `protocol.py`) at the worker handshake. |
 | `adapters/reference/` | Three CPU reference adapter packages (`image-part-count`, `image-part-mask`, `mesh-part-processing`): an adapter module plus controlled support, runtime and schema documents listed by digest in `index.json`. They produce synthetic geometry and honor deterministic test faults. Line endings are pinned to LF in `.gitattributes`. |
-| `dissect3d_conformance/` | The versioned conformance kit 1.3 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
+| `dissect3d_conformance/` | The versioned conformance kit 1.4 (`python -m dissect3d_conformance`): runs a package through `execution_test_host`, the shared host, the public API and CLI enrollment, reports the eight checks, and evaluates kit-versioned evidence (`evaluate-evidence`). It validates frames, descriptions and manifests against pinned copies of the wire schemas in `dissect3d_conformance/schemas/` (see its `PROVENANCE.md`). |
 
 On Windows the test-support engine hashes the declared entrypoint from a
 regular file. The platform launcher inherits a read-only source handle
@@ -205,7 +215,7 @@ and `DISSECT3D_NETWORK_DENIED=1`. Adapters use local assets and
 connections in the adapter process. Native process containment has separate
 cleanup evidence.
 
-Kit 1.3 decides `offline_network_denied` from one attempt. While its network
+Kit 1.4 decides `offline_network_denied` from one attempt. While its network
 guard is active, the adapter host writes one guard line to its diagnostics:
 which of the four offline variables stayed set, and how many Python socket
 connects it intercepted. `domain/conformance.rs` parses the line, and only the
@@ -235,7 +245,7 @@ their fingerprint positions so existing readiness records stay readable.
 | Data fixtures | `crates/<crate>/tests/fixtures/` | Each folder has a `PROVENANCE.md`. Bytes are hashed or embedded, so line endings are fixed by `.gitattributes`. |
 | Test hosts | `crates/engine/examples/` | `discovery_test_host`, `selection_test_host`, `submission_test_host`, `submission_fixture_tool`, `execution_test_host`, `execution_fixture_worker`, `execution_fixture_tool`, `polling_refresh` and `polling_conflict_host`. They need `--features test-support`. `execution_test_host --polling-contract` adds the accepted scripted-reply HTTP fixture (`http/polling_fixture.rs`); with a device probe it also serves one `polling_refresh` inventory-refresh request (`execution/polling_refresh.rs`), which refreshes the resource monitor and wakes the controller's ordinary scan. `polling_conflict_host` serves the separate equal-revision comparison replies of `http/polling_conflict_fixture.rs`. `execution_test_host --polling-contract --native-witness-gates` also holds committed submission replies and attempts until released by files in its root (`execution/polling_receipt_fixture.rs`); the platform `polling_native_driver` example drives it for native receipt and observation tests. These fixtures run after normal authorization and only control test timing and replies. `preparation_fixture_launcher` needs no feature: it is the native stand-in interpreter that the Windows `preparation` unit tests install. |
 | Fixture modules | `crates/engine/src/submission_fixture.rs`, `crates/engine/src/execution_fixture.rs` | Prepared CPU test support and a fixture worker. `test-support` only (`execution_fixture` also in plain `cargo test`). |
-| Managed runtime realization | `crates/engine/src/preparation/hybrid_realizer.rs` and `crates/platform/src/preparation_files/` | Bounds archive metadata and reserves expanded writes before private staging. Installs wheel `purelib` and `platlib` members into site-packages and checks final-path collisions before applying declared overlays. The Store binds the sealed inventory digest through existing realization blob references. New runtime-only installations use `installations/r/<short_id>/`, with sealed legacy v2 paths still readable. |
+| Managed runtime realization | `crates/engine/src/preparation/hybrid_realizer.rs` and `crates/platform/src/preparation_files/` | Bounds archive metadata and reserves expanded writes before private staging. Installs wheel `purelib` and `platlib` members into site-packages and wheel `data` members under the managed runtime prefix. Checks final-path collisions before applying declared overlays. The Store binds the sealed inventory digest through existing realization blob references. New runtime-only installations use `installations/r/<short_id>/`, with sealed legacy v2 paths still readable. |
 | Native package witness | `crates/engine/src/preparation/package_tests.rs` | The opt-in Windows package probe uses the interpreter archive and wheel closure named by `DISSECT3D_TEST_PACKAGE_CLOSURE`. It checks native package loading before and after publication. |
 | Python tests | `dissect3d_adapter_host/tests/`, `dissect3d_conformance/tests/` | Standard-library `unittest`, run from the repository root, for example `python -m unittest -v dissect3d_conformance/tests/test_conformance.py`. They need no engine build. Engine-backed runs use the kit itself with `--engine-host target/debug/examples/execution_test_host`. |
 | Adapter test packages | `adapters/reference/` | Loaded only by `execution_test_host --python-bin PATH --catalog-package DIR`; the normal engine has neither flag. |

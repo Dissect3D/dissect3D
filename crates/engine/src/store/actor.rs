@@ -4,6 +4,11 @@
 use super::*;
 
 pub(super) enum Command {
+    #[cfg(feature = "test-support")]
+    StoreProbe(
+        probe::Probe,
+        SyncSender<Result<serde_json::Value, CoreError>>,
+    ),
     Before {
         command: Box<Command>,
         deadline: WriteDeadline,
@@ -13,6 +18,7 @@ pub(super) enum Command {
 
     Execution(execution::ExecutionCommand),
     Allocation(allocations::AllocationCommand),
+    StorageDelete(storage_delete::StorageDeleteCommand),
     #[cfg_attr(
         not(all(test, feature = "test-support")),
         expect(
@@ -26,6 +32,8 @@ pub(super) enum Command {
         admission::AcceptanceLimits,
         mpsc::SyncSender<Result<(), CoreError>>,
     ),
+    #[cfg(all(test, feature = "test-support"))]
+    FailNextStorageDeleteSettle(mpsc::SyncSender<Result<(), CoreError>>),
     Identity(mpsc::SyncSender<Result<StoreIdentity, CoreError>>),
     Enroll(
         VerifiedEnrollment,
@@ -236,18 +244,24 @@ impl Command {
     }
 }
 
+pub(super) struct ActorConfig {
+    pub(super) policy: CorePolicy,
+    pub(super) migrations: migrations::Plan,
+}
+
 pub(super) fn actor(
     root: Arc<OwnedRoot>,
     // Keep the lease in this stack frame until after the SQLite connection has
     // closed; declaration/drop order alone is not used as the lifetime proof.
-    _lease: AuthorityLease,
-    policy: CorePolicy,
+    _lease: Arc<AuthorityLease>,
+    config: ActorConfig,
     receiver: Receiver<Command>,
     ready: SyncSender<Result<(), CoreError>>,
     shutdown: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
     stopping_flag: Arc<AtomicBool>,
 ) {
-    let mut connection = match open_database(&root, &policy) {
+    let policy = config.policy;
+    let mut connection = match open_with_plan(&root, &policy, &config.migrations) {
         Ok(connection) => connection,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -270,6 +284,8 @@ pub(super) fn actor(
     let mut fail_next_shutdown_commit = false;
     #[cfg(all(test, feature = "test-support"))]
     let mut fail_next_job_commit = false;
+    #[cfg(all(test, feature = "test-support"))]
+    let mut fail_next_storage_delete_settle = false;
     #[cfg(test)]
     let mut pause_next_shutdown: Option<(mpsc::SyncSender<()>, Receiver<()>)> = None;
     let mut preparation_epoch = admission::AdmissionEpoch::default();
@@ -289,6 +305,10 @@ pub(super) fn actor(
         let mut invalidates_preparation =
             command.preparation_effect() == PreparationEffect::Invalidates;
         match command {
+            #[cfg(feature = "test-support")]
+            Command::StoreProbe(probe, reply) => {
+                let _ = reply.send(probe.run(&mut connection, policy.allocations));
+            }
             Command::ExecutionRead(command) => {
                 command.handle(&connection, policy.control_response_bytes)
             }
@@ -304,9 +324,13 @@ pub(super) fn actor(
                 live_attempts.handle(&mut connection, command, stopping, deadline.as_ref())
             }
             Command::Results(command) => results::handle(&mut connection, command, stopping),
-            Command::Allocation(command) => {
-                allocations::handle(&mut connection, command, stopping, deadline.as_ref())
-            }
+            Command::Allocation(command) => allocations::handle(
+                &mut connection,
+                command,
+                policy.allocations,
+                stopping,
+                deadline.as_ref(),
+            ),
             Command::AuthorizeResourceManagement(request, reply) => {
                 let result = if stopping {
                     Err(CoreError::Busy)
@@ -318,8 +342,37 @@ pub(super) fn actor(
             Command::Preparation(command) => {
                 preparation::handle(&mut connection, command, &live_attempts, stopping)
             }
-            Command::Operations(command) => {
-                operations::handle(&mut connection, command, stopping, deadline.as_ref())
+            Command::Operations(command) => operations::handle(
+                &mut connection,
+                command,
+                policy.allocations,
+                stopping,
+                deadline.as_ref(),
+            ),
+            Command::StorageDelete(command) => {
+                let shutdown_expired =
+                    shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                #[cfg(all(test, feature = "test-support"))]
+                if fail_next_storage_delete_settle && command.is_settlement() {
+                    fail_next_storage_delete_settle = false;
+                    command.reply_settlement_failure();
+                } else {
+                    storage_delete::handle(
+                        &mut connection,
+                        command,
+                        stopping,
+                        shutdown_expired,
+                        &input_pin_counts,
+                    );
+                }
+                #[cfg(not(all(test, feature = "test-support")))]
+                storage_delete::handle(
+                    &mut connection,
+                    command,
+                    stopping,
+                    shutdown_expired,
+                    &input_pin_counts,
+                );
             }
             Command::Before { .. } => unreachable!("deadline wrapper is removed on dequeue"),
             Command::AuthorizeScopes(request, scopes, reply) => {
@@ -635,6 +688,11 @@ pub(super) fn actor(
                 fail_next_job_commit = true;
                 let _ = reply.send(Ok(()));
             }
+            #[cfg(all(test, feature = "test-support"))]
+            Command::FailNextStorageDeleteSettle(reply) => {
+                fail_next_storage_delete_settle = true;
+                let _ = reply.send(Ok(()));
+            }
             Command::JobAuditBatch(after, reply) => {
                 let _ = reply.send(jobs::audit_batch(&connection, after));
             }
@@ -642,7 +700,15 @@ pub(super) fn actor(
                 let _ = reply.send(jobs::mark_fault(&connection, id));
             }
             Command::CompleteShutdown(instance_id, response) => {
-                let _ = response.send(complete_shutdown(&mut connection, instance_id));
+                // A clean commit queued before expiry must still be refused if
+                // the actor reaches it after the shared shutdown deadline.
+                let result = if shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    Err(CoreError::Busy)
+                } else {
+                    complete_shutdown(&mut connection, instance_id)
+                };
+                let _ = response.send(result);
             }
             Command::SignalShutdown(instance_id, timeout_ms, response) => {
                 let attempted = Instant::now();

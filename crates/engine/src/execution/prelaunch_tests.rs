@@ -201,3 +201,6 @@ async fn stop_revokes_preflight() {
 async fn original_attempt_deadline_revokes_preflight() {
     interrupt(None, AttemptEnd::DeadlineExceeded).await;
 }
+
+#[path = "managed_verification_budget_tests.rs"]
+mod managed_verification_budget_tests;

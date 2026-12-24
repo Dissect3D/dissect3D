@@ -47,3 +47,7 @@
 /crates/platform/tests/native_cancellation.rs text eol=crlf
 /crates/platform/tests/owned_root.rs text eol=crlf
 /crates/platform/tests/process_lifetime.rs text eol=crlf
+
+# Sealed worker releases hash the six Python sources byte for byte.
+/dissect3d_adapter_host/*.py text eol=lf
+/adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/*.py text eol=lf

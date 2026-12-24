@@ -1,0 +1,207 @@
+{
+  "manifest_version": "1.0",
+  "required_features": [
+    "result_publication.part-set-1.0"
+  ],
+  "result_id": "res_33333333333333333333333333333333",
+  "job_id": "job_44444444444444444444444444444444",
+  "attempt_id": "att_55555555555555555555555555555555",
+  "publication_id": "pub_66666666666666666666666666666666",
+  "published_at_ms": 1764750000000,
+  "files": [
+    {
+      "artifact_id": "art_00000000000000000000000000000000",
+      "filename": "part_0.obj",
+      "role": "part_mesh",
+      "format": "obj",
+      "media_type": "model/obj",
+      "byte_length": 64,
+      "sha256": "b391f08159e507ad3a0fa80558bdb046e150e38868378c9972072d54ad65f858",
+      "mandatory": true,
+      "availability": "available",
+      "fidelity": "generated_part"
+    },
+    {
+      "artifact_id": "art_11111111111111111111111111111111",
+      "filename": "part_1.obj",
+      "role": "part_mesh",
+      "format": "obj",
+      "media_type": "model/obj",
+      "byte_length": 64,
+      "sha256": "b391f08159e507ad3a0fa80558bdb046e150e38868378c9972072d54ad65f858",
+      "mandatory": true,
+      "availability": "available",
+      "fidelity": "generated_part"
+    }
+  ],
+  "components": [
+    {
+      "component_id": "part_0",
+      "part_index": 0,
+      "artifact_ids": [
+        "art_00000000000000000000000000000000"
+      ],
+      "parent_id": null,
+      "status": "valid",
+      "failure_reason": null,
+      "local_transform": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "component_id": "part_1",
+      "part_index": 1,
+      "artifact_ids": [
+        "art_11111111111111111111111111111111"
+      ],
+      "parent_id": null,
+      "status": "valid",
+      "failure_reason": null,
+      "local_transform": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "assembly": {
+    "matrix_storage": "column_major",
+    "vectors": "column",
+    "composition": "parent_world_times_local"
+  },
+  "coordinates": {
+    "axes": "unknown",
+    "handedness": "unknown",
+    "units": "unknown",
+    "scale_assumption": "unknown"
+  },
+  "materials": {
+    "status": "none",
+    "artifact_ids": []
+  },
+  "provenance": {
+    "resolved": {
+      "selection": {
+        "support_id": "mdl_1111111111111111111111111111111111111111111111111111111111111111",
+        "support_ref": "test.mesh-copy@fixture-r2",
+        "support_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "code": {
+          "upstream_repository": "urn:dissect3d:test:mesh-copy",
+          "upstream_revision": "fixture-r2",
+          "executed_repository": "urn:dissect3d:test:mesh-copy",
+          "executed_revision": "fixture-r2",
+          "patches": [],
+          "build_provenance": "illustrative-only"
+        },
+        "adapter": {
+          "id": "dissect3d.test.mesh-copy",
+          "revision": "fixture-r2",
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+          "interface_version": "1.0",
+          "required_worker_features": []
+        },
+        "assets": [],
+        "task_binding_id": "tsk_4444444444444444444444444444444444444444444444444444444444444444",
+        "task": {
+          "id": "dissect3d.test.mesh-copy",
+          "version": "1.0"
+        },
+        "schemas": [
+          {
+            "id": "dissect3d.test.mesh-copy.parameters",
+            "version": "1.0",
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+          }
+        ],
+        "runtime_id": "rtp_6666666666666666666666666666666666666666666666666666666666666666",
+        "runtime_ref": "test.cpu@fixture-r2",
+        "runtime_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+        "variant": "fixture"
+      },
+      "effective_parameters": {
+        "hold_before_candidate": false,
+        "fail_execution": false
+      },
+      "inputs": {
+        "mesh": [
+          {
+            "input_id": "inp_11111111111111111111111111111111",
+            "media_type": "application/octet-stream",
+            "byte_length": 64,
+            "sha256": "b391f08159e507ad3a0fa80558bdb046e150e38868378c9972072d54ad65f858"
+          }
+        ]
+      },
+      "readiness": {
+        "check_id": "fixture-check-r1",
+        "fingerprint": "8888888888888888888888888888888888888888888888888888888888888888",
+        "runtime_realization": "test.cpu@fixture-r2:local",
+        "integrity_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+      },
+      "validation": [
+        {
+          "validator_id": "dissect3d.test.validator",
+          "revision": "1",
+          "status": "passed"
+        }
+      ],
+      "evidence_scope": "controlled-test-only"
+    },
+    "input_identities": [
+      {
+        "input_id": "inp_11111111111111111111111111111111",
+        "media_type": "application/octet-stream",
+        "byte_length": 64,
+        "sha256": "b391f08159e507ad3a0fa80558bdb046e150e38868378c9972072d54ad65f858"
+      }
+    ],
+    "effective_seed": null,
+    "preprocessing_path": null,
+    "declared_cpu_fallbacks": [],
+    "intentional_modifications": [],
+    "conformance_kit_version": null,
+    "transformations": [],
+    "reproducibility_limits": [
+      "cpu reference adapter"
+    ]
+  },
+  "validation": {
+    "validator_id": "dissect3d.part_set.validator",
+    "validator_revision": "1",
+    "policy": "part-set-declaration-v1",
+    "geometry_valid": true,
+    "part_count_valid": true,
+    "segmentation_valid": null,
+    "partial": false,
+    "missing_components": [],
+    "findings": []
+  }
+}

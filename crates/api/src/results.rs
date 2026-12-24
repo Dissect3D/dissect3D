@@ -2,7 +2,8 @@
 use crate::{InputIdentity, JobId, ResolvedJob, SubmissionDecodeError, SubmissionValue};
 use serde::{Deserialize, Serialize};
 
-pub const RESULT_FEATURE: &str = "result_publication.rp-0.1";
+pub use crate::capabilities::RESULT_FEATURE;
+
 pub const MANIFEST_BYTES_MAX: usize = 262_144;
 /// The controlled mesh-copy output validator: one identity for support
 /// declarations, admission, resolutions and manifests. Tests keep their own
@@ -180,7 +181,7 @@ fn same_shape(a: &SubmissionValue, b: &SubmissionValue) -> bool {
 impl ResultManifest {
     pub fn validate(&self) -> Result<(), SubmissionDecodeError> {
         self.provenance.resolved.validate().map_err(|_| invalid())?;
-        if self.manifest_version != "1.0"
+        if self.manifest_version != crate::MANIFEST_VERSION
             || self.required_features != [RESULT_FEATURE]
             || !id(&self.result_id, "res_")
             || !id(&self.attempt_id, "att_")

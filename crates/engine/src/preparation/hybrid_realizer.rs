@@ -497,8 +497,8 @@ impl Component<'_, '_> {
             Role::InterpreterArchive => {
                 format!("runtime/{}", name.strip_prefix("python/").unwrap_or(name))
             }
-            Role::Wheel => match wheel_destination(name, directory)? {
-                Some(name) => format!("runtime/{}/{name}", self.site_packages),
+            Role::Wheel => match wheel_destination(name, directory, &self.site_packages)? {
+                Some(path) => path,
                 None => return Ok(()),
             },
             Role::Overlay => format!("runtime/{name}"),
@@ -560,16 +560,23 @@ impl Component<'_, '_> {
     }
 }
 
-fn wheel_destination(name: &str, directory: bool) -> Result<Option<&str>, ErrorCode> {
+fn wheel_destination(
+    name: &str,
+    directory: bool,
+    site_packages: &str,
+) -> Result<Option<String>, ErrorCode> {
     let (top, rest) = name.split_once('/').unwrap_or((name, ""));
     if !top.to_ascii_lowercase().ends_with(".data") {
-        return Ok(Some(name));
+        return Ok(Some(format!("runtime/{site_packages}/{name}")));
     }
     let (scheme, member) = rest.split_once('/').unwrap_or((rest, ""));
     match scheme {
-        "" | "purelib" | "platlib" if directory && member.is_empty() => Ok(None),
-        "purelib" | "platlib" if !member.is_empty() => Ok(Some(member)),
-        "" | "purelib" | "platlib" => Err(INTEGRITY),
+        "" | "purelib" | "platlib" | "data" if directory && member.is_empty() => Ok(None),
+        "purelib" | "platlib" if !member.is_empty() => {
+            Ok(Some(format!("runtime/{site_packages}/{member}")))
+        }
+        "data" if !member.is_empty() => Ok(Some(format!("runtime/{member}"))),
+        "" | "purelib" | "platlib" | "data" => Err(INTEGRITY),
         _ => Err(ErrorCode::IncompatibleProfile),
     }
 }
@@ -601,7 +608,13 @@ pub(super) fn read_inventory(
     staging: &StagingDir<'_>,
     path: &RelativePath,
 ) -> Result<Vec<u8>, ErrorCode> {
-    let file = staging.root.open_read_only(path).map_err(platform_error)?;
+    let file = staging.root.open_read_only(path).map_err(|error| {
+        if matches!(error, dissect3d_platform::PlatformError::NotFound) {
+            INTEGRITY
+        } else {
+            platform_error(error)
+        }
+    })?;
     let mut bytes = Vec::new();
     file.take(MAX_INVENTORY_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -620,3 +633,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 #[path = "hybrid_realizer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hybrid_wheel_destination_tests.rs"]
+mod wheel_destination_tests;

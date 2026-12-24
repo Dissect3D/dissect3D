@@ -32,6 +32,7 @@ mod publication;
 mod queued_admission;
 mod resources;
 mod startup;
+mod storage_lifecycle;
 mod store;
 mod submission;
 #[cfg(feature = "test-support")]
@@ -52,6 +53,8 @@ mod worker_protocol;
 
 pub use bootstrap::{BootstrapServeError, serve_bootstrap_once};
 pub use credentials::{AuthContext, VerifiedEnrollment};
+#[cfg(feature = "test-support")]
+pub use execution::boundary_probe::observe_execution_boundary;
 #[cfg(feature = "test-support")]
 pub use execution::controller::ExecutionTestHolds;
 #[cfg(feature = "test-support")]
@@ -85,6 +88,8 @@ pub use startup::{
 };
 pub use startup::{StartupError, run_engine, run_engine_with_native_probe};
 pub use store::{CoreError, Store, StoreIdentity};
+#[cfg(feature = "test-support")]
+pub use store::{observe_migration, probe::observe_store};
 #[cfg(feature = "test-support")]
 pub use submission_fixture::{
     FixtureError, prepare_submission_fixture, probe_submission_fixture,

@@ -420,7 +420,7 @@ impl ExecutionRequest {
         inputs: BTreeMap<String, Vec<InputRef>>,
     ) -> JobRequest {
         JobRequest {
-            api_version: "1.0".into(),
+            api_version: dissect3d_api::API_VERSION.into(),
             support_ref: self.model.clone(),
             task,
             runtime_ref: self.runtime.clone(),

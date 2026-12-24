@@ -17,6 +17,6 @@ working. Line endings are pinned to LF in `.gitattributes`.
 
 The worker schema limits a candidate to 64 files and permits an optional
 `device_grant` on load and execute. It defines the closed `release_failed`
-report and the correlated `released` message after a candidate. Kit 1.3
-uses the copies above. A change to an accepted schema requires owning review
+report and the correlated `released` message after a candidate. Kit 1.4
+continues to use the copies above. A change to an accepted schema requires owning review
 and a new pin. Advance the kit version when its checks change.

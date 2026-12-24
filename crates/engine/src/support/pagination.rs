@@ -300,7 +300,7 @@ where
             None
         };
         let page = InventoryPage {
-            api_version: "1.0".to_owned(),
+            api_version: dissect3d_api::API_VERSION.to_owned(),
             catalog_revision: revision.to_owned(),
             items: selected.clone(),
             truncated: next_cursor.is_some(),

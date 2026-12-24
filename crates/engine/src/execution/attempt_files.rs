@@ -120,6 +120,10 @@ pub(crate) fn prepare_attempt_files_for_host(
     let staging = root.create_attempt_root(&relative(format!("{folder}/staging"))?)?;
     let mut document = |name: &str, bytes: &[u8]| -> Result<String, PlatformError> {
         let path = relative(format!("{folder}/{name}"))?;
+        #[cfg(feature = "test-support")]
+        if name == "resolution.json" {
+            super::resolution_probe::record_open();
+        }
         root.write_atomic(&path, bytes)?;
         let reader = root.open_immutable_input(&path)?;
         Ok(command

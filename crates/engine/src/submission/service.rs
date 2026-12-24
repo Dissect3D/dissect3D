@@ -127,12 +127,7 @@ impl SubmissionService {
             let catalog = self.catalog.clone();
             let check: crate::store::retry::LiveReadinessCheck = Arc::new(move |retained| {
                 catalog.matches_snapshot(&retained.selection)
-                    && preparation
-                        .exact_prepared_execution(retained)
-                        .and_then(|installed| {
-                            preparation.check_installed_resolution(&retained.selection, &installed)
-                        })
-                        .is_ok()
+                    && preparation.check_exact_retry_readiness(retained).is_ok()
             });
             check
         });

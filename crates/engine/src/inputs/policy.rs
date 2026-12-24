@@ -19,7 +19,7 @@ pub(crate) const UPLOAD_REQUEST_TIMEOUT: Duration =
 
 pub(crate) fn capability() -> SubmissionCapability {
     SubmissionCapability {
-        version: "1.0".to_owned(),
+        version: dissect3d_api::SUBMISSION_CAPABILITY_VERSION.to_owned(),
         dispatch_enabled: false,
         operations: vec!["inputs.create".to_owned()],
         limits: BTreeMap::from([

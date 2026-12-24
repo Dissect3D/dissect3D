@@ -55,6 +55,12 @@ fn binding(db: &Connection, auth: &AuthContext, key: &IdempotencyKey) -> Result<
             },
         )
         .optional())?;
+    if binding
+        .as_ref()
+        .is_some_and(|b| !matches!(b.version, 1 | 2))
+    {
+        return Err(invalid_store());
+    }
     Ok(binding)
 }
 pub(super) fn read_state(
@@ -77,7 +83,9 @@ pub(super) fn read_state(
                 Ok(identity) => {
                     identities.insert(input.input_id.as_str().to_owned(), identity);
                 }
-                Err(e) if e.code == ErrorCode::InputUnavailable => {}
+                Err(e)
+                    if e.code == ErrorCode::InputUnavailable
+                        || e.code == ErrorCode::DataDeleted => {}
                 Err(e) => return Err(e),
             }
         }
@@ -209,7 +217,7 @@ fn replay_outcome(
         dissect3d_api::decode_submission_json(binding.resolved.as_bytes(), 262_144)
             .map_err(|_| invalid_store())?;
     let receipt = AcceptanceReceipt {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         accepted: true,
         job_id: JobId::parse(&binding.job_id).map_err(|_| invalid_store())?,
         replayed: true,
@@ -243,7 +251,7 @@ fn fresh_outcome(
     let sequence = i64::MAX;
     let job_id = JobId::parse(random_id("job_")?).map_err(|_| invalid_store())?;
     let receipt = AcceptanceReceipt {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         accepted: true,
         job_id: job_id.clone(),
         replayed: false,
@@ -313,7 +321,7 @@ pub(super) fn snapshot_bytes(
     resolved: &ResolvedJob,
 ) -> Result<usize> {
     let snapshot = dissect3d_api::JobSnapshot {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         summary: super::jobs::summary(job_id.as_str().to_owned(), sequence, i64::MAX)?,
         resolved: resolved.clone(),
         storage_status: dissect3d_api::StorageStatus::Verified,

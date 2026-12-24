@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "runtime_ref": "partcrafter.win-cuda@1.0",
+  "description": "Windows x64 CUDA 12.4 and CPython 3.11 evaluation runtime",
+  "test_only": false,
+  "release_stage": "development",
+  "execution_kind": "managed_python",
+  "platform_constraints": [{"os": "windows", "architecture": "x86_64", "driver": null, "device": "nvidia_cuda"}],
+  "asset_requirements": [],
+  "checks": [],
+  "evidence": [],
+  "limitations": ["Decode-only evaluation closure. Clean-host and exact-profile qualification are pending."],
+  "realization": {
+    "kind": "hybrid",
+    "accelerator_target": {"kind": "nvidia_cuda", "os": "windows", "arch": "x86_64", "cuda_runtime_family": "cu124"},
+    "declared_cpu_fallbacks": [],
+    "verify_probes": [
+      {"kind": "python_version", "exact": "3.11.13"},
+      {"kind": "load_native_lib", "library": "c10_cuda.dll"},
+      {"kind": "import_module", "module": "ssl"},
+      {"kind": "import_module", "module": "torch"},
+      {"kind": "import_module", "module": "torchvision"},
+      {"kind": "import_module", "module": "diffusers"},
+      {"kind": "import_module", "module": "transformers"},
+      {"kind": "import_module", "module": "partcrafter_object.pipelines.pipeline_partcrafter"},
+      {"kind": "adapter_host_handshake"},
+      {"kind": "fallback_guard_check"}
+    ]
+  }
+}

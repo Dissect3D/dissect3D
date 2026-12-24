@@ -4,7 +4,7 @@ pub(crate) use super::declarations::evidence_attachment::HardwareClass;
 use super::declarations::evidence_attachment::valid_kit_version;
 use super::{Catalog, ModelRecord};
 
-pub(crate) const ACTIVE_CONFORMANCE_KIT_VERSION: &str = "1.3";
+pub(crate) const ACTIVE_CONFORMANCE_KIT_VERSION: &str = "1.4";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConformanceValidityEffect {
@@ -30,8 +30,9 @@ pub(crate) fn evaluate_kit_validity(recorded: &str, active: &str) -> Conformance
 }
 
 /// Intake already binds each passing receipt to the exact immutable model,
-/// runtime, adapter and component closure. The tested row names the scope
-/// being offered. Its legacy evidence text supplies no authority.
+/// runtime, adapter and component closure. A receipt defines the tested scope
+/// when no legacy profiles are listed. An explicit list still restricts scope
+/// and can never authorize a profile without a matching receipt.
 pub(crate) fn evaluate_trusted_receipt_applicability(
     catalog: &Catalog,
     model: &ModelRecord,
@@ -62,15 +63,16 @@ pub(crate) fn evaluate_trusted_receipt_applicability(
                 &receipt.conformance_kit_version,
                 ACTIVE_CONFORMANCE_KIT_VERSION,
             ) == ConformanceValidityEffect::Valid
-            && profiles.iter().any(|profile| {
-                profile["runtime_ref"] == runtime_ref
-                    && profile["variant"] == variant
-                    && profile["platform"] == platform
-                    && profile["task"]["id"] == receipt.task_id
-                    && profile["task"]["version"] == receipt.task_version
-                    && profile["evidence_ids"]
-                        .as_array()
-                        .is_some_and(|ids| !ids.is_empty())
-            })
+            && (profiles.is_empty()
+                || profiles.iter().any(|profile| {
+                    profile["runtime_ref"] == runtime_ref
+                        && profile["variant"] == variant
+                        && profile["platform"] == platform
+                        && profile["task"]["id"] == receipt.task_id
+                        && profile["task"]["version"] == receipt.task_version
+                        && profile["evidence_ids"]
+                            .as_array()
+                            .is_some_and(|ids| !ids.is_empty())
+                }))
     })
 }

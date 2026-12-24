@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::domain::preparation::{
-    DispatchReadinessWitness, PreparedBlobRecord, PreparedRealizationRecord, ReadinessRecord,
-    ReadinessScopeV2, ResolvedPreparationTarget,
+    DispatchReadinessWitness, PreparedBlobRecord, PreparedRealizationRecord,
+    ReadinessInvalidationReason, ReadinessRecord, ReadinessScopeV2, ResolvedPreparationTarget,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dissect3d_api::{
@@ -38,7 +38,7 @@ pub(super) fn add_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
          );
          CREATE TABLE prepared_realizations (
             realization_id TEXT PRIMARY KEY NOT NULL,
-            target_kind TEXT NOT NULL CHECK(target_kind IN ('model','runtime')),
+            target_kind TEXT NOT NULL,
             target_id TEXT NOT NULL,
             target_json TEXT NOT NULL CHECK(length(CAST(target_json AS BLOB))<=4096),
             sha256 TEXT NOT NULL CHECK(length(sha256)=64),
@@ -204,6 +204,11 @@ pub(super) enum PreparationCommand {
         Reply<ActivationOutcome>,
     ),
     RecordReadiness(ReadinessRecord, Option<VerificationSettlement>, Reply<()>),
+    InvalidateBoundInstallation(
+        Box<DispatchReadinessWitness>,
+        ReadinessInvalidationReason,
+        Reply<()>,
+    ),
     QueryActiveInstallation(
         ResolvedPreparationTarget,
         Reply<Option<PreparedRealizationRecord>>,
@@ -299,6 +304,25 @@ fn timestamp(value: i64) -> Result<TimestampMs, CoreError> {
         .map_err(|_| CoreError::InvalidStore)
 }
 
+pub(super) fn stored_target(
+    kind: &str,
+    json: &str,
+) -> Result<dissect3d_api::PreparationTarget, CoreError> {
+    use dissect3d_api::PreparationTarget;
+    let target = read_json(json)?;
+    match (kind_from_text(kind), &target) {
+        (
+            Some(Kind::ModelsPrepare | Kind::ModelsVerify),
+            PreparationTarget::Model { selector, .. },
+        )
+        | (
+            Some(Kind::RuntimesPrepare | Kind::RuntimesVerify),
+            PreparationTarget::Runtime { selector },
+        ) if !selector.is_empty() => Ok(target),
+        _ => Err(CoreError::InvalidStore),
+    }
+}
+
 fn snapshot(
     db: &Connection,
     operation: &OperationId,
@@ -316,10 +340,10 @@ fn snapshot(
     ).optional())?.ok_or(CoreError::NotFound)?;
     let (kind, target, state, phase, created, updated, error, findings, active, progress) = record;
     Ok(PreparationOperationSnapshot {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         operation_id: operation.clone(),
         kind: kind_from_text(&kind).ok_or(CoreError::InvalidStore)?,
-        target: read_json(&target)?,
+        target: stored_target(&kind, &target)?,
         state: operations::parse_state(&state)?,
         phase: parse_phase(&phase)?,
         created_at_ms: timestamp(created)?,
@@ -392,6 +416,20 @@ fn accept(
     if let Some(replay) = replay(&tx, context, key, kind, target, consent)? {
         return Ok(PreparationAcceptance::Receipt(replay));
     }
+    let target_record = encode(target, 4096)?;
+    if matches!(kind, Kind::ModelsVerify | Kind::RuntimesVerify)
+        && sql(tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM preparation_operations p
+                JOIN core_operations c USING (operation_id)
+                WHERE p.resolved_target_json=?1 AND c.kind=?2 AND c.state IN ('queued','running')
+            )",
+            rusqlite::params![target_record, kind.as_str()],
+            |row| row.get::<_, bool>(0),
+        ))?
+    {
+        return Err(CoreError::Busy);
+    }
     if let Some(guard) = managed_guard
         && let Some(active) = read_active(&tx, target)?
     {
@@ -428,7 +466,6 @@ fn accept(
     let id = OperationId::parse(random_id("op_")?).map_err(|_| CoreError::StoreUnavailable)?;
     let instance = read_identity(&tx)?.instance_id;
     let target_wire = encode(&target.wire(), 4096)?;
-    let target_record = encode(target, 4096)?;
     sql(tx.execute(
         "INSERT INTO core_operations(operation_id,client_id,idempotency_key,kind,instance_id,fingerprint,state,phase,
             created_at_ms,updated_at_ms,target_json)
@@ -544,6 +581,9 @@ fn list(
                 }
                 operations::StoredOperation::Unload(snapshot) => {
                     OperationListItem::Unload(snapshot)
+                }
+                operations::StoredOperation::StorageDelete(snapshot) => {
+                    OperationListItem::StorageDelete(snapshot)
                 }
             }
         };
@@ -776,6 +816,11 @@ pub(super) fn handle(
                 record_readiness(db, record, settlement)
             });
         }
+        InvalidateBoundInstallation(witness, reason, reply) => {
+            let _ = reply.send(installations::invalidate_bound_installation(
+                db, &witness, reason,
+            ));
+        }
         QueryActiveInstallation(target, reply) => {
             let _ = reply.send(read_active(db, &target));
         }
@@ -812,6 +857,20 @@ pub(super) fn handle(
 }
 
 impl Store {
+    pub(crate) fn invalidate_bound_installation(
+        &self,
+        witness: DispatchReadinessWitness,
+        reason: ReadinessInvalidationReason,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::InvalidateBoundInstallation(
+                Box::new(witness),
+                reason,
+                reply,
+            ))
+        })
+    }
+
     pub(crate) fn installation_hmac_key(
         &self,
     ) -> Result<crate::domain::preparation::InstallationHmacKey, CoreError> {

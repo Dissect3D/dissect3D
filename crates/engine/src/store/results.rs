@@ -222,12 +222,13 @@ fn usage_in(tx: &Transaction<'_>) -> Result<ResultUsage, CoreError> {
         private_bytes: sum(
             tx,
             "SELECT coalesce(sum(reserved_bytes),0) FROM publication_allocations
-             WHERE state<>'published'",
+             WHERE state NOT IN ('published','deleting','deleted')",
         )?,
         published_bytes: sum(
             tx,
             "SELECT coalesce(sum(f.byte_length),0) FROM result_files f
-             JOIN publication_allocations a USING(result_id) WHERE a.state='published'",
+             JOIN publication_allocations a USING(result_id)
+             WHERE a.state IN ('published','deleting')",
         )?,
         unwritten_bytes: sum(
             tx,
@@ -441,8 +442,9 @@ pub(crate) fn claim_reclaim(connection: &mut Connection) -> Result<ReclaimBatch,
             if !objects.is_empty() && bytes >= RECLAIM_BYTES_PER_TURN {
                 break;
             }
-            bytes =
-                bytes.saturating_add(u64::try_from(length).map_err(|_| CoreError::InvalidStore)?);
+            bytes = bytes
+                .checked_add(super::stored_policy::file_length(length, false)?)
+                .ok_or(CoreError::InvalidStore)?;
             objects.push(name);
         }
     }

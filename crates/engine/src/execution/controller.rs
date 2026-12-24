@@ -25,13 +25,16 @@
 //! attempt's cleanup is confirmed.
 use super::cleanup_proof::NeverLaunched;
 use super::stops::StopRegistry;
-use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher, WorkerSupervisor};
+use super::supervisor::{LaunchLedger, Supervision, WorkerLauncher};
 use crate::CoreError;
 use crate::domain::attempt_observation::{AttemptPhase, ObservationUpdate};
 use crate::domain::{
     adapter_platform::PartSetPublishContext,
     publication_policy::{DEFAULT_PART_SET_VALIDATION_BUDGET_MS, PublicationLimitsMode},
     resources::DeviceSample,
+};
+use crate::execution::backend::{
+    CleanupConfirmation, ExecutionBackend, LaunchRequest, ManagedPython, Reclamation,
 };
 use crate::execution::holds::{HoldQueue, HoldSettlement, HoldTarget, UnresolvedHold};
 use crate::execution::loaded::{LoadedProfile, LoadedWorkers, Reservation};
@@ -104,6 +107,12 @@ pub(crate) struct PreparedAttempt<L> {
     pub(crate) part_set: Option<PartSetPublishContext>,
 }
 
+/// The binding is frozen before launch and stays outside the backend.
+pub(crate) type BoundAttempt<L> = (
+    PreparedAttempt<L>,
+    &'static crate::support::task_registry::TaskBinding,
+);
+
 /// Verified prepared support, readiness and captured inputs held outside
 /// the Store.
 pub(crate) trait AttemptSource: Send + Sync + 'static {
@@ -131,6 +140,23 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     fn device_id(&self, _record: &DispatchRecord) -> Option<String> {
         None
     }
+    #[cfg(not(test))]
+    /// Pin the trusted binding alongside preparation, before backend launch.
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()>;
+    #[cfg(test)]
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
+        use crate::support::task_registry::{COPY, builtin};
+        let prepared = self.prepare(record)?;
+        let binding = builtin(
+            prepared
+                .part_set
+                .as_ref()
+                .map_or(COPY, |p| p.task_shape.as_str()),
+        )
+        .ok_or(())?;
+        Ok((prepared, binding))
+    }
+
     /// Accelerator memory the attempt is tracked as holding from dispatch;
     /// zero when none is declared.
     fn memory_bytes(&self, _record: &DispatchRecord) -> u64 {
@@ -973,8 +999,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
         }
     }
     let prepare_record = record.clone();
-    let prepared = tokio::task::spawn_blocking(move || source.prepare(&prepare_record)).await;
-    let Ok(Ok(prepared)) = prepared else {
+    let prepared = tokio::task::spawn_blocking(move || source.prepare_bound(&prepare_record)).await;
+    let Ok(Ok((prepared, binding))) = prepared else {
         let cleanup = AttemptCleanup::NeverLaunched(NeverLaunched::new(&record.attempt_id));
         // No process existed: the dispatch-time reservation held nothing.
         loaded.cleaned(&record.attempt_id);
@@ -997,7 +1023,10 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     } else {
         PublicationLimitsMode::Rp01
     };
-    if plan.publication_mode != mode || !valid_attempt_inputs(&inputs, &plan.inputs, mode) {
+    if binding.policy() != mode
+        || plan.publication_mode != mode
+        || !valid_attempt_inputs(&inputs, &plan.inputs, mode)
+    {
         loaded.cleaned(&record.attempt_id);
         return finalize(
             store,
@@ -1017,22 +1046,22 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     #[cfg(feature = "test-support")]
     let evidence = plan.evidence.clone();
     let mut occupied = None;
-    let exit = WorkerSupervisor::run_until(
-        &record,
+    let run = ManagedPython.launch(LaunchRequest {
+        record: &record,
         plan,
         launcher,
-        Arc::clone(&store),
+        ledger: Arc::clone(&store),
         stop,
-        &observed,
-        Supervision {
+        observations: &observed,
+        supervision: Supervision {
             shutdown: &owned.clock,
             occupied: owned
                 .resources
                 .as_ref()
                 .map(|resources| (resources, &mut occupied)),
         },
-    )
-    .await;
+    });
+    let exit = ManagedPython.monitor(run).await;
     // The last observation lands before the outcome is written.
     drop(observed);
     let _ = persisting.await;
@@ -1043,80 +1072,72 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
     let mut unresolved = None;
     let exit = match (&owned.resources, loaded.reservation(&record.attempt_id)) {
         (Some(resources), Some(reservation)) => {
-            let exit = if let Some(grant) = &reservation.allocation {
-                if let Some(sample) = occupied.clone() {
-                    let store = Arc::clone(&store);
-                    let id = grant.allocation_id.clone();
-                    if !matches!(
-                        tokio::task::spawn_blocking(move || store.seal_occupied(id, sample)).await,
-                        Ok(Ok(()))
-                    ) {
-                        occupied = None;
-                    }
+            if let (Some(grant), Some(sample)) = (&reservation.allocation, occupied.clone()) {
+                let store = Arc::clone(&store);
+                let id = grant.allocation_id.clone();
+                if !matches!(
+                    tokio::task::spawn_blocking(move || store.seal_occupied(id, sample)).await,
+                    Ok(Ok(()))
+                ) {
+                    occupied = None;
                 }
-                let (exit, established) = crate::execution::reclamation::gate_evidenced_cleanup(
-                    resources,
-                    grant,
-                    occupied.as_ref(),
-                    &owned.clock,
-                    &record.timing,
+            }
+            let (exit, established) = ManagedPython
+                .health(
+                    Reclamation {
+                        resources,
+                        reservation: &reservation,
+                        occupied: occupied.as_ref(),
+                        clock: &owned.clock,
+                        timing: &record.timing,
+                    },
                     exit,
                 )
                 .await;
-                if let (
-                    Some(evidence),
-                    AttemptExit::Ended {
-                        cleanup: AttemptCleanup::Fault(reason),
-                        ..
-                    },
-                ) = (established, &exit)
-                {
-                    unresolved = Some(UnresolvedHold {
-                        target: HoldTarget::Job(AttemptRef::from(&record)),
-                        evidence,
-                        grant: grant.clone(),
-                        occupied_free: occupied.as_ref().and_then(|sample| match sample.memory {
-                            crate::domain::resources::SampledMemory::Discrete {
-                                free_bytes,
-                                ..
-                            } => Some(free_bytes),
-                            _ => None,
-                        }),
-                        reason: Some((*reason).to_owned()),
-                        profile: None,
-                    });
-                }
-                exit
-            } else {
-                let bound = Duration::from_millis(resources.policy().reclamation_timeout_ms);
-                crate::execution::reclamation::gate_cleanup(
-                    resources,
-                    &reservation,
-                    owned.clock.cap(bound),
-                    exit,
-                )
-                .await
-            };
-            crate::execution::reclamation::mark_device_fault(resources, &reservation, &exit);
+            if let (
+                Some(evidence),
+                Some(grant),
+                AttemptExit::Ended {
+                    cleanup: AttemptCleanup::Fault(reason),
+                    ..
+                },
+            ) = (established, reservation.allocation, &exit)
+            {
+                unresolved = Some(UnresolvedHold {
+                    target: HoldTarget::Job(AttemptRef::from(&record)),
+                    evidence,
+                    grant,
+                    occupied_free: occupied.as_ref().and_then(|sample| match sample.memory {
+                        crate::domain::resources::SampledMemory::Discrete {
+                            free_bytes, ..
+                        } => Some(free_bytes),
+                        _ => None,
+                    }),
+                    reason: Some((*reason).to_owned()),
+                    profile: None,
+                });
+            }
             exit
         }
         _ => exit,
     };
-    // Loaded state clears only with established cleanup. A host holding idle
-    // workers keeps a candidate loaded, set before the commit (never active).
     let held_idle =
         matches!(exit, AttemptExit::Candidate { .. }) && loaded.hold_idle(&record.attempt_id);
-    match &exit {
-        AttemptExit::Candidate { .. } if held_idle => {}
-        AttemptExit::Candidate { .. } => loaded.cleaned(&record.attempt_id),
-        AttemptExit::Ended {
-            cleanup: AttemptCleanup::Confirmed(_) | AttemptCleanup::NeverLaunched(_),
-            ..
-        } => loaded.cleaned(&record.attempt_id),
-        AttemptExit::Ended {
-            cleanup: AttemptCleanup::Fault(_),
-            ..
-        } => loaded.cleanup_unconfirmed(&record.attempt_id),
+    match ManagedPython.cleanup(&exit) {
+        CleanupConfirmation::Confirmed(evidence) => {
+            debug_assert!(evidence.confirmed_at() <= Instant::now());
+            if !held_idle {
+                loaded.cleaned(&record.attempt_id);
+            }
+        }
+        CleanupConfirmation::NeverLaunched(proof) => {
+            debug_assert!(proof.covers(&record.attempt_id));
+            loaded.cleaned(&record.attempt_id);
+        }
+        CleanupConfirmation::Fault(reason) => {
+            debug_assert!(!reason.is_empty());
+            loaded.cleanup_unconfirmed(&record.attempt_id);
+        }
     }
     match exit {
         AttemptExit::Candidate {
@@ -1134,7 +1155,8 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
                 #[cfg(feature = "test-support")]
                 evidence,
             };
-            let outcome = publish(store, root, request).await;
+            let publication = crate::publication::service::PinnedPublication { request, binding };
+            let outcome = publish(store, root, publication).await;
             if held_idle && !matches!(outcome, PublishOutcome::Published(_)) {
                 loaded.cleaned(&attempt_id);
             }

@@ -325,12 +325,49 @@ pub(crate) enum ResultsCommand {
         #[arg(long, value_name = "DIR")]
         output: std::path::PathBuf,
     },
+    /// Explicitly delete one published result and its manifest and artifact files.
+    Delete(ResultDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ResultDeleteArgs {
+    /// The published result to delete.
+    pub(crate) result_id: String,
+    /// Confirm deletion without prompting.
+    #[arg(long)]
+    pub(crate) yes: bool,
+    /// Stop observing after MS milliseconds; the engine keeps the operation (1,000..=86,400,000).
+    #[arg(long = "observe-timeout-ms", value_name = "MS")]
+    pub(crate) observe_timeout_ms: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct InputDeleteArgs {
+    /// The captured input to delete.
+    pub(crate) input_id: String,
+    /// Confirm deletion without prompting.
+    #[arg(long)]
+    pub(crate) yes: bool,
+    /// Stop observing after MS milliseconds; the engine keeps the operation (1,000..=86,400,000).
+    #[arg(long = "observe-timeout-ms", value_name = "MS")]
+    pub(crate) observe_timeout_ms: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum StorageInputsCommand {
+    /// Explicitly delete one captured input file.
+    Delete(InputDeleteArgs),
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum StorageCommand {
     /// Show creator-scoped storage usage, limits, and measurement status.
     Show,
+    /// Inspect and explicitly manage captured inputs.
+    Inputs {
+        #[command(subcommand)]
+        command: StorageInputsCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -461,7 +498,12 @@ pub(crate) enum AuthCommand {
     #[command(group(
         clap::ArgGroup::new("access")
             .required(true)
-            .args(["execution_access", "resource_access", "preparation_access"])
+            .args([
+                "execution_access",
+                "resource_access",
+                "preparation_access",
+                "storage_delete_access"
+            ])
     ))]
     Authorize {
         /// Upgrade this profile's existing credential to execution-v1 grants.
@@ -477,6 +519,9 @@ pub(crate) enum AuthCommand {
         /// Also add the separate `evaluation.qualify` grant; requires --preparation-access.
         #[arg(long, requires = "preparation_access")]
         qualification_access: bool,
+        /// Add the separate `storage.delete.v1` bundle granting result and input deletion.
+        #[arg(long)]
+        storage_delete_access: bool,
     },
     /// Read this profile's authentication status.
     Status,

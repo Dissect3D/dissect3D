@@ -296,7 +296,9 @@ fn require_operations(info: &dissect3d_api::EngineInfo) -> Result<(), super::Com
             None,
         ));
     };
-    if capability.version != "1.0" || capability.dispatch_enabled {
+    if capability.version != dissect3d_api::SUBMISSION_CAPABILITY_VERSION
+        || capability.dispatch_enabled
+    {
         return Err(failure(
             "incompatible",
             "The engine submission capability is incompatible",
@@ -507,6 +509,7 @@ fn rejected_error(
         ErrorCode::AlreadyPrepared => "already_prepared",
         ErrorCode::IntegrityCheckFailed => "integrity_check_failed",
         ErrorCode::ActiveExecutionProtected => "active_execution_protected",
+        ErrorCode::ReferenceProtected => "reference_protected",
     };
     let exit = match code {
         ErrorCode::Unauthorized

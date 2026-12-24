@@ -22,6 +22,9 @@ use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 use tempfile::TempDir;
 
+#[path = "alpha_admission_regression.rs"]
+mod alpha_admission_regression;
+
 struct Fixture {
     _parent: TempDir,
     root: OwnedRoot,

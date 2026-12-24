@@ -135,6 +135,10 @@ pub(super) fn resolve(
         .collect();
 
     Ok(ResolvedSelection {
+        task_type: task
+            .registered()
+            .ok_or(DiscoveryError::RequiredFeatureUnsupported)?
+            .identity(),
         support_id: model.id.clone(),
         support_ref: model.support_ref.clone(),
         support_sha256: model.document_sha256.clone(),

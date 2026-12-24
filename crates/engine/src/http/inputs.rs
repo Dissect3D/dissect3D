@@ -151,6 +151,7 @@ fn store_error(error: crate::CoreError) -> Response {
             ErrorCode::StoreUnavailable,
             true,
         ),
+        crate::CoreError::DataDeleted => (StatusCode::GONE, ErrorCode::DataDeleted, false),
         crate::CoreError::InvalidStore => (
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::StorageIntegrityFault,

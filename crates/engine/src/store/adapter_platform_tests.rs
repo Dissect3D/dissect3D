@@ -72,7 +72,7 @@ fn seed_publication_rows(db: &Connection) {
     }
     db.execute(
         &format!(
-            "INSERT INTO results VALUES('res_{h}','job_{h}','att_{h}',1,'1.0',3)",
+            "INSERT INTO results(result_id,job_id,attempt_id,publication_sequence,manifest_version,published_at_ms) VALUES('res_{h}','job_{h}','att_{h}',1,'1.0',3)",
             h = hex(1)
         ),
         [],
@@ -200,7 +200,7 @@ fn reopen_retains_publication_rows_and_foreign_keys() {
 }
 
 #[test]
-fn schema_checks_enforce_the_part_set_bounds() {
+fn schema_keeps_positive_sizes_and_store_enforces_the_part_set_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh(&dir.path().join("s.sqlite3"));
     seed_publication_rows(&db);
@@ -224,8 +224,21 @@ fn schema_checks_enforce_the_part_set_bounds() {
         h2 = hex(2)
     ))
     .unwrap();
-    assert!(insert_allocation(17_180_131_329).is_err());
-    insert_allocation(17_180_131_328).unwrap();
+    assert!(insert_allocation(0).is_err());
+    insert_allocation(17_180_131_329).unwrap();
+    // Reclamation may have no files left. Only the retained charge is too large.
+    db.execute(
+        "UPDATE publication_allocations SET state='reclaiming' WHERE reserved_bytes>72",
+        [],
+    )
+    .unwrap();
+    assert_eq!(stored_policy::validate(&db), Err(CoreError::InvalidStore));
+    db.execute(
+        "UPDATE publication_allocations SET reserved_bytes=17180131328 WHERE state='reclaiming'",
+        [],
+    )
+    .unwrap();
+    stored_policy::validate(&db).unwrap();
     let insert_file = |name: &str, bytes: i64| {
         db.execute(
             &format!(
@@ -235,8 +248,11 @@ fn schema_checks_enforce_the_part_set_bounds() {
             rusqlite::params![name, bytes],
         )
     };
-    assert!(insert_file(&format!("art_{}", hex(4)), 268_435_457).is_err());
+    assert!(insert_file(&format!("art_{}", hex(4)), 0).is_err());
     insert_file(&format!("art_{}", hex(5)), 268_435_456).unwrap();
+    stored_policy::validate(&db).unwrap();
+    insert_file(&format!("art_{}", hex(4)), 268_435_457).unwrap();
+    assert_eq!(stored_policy::validate(&db), Err(CoreError::InvalidStore));
     let mut statement = db
         .prepare("UPDATE job_attempts SET validation_findings_json=?1 WHERE attempt_id=?2")
         .unwrap();

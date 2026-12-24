@@ -51,9 +51,13 @@ pub(super) fn read_active(
     let blobs = refs
         .map(|row| ContentDigest::parse(sql(row)?).map_err(|_| CoreError::InvalidStore))
         .collect::<Result<Vec<_>, _>>()?;
+    let persisted: ResolvedPreparationTarget = read_json(&target_json)?;
+    if persisted.key() != (kind, id) {
+        return Err(CoreError::InvalidStore);
+    }
     Ok(Some(PreparedRealizationRecord {
         realization_id,
-        target: read_json(&target_json)?,
+        target: persisted,
         digest: ContentDigest::parse(digest).map_err(|_| CoreError::InvalidStore)?,
         blobs,
     }))
@@ -441,6 +445,38 @@ pub(in crate::store) fn invalidate_job_readiness_in_tx(
         record.findings.push(finding);
     }
     insert_readiness(tx, &record, None)
+}
+
+pub(super) fn invalidate_bound_installation(
+    db: &mut Connection,
+    witness: &DispatchReadinessWitness,
+    reason: ReadinessInvalidationReason,
+) -> Result<(), CoreError> {
+    let tx = transaction(db)?;
+    let Some(active) = read_active_readiness(&tx, &witness.target, &witness.catalog_revision)?
+    else {
+        return Ok(());
+    };
+    let Some(mut record) = active.readiness else {
+        return Ok(());
+    };
+    if active.installation.realization_id != witness.realization_id
+        || active.installation.digest != witness.realization_digest
+        || record.configuration_id != witness.configuration_id
+        || record.check_id != witness.selected_check_id
+        || record.fingerprint != witness.scope_digest
+        || record.scope.as_ref() != Some(&witness.scope)
+    {
+        return Ok(());
+    }
+    record.check_id = random_id("integrity_")?;
+    record.checked_at_ms = now_ms()?.max(record.checked_at_ms);
+    record.status = ReadinessStatus::Invalid;
+    record.freshness = ReadinessFreshness::Invalidated;
+    record.invalidation_reasons.push(reason);
+    record.findings.push(reason.finding());
+    insert_readiness(&tx, &record, None)?;
+    sql(tx.commit())
 }
 
 pub(super) fn record_readiness(

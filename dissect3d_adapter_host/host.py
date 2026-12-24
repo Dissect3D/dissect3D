@@ -30,6 +30,7 @@ from .protocol import (
 
 # Apply the submission size limit again at the worker boundary.
 MAX_INPUT_BYTES = 268_435_456
+LEGACY_CANDIDATE_LIMIT = 64
 MAX_ADAPTER_SOURCE_BYTES = 1_048_576
 
 
@@ -203,7 +204,14 @@ def _load(adapter, resolution, raw, resources, context, events, network_denial):
                                "resolution_sha256": hashlib.sha256(raw).hexdigest()}))
 
 
-def _execute(adapter, payload, context, events, network_denial):
+def _candidate_file_limit(resolution):
+    limit = resolution.get("candidate_file_limit", LEGACY_CANDIDATE_LIMIT)
+    if type(limit) is not int or not 1 <= limit <= 65535:
+        raise ValueError("invalid candidate file limit")
+    return limit
+
+
+def _execute(adapter, payload, context, events, network_denial, candidate_limit=LEGACY_CANDIDATE_LIMIT):
     hook_context = context
     try:
         candidate = adapter.execute(payload, context)
@@ -219,7 +227,7 @@ def _execute(adapter, payload, context, events, network_denial):
         provenance = description["provenance_notes"]
         provenance["declared_cpu_fallbacks"] = context.fallbacks
         files = candidate["files"]
-        if not 1 <= len(files) <= 64:
+        if not isinstance(files, list) or not 1 <= len(files) <= candidate_limit:
             raise ValueError("invalid candidate file count")
         encoded = json.dumps(description, allow_nan=False).encode("utf-8")
         if len(encoded) > FRAME_BYTES:
@@ -298,6 +306,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
                     raise ValueError("invalid load")
                 raw = inputs.read(resolution_handle, RESOLUTION_BYTES, read_ahead=False)
                 resolution = decode(raw)
+                candidate_limit = _candidate_file_limit(resolution)
                 context = AdapterContext(scratch, resolution.get("declared_cpu_fallbacks", []), inputs)
                 context.device_grant = payload.get("device_grant")
                 if bound_device:
@@ -337,7 +346,7 @@ def _serve(adapter, commands, reporter, scratch, inputs, network_denial, bound_d
                 )
                 executed = True
                 active = Thread(target=_execute, args=(
-                    adapter, attempt, context, events, network_denial))
+                    adapter, attempt, context, events, network_denial, candidate_limit))
                 active.start()
             elif kind == "cancel" and context is not None and _assignment(value) == assignment:
                 context.cancel_event.set()

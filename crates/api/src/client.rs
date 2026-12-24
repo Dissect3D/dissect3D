@@ -38,13 +38,14 @@ mod preparation;
 mod preparation_tests;
 mod resources;
 mod results;
+mod storage_lifecycle;
 mod submission;
 #[cfg(test)]
 use discovery::*;
 pub use results::{ArtifactStream, VerifiedAnyManifest, VerifiedManifest};
 use submission::*;
 
-const API_VERSION: &str = "1.0";
+use crate::API_VERSION;
 const MAX_CLIENT_RESPONSE_BYTES: usize = 262_144;
 const MAX_SUBMISSION_REQUEST_BYTES: usize = 65_536;
 const MAX_INPUT_BYTES: u64 = 268_435_456;

@@ -4,7 +4,7 @@
 //! can create sidecars for a WAL database. `immutable=1` disables locking and
 //! change detection and assumes the underlying files cannot change.
 //! This module instead reads the files themselves through `OwnedRoot`
-//! (no-follow, owner-checked, read-only handles) and makes no SQLite call:
+//! (no-follow, owner-checked, read-only handles) and only opens a private copy with SQLite:
 //!
 //! 1. The 100-byte main database header: magic, page size and, unless a
 //!    committed WAL frame supersedes it, the ownership markers.
@@ -19,7 +19,8 @@
 //! is `StoreIncompatible`; an unsafe file (link, reparse point, foreign owner
 //! or mode) is the platform's own refusal. Missing and empty databases are
 //! fresh only when no sidecar holds bytes. Reads are bounded: the header,
-//! one fixed frame buffer, and at most [`MAX_PREFLIGHT_WAL_BYTES`] of WAL.
+//! one fixed frame buffer and at most [`MAX_PREFLIGHT_WAL_BYTES`] of WAL.
+//! Compatible headers additionally require a streaming copy and deep validation.
 use super::*;
 use std::fs::File;
 use std::io::Read;
@@ -46,27 +47,138 @@ pub(super) enum PreflightStatus {
     FreshEmpty,
     /// The effective header carries the expected markers in WAL mode.
     Compatible,
+    /// The committed image matches a supported source with a complete upgrade path.
+    Migratable { from: i64 },
 }
 
 /// Decide, without writing anything, whether SQLite may open the store.
+#[cfg(test)]
 pub(super) fn verify_store_format(
     root: &OwnedRoot,
     expected_app_id: i64,
     expected_version: i64,
 ) -> Result<PreflightStatus, CoreError> {
-    verify_store_format_within(
+    let status = verify_store_format_within(
         root,
         expected_app_id,
         expected_version,
         MAX_PREFLIGHT_WAL_BYTES,
-    )
+    )?;
+    if status == PreflightStatus::Compatible {
+        validate_snapshot(root, &image::BASELINE)?;
+    }
+    Ok(status)
 }
 
+/// Classify the committed image without letting SQLite open the original files.
+pub(super) fn inspect(
+    root: &OwnedRoot,
+    plan: &migrations::Plan,
+) -> Result<PreflightStatus, CoreError> {
+    plan.validate()?;
+    read_status(root, APPLICATION_ID, MAX_PREFLIGHT_WAL_BYTES, |version| {
+        let expected = plan.descriptor(version)?;
+        validate_snapshot(root, expected)?;
+        Ok(if version == plan.target().version {
+            PreflightStatus::Compatible
+        } else {
+            PreflightStatus::Migratable { from: version }
+        })
+    })
+}
+
+/// Opening the original with SQLite can create sidecars even in read-only mode.
+/// Under the authority lease, copy only main and WAL and let SQLite reconstruct
+/// the committed view in a private directory outside the engine root.
+fn validate_snapshot(
+    root: &OwnedRoot,
+    expected: &image::SchemaDescriptor,
+) -> Result<(), CoreError> {
+    use dissect3d_platform::RootPurpose;
+
+    let unavailable = |_: std::io::Error| CoreError::StoreUnavailable;
+    let temp = std::env::temp_dir();
+    if temp
+        .canonicalize()
+        .map_err(unavailable)?
+        .starts_with(root.path().canonicalize().map_err(unavailable)?)
+    {
+        return Err(CoreError::StoreUnavailable);
+    }
+    let parent = tempfile::Builder::new()
+        .prefix("dissect3d-check-")
+        .tempdir_in(temp)
+        .map_err(unavailable)?;
+    let result = (|| {
+        let scratch =
+            OwnedRoot::create_private(&parent.path().join("image"), RootPurpose::EngineData)
+                .map_err(CoreError::Platform)?;
+
+        for name in [DATABASE_NAME, "metadata.sqlite3-wal"] {
+            let Some((source, length)) = open_existing(root, name)? else {
+                if name == DATABASE_NAME {
+                    return Err(CoreError::StoreIncompatible);
+                }
+                continue;
+            };
+            if name != DATABASE_NAME && length > MAX_PREFLIGHT_WAL_BYTES {
+                return Err(CoreError::StoreIncompatible);
+            }
+            let relative = RelativePath::parse(name).map_err(CoreError::Platform)?;
+            let mut target =
+                File::create_new(scratch.path_for_native_vfs(&relative)).map_err(unavailable)?;
+            if std::io::copy(&mut source.take(length), &mut target).map_err(unavailable)? != length
+            {
+                return Err(CoreError::StoreIncompatible);
+            }
+        }
+
+        let path = scratch
+            .path_for_native_vfs(&RelativePath::parse(DATABASE_NAME).map_err(CoreError::Platform)?);
+        let db = open_internal_database(&path).map_err(|_| CoreError::StoreIncompatible)?;
+        db.set_limit(
+            limits::Limit::SQLITE_LIMIT_LENGTH,
+            CorePolicy::default().maximum_value_bytes as i32,
+        )
+        .map_err(|_| CoreError::StoreUnavailable)?;
+        sql(db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
+        ))
+        .map_err(|_| CoreError::StoreIncompatible)?;
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|_| CoreError::StoreIncompatible)?;
+        image::validate_image(&tx, expected)?;
+        super::stored_policy::validate(&tx).map_err(|_| CoreError::StoreIncompatible)?;
+        read_installation_key(&tx)?;
+        Ok(())
+    })();
+
+    parent.close().map_err(unavailable)?;
+    result
+}
+
+#[cfg(test)]
 fn verify_store_format_within(
     root: &OwnedRoot,
     expected_app_id: i64,
     expected_version: i64,
     max_wal_bytes: u64,
+) -> Result<PreflightStatus, CoreError> {
+    read_status(root, expected_app_id, max_wal_bytes, |version| {
+        if version == expected_version {
+            Ok(PreflightStatus::Compatible)
+        } else {
+            Err(CoreError::StoreIncompatible)
+        }
+    })
+}
+
+fn read_status(
+    root: &OwnedRoot,
+    expected_app_id: i64,
+    max_wal_bytes: u64,
+    classify: impl FnOnce(i64) -> Result<PreflightStatus, CoreError>,
 ) -> Result<PreflightStatus, CoreError> {
     let main = open_existing(root, DATABASE_NAME)?;
     let wal = open_existing(root, &format!("{DATABASE_NAME}{WAL_SUFFIX}"))?;
@@ -111,10 +223,9 @@ fn verify_store_format_within(
     if effective[..16] == SQLITE_MAGIC[..]
         && main_page_size(effective) == Some(page_size)
         && header_i32(effective, 68) == expected_app_id
-        && header_i32(effective, 60) == expected_version
         && effective[18..20] == [2, 2]
     {
-        Ok(PreflightStatus::Compatible)
+        classify(header_i32(effective, 60))
     } else {
         Err(CoreError::StoreIncompatible)
     }

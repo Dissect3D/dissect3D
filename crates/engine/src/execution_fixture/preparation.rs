@@ -17,7 +17,7 @@ use super::{
 };
 use crate::submission_fixture::{FixtureError, PreparedReadiness, selection_snapshot_value};
 use crate::support::{Catalog, ControlledPackage, DiscoveryLimits, ResolvedSelection, Selection};
-use crate::worker_protocol::{WorkerReport, decode_inbound, random_id};
+use crate::worker_protocol::{WorkerReport, decode_for_attempt, random_id};
 use dissect3d_api::{ContentDigest, PreparedReadiness as PreparedReadinessDto, TaskKey};
 use dissect3d_platform::{
     AuthorityLease, OwnedRoot, RelativePath, RootPurpose, WorkerCommand, WorkerProcess,
@@ -166,13 +166,43 @@ fn relative(path: &str) -> Result<RelativePath, FixtureError> {
     RelativePath::parse(path.to_owned()).map_err(|_| FixtureError::Package)
 }
 
-fn selection() -> Result<Selection, FixtureError> {
+const SURFACE_ID: &str = "fixture.surface";
+const SURFACE_VALIDATOR: (&str, &str) = ("fixture.surface.validator", "1");
+
+fn validator() -> (&'static str, &'static str) {
+    if crate::publication::surface_probe::selection().is_some() {
+        SURFACE_VALIDATOR
+    } else {
+        (VALIDATOR_ID, VALIDATOR_REVISION)
+    }
+}
+
+fn selection(task_id: &str) -> Result<Selection, FixtureError> {
     Ok(Selection {
         support_ref: SUPPORT_REF.to_owned(),
-        task: TaskKey::new(TASK_ID, TASK_VERSION).map_err(|_| FixtureError::Package)?,
+        task: TaskKey::new(task_id, TASK_VERSION).map_err(|_| FixtureError::Package)?,
         runtime_ref: Some(RUNTIME_REF.to_owned()),
         variant: Some(VARIANT.to_owned()),
     })
+}
+
+struct FixturePackage {
+    documents: Vec<(String, String, Vec<u8>)>,
+    index: Vec<u8>,
+    catalog: Catalog,
+}
+
+/// A rejected registration cannot have a prepared realization. Present the
+/// same package to the catalog and prove the declaration exists but is blocked.
+pub(crate) fn unresolved_surface_catalog() -> Result<Catalog, FixtureError> {
+    let catalog = package(true)?.catalog;
+    if !matches!(
+        catalog.resolve(&selection(SURFACE_ID)?),
+        Err(crate::support::DiscoveryError::RequiredFeatureUnsupported)
+    ) {
+        return Err(FixtureError::Package);
+    }
+    Ok(catalog)
 }
 
 fn schema_ref(bytes: &[u8]) -> Result<String, FixtureError> {
@@ -184,7 +214,7 @@ fn schema_ref(bytes: &[u8]) -> Result<String, FixtureError> {
 }
 
 /// The exact package and sources compiled into this build.
-fn material() -> Result<Material, FixtureError> {
+fn package(surface: bool) -> Result<FixturePackage, FixtureError> {
     // The task 1.0 schemas are the same declared documents as r1 (unchanged bytes).
     let input = include_bytes!("../../tests/fixtures/submission/input-schema.json").to_vec();
     let parameters =
@@ -197,6 +227,19 @@ fn material() -> Result<Material, FixtureError> {
         "../../tests/fixtures/execution/support-template.json"
     ))
     .map_err(|_| FixtureError::Package)?;
+    // The probe changes the declaration before package hashing, intake and readiness.
+    let output = if surface {
+        support["tasks"][0]["task"]["id"] = json!(SURFACE_ID);
+        support["variants"][0]["task_keys"][0]["id"] = json!(SURFACE_ID);
+        support["tasks"][0]["task_shape"] = json!(crate::publication::surface_probe::TASK);
+        support["tasks"][0]["validator"] =
+            json!({"id":SURFACE_VALIDATOR.0,"revision":SURFACE_VALIDATOR.1});
+        let mut doc: Value = serde_json::from_slice(&output).map_err(|_| FixtureError::Package)?;
+        doc["schema"]["properties"]["mesh"]["x-output-policy"]["formats"] = json!(["bin"]);
+        serde_json::to_vec(&doc).map_err(|_| FixtureError::Package)?
+    } else {
+        output
+    };
     let binding = support["tasks"]
         .as_array_mut()
         .and_then(|tasks| tasks.first_mut())
@@ -217,9 +260,12 @@ fn material() -> Result<Material, FixtureError> {
         }
         binding[field]["sha256"] = Value::String(sha256_hex(bytes));
     }
-    if binding["validator"]["id"] != VALIDATOR_ID
-        || binding["validator"]["revision"] != VALIDATOR_REVISION
-    {
+    let expected = if surface {
+        SURFACE_VALIDATOR
+    } else {
+        (VALIDATOR_ID, VALIDATOR_REVISION)
+    };
+    if binding["validator"]["id"] != expected.0 || binding["validator"]["revision"] != expected.1 {
         return Err(FixtureError::Package);
     }
     if support["adapter"]["id"] != ADAPTER_ID || support["adapter"]["revision"] != ADAPTER_REVISION
@@ -257,8 +303,22 @@ fn material() -> Result<Material, FixtureError> {
         DiscoveryLimits::default(),
     )
     .map_err(|_| FixtureError::Package)?;
+    Ok(FixturePackage {
+        documents,
+        index,
+        catalog,
+    })
+}
+
+fn material() -> Result<Material, FixtureError> {
+    let surface = crate::publication::surface_probe::selection().is_some();
+    let FixturePackage {
+        documents,
+        index,
+        catalog,
+    } = package(surface)?;
     let resolved = catalog
-        .resolve(&selection()?)
+        .resolve(&selection(if surface { SURFACE_ID } else { TASK_ID })?)
         .map_err(|_| FixtureError::Package)?;
     // The worker's own sources first; each must be the file of the same
     // workspace path in this build's closure.
@@ -269,7 +329,9 @@ fn material() -> Result<Material, FixtureError> {
         }
         sources.push((name.to_owned(), bytes.to_vec()));
     }
-    if sources[0].1 != worker_source || sources[1].1 != adapter {
+    if sources[0].1 != include_bytes!("../execution_fixture.rs").as_slice()
+        || sources[1].1 != include_bytes!("../../tests/fixtures/execution/adapter.rs").as_slice()
+    {
         return Err(FixtureError::Package);
     }
     sources.extend([
@@ -483,8 +545,8 @@ pub(crate) fn prepare(data_root: &Path, launch: &WorkerLaunch) -> Result<(), Fix
         worker_sha256: sha256_hex(&worker),
         worker_closure: closure_lines(),
         worker_closure_sha256: CLOSURE_SHA256.to_owned(),
-        validator_id: VALIDATOR_ID.to_owned(),
-        validator_revision: VALIDATOR_REVISION.to_owned(),
+        validator_id: validator().0.to_owned(),
+        validator_revision: validator().1.to_owned(),
         worker_args: launch.args.clone(),
         worker_environment: launch.environment.clone(),
         guardian_sha256,
@@ -563,8 +625,8 @@ fn verify(root: &OwnedRoot, report: &Report) -> Result<(), FixtureError> {
         || report.variant != VARIANT
         || report.adapter_id != ADAPTER_ID
         || report.adapter_revision != ADAPTER_REVISION
-        || report.validator_id != VALIDATOR_ID
-        || report.validator_revision != VALIDATOR_REVISION
+        || report.validator_id != validator().0
+        || report.validator_revision != validator().1
     {
         return Err(FixtureError::Integrity);
     }
@@ -678,7 +740,11 @@ fn probe(root: &OwnedRoot, report: &Report) -> Result<(), FixtureError> {
     drop(channels.diagnostics);
     let cleanup = worker.terminate_tree(Instant::now() + Duration::from_secs(5));
     let line = hello.ok_or(FixtureError::Probe)?;
-    let frame = decode_inbound(line.trim_end_matches('\n')).map_err(|_| FixtureError::Probe)?;
+    let frame = decode_for_attempt(
+        line.trim_end_matches('\n'),
+        crate::domain::publication_policy::PublicationLimitsMode::Rp01.candidate_policy(),
+    )
+    .map_err(|_| FixtureError::Probe)?;
     let WorkerReport::Hello(hello) = frame.report else {
         return Err(FixtureError::Probe);
     };

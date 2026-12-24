@@ -20,8 +20,9 @@ job metadata in SQLite. It keeps captured inputs and result files on disk.
   client's jobs. A new empty CLI profile can request queued-submission grants
   with `auth setup --submission-access`.
 - Read committed result metadata, manifests, artifacts and storage information
-  through the API or the CLI's `results` and `storage` commands. The engine serves committed
-  results read-only. A fresh data root has no results.
+  through the API or the CLI's `results` and `storage` commands. A fresh data
+  root has no results. The [storage lifecycle API](docs/compatibility.md#storage-lifecycle)
+  supports opt-in result and captured-input deletion.
 
 The explicit `test-support` host exercises CPU fixture execution. It schedules
 eligible queued jobs in FIFO order, supervises the worker, verifies cleanup and
@@ -40,8 +41,13 @@ polling tests verified detachment without cancellation, terminal restoration,
 and handling of bare `Esc` and ANSI escape sequences. Detachment on the current
 candidate remains unverified on native macOS and bare-metal Ubuntu.
 macOS cleanup is confirmed for workers that never fork. Forked worker trees
-remain unconfirmed. Core verification is incomplete. Production model
-inference and physical power-loss durability remain unverified.
+remain unconfirmed. Core verification and physical power-loss verification
+remain incomplete.
+
+A separately pinned PartCrafter FP16 deployment passed local evaluation on
+Windows 10 Pro 22H2 x86-64 with an NVIDIA RTX 3050 and driver 621.14.
+Tested-profile promotion, release qualification and native Apple Silicon MPS
+qualification remain open.
 
 For an incompatible data root, follow the
 [development store recovery procedure](ARCHITECTURE.md#earlier-development-stores).

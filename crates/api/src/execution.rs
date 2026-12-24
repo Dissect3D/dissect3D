@@ -11,9 +11,10 @@ pub use native::*;
 mod local;
 pub use local::*;
 
+pub use crate::capabilities::{EXECUTION_FEATURE, JOB_CONTRACT};
+
 pub const JOB_CONTRACT_HEADER: &str = "Dissect3D-Job-Contract";
-pub const JOB_CONTRACT: &str = "we-0.1";
-pub const EXECUTION_FEATURE: &str = "job_execution.we-0.1";
+
 /// The worker fell back to the CPU without declaring that fallback.
 /// The engine never retries this policy violation.
 pub const UNDECLARED_CPU_FALLBACK_CODE: &str = "undeclared_cpu_fallback";
@@ -362,7 +363,7 @@ impl ExecutionRecord for ExecutionJobSummary {
     fn validate(&self) -> Result<(), crate::ValidationError> {
         self.execution_policy.validate()?;
         require(
-            self.api_version == "1.0"
+            self.api_version == crate::API_VERSION
                 && self.job_contract == JOB_CONTRACT
                 && self.acceptance_sequence > 0
                 && self.snapshot_revision > 0
@@ -395,7 +396,7 @@ impl ExecutionRecord for ExecutionJobSnapshot {
 impl ExecutionRecord for ExecutionAcceptance {
     fn validate(&self) -> Result<(), crate::ValidationError> {
         require(
-            self.api_version == "1.0"
+            self.api_version == crate::API_VERSION
                 && self.job_contract == JOB_CONTRACT
                 && self.accepted
                 && self.acceptance_sequence > 0
@@ -406,7 +407,7 @@ impl ExecutionRecord for ExecutionAcceptance {
 }
 impl ExecutionRecord for ExecutionControlRequest {
     fn validate(&self) -> Result<(), crate::ValidationError> {
-        require(self.api_version == "1.0" && self.required_features.is_empty())
+        require(self.api_version == crate::API_VERSION && self.required_features.is_empty())
     }
 }
 impl ExecutionRecord for CancelResponse {
@@ -417,7 +418,7 @@ impl ExecutionRecord for CancelResponse {
 impl ExecutionRecord for ExecutionJobPage {
     fn validate(&self) -> Result<(), crate::ValidationError> {
         require(
-            self.api_version == "1.0"
+            self.api_version == crate::API_VERSION
                 && self.job_contract == JOB_CONTRACT
                 && self.items.len() <= 100
                 && self.next_cursor.as_ref().is_none_or(|s| bounded(s, 1024)),

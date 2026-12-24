@@ -329,8 +329,7 @@ fn encode_native_report(
     snapshot: NativeProbeSnapshot,
     extended: bool,
 ) -> serde_json::Result<Vec<u8>> {
-    // Preserve the closed FEAT-07a report unless the native parent requests
-    // the private readiness observations for this child.
+    // Keep the original report format unless the parent requests readiness details.
     if !extended {
         return serde_json::to_vec(&native_report(snapshot));
     }

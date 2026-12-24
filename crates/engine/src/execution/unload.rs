@@ -663,7 +663,7 @@ fn clone_release(release: &IdleRelease) -> IdleRelease {
 
 fn receipt(record: MaintenanceOperationRecord, replayed: bool) -> MaintenanceOperationReceipt {
     MaintenanceOperationReceipt {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         accepted: true,
         operation_id: record.operation_id,
         target: record.target.wire(),

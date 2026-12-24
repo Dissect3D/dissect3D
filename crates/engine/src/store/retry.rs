@@ -153,7 +153,14 @@ fn source(db: &Connection, auth: &AuthContext, id: &JobId) -> Result<Option<Sour
         let input = InputId::parse(&raw).map_err(|_| invalid_store())?;
         let identity = match input_identity(db, auth, &input, now) {
             Ok(identity) => Some(identity),
-            Err(error) if error.code == ErrorCode::InputUnavailable => None,
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::InputUnavailable | ErrorCode::DataDeleted
+                ) =>
+            {
+                None
+            }
             Err(error) => return Err(error),
         };
         source.inputs.push((raw, identity));
@@ -225,7 +232,7 @@ fn acceptance(
     resolved: ResolvedJob,
 ) -> Result<ExecutionAcceptance> {
     let receipt = ExecutionAcceptance {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         accepted: true,
         job_id,
         replayed,

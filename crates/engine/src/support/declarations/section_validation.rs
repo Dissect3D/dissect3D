@@ -2,6 +2,11 @@
 //! tested profiles, evidence, asset graphs and constraints.
 
 use super::*;
+use crate::domain::input_policy::opencv_png_alpha_validator;
+
+#[cfg(test)]
+#[path = "opencv_alpha_declaration_tests.rs"]
+mod opencv_alpha_declaration_tests;
 
 pub(super) fn validate_code(value: &Value) -> Result<(), CatalogError> {
     require_keys(
@@ -298,11 +303,14 @@ pub(super) fn validate_constraints(
         let validator_id = ident(&validator["id"])?;
         let validator_revision =
             nonempty_text(&validator["revision"], 128).ok_or(CatalogError::InvalidPackage)?;
+        let pinned_png_alpha =
+            validators.part_set && kind == "alpha_valid" && opencv_png_alpha_validator(validator);
         let known_kind =
             matches!(
                 kind,
                 "alignment" | "requires" | "mutually_exclusive" | "range_relation"
-            ) || (validators.part_set && kind == "alpha_valid" && part_set_validator(validator));
+            ) || (validators.part_set && kind == "alpha_valid" && part_set_validator(validator))
+                || pinned_png_alpha;
         if known_kind {
             match kind {
                 "alignment" | "requires" | "mutually_exclusive" if names.len() < 2 => {
@@ -336,7 +344,8 @@ pub(super) fn validate_constraints(
         let accepted_validator = (validators.legacy
             && validator_id == dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
             && validator_revision == dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION)
-            || (validators.part_set && part_set_validator(validator));
+            || (validators.part_set && part_set_validator(validator))
+            || pinned_png_alpha;
         if !known_kind || !accepted_validator {
             unresolved.push(format!("{prefix}[{index}]"));
         }

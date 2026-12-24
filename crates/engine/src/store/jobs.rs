@@ -44,7 +44,8 @@ pub(super) fn audit_batch(connection: &Connection, after: String) -> Result<Vec<
     let mut statement = sql(connection.prepare(
         "SELECT DISTINCT ji.input_id,c.media_type,c.byte_length,c.sha256
         FROM job_inputs ji LEFT JOIN captured_inputs c ON c.input_id=ji.input_id
-        WHERE ji.input_id>?1 ORDER BY ji.input_id LIMIT 2",
+        WHERE ji.input_id>?1 AND (c.cleanup_state IS NULL OR c.cleanup_state='complete')
+        ORDER BY ji.input_id LIMIT 2",
     ))?;
     let rows = sql(statement.query_map([after], |row| {
         Ok((
@@ -61,7 +62,7 @@ pub(super) fn audit_batch(connection: &Connection, after: String) -> Result<Vec<
             (Some(media_type), Some(length), Some(digest)) => Some(dissect3d_api::InputIdentity {
                 input_id: id.clone(),
                 media_type,
-                byte_length: u64::try_from(length).map_err(|_| storage())?,
+                byte_length: super::stored_policy::input_length(length).ok_or(storage())?,
                 sha256: dissect3d_api::ContentDigest::parse(digest_hex(
                     digest.as_slice().try_into().map_err(|_| storage())?,
                 ))
@@ -126,7 +127,7 @@ pub(super) fn show(
         .map_err(|_| storage())?;
     resolved.validate().map_err(|_| storage())?;
     let snapshot = JobSnapshot {
-        api_version: "1.0".into(),
+        api_version: dissect3d_api::API_VERSION.into(),
         summary: summary(id.as_str().to_owned(), sequence, created)?,
         resolved,
         storage_status: match status.as_str() {
@@ -191,7 +192,7 @@ pub(super) fn list(
             None
         };
         let page = JobPage {
-            api_version: "1.0".into(),
+            api_version: dissect3d_api::API_VERSION.into(),
             items: items.clone(),
             next_cursor,
             truncated: more,

@@ -7,6 +7,7 @@ pub enum ResultAvailability {
     Available,
     Unavailable,
     IntegrityFault,
+    Deleted,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,8 +82,8 @@ fn limits_valid(limits: &BTreeMap<String, u64>) -> bool {
 }
 pub fn decode_result_page(bytes: &[u8]) -> Result<ResultPage, SubmissionDecodeError> {
     let page: ResultPage = crate::decode_submission_json(bytes, 262_144)?;
-    if page.api_version != "1.0"
-        || page.result_contract != "rp-0.1"
+    if page.api_version != crate::API_VERSION
+        || page.result_contract != crate::RESULT_CONTRACT
         || page.items.len() > 100
         || page.truncated != page.next_cursor.is_some()
         || (page.truncated && page.items.is_empty())
@@ -109,7 +110,7 @@ pub fn decode_result_publication_capability(
     bytes: &[u8],
 ) -> Result<ResultPublicationCapability, SubmissionDecodeError> {
     let value: ResultPublicationCapability = crate::decode_submission_json(bytes, 262_144)?;
-    if value.contract_version != "rp-0.1"
+    if value.contract_version != crate::RESULT_CONTRACT
         || !limits_valid(&value.limits)
         || value.operations.len() > 32
         || value.operations.iter().any(|s| !bounded(s, 128))
@@ -122,8 +123,8 @@ pub fn decode_result_publication_capability(
 }
 pub fn decode_storage_snapshot(bytes: &[u8]) -> Result<StorageSnapshot, SubmissionDecodeError> {
     let value: StorageSnapshot = crate::decode_submission_json(bytes, 262_144)?;
-    if value.api_version != "1.0"
-        || value.storage_contract != "rp-0.1"
+    if value.api_version != crate::API_VERSION
+        || value.storage_contract != crate::RESULT_CONTRACT
         || !limits_valid(&value.limits)
     {
         return Err(invalid());

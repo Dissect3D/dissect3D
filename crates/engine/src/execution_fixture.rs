@@ -464,7 +464,20 @@ impl Worker {
         let Some(staging) = payload.get("output_staging_handle").and_then(Value::as_str) else {
             return finding("execution_failed", OUTPUT_FAILED);
         };
-        let output = adapter::copy_mesh(&bytes);
+        let output = std::env::var("D3D_SURFACE_PAYLOAD")
+            .map(String::into_bytes)
+            .unwrap_or_else(|_| adapter::copy_mesh(&bytes));
+        let fault = std::env::var("D3D_SURFACE_FAULT").unwrap_or_default();
+        let relative = if fault == "escape" {
+            "../mesh.obj"
+        } else {
+            OUTPUT_NAME
+        };
+        let digest = if fault == "digest" {
+            sha256_hex(b"")
+        } else {
+            sha256_hex(&output)
+        };
         let description = json!({"mesh": [OUTPUT_NAME]}).to_string().into_bytes();
         let staging = Path::new(staging);
         if !staging.is_absolute()
@@ -478,9 +491,9 @@ impl Worker {
             json!({
                 "description_handle": DESCRIPTION_NAME,
                 "files": [{
-                    "relative_name": OUTPUT_NAME,
+                    "relative_name": relative,
                     "byte_length": output.len(),
-                    "sha256": sha256_hex(&output),
+                    "sha256": digest,
                 }],
             }),
         ))

@@ -303,15 +303,16 @@ def record(args):
     command = shlex.join(sys.orig_argv)
     suite_hashes = {path.as_posix(): file_hash(source / path)
                     for path in (adapter_suite, outcome_suite, preparation_suite, *RUST_SUITES)}
+    sys.path.insert(0, str(source))
+    from dissect3d_conformance import KIT_VERSION
+    from dissect3d_conformance.qualify import validate_negative_evidence
     evidence = {
         "engine_negative_evidence_version": "1.0", "source_revision": ledger["source_revision"],
         "source_tree_sha256": ledger["source_tree_sha256"], "engine_binary_sha256": identities["ordinary"]["dissect3d-engine"]["sha256"],
-        "conformance_kit_version": "1.3", "host_os": os_name, "host_arch": arch,
+        "conformance_kit_version": KIT_VERSION, "host_os": os_name, "host_arch": arch,
         "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "checks": CHECKS, "provenance": {"command": command, "verifier_host": host, "test_suite_digests": suite_hashes},
     }
-    sys.path.insert(0, str(source))
-    from dissect3d_conformance.qualify import validate_negative_evidence
     raw = json_bytes(evidence)
     digest = hashlib.sha256(raw).hexdigest()
     validate_negative_evidence(raw, digest, evidence["engine_binary_sha256"], os_name, arch)

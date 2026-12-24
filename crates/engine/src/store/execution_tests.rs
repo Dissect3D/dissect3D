@@ -103,8 +103,10 @@ fn submission_bindings_accept_both_canonicalizations_with_one_key_space() {
         insert(job, 2).is_err(),
         "v2 cannot claim an existing v1 key"
     );
-    assert!(insert("new-key", 3).is_err(), "unknown canonicalization");
     assert_eq!(insert("new-key", 2).unwrap(), 1);
+    stored_policy::validate(&db).unwrap();
+    assert_eq!(insert("future", 3).unwrap(), 1);
+    assert_eq!(stored_policy::validate(&db), Err(CoreError::InvalidStore));
 }
 
 #[test]
@@ -528,7 +530,7 @@ fn v1_reopen_preserves_accepted_job_and_input_references() {
     let db = open_database(&root, &CorePolicy::default()).unwrap();
     let job = "job_11111111111111111111111111111111";
     seed_queued(&db, job, 7);
-    db.execute_batch("INSERT INTO captured_inputs VALUES('inp_11111111111111111111111111111111','cli_11111111111111111111111111111111','application/octet-stream',64,zeroblob(32),1,999999,'complete');
+    db.execute_batch("INSERT INTO captured_inputs(input_id,client_id,media_type,byte_length,sha256,completed_at_ms,expires_at_ms,cleanup_state) VALUES('inp_11111111111111111111111111111111','cli_11111111111111111111111111111111','application/octet-stream',64,zeroblob(32),1,999999,'complete');
        INSERT INTO job_inputs VALUES('job_11111111111111111111111111111111','inp_11111111111111111111111111111111'); UPDATE job_sequence SET value=7;").unwrap();
     let installation = read_identity(&db).unwrap().installation_id;
     drop(db);

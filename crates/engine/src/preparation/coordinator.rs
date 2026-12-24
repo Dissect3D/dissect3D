@@ -5,7 +5,7 @@ use super::acquisition::{
     OriginCredential, ResolvedRevision, resolve_file_url,
 };
 use super::hybrid_realizer::{INVENTORY_FILE, read_inventory, staging_entry_reserve};
-use super::realizer::{RuntimeRealizer, StagingDir, check_cancelled, run_verify_probes};
+use super::realizer::{RuntimeRealizer, StagingDir, check_cancelled, run_staged_verify_probes};
 use super::{AcquisitionAuth, HostSource, SubmitError};
 use crate::domain::preparation::{
     InstallationHmacKey, PreparedBlobRecord, PreparedRealizationRecord, ReadinessFreshness,
@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use url::Url;
 
@@ -399,12 +399,12 @@ impl Coordinator {
             digests.push(digest);
         }
         update_phase(&self.store, operation.clone(), Phase::Verifying)?;
-        run_verify_probes(
+        run_staged_verify_probes(
             &staging,
             &staged_runtime,
             &work.runtime.verify_probes,
             &work.declared_cpu_fallbacks,
-            Duration::from_secs(60),
+            &work.target,
         )?;
         files.extend(staged_runtime.files);
         verify_preparation_tree(&self.root, staged, &files, &self.cancel)
@@ -474,20 +474,6 @@ impl Coordinator {
             Err(error) => Err(store_error(error)),
             Ok(ActivationOutcome::Activated) => Err(ErrorCode::StoreUnavailable),
         }
-    }
-
-    pub(super) fn admission_guard(
-        &self,
-        work: &Work,
-    ) -> Result<ManagedPreparationGuard, SubmitError> {
-        let mut guard = work.guard()?;
-        if guard.expected.is_some()
-            && let Some(active) = self.store.query_active_installation(work.target.clone())?
-            && self.check_existing_installation(work, &active).is_err()
-        {
-            guard.expected = None;
-        }
-        Ok(guard)
     }
 
     pub(super) fn work(

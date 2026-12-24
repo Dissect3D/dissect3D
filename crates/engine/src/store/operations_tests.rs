@@ -77,8 +77,8 @@ fn manager(db: &mut Connection, client: &str, digit: u8) -> AuthContext {
 }
 
 #[test]
-fn a_fresh_v1_store_admits_unload_rows_and_resource_authorizations() {
-    let db = database();
+fn a_fresh_store_admits_unload_rows_and_resource_authorizations() {
+    let mut db = database();
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
@@ -91,9 +91,30 @@ fn a_fresh_v1_store_admits_unload_rows_and_resource_authorizations() {
         )
         .unwrap()
     };
-    assert!(ddl("core_operations").contains("'models.unload'"));
+    assert!(!ddl("core_operations").contains("'models.unload'"));
     assert!(ddl("core_operations").contains("target_json"));
-    assert!(ddl("client_authorizations").contains("'resource-management-v1'"));
+    assert!(!ddl("client_authorizations").contains("'resource-management-v1'"));
+    let owner = manager(&mut db, CLIENT, 1);
+    assert!(
+        owner
+            .granted_operations
+            .iter()
+            .any(|grant| grant == "models.unload")
+    );
+    assert!(matches!(
+        create(
+            &mut db,
+            &owner,
+            &key("unload"),
+            &UnloadTargetRecord::AllLoaded,
+            OperationState::Queued,
+            UnloadPhase::Accepted,
+            false
+        )
+        .unwrap(),
+        UnloadCreateOutcome::Created(_)
+    ));
+    crate::store::stored_policy::validate(&db).unwrap();
 }
 
 #[test]

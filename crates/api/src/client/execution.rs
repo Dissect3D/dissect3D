@@ -7,6 +7,10 @@ use crate::{
     JOB_CONTRACT_HEADER, decode_execution_json,
 };
 
+fn control_body() -> String {
+    format!(r#"{{"api_version":"{API_VERSION}","required_features":[]}}"#)
+}
+
 impl Client {
     /// Probe `/v1/info` before choosing a submission mode.
     ///
@@ -218,7 +222,7 @@ impl Client {
             .post_execution(
                 &format!("/v1/jobs/{}/cancel", id.as_str()),
                 None,
-                br#"{"api_version":"1.0","required_features":[]}"#,
+                control_body().as_bytes(),
                 false,
             )
             .await?;
@@ -253,7 +257,7 @@ impl Client {
             .post_execution(
                 &format!("/v1/jobs/{}/retry", id.as_str()),
                 Some(key),
-                br#"{"api_version":"1.0","required_features":[]}"#,
+                control_body().as_bytes(),
                 true,
             )
             .await?;

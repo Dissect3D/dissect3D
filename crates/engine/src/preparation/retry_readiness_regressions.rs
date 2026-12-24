@@ -58,7 +58,11 @@ async fn fresh_linked_retry_readiness_refuses_an_equivalent_successor() {
         validation: vec![],
         evidence_scope: "input-admission".into(),
     };
-    assert!(service.exact_prepared_execution(&retained).is_ok());
+    assert!(
+        service
+            .require_exact_readiness(&retained, &retained.readiness)
+            .is_ok()
+    );
     let (status, accepted) = host
         .prepare(
             0x41,
@@ -78,7 +82,7 @@ async fn fresh_linked_retry_readiness_refuses_an_equivalent_successor() {
     assert_eq!(current.fingerprint, retained.readiness.fingerprint);
     assert_ne!(current.check_id, retained.readiness.check_id);
     assert!(matches!(
-        service.exact_prepared_execution(&retained),
+        service.require_exact_readiness(&retained, &retained.readiness),
         Err(ErrorCode::NotPrepared)
     ));
     upstream.abort();

@@ -40,6 +40,7 @@ class EvidenceTests(unittest.TestCase):
             ("1.0", KIT_VERSION): "revalidation_required",
             ("1.1", KIT_VERSION): "revalidation_required",
             ("1.2", KIT_VERSION): "revalidation_required",
+            ("1.3", KIT_VERSION): "revalidation_required",
             (KIT_VERSION, KIT_VERSION): "valid",
             (KIT_VERSION, "2.0"): "invalidated",
             ("1.3", "1.0"): "revalidation_required",
@@ -94,7 +95,7 @@ class ReportTests(unittest.TestCase):
         report = checks.build_report(self.TARGET, results)
         self.assertEqual(report["conformance_report_version"], REPORT_VERSION)
         self.assertEqual(report["conformance_kit_version"], KIT_VERSION)
-        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.3", "1.0"))
+        self.assertEqual((KIT_VERSION, REPORT_VERSION), ("1.4", "1.0"))
         for key, value in self.TARGET.items():
             self.assertEqual(report[key], value)
         self.assertEqual([c["id"] for c in report["checks"]], list(CHECK_IDS))

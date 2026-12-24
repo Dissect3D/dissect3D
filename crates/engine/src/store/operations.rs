@@ -63,6 +63,7 @@ pub(super) enum OperationCommand {
 pub(super) fn handle(
     connection: &mut Connection,
     command: OperationCommand,
+    policy: crate::policy::AllocationPolicy,
     stopping: bool,
     deadline: Option<&WriteDeadline>,
 ) {
@@ -91,7 +92,13 @@ pub(super) fn handle(
             reply,
         } => {
             let _ = reply.send(super::unload_release::accept(
-                connection, &context, &key, &target, &matching, stopping, deadline,
+                connection,
+                &context,
+                &key,
+                &target,
+                &matching,
+                (stopping, deadline),
+                policy,
             ));
         }
         OperationCommand::Binding {
@@ -153,22 +160,30 @@ fn target_json(target: &UnloadTargetRecord) -> String {
     .to_string()
 }
 
-fn parse_target(json: &str) -> Result<UnloadTargetRecord, CoreError> {
+pub(super) fn parse_target(json: &str) -> Result<UnloadTargetRecord, CoreError> {
+    if json.len() > TARGET_JSON_MAX {
+        return Err(CoreError::InvalidStore);
+    }
     let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|_| CoreError::InvalidStore)?;
+        dissect3d_api::decode_json(json.as_bytes()).map_err(|_| CoreError::InvalidStore)?;
     let text = |key: &str| {
         value
             .get(key)
             .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or(CoreError::InvalidStore)
     };
     match value.get("kind").and_then(serde_json::Value::as_str) {
-        Some("model") => Ok(UnloadTargetRecord::Model {
-            model_id: text("model_id")?,
-            selector: text("selector")?,
-        }),
-        Some("all_loaded") => Ok(UnloadTargetRecord::AllLoaded),
+        Some("model") if value.as_object().is_some_and(|o| o.len() == 3) => {
+            Ok(UnloadTargetRecord::Model {
+                model_id: text("model_id")?,
+                selector: text("selector")?,
+            })
+        }
+        Some("all_loaded") if value.as_object().is_some_and(|o| o.len() == 1) => {
+            Ok(UnloadTargetRecord::AllLoaded)
+        }
         _ => Err(CoreError::InvalidStore),
     }
 }
@@ -322,6 +337,7 @@ fn create(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| CoreError::StoreUnavailable)?;
     authorize(&tx, context, dissect3d_api::RESOURCE_MANAGEMENT_GRANT)?;
+    parse_target(&json).map_err(|_| CoreError::Conflict)?;
     let fingerprint = unload_fingerprint(target);
     if let Some(record) = existing(&tx, context, key, &fingerprint)? {
         tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
@@ -347,6 +363,7 @@ pub(super) fn insert_unload(
     if json.len() > TARGET_JSON_MAX {
         return Err(CoreError::CapacityExceeded("target_bytes"));
     }
+    parse_target(&json).map_err(|_| CoreError::Conflict)?;
     let fingerprint = unload_fingerprint(target);
     let total: i64 = tx
         .query_row("SELECT count(*) FROM core_operations", [], |row| row.get(0))
@@ -433,17 +450,18 @@ fn show(
     Ok(record)
 }
 
-/// An operation of either kind, as its creator reads it.
+/// A maintenance operation as its creator reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoredOperation {
     Shutdown(OperationSnapshot),
     Unload(dissect3d_api::MaintenanceOperationSnapshot),
+    StorageDelete(dissect3d_api::StorageDeleteOperationSnapshot),
 }
 
 fn snapshot(record: MaintenanceOperationRecord) -> dissect3d_api::MaintenanceOperationSnapshot {
     let target = record.target.wire();
     dissect3d_api::MaintenanceOperationSnapshot {
-        api_version: "1.0".to_owned(),
+        api_version: dissect3d_api::API_VERSION.to_owned(),
         operation_id: record.operation_id,
         kind: UNLOAD_KIND.to_owned(),
         target,
@@ -472,6 +490,10 @@ pub(super) fn show_maintenance(
         .optional()
         .map_err(|_| CoreError::StoreUnavailable)?;
     match kind.as_deref() {
+        Some(dissect3d_api::RESULTS_DELETE_KIND | dissect3d_api::STORAGE_INPUTS_DELETE_KIND) => {
+            super::storage_delete::show_operation(connection, &context, &operation_id)
+                .map(StoredOperation::StorageDelete)
+        }
         Some(UNLOAD_KIND) => {
             show(connection, &context, &operation_id).map(|r| StoredOperation::Unload(snapshot(r)))
         }
@@ -555,7 +577,7 @@ impl Store {
         })
     }
 
-    /// The caller's own operation of either kind.
+    /// The caller's own maintenance operation.
     pub(crate) fn show_maintenance_operation(
         &self,
         context: &AuthContext,

@@ -2,6 +2,7 @@
 
 use super::METADATA_BYTES_MAX;
 use crate::domain::SubmissionError;
+use crate::domain::input_policy::opencv_png_alpha_validator;
 use crate::submission::media::{AlphaAssessment, ChannelLayout, InspectedMedia};
 use crate::support::schema_values::value_matches;
 use dissect3d_api::{DeclarationValue as Value, ErrorCode, InputIdentity, SubmissionValue};
@@ -177,6 +178,7 @@ pub(super) fn validate_input_representations(
 
 enum InputRepresentation {
     Format(&'static str),
+    PngTruecolor,
     Rgb,
     Rgba,
     Gray,
@@ -188,6 +190,7 @@ impl InputRepresentation {
         Some(match name {
             "octet-stream" => Self::Format("application/octet-stream"),
             "png" => Self::Format("image/png"),
+            "png_truecolor" => Self::PngTruecolor,
             "jpeg" | "jpg" => Self::Format("image/jpeg"),
             "webp" => Self::Format("image/webp"),
             "exr" => Self::Format("image/x-exr"),
@@ -204,6 +207,16 @@ impl InputRepresentation {
     fn matches(&self, media_type: &str, value: &InspectedMedia) -> bool {
         match self {
             Self::Format(expected) => *expected == media_type,
+            Self::PngTruecolor => {
+                media_type == "image/png"
+                    && matches!(
+                        value,
+                        InspectedMedia::Raster {
+                            channels: ChannelLayout::Color,
+                            ..
+                        }
+                    )
+            }
             Self::Rgb => matches!(
                 value,
                 InspectedMedia::Raster {
@@ -217,7 +230,8 @@ impl InputRepresentation {
                 InspectedMedia::Raster {
                     channels: ChannelLayout::Color | ChannelLayout::Indexed,
                     alpha: AlphaAssessment::ValidBimodalForeground
-                        | AlphaAssessment::InvalidEmptyOrUniform,
+                        | AlphaAssessment::InvalidEmptyOrUniform
+                        | AlphaAssessment::PngWithOpenCv { .. },
                     ..
                 }
             ),
@@ -279,17 +293,13 @@ pub(crate) fn evaluate_constraints(
             }
             (Some("alignment"), [_, _, ..]) => false,
             (Some("alpha_valid"), [Field::Input(image), Field::Parameter(prep)]) => {
+                let opencv = opencv_png_alpha_validator(&constraint["validator"]);
                 !prep.is_some_and(|value| value == "alpha_crop")
                     || image.is_some_and(|values| {
                         !values.is_empty()
                             && values.iter().all(|media| {
-                                matches!(
-                                    media,
-                                    InspectedMedia::Raster {
-                                        alpha: AlphaAssessment::ValidBimodalForeground,
-                                        ..
-                                    }
-                                )
+                                matches!(media, InspectedMedia::Raster { alpha, .. }
+                                    if alpha.valid_bimodal(opencv))
                             })
                     })
             }
@@ -348,3 +358,7 @@ fn dimensions(media: &InspectedMedia) -> Option<(u32, u32)> {
 #[cfg(test)]
 #[path = "constraints_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "png_truecolor_tests.rs"]
+mod png_truecolor_tests;

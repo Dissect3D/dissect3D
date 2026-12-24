@@ -327,6 +327,16 @@ impl OwnedRoot {
             exhausted: false,
         })
     }
+
+    /// Limit the recovery writer to the size of the verified database snapshot.
+    pub fn begin_recovery_snapshot(
+        &self,
+        staged: &RelativePath,
+        length: u64,
+    ) -> Result<PrivateInputWriter, PlatformError> {
+        self.begin_bounded_input(staged, length)
+    }
+
     pub fn begin_input(
         &self,
         relative: &RelativePath,
@@ -849,19 +859,35 @@ pub(crate) fn full_sync(_: &File) -> Result<(), PlatformError> {
 #[cfg(target_os = "macos")]
 fn sync_deletion_cache(root: &OwnedRoot) -> Result<(), PlatformError> {
     use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+    use std::sync::Mutex;
+
+    static SENTINEL_CREATION: Mutex<()> = Mutex::new(());
+    const SENTINEL: &str = ".d3d-input-sync";
+
     // F_FULLFSYNC operates on a regular file; do not assume directories accept it.
     // This fixed private sentinel carries no input identity or user content.
-    let descriptor = openat(
-        root.directory(),
-        ".d3d-input-sync",
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )
+    let directory = root.directory();
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let descriptor = match openat(directory, SENTINEL, flags, Mode::empty()) {
+        Err(Errno::NOENT) => {
+            // APFS can return ENOENT when concurrent O_CREAT calls race to
+            // create this name. Serialize creation across handles to the root.
+            let _creation = SENTINEL_CREATION.lock().map_err(|_| PlatformError::Io)?;
+            openat(
+                directory,
+                SENTINEL,
+                flags | OFlags::CREATE,
+                Mode::from_bits_truncate(0o600),
+            )
+        }
+        result => result,
+    }
     .map_err(crate::root::map_errno)?;
     let file = File::from(descriptor);
     crate::files::validate_private_file(&file)?;
     file.sync_all().map_err(|_| PlatformError::Io)?;
-    sync_directory(root.directory())?;
+    sync_directory(directory)?;
     full_sync(&file)
 }
 

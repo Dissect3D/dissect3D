@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::support::digest;
+use crate::worker_protocol::MANAGED_REQUIRED_FEATURES;
 
 fn parse_entrypoint(value: &Value) -> Result<AdapterEntrypoint, CatalogError> {
     require_keys(value, &["module", "class"])?;
@@ -108,9 +109,10 @@ fn validate_support_inner(
     nonempty_text(&adapter["revision"], 128).ok_or(CatalogError::InvalidPackage)?;
     digest_value(&adapter["sha256"])?;
     ident(&adapter["interface_version"])?;
-    if !strings(&adapter["required_worker_features"])
+    if strings(&adapter["required_worker_features"])
         .ok_or(CatalogError::InvalidPackage)?
-        .is_empty()
+        .iter()
+        .any(|feature| !MANAGED_REQUIRED_FEATURES.contains(&feature.as_str()))
     {
         unresolved_paths.push("adapter.required_worker_features".to_owned());
     }
@@ -310,11 +312,20 @@ fn validate_support_inner(
             && validator_id == dissect3d_api::TEST_OUTPUT_VALIDATOR_ID
             && validator["revision"] == dissect3d_api::TEST_OUTPUT_VALIDATOR_REVISION;
         let part_set = part_set_validator(validator);
-        let task_shape = binding
+        let registered = binding
             .get("task_shape")
             .and_then(Value::as_str)
-            .and_then(TaskShape::parse);
-        if task_shape.is_none() && (part_set || binding.get("task_shape").is_some()) {
+            .and_then(super::super::task_registry::builtin);
+        let task_shape = registered.and_then(|entry| TaskShape::parse(entry.alias()));
+        let buffered = test_only
+            && registered.is_some_and(|entry| {
+                let (id, revision) = entry.validator().identity();
+                id == validator_id
+                    && validator["revision"] == revision
+                    && entry.validator().buffered_format().is_some()
+                    && entry.alias() != super::super::task_registry::COPY
+            });
+        if !buffered && task_shape.is_none() && (part_set || binding.get("task_shape").is_some()) {
             unresolved.push(format!("tasks[{index}].task_shape"));
         }
         let output_policy = if part_set {
@@ -325,7 +336,7 @@ fn validate_support_inner(
         } else {
             None
         };
-        if !part_set && !legacy_validator {
+        if !part_set && !legacy_validator && !buffered {
             unresolved.push(format!("tasks[{index}].validator"));
         }
         validate_constraints(

@@ -227,6 +227,7 @@ pub(crate) struct SchemaIdentity {
 /// Owned exact identities suitable for later durable selection capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedSelection {
+    pub(crate) task_type: task_registry::TaskType,
     pub(crate) support_id: String,
     pub(crate) support_ref: String,
     pub(crate) support_sha256: String,
@@ -499,3 +500,5 @@ pub fn check_controlled_packages(
             .collect(),
     })
 }
+
+pub(crate) mod task_registry;
