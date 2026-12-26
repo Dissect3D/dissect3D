@@ -54,27 +54,30 @@ fn problem(error: CoreError) -> SubmissionError {
 /// the current effect and launches or reopens nothing.
 pub(crate) async fn cancel<S: ControlStore>(
     store: Arc<S>,
-    handle: &ExecutionHandle,
+    handle: Arc<ExecutionHandle>,
     auth: AuthContext,
     job: JobId,
 ) -> Result<CancelResponse, SubmissionError> {
     let writer = Arc::clone(&store);
     let (request_auth, request_job) = (auth.clone(), job.clone());
-    let effect = tokio::task::spawn_blocking(move || writer.cancel(request_auth, request_job))
-        .await
-        .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
-        .map_err(problem)?;
-    let cancel_effect = match effect {
-        "requested" => CancelEffect::Requested,
-        "canceled_before_dispatch" => CancelEffect::CanceledBeforeDispatch,
-        "already_terminal" => CancelEffect::AlreadyTerminal,
-        _ => return Err(ErrorCode::StoreUnavailable.into()),
-    };
-    if cancel_effect == CancelEffect::Requested {
-        // Committed: deliver it. An attempt not yet registered reads the
-        // committed intent itself before launch.
-        handle.signal(&job, StopIntent::UserCancel);
-    }
+    let cancel_effect = tokio::task::spawn_blocking(move || {
+        match writer
+            .cancel(request_auth, request_job.clone())
+            .map_err(problem)?
+        {
+            "requested" => {
+                // Deliver committed intent even if the caller has disconnected.
+                // An attempt not yet registered checks the Store before launch.
+                handle.signal(&request_job, StopIntent::UserCancel);
+                Ok(CancelEffect::Requested)
+            }
+            "canceled_before_dispatch" => Ok(CancelEffect::CanceledBeforeDispatch),
+            "already_terminal" => Ok(CancelEffect::AlreadyTerminal),
+            _ => Err(SubmissionError::from(ErrorCode::StoreUnavailable)),
+        }
+    })
+    .await
+    .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))??;
     // The cancel is committed: never answer a transient read conflict with an
     // error. `Busy` only means the snapshot kept changing while it was read
     // (a running attempt reporting progress), so read again, boundedly, and

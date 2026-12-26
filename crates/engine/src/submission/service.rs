@@ -11,7 +11,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::sync::{Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 type KeyGates = BTreeMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
 
@@ -26,6 +26,7 @@ pub(crate) struct SubmissionService {
     jobs: Arc<crate::jobs::JobsService>,
     validation: Arc<Semaphore>,
     keys: Mutex<KeyGates>,
+    execution_wake: Option<mpsc::Sender<()>>,
     /// Compatibility and qualification checks for production selections.
     preparation: Option<Arc<crate::preparation::PreparationService>>,
 }
@@ -47,6 +48,7 @@ impl SubmissionService {
             prepared.into_iter().collect(),
             inputs,
             jobs,
+            None,
         )
     }
 
@@ -57,6 +59,7 @@ impl SubmissionService {
         prepared: PreparedAdmissionSet,
         inputs: Arc<crate::inputs::InputService>,
         jobs: Arc<crate::jobs::JobsService>,
+        execution_wake: Option<mpsc::Sender<()>>,
     ) -> Self {
         Self {
             #[cfg(test)]
@@ -69,6 +72,7 @@ impl SubmissionService {
             jobs,
             validation: Arc::new(Semaphore::new(2)),
             keys: Mutex::new(BTreeMap::new()),
+            execution_wake,
             preparation: None,
         }
     }
@@ -137,9 +141,14 @@ impl SubmissionService {
             reconciled: self.inputs.is_reconciled() && self.jobs.is_reconciled(),
         };
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.retry_job(auth, key, source, prerequisites))
-            .await
-            .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
+        let wake = self.execution_wake.clone();
+        tokio::task::spawn_blocking(move || {
+            let receipt = store.retry_job(auth, key, source, prerequisites)?;
+            wake_after_commit(wake, receipt.replayed);
+            Ok(receipt)
+        })
+        .await
+        .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
     }
     /// A legacy submission body under the execution negotiation header replays
     /// its retained binding exactly. It never creates fresh work on an
@@ -253,6 +262,7 @@ impl SubmissionService {
         let root = self.root.clone();
         let catalog = self.catalog.clone();
         let preparation = self.preparation.clone();
+        let wake = self.execution_wake.clone();
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
         tokio::task::spawn_blocking(move || {
@@ -322,12 +332,22 @@ impl SubmissionService {
             match request {
                 SubmittedJobRequest::Legacy(r) => store.accept_job(auth, key, r, candidate),
                 SubmittedJobRequest::Execution(r) => {
-                    store.accept_execution_job(auth, key, r, candidate)
+                    let receipt = store.accept_execution_job(auth, key, r, candidate)?;
+                    wake_after_commit(wake, receipt.replayed);
+                    Ok(receipt)
                 }
             }
         })
         .await
         .map_err(|_| SubmissionError::from(ErrorCode::StoreUnavailable))?
+    }
+}
+
+fn wake_after_commit(wake: Option<mpsc::Sender<()>>, replayed: bool) {
+    // The blocking handoff owns a fresh acceptance through the controller wake,
+    // even if the HTTP request no longer waits for its receipt.
+    if !replayed && let Some(wake) = wake {
+        let _ = wake.try_send(());
     }
 }
 

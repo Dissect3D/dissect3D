@@ -413,6 +413,7 @@ impl HttpServer {
                 prepared,
                 inputs.clone(),
                 jobs.clone(),
+                execution.as_ref().map(|handle| handle.wake.clone()),
             )
             .with_preparation_gate(preparation.clone()),
         );

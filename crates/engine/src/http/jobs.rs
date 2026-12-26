@@ -104,20 +104,6 @@ fn control_body(bytes: &[u8]) -> Result<(), SubmissionError> {
     Ok(())
 }
 
-fn acceptance(receipt: dissect3d_api::AcceptanceReceipt) -> ExecutionAcceptance {
-    ExecutionAcceptance {
-        api_version: receipt.api_version,
-        accepted: receipt.accepted,
-        job_id: receipt.job_id,
-        replayed: receipt.replayed,
-        acceptance_sequence: receipt.acceptance_sequence,
-        snapshot_revision: receipt.snapshot_revision,
-        resolved: receipt.resolved,
-        job_contract: JOB_CONTRACT.to_owned(),
-        retry_of: None,
-    }
-}
-
 fn accepted(receipt: ExecutionAcceptance) -> Response {
     let status = if receipt.replayed {
         StatusCode::OK
@@ -128,8 +114,8 @@ fn accepted(receipt: ExecutionAcceptance) -> Response {
 }
 
 /// Negotiated submission: a fresh execution request, or the exact replay of
-/// a legacy submission body's retained binding. The controller is woken
-/// after acceptance; a replay changes nothing.
+/// a legacy submission body's retained binding. The blocking submission
+/// wakes the controller for fresh acceptance; a replay can also prompt a scan.
 async fn submit_execution(
     state: &ServiceState,
     auth: crate::AuthContext,
@@ -149,14 +135,16 @@ async fn submit_execution(
     };
     match result {
         Ok(receipt) => {
-            handle.wake();
+            if receipt.replayed {
+                handle.wake();
+            }
             #[cfg(feature = "test-support")]
             handle.wait_pre_receipt_hold().await;
             #[cfg(test)]
             if reply_lost(state) {
                 return lost_response();
             }
-            accepted(acceptance(receipt))
+            accepted(receipt.into())
         }
         Err(problem) => error(problem),
     }
@@ -187,7 +175,7 @@ async fn cancel(
     let Ok(id) = JobId::parse(id) else {
         return error(ErrorCode::NotFound.into());
     };
-    match crate::execution::control::cancel(state.store.clone(), &handle, auth.context, id).await {
+    match crate::execution::control::cancel(state.store.clone(), handle, auth.context, id).await {
         #[cfg(test)]
         Ok(_) if reply_lost(&state) => lost_response(),
         Ok(response) => Json(response).into_response(),
@@ -229,7 +217,9 @@ async fn retry(
         .await
     {
         Ok(receipt) => {
-            handle.wake();
+            if receipt.replayed {
+                handle.wake();
+            }
             #[cfg(test)]
             if reply_lost(&state) {
                 return lost_response();

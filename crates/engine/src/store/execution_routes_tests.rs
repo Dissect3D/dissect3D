@@ -21,6 +21,9 @@ use dissect3d_platform::RootPurpose;
 use std::path::PathBuf;
 use tokio::sync::oneshot;
 
+#[path = "execution_admission_wake_regressions.rs"]
+mod admission_wake_regressions;
+
 const MESH: &[u8] = include_bytes!("../../tests/fixtures/submission/tetrahedron.obj");
 const BOUND: Duration = Duration::from_secs(120);
 

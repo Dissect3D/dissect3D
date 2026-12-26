@@ -34,6 +34,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[path = "cancel_delivery_regressions.rs"]
+mod cancel_delivery_regressions;
 #[path = "preparation_deadline_regressions.rs"]
 mod preparation_deadline_regressions;
 
@@ -837,12 +839,12 @@ async fn cancel_commits_intent_then_delivers_it_and_reports_each_effect() {
     let (queued, input) = accept(&shared.f, "ctl-cancel-queued");
     source.input(&queued, input);
     let auth = authorize(&shared.f);
-    let handle = controller(&shared, &source, 1);
+    let handle = Arc::new(controller(&shared, &source, 1));
     until("executing", || phase(&shared.f, &running) == "executing").await;
     let store = Arc::clone(&shared);
 
     // The queued job (waiting for the CPU) is canceled without launch.
-    let response = cancel(store.clone(), &handle, auth.clone(), queued.clone())
+    let response = cancel(store.clone(), handle.clone(), auth.clone(), queued.clone())
         .await
         .unwrap();
     assert_eq!(response.cancel_effect, CancelEffect::CanceledBeforeDispatch);
@@ -852,7 +854,7 @@ async fn cancel_commits_intent_then_delivers_it_and_reports_each_effect() {
     );
 
     // The running job: intent first, reported as cancel_requested.
-    let response = cancel(store.clone(), &handle, auth.clone(), running.clone())
+    let response = cancel(store.clone(), handle.clone(), auth.clone(), running.clone())
         .await
         .unwrap();
     assert_eq!(response.cancel_effect, CancelEffect::Requested);
@@ -868,13 +870,13 @@ async fn cancel_commits_intent_then_delivers_it_and_reports_each_effect() {
 
     // Repeats reopen nothing.
     for job in [&running, &queued] {
-        let response = cancel(store.clone(), &handle, auth.clone(), job.clone())
+        let response = cancel(store.clone(), handle.clone(), auth.clone(), job.clone())
             .await
             .unwrap();
         assert_eq!(response.cancel_effect, CancelEffect::AlreadyTerminal);
     }
     let missing = JobId::parse(format!("job_{}", "7".repeat(32))).unwrap();
-    let error = cancel(store, &handle, auth, missing).await.unwrap_err();
+    let error = cancel(store, handle, auth, missing).await.unwrap_err();
     assert_eq!(error.code, dissect3d_api::ErrorCode::NotFound);
 }
 
@@ -968,7 +970,7 @@ async fn a_committed_cancel_is_not_answered_with_a_transient_read_conflict() {
         controller(&shared, &Arc::new(probe), 1)
     };
     let auth = authorize(&shared.f);
-    let response = cancel(Arc::clone(&shared), &handle, auth, job.clone())
+    let response = cancel(Arc::clone(&shared), Arc::new(handle), auth, job.clone())
         .await
         .unwrap();
     assert_eq!(response.cancel_effect, CancelEffect::CanceledBeforeDispatch);
@@ -995,7 +997,7 @@ async fn a_committed_cancel_still_answers_when_every_confirmed_read_conflicts() 
         controller(&shared, &Arc::new(probe), 1)
     };
     let auth = authorize(&shared.f);
-    let response = cancel(Arc::clone(&shared), &handle, auth, job.clone())
+    let response = cancel(Arc::clone(&shared), Arc::new(handle), auth, job.clone())
         .await
         .unwrap();
     assert_eq!(response.cancel_effect, CancelEffect::CanceledBeforeDispatch);
