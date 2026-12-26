@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,13 +32,20 @@ const INSTANCE_ID: &str = "eng_0123456789abcdef0123456789abcdef";
 const CLIENT_ID: &str = "cli_0123456789abcdef0123456789abcdef";
 const ENROLLMENT_ID: &str = "enr_0123456789abcdef0123456789abcdef";
 const SECRET_HEX: &str = "abababababababababababababababababababababababababababababababab";
+static MOCK_BOOTSTRAP: Mutex<()> = Mutex::new(());
+
+#[path = "trust_profile/trust_profile_regressions.rs"]
+mod trust_profile_regressions;
 
 struct MockEngine {
     _root: TempDir,
     profile_path: std::path::PathBuf,
     info_hits: Arc<AtomicUsize>,
+    http_hits: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    bootstrap_handle: Option<std::thread::JoinHandle<()>>,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Drop for MockEngine {
@@ -47,11 +54,25 @@ impl Drop for MockEngine {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.bootstrap_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl MockEngine {
     fn start(engine_version: &'static str) -> Self {
+        let engine = Self::start_unpinned(engine_version);
+        let confirmation = engine.run_cli(&["--json", "auth", "verify-trust", "--yes"]);
+        assert!(
+            confirmation.status.success(),
+            "trust fixture: {confirmation:?}"
+        );
+        engine
+    }
+
+    fn start_unpinned(engine_version: &'static str) -> Self {
+        let serial = MOCK_BOOTSTRAP.lock().unwrap_or_else(|err| err.into_inner());
         let root = TempDir::new().expect("tempdir");
         let data_root_path = root.path().join("engine");
         let engine_root = OwnedRoot::create_private(&data_root_path, RootPurpose::EngineData)
@@ -168,13 +189,15 @@ impl MockEngine {
             .expect("write credential.json");
 
         let info_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let info_hits_bg = Arc::clone(&info_hits);
+        let http_hits_bg = Arc::clone(&http_hits);
         let stop_bg = Arc::clone(&stop);
 
         // Bootstrap probe responder thread.
         let stop_boot = Arc::clone(&stop);
-        std::thread::spawn(move || {
+        let bootstrap_handle = std::thread::spawn(move || {
             while !stop_boot.load(Ordering::SeqCst) {
                 if let Ok(mut peer) = bootstrap.accept(Duration::from_millis(50))
                     && peer.read_frame().is_ok()
@@ -207,6 +230,7 @@ impl MockEngine {
                     };
                     let acceptor = acceptor.clone();
                     let info_hits = Arc::clone(&info_hits_bg);
+                    let http_hits = Arc::clone(&http_hits_bg);
                     tokio::spawn(async move {
                         let Ok(mut tls) = acceptor.accept(stream).await else {
                             return;
@@ -215,6 +239,9 @@ impl MockEngine {
                         let Ok(n) = tls.read(&mut buf).await else {
                             return;
                         };
+                        if n != 0 {
+                            http_hits.fetch_add(1, Ordering::SeqCst);
+                        }
                         let request = String::from_utf8_lossy(&buf[..n]);
                         let path = request
                             .lines()
@@ -273,8 +300,11 @@ impl MockEngine {
             _root: root,
             profile_path,
             info_hits,
+            http_hits,
             stop,
             handle: Some(handle),
+            bootstrap_handle: Some(bootstrap_handle),
+            _serial: serial,
         }
     }
 

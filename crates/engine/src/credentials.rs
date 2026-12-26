@@ -158,6 +158,8 @@ pub(crate) enum ScopeBundle {
     Qualification,
     #[serde(rename = "storage.delete.v1")]
     StorageDelete,
+    #[serde(rename = "owner.read")]
+    OwnerRead,
 }
 
 impl ScopeBundle {
@@ -166,6 +168,7 @@ impl ScopeBundle {
             Self::Preparation => "preparation.v1",
             Self::Qualification => "evaluation.qualify",
             Self::StorageDelete => dissect3d_api::STORAGE_DELETE_SCOPE,
+            Self::OwnerRead => dissect3d_api::OWNER_READ_GRANT,
         }
     }
 
@@ -182,11 +185,15 @@ impl ScopeBundle {
                 dissect3d_api::RESULTS_DELETE_GRANT,
                 dissect3d_api::INPUTS_DELETE_GRANT,
             ],
+            Self::OwnerRead => &dissect3d_api::OWNER_READ_OPERATIONS,
         }
     }
 
     pub(crate) fn canonical(scopes: &[Self]) -> Option<&'static [Self]> {
-        use ScopeBundle::{Preparation, Qualification, StorageDelete};
+        use ScopeBundle::{OwnerRead, Preparation, Qualification, StorageDelete};
+        if scopes == [OwnerRead] {
+            return Some(&[OwnerRead]);
+        }
         let (mut prep, mut qual, mut storage_del) = (false, false, false);
         for scope in scopes {
             match scope {
@@ -208,6 +215,7 @@ impl ScopeBundle {
                     }
                     storage_del = true;
                 }
+                OwnerRead => return None,
             }
         }
         match (prep, qual, storage_del) {

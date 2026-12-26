@@ -271,7 +271,12 @@ pub(crate) enum JobsCommand {
     /// Submit one durable job definition.
     Submit(Box<JobDefinitionArgs>),
     /// Recover the same request and key; the first attempt may already have been accepted.
-    Recover { sub_id: String },
+    Recover {
+        sub_id: String,
+        /// Look up a retained submission from the selected profile using owner-read access.
+        #[arg(long, value_name = "CONFIG")]
+        from_profile: Option<std::path::PathBuf>,
+    },
     /// List this credential's accepted jobs.
     List {
         #[arg(long)]
@@ -508,7 +513,8 @@ pub(crate) enum AuthCommand {
                 "execution_access",
                 "resource_access",
                 "preparation_access",
-                "storage_delete_access"
+                "storage_delete_access",
+                "owner_read"
             ])
     ))]
     Authorize {
@@ -528,9 +534,21 @@ pub(crate) enum AuthCommand {
         /// Add the separate `storage.delete.v1` bundle granting result and input deletion.
         #[arg(long)]
         storage_delete_access: bool,
+        /// Read all jobs and outputs on this owner's installation until credential revocation.
+        #[arg(long)]
+        owner_read: bool,
+        /// Approve owner-wide read authority for the selected client.
+        #[arg(long, requires = "owner_read")]
+        yes: bool,
     },
     /// Read this profile's authentication status.
     Status,
+    /// Confirm the selected installation's first trust pin for this profile.
+    VerifyTrust {
+        /// Approve saving the trust pin verified through native local discovery.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Revoke this profile's own credential.
     Revoke,
 }

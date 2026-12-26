@@ -22,6 +22,7 @@ use std::sync::Arc;
 pub(super) fn routes() -> Router<Arc<ServiceState>> {
     Router::new()
         .route("/v1/jobs", post(submit).get(list))
+        .route("/v1/jobs/recover", post(recover))
         .route("/v1/jobs/{job_id}", get(show))
         .route("/v1/jobs/{job_id}/observation", get(observation))
         .route("/v1/jobs/{job_id}/cancel", post(cancel))
@@ -147,6 +148,38 @@ async fn submit_execution(
             accepted(receipt.into())
         }
         Err(problem) => error(problem),
+    }
+}
+
+async fn recover(
+    State(state): State<Arc<ServiceState>>,
+    Extension(auth): Extension<AuthorizedRequest>,
+    request: Request<Body>,
+) -> Response {
+    if !matches!(negotiated(request.headers()), Ok(true)) {
+        return error(ErrorCode::IncompatibleContract.into());
+    }
+    let bytes = match json_body(request).await {
+        Ok(bytes) => bytes,
+        Err(problem) => return error(problem),
+    };
+    let Ok(body) =
+        dissect3d_api::decode_submission_json::<dissect3d_api::JobRecoveryRequest>(&bytes, 65_536)
+    else {
+        return error(ErrorCode::InvalidRequest.into());
+    };
+    if body.api_version != dissect3d_api::API_VERSION {
+        return error(ErrorCode::IncompatibleContract.into());
+    }
+    if !body.required_features.is_empty() {
+        return error(ErrorCode::RequiredFeatureUnsupported.into());
+    }
+    match tokio::task::spawn_blocking(move || state.store.lookup_receipt(auth.context, body)).await
+    {
+        Ok(Ok(Some(receipt))) => accepted(receipt),
+        Ok(Ok(None)) => error(ErrorCode::RetryPrerequisiteUnavailable.into()),
+        Ok(Err(problem)) => error(problem),
+        Err(_) => error(ErrorCode::StoreUnavailable.into()),
     }
 }
 

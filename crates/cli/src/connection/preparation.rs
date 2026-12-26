@@ -11,6 +11,7 @@ use dissect3d_api::AuthorizeScopesReceipt;
 
 const PENDING_FILE: &str = "preparation-authorization.json";
 const STORAGE_DELETE_PENDING_FILE: &str = "storage-delete-authorization.json";
+const OWNER_READ_PENDING_FILE: &str = "owner-read-authorization.json";
 pub(crate) const PREPARATION_SCOPE: &str = "preparation.v1";
 pub(crate) const QUALIFICATION_SCOPE: &str = "evaluation.qualify";
 /// The operation grants added by `preparation.v1`.
@@ -65,6 +66,7 @@ pub(crate) fn canonical_scopes(scopes: &[String]) -> Option<Vec<String>> {
             Some(vec![preparation.into(), qualification.into()])
         }
         [one] if one == storage_delete => Some(vec![storage_delete.into()]),
+        [one] if one == dissect3d_api::OWNER_READ_GRANT => Some(vec![one.clone()]),
         [one, two] if one == preparation && two == storage_delete => {
             Some(vec![preparation.into(), storage_delete.into()])
         }
@@ -82,10 +84,10 @@ pub(crate) fn canonical_scopes(scopes: &[String]) -> Option<Vec<String>> {
 }
 
 fn pending_file(scopes: &[String]) -> &'static str {
-    if scopes.len() == 1 && scopes[0] == dissect3d_api::STORAGE_DELETE_SCOPE {
-        STORAGE_DELETE_PENDING_FILE
-    } else {
-        PENDING_FILE
+    match scopes {
+        [one] if one == dissect3d_api::OWNER_READ_GRANT => OWNER_READ_PENDING_FILE,
+        [one] if one == dissect3d_api::STORAGE_DELETE_SCOPE => STORAGE_DELETE_PENDING_FILE,
+        _ => PENDING_FILE,
     }
 }
 
@@ -96,6 +98,8 @@ fn required_grants(scope: &str) -> Option<&'static [&'static str]> {
         Some(&[QUALIFICATION_SCOPE])
     } else if scope == dissect3d_api::STORAGE_DELETE_SCOPE {
         Some(&STORAGE_DELETE_GRANTS)
+    } else if scope == dissect3d_api::OWNER_READ_GRANT {
+        Some(&dissect3d_api::OWNER_READ_OPERATIONS)
     } else {
         None
     }
@@ -303,6 +307,8 @@ impl DiscoveredEngine {
         if receipt.authorization_id != pending.authorization_id
             || receipt.scopes != pending.scopes
             || !granted_all
+            || (pending.scopes == [dissect3d_api::OWNER_READ_GRANT]
+                && receipt.granted_operations != dissect3d_api::OWNER_READ_OPERATIONS)
         {
             return Err(ExchangeFailure::AfterWrite(ConnectionError::Invalid));
         }

@@ -281,6 +281,22 @@ pub struct ExecutionAcceptance {
     pub retry_of: Option<JobId>,
 }
 
+impl From<crate::AcceptanceReceipt> for ExecutionAcceptance {
+    fn from(receipt: crate::AcceptanceReceipt) -> Self {
+        Self {
+            api_version: receipt.api_version,
+            accepted: receipt.accepted,
+            job_id: receipt.job_id,
+            replayed: receipt.replayed,
+            acceptance_sequence: receipt.acceptance_sequence,
+            snapshot_revision: receipt.snapshot_revision,
+            resolved: receipt.resolved,
+            job_contract: JOB_CONTRACT.to_owned(),
+            retry_of: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionControlRequest {

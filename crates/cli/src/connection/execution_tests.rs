@@ -86,6 +86,7 @@ fn native_authorization_receipt_rejects_partial_or_substituted_grants() {
 fn active_credential_from_prior_engine_instance_is_accepted_for_reauthorization() {
     let (installation, client) = binding();
     let restarted = DiscoveredEngine {
+        root_binding: "fixture".into(),
         discovery: DiscoveryRecord {
             discovery_version: "1.0".into(),
             installation_id: installation.clone(),
@@ -102,6 +103,7 @@ fn active_credential_from_prior_engine_instance_is_accepted_for_reauthorization(
             trust_anchor_sha256: vec![2; 32],
         },
         client_limits: ClientLimits::default(),
+        trust_pin: Err(ConnectionError::TrustConfirmationRequired),
     };
     let prior = credential(&installation, &client, "active");
     assert!(restarted.check_execution_credential(&prior, true).is_ok());

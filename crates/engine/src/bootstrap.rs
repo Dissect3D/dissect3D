@@ -711,3 +711,7 @@ mod submission_tests;
 #[cfg(test)]
 #[path = "bootstrap/scope_tests.rs"]
 mod scope_tests;
+
+#[cfg(test)]
+#[path = "bootstrap/owner_read_scope_tests.rs"]
+mod owner_read_scope_tests;

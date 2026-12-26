@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::connection::ControlLease;
+use crate::connection::preparation::ScopeAuthorizationFailure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EnrollmentAccess {
@@ -10,14 +11,74 @@ pub(super) enum EnrollmentAccess {
     Execution,
 }
 
-pub(super) fn setup(
+pub(super) fn authorize_owner_read(
     profile: &Profile,
     lease: &ControlLease<'_>,
     engine: &crate::connection::DiscoveredEngine,
+) -> Result<serde_json::Value, CommandError> {
+    let scopes = [dissect3d_api::OWNER_READ_GRANT.to_owned()];
+    let receipt = profile
+        .with_scope_authorization(lease, engine, &scopes)
+        .map_err(|failure| match failure {
+            ScopeAuthorizationFailure::BeforeSend(error) => CommandError::connection(error),
+            ScopeAuthorizationFailure::RecordRewrite { client_id, authorization_id } =>
+                CommandError::recovery_save_failure(
+                    RequestAcceptance::Unknown,
+                    "An earlier owner read authorization may have committed, but its pending record could not be saved",
+                    serde_json::json!({"client_id": client_id, "authorization_id": authorization_id}),
+                ),
+            ScopeAuthorizationFailure::AfterWrite {
+                error: error @ (ConnectionError::Unauthorized | ConnectionError::Capacity
+                    | ConnectionError::Conflict | ConnectionError::EnrollmentRejected), ..
+            } => CommandError::connection(error),
+            ScopeAuthorizationFailure::AfterWrite { client_id, authorization_id, .. } => CommandError {
+                category: "setup_uncertain",
+                message: "Owner read authorization may have committed. Repeat `dissect3d auth authorize --owner-read --yes` with this profile",
+                exit_code: 19,
+                context: Some(Box::new(CommandErrorContext {
+                    accepted: Some(serde_json::Value::Null),
+                    data: Some(serde_json::json!({"client_id": client_id, "authorization_id": authorization_id})),
+                    ..Default::default()
+                })),
+            },
+            ScopeAuthorizationFailure::ReceiptUnsaved(receipt) => CommandError::recovery_save_failure(
+                RequestAcceptance::Accepted { operation_id: None },
+                "Owner read authorization was accepted, but the local recovery record could not be saved",
+                serde_json::json!({"authorization_id": receipt.authorization_id, "scopes": receipt.scopes}),
+            ),
+        })?;
+    serde_json::to_value(receipt).map_err(|_| invalid_error())
+}
+
+pub(super) fn setup(
+    profile: &Profile,
+    lease: &ControlLease<'_>,
+    engine: &mut crate::connection::DiscoveredEngine,
     access: EnrollmentAccess,
 ) -> Result<serde_json::Value, CommandError> {
     let mut reused = false;
-    let mut credential = match profile.load().map_err(CommandError::connection)? {
+    let saved = profile.load().map_err(CommandError::connection)?;
+    if saved
+        .as_ref()
+        .is_some_and(|credential| credential.installation_id != engine.discovery.installation_id)
+    {
+        return Err(CommandError::connection(ConnectionError::Incompatible));
+    }
+    // Explicit setup can finish the original native enrollment, even if a
+    // previous CLI left its pending identity before first trust was recorded.
+    if saved
+        .as_ref()
+        .is_some_and(|credential| credential.state != "pending")
+        || profile
+            .load_pending_stop()
+            .map_err(CommandError::connection)?
+            .is_some()
+    {
+        profile
+            .require_trust_pin(engine)
+            .map_err(CommandError::connection)?;
+    }
+    let mut credential = match saved {
         Some(mut existing)
             if existing.installation_id == engine.discovery.installation_id
                 && existing.state == "pending" =>
@@ -61,6 +122,9 @@ pub(super) fn setup(
             .supports_submission_access()
             .map_err(CommandError::connection)?;
     }
+    profile
+        .pin_trust(lease, engine)
+        .map_err(CommandError::connection)?;
     save_before_enroll(&credential, reused, |record| profile.save(lease, record))?;
     let receipt = if credential.execution_access {
         engine.enroll_execution(&credential)
@@ -73,6 +137,29 @@ pub(super) fn setup(
     credential.state = "active".to_owned();
     save_after_enroll(&credential, &receipt, |record| profile.save(lease, record))?;
     serde_json::to_value(receipt).map_err(|_| invalid_error())
+}
+
+pub(super) fn verify_trust(
+    profile: &Profile,
+    lease: &ControlLease<'_>,
+    engine: &mut crate::connection::DiscoveredEngine,
+    config: &ConfigFile,
+) -> Result<serde_json::Value, CommandError> {
+    let explicit = config
+        .explicit_credential_reference()
+        .map_err(|_| invalid_error())?;
+    if explicit
+        .is_some_and(|(_, installation)| installation != engine.discovery.installation_id.as_str())
+    {
+        return Err(CommandError::connection(ConnectionError::Incompatible));
+    }
+    profile
+        .pin_trust(lease, engine)
+        .map_err(CommandError::connection)?;
+    Ok(serde_json::json!({
+        "installation_id": engine.discovery.installation_id,
+        "trust_verified": true,
+    }))
 }
 
 /// Persist the active credential after the engine returned an enrollment

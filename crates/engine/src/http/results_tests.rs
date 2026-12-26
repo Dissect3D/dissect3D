@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+#[path = "results_owner_grant_regressions.rs"]
+mod owner_grant_regressions;
 #[path = "results_range_regressions.rs"]
 mod range_regressions;
 

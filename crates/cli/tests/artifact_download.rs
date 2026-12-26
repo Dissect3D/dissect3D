@@ -429,6 +429,17 @@ fn check_download(scenario: Scenario, expected_requests: usize, existing: bool) 
             }
             peer
         });
+        let verification = Command::new(env!("CARGO_BIN_EXE_dissect3d"))
+            .args([
+                "--json",
+                "--non-interactive",
+                "auth",
+                "verify-trust",
+                "--yes",
+            ])
+            .env("DISSECT3D_CONFIG_FILE", &profile_file)
+            .env_remove("DISSECT3D_OUTPUT")
+            .output();
         let output = Command::new(env!("CARGO_BIN_EXE_dissect3d"))
             .args([
                 "--json",
@@ -444,6 +455,8 @@ fn check_download(scenario: Scenario, expected_requests: usize, existing: bool) 
             .output();
         stop.store(true, Ordering::Relaxed);
         bootstrap_thread.join().expect("bootstrap peer");
+        let verified = verification.expect("run native fixture trust verification");
+        assert!(verified.status.success(), "trust fixture: {verified:?}");
         (
             output.expect("run CLI"),
             server_thread.join().expect("HTTPS peer"),

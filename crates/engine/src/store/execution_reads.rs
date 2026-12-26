@@ -75,8 +75,8 @@ pub(super) fn observation_scope(
     sql(db
         .query_row(
             "SELECT e.state,a.attempt_id FROM jobs j JOIN job_execution e USING(job_id)
-         LEFT JOIN job_attempts a USING(job_id) WHERE j.job_id=?1 AND j.client_id=?2",
-            rusqlite::params![id.as_str(), auth.client_id.as_str()],
+         LEFT JOIN job_attempts a USING(job_id) WHERE j.job_id=?1 AND (?2 IS NULL OR j.client_id=?2)",
+            rusqlite::params![id.as_str(), auth.read_creator()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional())?
@@ -124,13 +124,8 @@ impl ReadCommand {
                         .query_row(
                             "SELECT e.snapshot_revision=?3 AND j.storage_status=?4
                              FROM jobs j JOIN job_execution e USING(job_id)
-                             WHERE j.job_id=?1 AND j.client_id=?2",
-                            rusqlite::params![
-                                id.as_str(),
-                                auth.client_id.as_str(),
-                                revision,
-                                storage
-                            ],
+                             WHERE j.job_id=?1 AND (?2 IS NULL OR j.client_id=?2)",
+                            rusqlite::params![id.as_str(), auth.read_creator(), revision, storage],
                             |r| r.get::<_, bool>(0),
                         )
                         .optional())?
@@ -158,9 +153,9 @@ fn read(
         .query_row(
             &format!(
                 "SELECT {SUMMARY_COLUMNS},j.resolved_json,e.validation_findings_json {SUMMARY_FROM}
-                 WHERE j.job_id=?1 AND j.client_id=?2"
+                 WHERE j.job_id=?1 AND (?2 IS NULL OR j.client_id=?2)"
             ),
-            rusqlite::params![id.as_str(), auth.client_id.as_str()],
+            rusqlite::params![id.as_str(), auth.read_creator()],
             |r| {
                 Ok(RawSnapshot {
                     summary: RawSummary::from_row(r)?,
@@ -377,16 +372,11 @@ fn read_page(
     let mut rows = {
         let mut statement = sql(transaction.prepare(&format!(
             "SELECT {SUMMARY_COLUMNS} {SUMMARY_FROM}
-             WHERE j.client_id=?1 AND j.acceptance_sequence>?2 AND j.acceptance_sequence<=?3
+             WHERE (?1 IS NULL OR j.client_id=?1) AND j.acceptance_sequence>?2 AND j.acceptance_sequence<=?3
              ORDER BY j.acceptance_sequence LIMIT ?4"
         )))?;
         let rows = sql(statement.query_map(
-            rusqlite::params![
-                auth.client_id.as_str(),
-                after,
-                high_water,
-                i64::from(limit) + 1
-            ],
+            rusqlite::params![auth.read_creator(), after, high_water, i64::from(limit) + 1],
             RawSummary::from_row,
         ))?;
         rows.map(sql).collect::<Result<Vec<_>, CoreError>>()?
@@ -407,12 +397,12 @@ fn confirm_page(db: &Connection, auth: &AuthContext, keys: &[PageKey]) -> Result
     let mut statement = sql(transaction.prepare(
         "SELECT e.snapshot_revision=?3 AND j.storage_status=?4
          FROM jobs j JOIN job_execution e USING(job_id)
-         WHERE j.job_id=?1 AND j.client_id=?2",
+         WHERE j.job_id=?1 AND (?2 IS NULL OR j.client_id=?2)",
     ))?;
     for key in keys {
         let current = sql(statement
             .query_row(
-                rusqlite::params![key.id, auth.client_id.as_str(), key.revision, key.storage],
+                rusqlite::params![key.id, auth.read_creator(), key.revision, key.storage],
                 |r| r.get::<_, bool>(0),
             )
             .optional())?;

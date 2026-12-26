@@ -1,4 +1,4 @@
-//! Creator-scoped history and high-water pagination, serialized by the actor.
+//! Authorized history and high-water pagination, serialized by the actor.
 
 use super::*;
 use crate::domain::SubmissionError;
@@ -107,8 +107,8 @@ pub(super) fn show(
         .query_row(
             "SELECT acceptance_sequence,created_at_ms,resolved_json,storage_status,
                 (SELECT state FROM job_execution e WHERE e.job_id=jobs.job_id)
-         FROM jobs WHERE job_id=?1 AND client_id=?2",
-            rusqlite::params![id.as_str(), auth.client_id.as_str()],
+         FROM jobs WHERE job_id=?1 AND (?2 IS NULL OR client_id=?2)",
+            rusqlite::params![id.as_str(), auth.read_creator()],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -155,10 +155,10 @@ pub(super) fn list(
     let cursor = Cursor::open(connection, &auth, query.cursor, limit, "jobs")?;
     let mut statement=sql(connection.prepare("SELECT job_id,acceptance_sequence,created_at_ms,
             (SELECT state FROM job_execution e WHERE e.job_id=jobs.job_id) FROM jobs
-        WHERE client_id=?1 AND acceptance_sequence>?2 AND acceptance_sequence<=?3 ORDER BY acceptance_sequence LIMIT ?4"))?;
+        WHERE (?1 IS NULL OR client_id=?1) AND acceptance_sequence>?2 AND acceptance_sequence<=?3 ORDER BY acceptance_sequence LIMIT ?4"))?;
     let rows = sql(statement.query_map(
         rusqlite::params![
-            auth.client_id.as_str(),
+            auth.read_creator(),
             cursor.after_sequence,
             cursor.high_water,
             i64::from(limit) + 1
@@ -229,7 +229,7 @@ pub(super) fn page_limit(limit: Option<u8>) -> Result<u8> {
 
 impl Cursor {
     /// Validate a supplied cursor for this collection, or start a new one at the
-    /// creator's current high water. Other creators' rows never move either bound.
+    /// current high water of the caller's visible jobs.
     pub(super) fn open(
         connection: &Connection,
         auth: &AuthContext,
@@ -240,8 +240,8 @@ impl Cursor {
         let identity = read_identity(connection)?;
         let Some(text) = text else {
             let high_water: i64 = sql(connection.query_row(
-                "SELECT coalesce(max(acceptance_sequence),0) FROM jobs WHERE client_id=?1",
-                [auth.client_id.as_str()],
+                "SELECT coalesce(max(acceptance_sequence),0) FROM jobs WHERE (?1 IS NULL OR client_id=?1)",
+                [auth.read_creator()],
                 |row| row.get(0),
             ))?;
             return Ok(Self {
@@ -280,8 +280,8 @@ impl Cursor {
         }
         for sequence in [cursor.after_sequence, cursor.high_water] {
             let exists: bool = sql(connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE client_id=?1 AND acceptance_sequence=?2)",
-                rusqlite::params![auth.client_id.as_str(), sequence],
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE (?1 IS NULL OR client_id=?1) AND acceptance_sequence=?2)",
+                rusqlite::params![auth.read_creator(), sequence],
                 |row| row.get(0),
             ))?;
             if !exists {

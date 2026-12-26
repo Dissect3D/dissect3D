@@ -4,6 +4,8 @@
               the store API cannot express; production opens only via store/schema.rs"
 )]
 use super::*;
+#[path = "retired_authorization_regressions.rs"]
+mod retired_authorizations;
 fn database() -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();

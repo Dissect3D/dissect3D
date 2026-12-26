@@ -1,8 +1,8 @@
-//! Creator-scoped public read queries for committed results, manifests,
+//! Authorized read queries for committed results, manifests,
 //! artifacts, and storage usage.
 //!
 //! Every read re-verifies the caller's active grant inside SQLite and scopes
-//! rows strictly to `jobs.client_id`. Uncommitted allocations (without a
+//! rows to the creator unless owner.read applies. Storage remains private. Uncommitted allocations (without a
 //! `results` row) are never visible through these queries.
 
 use super::results::{FileRole, generated_name};
@@ -95,12 +95,12 @@ impl ResultCursor {
         let exists: bool = sql(connection.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM results r JOIN jobs j USING(job_id)
-                WHERE j.client_id=?1
+                WHERE (?1 IS NULL OR j.client_id=?1)
                   AND j.acceptance_sequence=?2
                   AND r.publication_sequence<=?3
              )",
             rusqlite::params![
-                auth.client_id.as_str(),
+                auth.read_creator(),
                 cursor.after_acceptance_sequence,
                 cursor.publication_high_water,
             ],
@@ -340,7 +340,7 @@ fn list_results(
              FROM results r
              JOIN jobs j USING(job_id)
              JOIN publication_allocations a USING(result_id)
-             WHERE j.client_id=?1
+             WHERE (?1 IS NULL OR j.client_id=?1)
                AND r.publication_sequence<=?2
                AND j.acceptance_sequence>?3
              ORDER BY j.acceptance_sequence ASC
@@ -348,7 +348,7 @@ fn list_results(
         ))?;
         let rows = sql(statement.query_map(
             rusqlite::params![
-                auth.client_id.as_str(),
+                auth.read_creator(),
                 cursor.publication_high_water,
                 cursor.after_acceptance_sequence,
                 i64::from(limit) + 1,
@@ -455,8 +455,8 @@ fn read_manifest_file(
              FROM results r
              JOIN jobs j USING(job_id)
              JOIN result_files f USING(result_id)
-             WHERE r.result_id=?1 AND j.client_id=?2 AND f.role='manifest'",
-            rusqlite::params![result_id, auth.client_id.as_str()],
+             WHERE r.result_id=?1 AND (?2 IS NULL OR j.client_id=?2) AND f.role='manifest'",
+            rusqlite::params![result_id, auth.read_creator()],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -505,8 +505,8 @@ fn read_artifact_file(
              FROM result_files f
              JOIN results r USING(result_id)
              JOIN jobs j USING(job_id)
-             WHERE f.object_name=?1 AND f.role='artifact' AND j.client_id=?2",
-            rusqlite::params![artifact_id, auth.client_id.as_str()],
+             WHERE f.object_name=?1 AND f.role='artifact' AND (?2 IS NULL OR j.client_id=?2)",
+            rusqlite::params![artifact_id, auth.read_creator()],
             |row| {
                 Ok((
                     row.get(0)?,

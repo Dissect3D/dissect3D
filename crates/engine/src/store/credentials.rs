@@ -341,3 +341,17 @@ fn enrollment_receipt(
         replayed,
     })
 }
+
+impl AuthContext {
+    pub(crate) fn owner_read(&self) -> bool {
+        self.granted_operations
+            .iter()
+            .any(|grant| grant == dissect3d_api::OWNER_READ_GRANT)
+    }
+
+    /// SQL read filter for jobs and published results only. Mutation, input,
+    /// storage and maintenance paths always retain the actual client ID.
+    pub(super) fn read_creator(&self) -> Option<&str> {
+        (!self.owner_read()).then_some(self.client_id.as_str())
+    }
+}

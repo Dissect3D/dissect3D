@@ -34,7 +34,7 @@ pub(super) struct ReadState {
     binding: Option<Binding>,
     identities: VerifiedInputMap,
 }
-fn binding(db: &Connection, auth: &AuthContext, key: &IdempotencyKey) -> Result<Option<Binding>> {
+fn binding(db: &Connection, client: &ClientId, key: &IdempotencyKey) -> Result<Option<Binding>> {
     let binding = sql(db
         .query_row(
             "SELECT b.canonicalization_version,b.fingerprint,b.original_inputs_json,b.job_id,
@@ -42,7 +42,7 @@ fn binding(db: &Connection, auth: &AuthContext, key: &IdempotencyKey) -> Result<
              FROM submission_bindings b
              JOIN jobs j ON j.job_id=b.job_id AND j.client_id=b.client_id
              WHERE b.client_id=?1 AND b.operation='jobs.submit' AND b.idempotency_key=?2",
-            rusqlite::params![auth.client_id.as_str(), key.as_str()],
+            rusqlite::params![client.as_str(), key.as_str()],
             |r| {
                 Ok(Binding {
                     version: r.get(0)?,
@@ -74,7 +74,7 @@ pub(super) fn read_state(
     // happen in `finish`. Reading max(now, last observed) keeps expiry monotonic.
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Deferred))?;
     require_active_grant(&tx, &auth, "jobs.submit")?;
-    let binding = binding(&tx, &auth, &key)?;
+    let binding = binding(&tx, &auth.client_id, &key)?;
     let now = read_now(&tx)?;
     let mut identities = VerifiedInputMap::new();
     for input in submitted.base().inputs.values().flatten() {
@@ -213,6 +213,37 @@ fn replay_outcome(
     if canonical.fingerprint.as_slice() != binding.fingerprint {
         return Err(ErrorCode::IdempotencyConflict.into());
     }
+    Ok(Outcome::Probe(Some(Box::new(receipt(binding)?)), current))
+}
+
+type Lookup = Result<Option<dissect3d_api::ExecutionAcceptance>>;
+impl Store {
+    pub(crate) fn lookup_receipt(
+        &self,
+        auth: AuthContext,
+        request: dissect3d_api::JobRecoveryRequest,
+    ) -> Lookup {
+        self.request(|reply| Command::LookupReceipt(auth, request, reply))
+    }
+}
+
+/// A lookup has no admission path and never changes the authenticated identity.
+pub(super) fn lookup_receipt(
+    db: &Connection,
+    auth: &AuthContext,
+    request: dissect3d_api::JobRecoveryRequest,
+) -> Lookup {
+    require_active_grant(db, auth, dissect3d_api::OWNER_READ_GRANT)?;
+    if let Some(source) = request.source {
+        return retry::recover(db, &request.client_id, &request.key, &source);
+    }
+    binding(db, &request.client_id, &request.key)?
+        .as_ref()
+        .map(|b| receipt(b).map(Into::into))
+        .transpose()
+}
+
+fn receipt(binding: &Binding) -> Result<AcceptanceReceipt> {
     let resolved: ResolvedJob =
         dissect3d_api::decode_submission_json(binding.resolved.as_bytes(), 262_144)
             .map_err(|_| invalid_store())?;
@@ -226,7 +257,7 @@ fn replay_outcome(
         resolved,
     };
     receipt.validate().map_err(|_| invalid_store())?;
-    Ok(Outcome::Probe(Some(Box::new(receipt)), current))
+    Ok(receipt)
 }
 
 /// Caller-side budgets and the free-space observation for a fresh acceptance.
@@ -369,7 +400,7 @@ pub(super) fn finish(
     } = commit;
     let transaction = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
     require_active_grant(&transaction, &context, "jobs.submit")?;
-    if binding(&transaction, &context, &key)? != original_binding {
+    if binding(&transaction, &context.client_id, &key)? != original_binding {
         return Ok(CommitOutcome::Stale);
     }
     let freshness = Freshness {

@@ -197,6 +197,44 @@ fn publish_cli_profiles(
     (listener, profiles)
 }
 
+async fn verify_cli_profiles(profiles: Vec<std::path::PathBuf>) {
+    let cli = std::env::var_os("DISSECT3D_TEST_CLI")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug")
+                .join(format!("dissect3d{}", std::env::consts::EXE_SUFFIX))
+        });
+    // Wire-only consumers can still run the fixture without a built CLI.
+    if !cli.is_file() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        for profile in profiles {
+            let mut command = std::process::Command::new(&cli);
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("DISSECT3D_") {
+                    command.env_remove(key);
+                }
+            }
+            let verified = command
+                .args([
+                    "--json",
+                    "--non-interactive",
+                    "auth",
+                    "verify-trust",
+                    "--yes",
+                ])
+                .env("DISSECT3D_CONFIG_FILE", profile)
+                .output()
+                .unwrap();
+            assert!(verified.status.success(), "trust fixture: {verified:?}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a fixture mode and handoff from the managed preparation harness"]
 async fn managed_preparation_provider() {
@@ -410,6 +448,7 @@ async fn managed_preparation_provider() {
             }
         }
     });
+    verify_cli_profiles(profiles).await;
     let draft = handoff.with_extension("tmp");
     std::fs::write(&draft, serde_json::to_vec(&manifest).unwrap()).unwrap();
     std::fs::rename(draft, handoff).unwrap();

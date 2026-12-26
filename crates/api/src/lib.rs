@@ -23,6 +23,8 @@ pub use operations::{
     MODELS_UNLOAD_KIND, MaintenanceOperationReceipt, MaintenanceOperationSnapshot,
     MaintenanceOperationTarget, ModelsUnloadOptions, ModelsUnloadRequest,
 };
+mod owner_recovery;
+pub use owner_recovery::JobRecoveryRequest;
 mod preparation;
 pub use preparation::*;
 mod redacted;

@@ -8,6 +8,7 @@ pub(crate) mod job_control;
 pub(crate) mod job_outcome;
 pub(crate) mod jobs;
 pub(crate) mod observe;
+pub(crate) mod owner_recovery;
 pub(crate) mod preparation;
 pub(crate) mod results;
 pub(crate) mod storage_delete;
@@ -80,6 +81,12 @@ impl CommandError {
             ConnectionError::Unauthorized => Self {
                 category: "unauthorized",
                 message: "This profile is not authorized for the selected engine",
+                exit_code: 4,
+                context: None,
+            },
+            ConnectionError::TrustConfirmationRequired => Self {
+                category: "trust_confirmation_required",
+                message: "Verify this profile's selected installation with `dissect3d auth verify-trust --yes`",
                 exit_code: 4,
                 context: None,
             },
@@ -258,11 +265,35 @@ pub(crate) fn auth(
     config_path: &Path,
     client_limits: ClientLimits,
 ) -> Result<serde_json::Value, CommandError> {
+    if matches!(&command, AuthCommand::VerifyTrust { yes: false }) {
+        return Err(CommandError {
+            category: "usage_error",
+            message: "Use --yes to approve verification for the selected profile and installation",
+            exit_code: 2,
+            context: None,
+        });
+    }
+    if matches!(
+        &command,
+        AuthCommand::Authorize {
+            owner_read: true,
+            yes: false,
+            ..
+        }
+    ) {
+        return Err(CommandError {
+            category: "usage_error",
+            message: "Pass --yes to approve owner-wide read access for the selected profile",
+            exit_code: 2,
+            context: None,
+        });
+    }
     let root = data_root(config, config_path).ok_or_else(|| match command {
         AuthCommand::Status => read_unconfigured("unverified")(),
-        AuthCommand::Setup { .. } | AuthCommand::Authorize { .. } | AuthCommand::Revoke => {
-            unconfigured()
-        }
+        AuthCommand::Setup { .. }
+        | AuthCommand::Authorize { .. }
+        | AuthCommand::Revoke
+        | AuthCommand::VerifyTrust { .. } => unconfigured(),
     })?;
     let profile = Profile::open(config_path).map_err(CommandError::connection)?;
     let profile_control = profile.control_lease().map_err(CommandError::connection)?;
@@ -324,14 +355,22 @@ pub(crate) fn auth(
             context: None,
         });
     }
-    let engine = match profile.connection(&root, client_limits.connect_timeout, client_limits) {
+    let mut engine = match profile.connection(&root, client_limits.connect_timeout, client_limits) {
         Ok(engine) => engine,
         Err(ConnectionError::Unavailable) if matches!(&command, AuthCommand::Status) => {
             return Err(unverified_connection());
         }
         Err(error) => return Err(CommandError::connection(error)),
     };
+    if matches!(&command, AuthCommand::Authorize { .. }) {
+        profile
+            .require_trust_pin(&engine)
+            .map_err(CommandError::connection)?;
+    }
     match command {
+        AuthCommand::VerifyTrust { .. } => {
+            verify_trust(&profile, &profile_control, &mut engine, config)
+        }
         AuthCommand::Setup {
             submission_access,
             execution_access,
@@ -369,7 +408,7 @@ pub(crate) fn auth(
             } else {
                 EnrollmentAccess::Core
             };
-            setup(&profile, &profile_control, &engine, access)
+            setup(&profile, &profile_control, &mut engine, access)
         }
         AuthCommand::Authorize {
             execution_access: true,
@@ -377,6 +416,8 @@ pub(crate) fn auth(
             preparation_access: false,
             storage_delete_access: false,
             qualification_access: false,
+            owner_read: false,
+            ..
         } => authorize::authorize_execution(&profile, &profile_control, &engine),
         AuthCommand::Authorize {
             execution_access: false,
@@ -384,6 +425,8 @@ pub(crate) fn auth(
             preparation_access: false,
             storage_delete_access: false,
             qualification_access: false,
+            owner_read: false,
+            ..
         } => resources::authorize_resources(&profile, &profile_control, &engine),
         AuthCommand::Authorize {
             execution_access: false,
@@ -391,6 +434,8 @@ pub(crate) fn auth(
             preparation_access: true,
             storage_delete_access: false,
             qualification_access,
+            owner_read: false,
+            ..
         } => preparation::authorize_preparation(
             &profile,
             &profile_control,
@@ -403,10 +448,21 @@ pub(crate) fn auth(
             preparation_access: false,
             storage_delete_access: true,
             qualification_access: false,
+            owner_read: false,
+            ..
         } => storage_delete::authorize_storage_delete(&profile, &profile_control, &engine),
+        AuthCommand::Authorize {
+            execution_access: false,
+            resource_access: false,
+            preparation_access: false,
+            storage_delete_access: false,
+            qualification_access: false,
+            owner_read: true,
+            yes: true,
+        } => authorize_owner_read(&profile, &profile_control, &engine),
         AuthCommand::Authorize { .. } => Err(CommandError {
             category: "usage_error",
-            message: "Specify exactly one of --execution-access, --resource-access, --preparation-access or --storage-delete-access",
+            message: "Specify exactly one authorization scope",
             exit_code: 2,
             context: None,
         }),
@@ -456,6 +512,9 @@ pub(crate) fn auth(
             if credential.state != "active" {
                 return Err(unauthorized());
             }
+            profile
+                .require_trust_pin(&engine)
+                .map_err(CommandError::connection)?;
             credential.instance_id = engine.discovery.instance_id.clone();
             profile
                 .save(&profile_control, &credential)
@@ -504,7 +563,7 @@ fn record_revocation(
     Ok(())
 }
 
-fn data_root(config: &ConfigFile, config_path: &Path) -> Option<PathBuf> {
+pub(crate) fn data_root(config: &ConfigFile, config_path: &Path) -> Option<PathBuf> {
     if let Some(value) = config.connection_value("data_root") {
         let path = PathBuf::from(value);
         return path.is_absolute().then_some(path);

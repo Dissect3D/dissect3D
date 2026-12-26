@@ -103,6 +103,24 @@ impl ReadBudget {
     }
 }
 
+async fn delivery_refusal(
+    budget: &ReadBudget,
+    state: &ServiceState,
+    auth: &crate::AuthContext,
+    operation: &'static str,
+) -> Option<Response> {
+    let store = state.store.clone();
+    let auth = auth.clone();
+    match budget
+        .blocking(move |_| store.check_active_grant(auth, operation))
+        .await
+    {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(map_store_error(error)),
+        Err(fault) => Some(map_artifact_fault(fault)),
+    }
+}
+
 async fn list(
     State(state): State<Arc<ServiceState>>,
     Extension(authorized): Extension<AuthorizedRequest>,
@@ -182,8 +200,9 @@ async fn manifest(
         Err(fault) => return map_artifact_fault(fault),
     };
     let store = state.store.clone();
+    let auth_for_lookup = authorized.context.clone();
     let stored = match budget
-        .blocking(move |_| store.result_manifest_file(authorized.context, result_id))
+        .blocking(move |_| store.result_manifest_file(auth_for_lookup, result_id))
         .await
     {
         Ok(Ok(stored)) => stored,
@@ -199,10 +218,16 @@ async fn manifest(
     }
     let root = state.diagnostic_root.clone();
     let file = stored.file.clone();
-    let bytes = match budget
+    let verified = budget
         .blocking(move |deadline| read_committed_until(&root, &file, deadline))
-        .await
+        .await;
+    if authorized.context.owner_read()
+        && let Some(response) =
+            delivery_refusal(&budget, &state, &authorized.context, "results.show").await
     {
+        return response;
+    }
+    let bytes = match verified {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(fault)) | Err(fault) => return map_artifact_fault(fault),
     };
@@ -276,7 +301,7 @@ async fn artifact(
     // compare each streaming chunk with a witness from that same pass.
     let root = state.diagnostic_root.clone();
     let verified = stored.clone();
-    let content = match budget
+    let verified = budget
         .blocking(move |deadline| {
             let mut content = open_verified_artifact_until(&root, &verified, deadline)?;
             if let (Ok(Some(slice)), VerifiedArtifact::Chunked { reader, .. }) =
@@ -288,23 +313,17 @@ async fn artifact(
             }
             Ok(content)
         })
-        .await
+        .await;
+    if (read.negotiated || authorized.context.owner_read())
+        && let Some(response) =
+            delivery_refusal(&budget, &state, &authorized.context, "artifacts.read").await
     {
+        return response;
+    }
+    let content = match verified {
         Ok(Ok(content)) => content,
         Ok(Err(fault)) | Err(fault) => return map_artifact_fault(fault),
     };
-    if read.negotiated {
-        let store = state.store.clone();
-        let auth = authorized.context.clone();
-        match budget
-            .blocking(move |_| store.check_active_grant(auth, "artifacts.read"))
-            .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return map_store_error(error),
-            Err(fault) => return map_artifact_fault(fault),
-        }
-    }
     let Ok(requested_slice) = requested_slice else {
         let mut response = access::error_response(
             StatusCode::RANGE_NOT_SATISFIABLE,
@@ -454,7 +473,7 @@ struct StreamState<R> {
 
 impl<R: Read> StreamState<R> {
     fn read_verified_chunk(&mut self, deadline: Instant) -> io::Result<axum::body::Bytes> {
-        if self.sent
+        if (self.sent || self.auth.owner_read())
             && self
                 .store
                 .check_active_grant(self.auth.clone(), "artifacts.read")

@@ -251,6 +251,18 @@ wire_struct! {
     }
 }
 
+pub const OWNER_READ_GRANT: &str = "owner.read";
+
+/// Read-only authority added by explicit owner authorization of one client.
+pub const OWNER_READ_OPERATIONS: [&str; 6] = [
+    OWNER_READ_GRANT,
+    "jobs.list",
+    "jobs.show",
+    "results.list",
+    "results.show",
+    "artifacts.read",
+];
+
 wire_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct AuthorizeScopesRequest as ScopesRequestWire("AuthorizeScopesRequest", deny_unknown_fields) {

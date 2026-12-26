@@ -250,6 +250,13 @@ fn initialize_for(
             .map_err(|_| CoreError::StoreUnavailable)?;
         image::validate_image(&transaction, target)?;
         super::stored_policy::validate(&transaction)?;
+        // Retire development-only grants in the session transaction. They must
+        // neither consume credential capacity nor reappear on downgrade.
+        sql(transaction.execute(
+            "DELETE FROM client_authorizations WHERE authorization_id GLOB 'jg_*'
+             AND grant_policy GLOB 'job-access-v1:*'",
+            [],
+        ))?;
         transaction
             .execute(
                 "UPDATE service_sessions SET termination='unclean', ended_at_ms=?1

@@ -48,6 +48,46 @@ A temporarily missing device can block execution while a check remains fresh.
 A confirmed hardware replacement invalidates the check. During unconfirmed
 cleanup, the loaded status is `unknown` and the allocation remains held.
 
+### Owner access and recovery
+
+New enrollment pins the installation and trust anchor in the
+[CLI profile](../crates/cli/src/connection/trust.rs). For a previously enrolled
+profile without a pin, check the selected local installation and run
+`auth verify-trust --yes`. The CLI verifies the local owner over native IPC.
+The engine can restart with the same pin. A mismatch stops authentication.
+An alternate credential file needs a verified profile too.
+
+If you explicitly configure another engine data root, enroll there with
+`auth setup`. Each root keeps its own credentials, pin and receipts. Switch
+back to the original configured path to use its existing state. A change in
+the engine's advertised identity cannot select a different profile.
+
+Clients see their own work by default. To let a trusted app or replacement
+profile read **all existing and future jobs, results and artifact bytes** on
+this installation, enroll that profile and explicitly run
+`auth authorize --owner-read --yes` from it. Check `auth status` for
+`owner.read`. This uses the existing native owner verification. Programs
+controlling that OS account can act as the owner.
+
+The permission survives engine restarts. Use `auth revoke` on that profile
+to revoke the whole credential. This leaves accepted work intact. Read access
+never transfers job ownership or grants cross-client cancellation, retry,
+deletion, storage accounting or maintenance access.
+
+If a reply was lost, run `jobs recover SUB --from-profile CONFIG` with the
+trusted replacement profile. Supply the absolute path to the original
+profile's configuration. The CLI reads the protected submission record and
+[looks up the original receipt](../crates/api/src/owner_recovery.rs) by its
+client, operation and key, checking the source job for a retry. It sends no
+original credential or submission body. An unresolved lookup creates no work.
+Use the original profile's ordinary recovery path if it remains available.
+Otherwise check the job list before deciding whether to submit new work.
+
+On upgrade, the Store retires per-job grants from development builds in the
+startup transaction. They never confer owner-wide access. Older engines may refuse to
+open a Store containing newer authorization policies, even after credential
+revocation. Keep a compatible engine for that Store.
+
 ### Artifact downloads
 
 The [artifact route](../crates/engine/src/http/results.rs) supports one byte

@@ -82,7 +82,7 @@ pub(super) struct RetryRead {
 
 fn retry_binding(
     db: &Connection,
-    auth: &AuthContext,
+    client: &ClientId,
     key: &IdempotencyKey,
 ) -> Result<Option<RetryBinding>> {
     let binding = sql(db
@@ -91,7 +91,7 @@ fn retry_binding(
              FROM retry_bindings b
              JOIN jobs j ON j.job_id=b.retry_job_id AND j.client_id=b.client_id
              WHERE b.client_id=?1 AND b.idempotency_key=?2",
-            rusqlite::params![auth.client_id.as_str(), key.as_str()],
+            rusqlite::params![client.as_str(), key.as_str()],
             |r| {
                 Ok(RetryBinding {
                     source: r.get(0)?,
@@ -103,6 +103,21 @@ fn retry_binding(
         )
         .optional())?;
     Ok(binding)
+}
+
+pub(super) fn recover(
+    db: &Connection,
+    client: &ClientId,
+    key: &IdempotencyKey,
+    source: &JobId,
+) -> Result<Option<ExecutionAcceptance>> {
+    match retry_binding(db, client, key)? {
+        Some(binding) => match replay(&binding, source)? {
+            Outcome::Replay(receipt) => Ok(Some(*receipt)),
+            _ => Err(invalid_store()),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Creator-scoped source facts; another client's job reads as absent.
@@ -177,7 +192,7 @@ pub(super) fn read_retry(
 ) -> Result<RetryRead> {
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Deferred))?;
     require_active_grant(&tx, auth, "jobs.retry")?;
-    let binding = retry_binding(&tx, auth, key)?;
+    let binding = retry_binding(&tx, &auth.client_id, key)?;
     // An owned binding cannot reveal the existence of another creator's job.
     if let Some(bound) = &binding
         && bound.source != source_id.as_str()
@@ -415,7 +430,7 @@ pub(super) fn finish_retry(
     } = request;
     let transaction = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
     require_active_grant(&transaction, &auth, "jobs.retry")?;
-    if retry_binding(&transaction, &auth, &key)? != prepared.state.binding {
+    if retry_binding(&transaction, &auth.client_id, &key)? != prepared.state.binding {
         return Ok(None);
     }
     let freshness = Freshness {

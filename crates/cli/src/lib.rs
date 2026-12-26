@@ -157,6 +157,32 @@ pub fn run() -> i32 {
         }
         return 2;
     }
+    let allow_create = matches!(
+        &cli.command,
+        Some(Command::Config {
+            command: ConfigCommand::Set { .. }
+        })
+    );
+    let loaded = ConfigFile::load(&config_path, explicitly_selected, allow_create);
+    // Resolve the profile once for both the preflight receipt and the live
+    // request. Config and update preferences always use the actual file.
+    let settings_path = config_path;
+    let config_path = match &cli.command {
+        Some(
+            Command::Config { .. }
+            | Command::Engine {
+                // Startup only probes readiness and uses the shared update settings.
+                command: args::EngineCommand::CheckUpdates { .. } | args::EngineCommand::Start,
+            },
+        )
+        | None => settings_path.clone(),
+        _ => loaded
+            .as_ref()
+            .ok()
+            .and_then(|config| commands::data_root(config, &settings_path))
+            .map(|root| connection::Profile::state_key(&settings_path, &root))
+            .unwrap_or_else(|| settings_path.clone()),
+    };
     if let Some(exit_code) = preflight_command(
         cli.command.as_ref(),
         &config_path,
@@ -165,13 +191,7 @@ pub fn run() -> i32 {
     ) {
         return exit_code;
     }
-    let allow_create = matches!(
-        &cli.command,
-        Some(Command::Config {
-            command: ConfigCommand::Set { .. }
-        })
-    );
-    let config = match ConfigFile::load(&config_path, explicitly_selected, allow_create) {
+    let config = match loaded {
         Ok(config) => config,
         Err(problem) => {
             let json_output = cli.json || requested_json;
@@ -224,7 +244,7 @@ pub fn run() -> i32 {
 
     let exit_code = match cli.command {
         Some(Command::Config { command }) => {
-            match run_config(command, &config, &preferences, &config_path) {
+            match run_config(command, &config, &preferences, &settings_path) {
                 Ok(data) => {
                     render(&CommandOutcome::success("config", data), json_output);
                     0
@@ -273,6 +293,7 @@ pub fn run() -> i32 {
                 args::AuthCommand::Setup { .. } => "auth setup",
                 args::AuthCommand::Authorize { .. } => "auth authorize",
                 args::AuthCommand::Status => "auth status",
+                args::AuthCommand::VerifyTrust { .. } => "auth verify-trust",
                 args::AuthCommand::Revoke => "auth revoke",
             };
             run_connected_command(
@@ -492,10 +513,28 @@ pub fn run() -> i32 {
             json_output,
         ),
         Some(Command::Jobs {
-            command: JobsCommand::Recover { sub_id },
+            command:
+                JobsCommand::Recover {
+                    sub_id,
+                    from_profile,
+                },
         }) => run_connected_command(
             "jobs recover",
-            commands::execution::submit::recover_any(&sub_id, &config, &config_path, client_limits),
+            match from_profile {
+                Some(source) => commands::owner_recovery::recover(
+                    &sub_id,
+                    &source,
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+                None => commands::execution::submit::recover_any(
+                    &sub_id,
+                    &config,
+                    &config_path,
+                    client_limits,
+                ),
+            },
             json_output,
         ),
         Some(Command::Jobs {
@@ -756,7 +795,7 @@ pub fn run() -> i32 {
         }
     };
     commands::updates::maybe_emit_tty_hint(
-        &config_path,
+        &settings_path,
         json_output,
         cli.non_interactive,
         hint_eligible,
@@ -853,7 +892,11 @@ fn preflight_command(
             None
         }
         Some(Command::Jobs {
-            command: JobsCommand::Recover { sub_id },
+            command:
+                JobsCommand::Recover {
+                    sub_id,
+                    from_profile,
+                },
         }) => {
             let Ok(id) = dissect3d_api::SubmissionId::parse(sub_id.clone()) else {
                 return Some(failure(
@@ -863,6 +906,17 @@ fn preflight_command(
                     2,
                 ));
             };
+            if let Some(source) = from_profile {
+                if !source.is_absolute() {
+                    return Some(failure(
+                        "jobs recover",
+                        "usage_error",
+                        "Original profile path must be absolute",
+                        2,
+                    ));
+                }
+                return None;
+            }
             let result = (|| {
                 let profile = submissions::SubmissionRecords::open_existing(config_path)?;
                 let records = submissions::SubmissionRecords::lock(&profile)?;

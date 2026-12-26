@@ -1634,7 +1634,7 @@ async fn connected_cli_ctrl_c_detaches_while_engine_activates() {
         .unwrap();
     let store = host.store.clone();
     let bootstrap = tokio::task::spawn_blocking(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             crate::bootstrap::serve_bootstrap_once(&listener, &store, Duration::from_secs(8))
                 .unwrap();
         }
@@ -1667,6 +1667,24 @@ async fn connected_cli_ctrl_c_detaches_while_engine_activates() {
             .write_atomic(&RelativePath::parse(name).unwrap(), &bytes)
             .unwrap();
     }
+    let verification_cli = cli.clone();
+    let verification_profile = profile.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        Command::new(verification_cli)
+            .args([
+                "--json",
+                "--non-interactive",
+                "auth",
+                "verify-trust",
+                "--yes",
+            ])
+            .env("DISSECT3D_CONFIG_FILE", verification_profile)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(verified.status.success(), "trust fixture: {verified:?}");
     let first = interrupt_observer(
         &cli,
         &profile,

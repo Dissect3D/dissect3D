@@ -36,15 +36,7 @@ fn insert_policy(
     policy: &str,
     now: i64,
 ) -> Result<(), CoreError> {
-    if ![
-        EXECUTION_POLICY,
-        RESOURCE_POLICY,
-        ScopeBundle::Preparation.policy(),
-        ScopeBundle::Qualification.policy(),
-        ScopeBundle::StorageDelete.policy(),
-    ]
-    .contains(&policy)
-    {
+    if !KNOWN_POLICIES.contains(&policy) {
         return Err(CoreError::Conflict);
     }
     let count: i64 = tx
@@ -64,59 +56,31 @@ fn insert_policy(
     Ok(())
 }
 
-/// Which native authorizations a client holds; an unknown stored policy is
-/// store corruption.
-fn policies(
-    db: &Connection,
-    client: &ClientId,
-) -> Result<(bool, bool, bool, bool, bool), CoreError> {
-    let (execution, resources, preparation, qualification, storage_delete, invalid): (
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-    ) = db
-        .query_row(
-            "SELECT
-               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?2),
-               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?3),
-               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?4),
-               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?5),
-               EXISTS(SELECT 1 FROM client_authorizations WHERE client_id=?1 AND grant_policy=?6),
-               EXISTS(SELECT 1 FROM client_authorizations
-                      WHERE client_id=?1 AND grant_policy NOT IN (?2,?3,?4,?5,?6))",
-            rusqlite::params![
-                client.as_str(),
-                EXECUTION_POLICY,
-                RESOURCE_POLICY,
-                ScopeBundle::Preparation.policy(),
-                ScopeBundle::Qualification.policy(),
-                ScopeBundle::StorageDelete.policy()
-            ],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )
-        .map_err(|_| CoreError::StoreUnavailable)?;
-    if invalid {
-        return Err(CoreError::InvalidStore);
+const KNOWN_POLICIES: [&str; 6] = [
+    EXECUTION_POLICY,
+    RESOURCE_POLICY,
+    ScopeBundle::Preparation.policy(),
+    ScopeBundle::Qualification.policy(),
+    ScopeBundle::StorageDelete.policy(),
+    ScopeBundle::OwnerRead.policy(),
+];
+
+/// Keep receipt order independent of authorization order and reject unknown policies.
+fn policies(db: &Connection, client: &ClientId) -> Result<Vec<&'static str>, CoreError> {
+    let mut stmt = sql(
+        db.prepare("SELECT DISTINCT grant_policy FROM client_authorizations WHERE client_id=?1")
+    )?;
+    let mut rows = sql(stmt.query([client.as_str()]))?;
+    let mut result = Vec::new();
+    while let Some(row) = sql(rows.next())? {
+        let name: String = sql(row.get(0))?;
+        let policy = KNOWN_POLICIES
+            .iter()
+            .find(|&&policy| policy == name)
+            .ok_or(CoreError::InvalidStore)?;
+        result.push(*policy);
     }
-    Ok((
-        execution,
-        resources,
-        preparation,
-        qualification,
-        storage_delete,
-    ))
+    Ok(result)
 }
 
 /// The enrollment-policy grants after `execution-v1` authorization only:
@@ -126,7 +90,7 @@ pub(super) fn execution_grants(
     client: &ClientId,
     base: Vec<String>,
 ) -> Result<Vec<String>, CoreError> {
-    if !policies(db, client)?.0 {
+    if !policies(db, client)?.contains(&EXECUTION_POLICY) {
         return Ok(base);
     }
     Ok(crate::credentials::EXECUTION_GRANTS
@@ -142,8 +106,8 @@ pub(super) fn effective_grants(
     client: &ClientId,
     base: Vec<String>,
 ) -> Result<Vec<String>, CoreError> {
-    let (execution, resources, preparation, qualification, storage_delete) = policies(db, client)?;
-    let mut grants = if execution {
+    let enabled = policies(db, client)?;
+    let mut grants = if enabled.contains(&EXECUTION_POLICY) {
         crate::credentials::EXECUTION_GRANTS
             .iter()
             .map(|g| (*g).to_owned())
@@ -152,16 +116,21 @@ pub(super) fn effective_grants(
         base
     };
     let unload = dissect3d_api::RESOURCE_MANAGEMENT_GRANT;
-    if resources && !grants.iter().any(|grant| grant == unload) {
+    if enabled.contains(&RESOURCE_POLICY) && !grants.iter().any(|grant| grant == unload) {
         grants.push(unload.to_owned());
     }
-    for (enabled, scope) in [
-        (preparation, ScopeBundle::Preparation),
-        (qualification, ScopeBundle::Qualification),
-        (storage_delete, ScopeBundle::StorageDelete),
+    for scope in [
+        ScopeBundle::Preparation,
+        ScopeBundle::Qualification,
+        ScopeBundle::StorageDelete,
+        ScopeBundle::OwnerRead,
     ] {
-        if enabled {
-            grants.extend(scope.grants().iter().map(|grant| (*grant).to_owned()));
+        if enabled.contains(&scope.policy()) {
+            for &grant in scope.grants() {
+                if !grants.iter().any(|existing| existing == grant) {
+                    grants.push(grant.to_owned());
+                }
+            }
         }
     }
     Ok(grants)

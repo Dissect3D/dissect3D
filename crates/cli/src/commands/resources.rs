@@ -331,6 +331,7 @@ fn unload_connection_error(error: ConnectionError) -> CommandError {
         }
         ConnectionError::Unavailable
         | ConnectionError::Unauthorized
+        | ConnectionError::TrustConfirmationRequired
         | ConnectionError::Incompatible
         | ConnectionError::Conflict
         | ConnectionError::EnrollmentRejected

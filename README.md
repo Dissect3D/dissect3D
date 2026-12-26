@@ -1,8 +1,10 @@
 # Dissect3D
 
-Dissect3D is a local service and command-line client for managing 3D processing
-jobs. The Rust engine exposes an authenticated loopback HTTPS API and stores
-job metadata in SQLite. It keeps captured inputs and result files on disk.
+Dissect3D is a local service and command-line client for 3D processing. It
+prepares configured models and runtimes, runs jobs in supervised workers, and
+makes validated results available to local clients. The engine exposes an
+authenticated loopback HTTPS API, stores job metadata in SQLite, and keeps
+captured inputs and result files on disk.
 
 [Build from source](docs/getting-started.md) · [Documentation](docs/index.md) ·
 [Architecture](ARCHITECTURE.md) · [Compatibility](docs/compatibility.md)
@@ -19,6 +21,10 @@ job metadata in SQLite. It keeps captured inputs and result files on disk.
   submissions by replaying the exact request, and list or show the current
   client's jobs. A new empty CLI profile can request queued-submission grants
   with `auth setup --submission-access`.
+- Grant a replacement client read access to jobs and results, and look up
+  receipts for requests whose replies were lost. Existing CLI profiles need a
+  verified trust pin before using their credentials. See
+  [owner access and recovery](docs/compatibility.md#owner-access-and-recovery).
 - Read committed result metadata, manifests, artifacts and storage information
   through the API or the CLI's `results` and `storage` commands. A fresh data
   root has no results. The [storage lifecycle API](docs/compatibility.md#storage-lifecycle)

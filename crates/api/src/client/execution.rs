@@ -4,7 +4,7 @@ use crate::{
     ATTEMPT_OBSERVATION_MAX_BYTES, AttemptObservation, AttemptObservationsAdvertisement,
     CancelResponse, ExecutionAcceptance, ExecutionCapability, ExecutionEngineInfo,
     ExecutionJobPage, ExecutionJobSnapshot, ExecutionRecord, ExecutionSubmissionBody, JOB_CONTRACT,
-    JOB_CONTRACT_HEADER, decode_execution_json,
+    JOB_CONTRACT_HEADER, JobRecoveryRequest, OWNER_READ_GRANT, decode_execution_json,
 };
 
 fn control_body() -> String {
@@ -263,6 +263,46 @@ impl Client {
             )
             .await?;
         if receipt.retry_of.as_ref() != Some(id) || receipt.job_id == *id {
+            return Err(SubmissionClientError::Uncertain {
+                correlation_id: None,
+            });
+        }
+        Ok(receipt)
+    }
+
+    /// Look up an existing receipt in the specified original client's namespace.
+    /// The current credential must have owner-read access.
+    pub async fn lookup_job_recovery(
+        &self,
+        client_id: ClientId,
+        key: IdempotencyKey,
+        source: Option<JobId>,
+    ) -> Result<ExecutionAcceptance, SubmissionClientError> {
+        let info = self
+            .info()
+            .await
+            .map_err(SubmissionClientError::BeforeSend)?;
+        if !info
+            .granted_operations
+            .iter()
+            .any(|op| op == OWNER_READ_GRANT)
+        {
+            return Err(SubmissionClientError::BeforeSend(ClientError::Rejected(
+                ErrorCode::Forbidden,
+            )));
+        }
+        let body = serde_json::to_vec(&JobRecoveryRequest {
+            api_version: API_VERSION.to_owned(),
+            required_features: Vec::new(),
+            client_id,
+            key,
+            source: source.clone(),
+        })
+        .map_err(|_| SubmissionClientError::BeforeSend(ClientError::InvalidMaterial))?;
+        let receipt: ExecutionAcceptance = self
+            .post_execution("/v1/jobs/recover", None, &body, true)
+            .await?;
+        if !receipt.replayed || receipt.retry_of != source {
             return Err(SubmissionClientError::Uncertain {
                 correlation_id: None,
             });

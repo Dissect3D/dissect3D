@@ -201,6 +201,10 @@ async fn authorize(
     {
         return error_response(StatusCode::FORBIDDEN, ErrorCode::Forbidden, false);
     }
+    // A retired, explicitly scoped request must not become an ordinary mutation.
+    if request.headers().contains_key("dissect3d-job-grant") {
+        return error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
+    }
     request.extensions_mut().insert(authorized);
     let is_upload = request.method() == Method::POST && request.uri().path() == "/v1/inputs";
     let request_timeout = if is_upload {
@@ -297,6 +301,7 @@ fn required_grant(method: &Method, path: &str) -> Option<&'static str> {
         (&Method::POST, "/v1/auth/revoke") => Some("auth.revoke_self"),
         (&Method::POST, "/v1/inputs") => Some("inputs.create"),
         (&Method::POST, "/v1/jobs") => Some("jobs.submit"),
+        (&Method::POST, "/v1/jobs/recover") => Some(dissect3d_api::OWNER_READ_GRANT),
         (&Method::GET, "/v1/jobs") => Some("jobs.list"),
         (&Method::POST, path) if job_control(path) == Some("cancel") => Some("jobs.cancel"),
         (&Method::POST, path) if job_control(path) == Some("retry") => Some("jobs.retry"),

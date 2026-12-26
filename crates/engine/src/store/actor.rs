@@ -4,6 +4,13 @@
 use super::*;
 
 pub(super) enum Command {
+    LookupReceipt(
+        AuthContext,
+        dissect3d_api::JobRecoveryRequest,
+        SyncSender<
+            Result<Option<dissect3d_api::ExecutionAcceptance>, crate::domain::SubmissionError>,
+        >,
+    ),
     #[cfg(feature = "test-support")]
     StoreProbe(
         probe::Probe,
@@ -310,6 +317,9 @@ pub(super) fn actor(
             #[cfg(feature = "test-support")]
             Command::StoreProbe(probe, reply) => {
                 let _ = reply.send(probe.run(&mut connection, policy.allocations));
+            }
+            Command::LookupReceipt(auth, request, reply) => {
+                let _ = reply.send(submission::lookup_receipt(&connection, &auth, request));
             }
             Command::ExecutionRead(command) => {
                 command.handle(&connection, policy.control_response_bytes)

@@ -33,7 +33,8 @@ pub(super) fn validate(db: &Connection) -> Result<(), CoreError> {
         OR EXISTS(SELECT 1 FROM client_authorizations
             WHERE grant_policy NOT IN (
                 'execution-v1','resource-management-v1','preparation.v1',
-                'evaluation.qualify','storage.delete.v1'))
+                'evaluation.qualify','storage.delete.v1',?2)
+                AND NOT (authorization_id GLOB 'jg_*' AND grant_policy GLOB 'job-access-v1:*'))
         OR EXISTS(SELECT 1 FROM storage_delete_claims WHERE target_kind NOT IN ('result','input'))
         OR EXISTS(SELECT 1 FROM prepared_realizations WHERE target_kind NOT IN ('model','runtime'))
         OR EXISTS(SELECT 1 FROM submission_bindings WHERE canonicalization_version NOT IN (1,2))
@@ -57,7 +58,10 @@ pub(super) fn validate(db: &Connection) -> Result<(), CoreError> {
         OR (EXISTS(SELECT 1 FROM accelerator_allocations WHERE state<>'released'
                 AND memory_model='discrete_vram')
             AND EXISTS(SELECT 1 FROM resource_reservations WHERE released=0 AND resource_id LIKE 'cuda:%'))",
-        [i64::try_from(MAX_INPUT_BYTES).map_err(|_| CoreError::InvalidStore)?],
+        rusqlite::params![
+            i64::try_from(MAX_INPUT_BYTES).map_err(|_| CoreError::InvalidStore)?,
+            dissect3d_api::OWNER_READ_GRANT,
+        ],
         |r| r.get(0),
     ))?;
     if invalid {

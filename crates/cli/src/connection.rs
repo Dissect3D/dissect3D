@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod trust;
+
 const PROFILE_FILE: &str = "credential.json";
 const MAX_PROFILE_BYTES: usize = 16_384;
 
@@ -26,6 +28,7 @@ const MAX_PROFILE_BYTES: usize = 16_384;
 pub(crate) enum ConnectionError {
     Unavailable,
     Unauthorized,
+    TrustConfirmationRequired,
     Incompatible,
     Storage,
     Invalid,
@@ -271,11 +274,13 @@ impl Profile {
     ) -> Result<ProfileCredential, ConnectionError> {
         lease.require(self)?;
         let mut credential = self.load()?.ok_or(ConnectionError::Unauthorized)?;
-        if credential.state != "active"
-            || credential.installation_id != engine.discovery.installation_id
-        {
+        if credential.state != "active" {
             return Err(ConnectionError::Unauthorized);
         }
+        if credential.installation_id != engine.discovery.installation_id {
+            return Err(ConnectionError::Unauthorized);
+        }
+        self.require_trust_pin(engine)?;
         if credential.instance_id != engine.discovery.instance_id {
             credential.instance_id = engine.discovery.instance_id.clone();
             self.save(lease, &credential)?;
@@ -300,6 +305,7 @@ impl Profile {
         if installation_id != engine.discovery.installation_id {
             return Err(ConnectionError::Incompatible);
         }
+        self.require_trust_pin(engine)?;
         let path = Path::new(file);
         let parent = path
             .parent()
@@ -468,15 +474,19 @@ impl Profile {
             return Err(ConnectionError::Incompatible);
         }
         Ok(DiscoveredEngine {
+            root_binding: connection_binding(data_root),
             discovery: verified.discovery,
             client_limits,
+            trust_pin: self.read_required_trust_pin(),
         })
     }
 }
 
 pub(crate) struct DiscoveredEngine {
+    root_binding: String,
     pub(crate) discovery: DiscoveryRecord,
     client_limits: ClientLimits,
+    trust_pin: Result<trust::ProfileTrustPin, ConnectionError>,
 }
 
 impl DiscoveredEngine {
@@ -484,6 +494,7 @@ impl DiscoveredEngine {
         &self,
         credential: impl Into<AccessCredential>,
     ) -> Result<Client, ConnectionError> {
+        self.require_trust_pin()?;
         let credential = credential.into();
         if credential.installation_id != self.discovery.installation_id
             || credential.instance_id != self.discovery.instance_id
@@ -565,6 +576,7 @@ impl DiscoveredEngine {
         credential: &ProfileCredential,
         kind: &'static str,
     ) -> Result<EnrollmentReceipt, ConnectionError> {
+        self.require_trust_pin()?;
         let endpoint = native_endpoint(&self.discovery.bootstrap_endpoint);
         let owner = current_owner_identity().map_err(|_| ConnectionError::Unavailable)?;
         let mut channel = connect_bootstrap(&endpoint, &owner, self.client_limits.connect_timeout)
@@ -600,7 +612,7 @@ impl DiscoveredEngine {
     }
 }
 
-fn native_endpoint(address: &BootstrapAddress) -> BootstrapEndpoint {
+pub(crate) fn native_endpoint(address: &BootstrapAddress) -> BootstrapEndpoint {
     match address {
         BootstrapAddress::Unix { path } => BootstrapEndpoint::Unix { path: path.into() },
         BootstrapAddress::WindowsPipe { name } => {

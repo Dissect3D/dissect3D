@@ -279,13 +279,16 @@ where
     let (reconnecting, reconnect_started) = tokio::sync::oneshot::channel();
     let (stop_probe, stopped) = std::sync::mpsc::channel();
     let probe = std::thread::spawn(move || {
-        let mut channel = bootstrap.accept(Duration::from_secs(10)).unwrap();
-        let request: Value = serde_json::from_slice(&channel.read_frame().unwrap()).unwrap();
-        assert_eq!(request["kind"], "probe");
-        assert_eq!(request["instance_id"], json!(probe_instance));
-        channel.write_frame(&serde_json::to_vec(&json!({
-            "bootstrap_version":"1.0","installation_id":INSTALLATION,"instance_id":probe_instance,"ready":true
-        })).unwrap()).unwrap();
+        // First verify the fixture profile's pin, then connect the observed command.
+        for _ in 0..2 {
+            let mut channel = bootstrap.accept(Duration::from_secs(10)).unwrap();
+            let request: Value = serde_json::from_slice(&channel.read_frame().unwrap()).unwrap();
+            assert_eq!(request["kind"], "probe");
+            assert_eq!(request["instance_id"], json!(probe_instance));
+            channel.write_frame(&serde_json::to_vec(&json!({
+                "bootstrap_version":"1.0","installation_id":INSTALLATION,"instance_id":probe_instance,"ready":true
+            })).unwrap()).unwrap();
+        }
         if stall_reconnect {
             let mut second = bootstrap.accept(Duration::from_secs(10)).unwrap();
             second.read_frame().unwrap();
@@ -303,12 +306,26 @@ where
     ));
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let output = tokio::task::spawn_blocking(move || {
+        let mut verify = Command::new(&cli);
         let mut command = Command::new(cli);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("DISSECT3D_") {
+                verify.env_remove(&key);
                 command.env_remove(key);
             }
         }
+        let verified = verify
+            .args([
+                "--json",
+                "--non-interactive",
+                "auth",
+                "verify-trust",
+                "--yes",
+            ])
+            .env("DISSECT3D_CONFIG_FILE", &config)
+            .output()
+            .unwrap();
+        assert!(verified.status.success(), "trust fixture: {verified:?}");
         use std::process::Stdio;
         let child = command
             .args(args)
