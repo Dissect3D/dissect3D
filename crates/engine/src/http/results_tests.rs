@@ -23,6 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+#[path = "results_range_regressions.rs"]
+mod range_regressions;
+
 const CLIENT_A: &str = "cli_11111111111111111111111111111111";
 const CLIENT_B: &str = "cli_22222222222222222222222222222222";
 const SECRET_A: [u8; 32] = [0x31; 32];
@@ -53,9 +56,12 @@ impl TestHost {
         let lease = AuthorityLease::acquire(&root).unwrap();
         let store = Arc::new(Store::open(root, lease, &CorePolicy::default()).unwrap());
         let http_root = OwnedRoot::open(&path, RootPurpose::EngineData).unwrap();
-        let server = HttpServer::bind(&http_root, store.clone(), CorePolicy::default())
+        let mut server = HttpServer::bind(&http_root, store.clone(), CorePolicy::default())
             .await
             .unwrap();
+        // This fixture plants files and Store rows independently and drives
+        // manual reclamation while it asserts the before and after states.
+        server.publication_recovery = None;
         let base_url = server.base_url();
         let (ca_der, ca_sha256) = server.trust_anchor();
         let ca_der = ca_der.to_vec();

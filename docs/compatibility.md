@@ -48,6 +48,26 @@ A temporarily missing device can block execution while a check remains fresh.
 A confirmed hardware replacement invalidates the check. During unconfirmed
 cleanup, the loaded status is `unknown` and the allocation remains held.
 
+### Artifact downloads
+
+The [artifact route](../crates/engine/src/http/results.rs) supports one byte
+range per GET when the caller sends `Dissect3D-Artifact-Read: single-range-v1`.
+Without that header, a range request still returns 400. A legacy engine can
+ignore the selector and serve the whole object. The manifest and `rp-0.1`
+result format stay unchanged.
+
+The [API client](../crates/api/src/client/results.rs) keeps whole reads
+available. For a 206 response, `Content-Range` describes the returned bytes.
+The strong ETag and `X-Content-SHA256` identify the complete artifact.
+Callers must verify the assembled length and digest against the manifest.
+
+The [CLI](../crates/cli/src/commands/results.rs) starts with a whole read.
+After an interruption it can request the remaining bytes once, provided the
+server advertised byte ranges and the strong ETag matched the manifest.
+A full 200 response replaces the private prefix. The CLI installs a verified
+file only if the destination is still free. An incomplete download exits
+with code 16 and leaves the engine job outcome unchanged.
+
 ### Storage lifecycle
 
 The optional [storage lifecycle capability](../crates/api/src/storage_lifecycle.rs)

@@ -60,7 +60,12 @@ async fn limit_response(
     let is_artifact_stream =
         *request.method() == Method::GET && artifact_path(request.uri().path());
     let response = next.run(request).await;
-    if is_artifact_stream && response.status() == StatusCode::OK {
+    if is_artifact_stream
+        && matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT
+        )
+    {
         if let Ok(permit) = state.diagnostic_permit.clone().try_acquire_owned() {
             let root = state.diagnostic_root.clone();
             let status = response.status().as_u16();
@@ -375,10 +380,11 @@ fn artifact_path(path: &str) -> bool {
 }
 
 pub(super) fn has_unsupported_read_headers(headers: &HeaderMap) -> bool {
-    if headers.get_all(RANGE).iter().next().is_some()
-        || headers.get_all(TRANSFER_ENCODING).iter().next().is_some()
-        || headers.get_all(CONTENT_ENCODING).iter().next().is_some()
-    {
+    headers.contains_key(RANGE) || has_unsupported_read_encoding(headers)
+}
+
+pub(super) fn has_unsupported_read_encoding(headers: &HeaderMap) -> bool {
+    if headers.contains_key(TRANSFER_ENCODING) || headers.contains_key(CONTENT_ENCODING) {
         return true;
     }
     for value in headers.get_all(ACCEPT_ENCODING) {

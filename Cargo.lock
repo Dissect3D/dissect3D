@@ -441,12 +441,14 @@ version = "0.1.0-dev"
 dependencies = [
  "futures-util",
  "proptest",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

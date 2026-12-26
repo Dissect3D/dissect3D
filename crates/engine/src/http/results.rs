@@ -17,19 +17,24 @@ use axum::body::Body;
 use axum::extract::{Extension, Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG, HeaderName, HeaderValue,
 };
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use dissect3d_api::{ErrorCode, MANIFEST_BYTES_MAX, ResultsQuery, validate_result_filename};
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
+
+#[path = "results_ranges.rs"]
+mod ranges;
+use ranges::{ArtifactRead, ArtifactSlice};
 
 pub(super) fn routes() -> Router<Arc<ServiceState>> {
     Router::new()
@@ -232,9 +237,12 @@ async fn artifact(
     Path(artifact_id): Path<String>,
     request: Request<Body>,
 ) -> Response {
-    if request.uri().query().is_some() || access::has_unsupported_read_headers(request.headers()) {
+    if request.uri().query().is_some() {
         return access::error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
     }
+    let Ok(read) = ArtifactRead::parse(request.method(), request.headers()) else {
+        return access::error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, false);
+    };
     if !generated_name(&artifact_id, "art_") {
         return access::error_response(StatusCode::NOT_FOUND, ErrorCode::NotFound, false);
     }
@@ -259,23 +267,64 @@ async fn artifact(
             false,
         );
     }
+    let digest = hex_sha256(&stored.file.sha256);
+    let etag = format!("\"{digest}\"");
+    let total = stored.file.byte_length;
+    let requested_slice = read.slice(total, &etag);
     // Verify committed length and SHA-256 before sending headers so missing or
     // corrupted bytes return 410/503 cleanly. Serve verified buffers or
     // compare each streaming chunk with a witness from that same pass.
     let root = state.diagnostic_root.clone();
     let verified = stored.clone();
     let content = match budget
-        .blocking(move |deadline| open_verified_artifact_until(&root, &verified, deadline))
+        .blocking(move |deadline| {
+            let mut content = open_verified_artifact_until(&root, &verified, deadline)?;
+            if let (Ok(Some(slice)), VerifiedArtifact::Chunked { reader, .. }) =
+                (requested_slice, &mut content)
+            {
+                reader
+                    .seek(SeekFrom::Start(chunk_offset(slice.start)))
+                    .map_err(|_| ArtifactFault::Integrity)?;
+            }
+            Ok(content)
+        })
         .await
     {
         Ok(Ok(content)) => content,
         Ok(Err(fault)) | Err(fault) => return map_artifact_fault(fault),
     };
-    let digest = hex_sha256(&stored.file.sha256);
+    if read.negotiated {
+        let store = state.store.clone();
+        let auth = authorized.context.clone();
+        match budget
+            .blocking(move |_| store.check_active_grant(auth, "artifacts.read"))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return map_store_error(error),
+            Err(fault) => return map_artifact_fault(fault),
+        }
+    }
+    let Ok(requested_slice) = requested_slice else {
+        let mut response = access::error_response(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            ErrorCode::InvalidRequest,
+            false,
+        );
+        let Ok(content_range) = HeaderValue::from_str(&format!("bytes */{total}")) else {
+            return map_artifact_fault(ArtifactFault::Integrity);
+        };
+        response.headers_mut().insert(CONTENT_RANGE, content_range);
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    };
+    let slice = requested_slice.unwrap_or(total.into());
     let disposition = format!("attachment; filename=\"{}\"", stored.filename);
     let (Ok(content_type), Ok(content_length), Ok(digest_header), Ok(disposition_header)) = (
         HeaderValue::from_str(&stored.media_type),
-        HeaderValue::from_str(&stored.file.byte_length.to_string()),
+        HeaderValue::from_str(&(slice.end - slice.start).to_string()),
         HeaderValue::from_str(&digest),
         HeaderValue::from_str(&disposition),
     ) else {
@@ -289,20 +338,24 @@ async fn artifact(
     // credential revocation between chunks so revoked clients stop at bounded
     // boundaries.
     let body = match content {
-        VerifiedArtifact::Buffered(bytes) => Body::from_stream(artifact_body_stream(
-            io::Cursor::new(bytes),
-            stored.file.byte_length,
-            None,
-            state.store.clone(),
-            authorized.context,
-            budget,
-        )),
+        VerifiedArtifact::Buffered(bytes) => {
+            let mut reader = io::Cursor::new(bytes);
+            reader.set_position(slice.start);
+            Body::from_stream(artifact_body_stream(
+                reader,
+                slice,
+                None,
+                state.store.clone(),
+                authorized.context,
+                budget,
+            ))
+        }
         VerifiedArtifact::Chunked {
             reader,
             chunk_digests,
         } => Body::from_stream(artifact_body_stream(
             reader,
-            stored.file.byte_length,
+            slice,
             Some(chunk_digests),
             state.store.clone(),
             authorized.context,
@@ -310,35 +363,63 @@ async fn artifact(
         )),
     };
     let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::OK;
+    if requested_slice.is_some() {
+        let Ok(content_range) =
+            HeaderValue::from_str(&format!("bytes {}-{}/{total}", slice.start, slice.end - 1))
+        else {
+            return map_artifact_fault(ArtifactFault::Integrity);
+        };
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(CONTENT_RANGE, content_range);
+    }
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, content_type);
     headers.insert(CONTENT_LENGTH, content_length);
     headers.insert(X_CONTENT_SHA256, digest_header);
     headers.insert(CONTENT_DISPOSITION, disposition_header);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if read.negotiated {
+        let Ok(etag) = HeaderValue::from_str(&etag) else {
+            return map_artifact_fault(ArtifactFault::Integrity);
+        };
+        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(ETAG, etag);
+    }
     response
+}
+
+fn chunk_offset(position: u64) -> u64 {
+    let chunk = ARTIFACT_STREAM_CHUNK_BYTES as u64;
+    position / chunk * chunk
 }
 
 fn artifact_body_stream(
     reader: impl Read + Send + 'static,
-    length: u64,
+    slice: impl Into<ArtifactSlice>,
     chunk_digests: Option<Vec<[u8; 32]>>,
     store: Arc<crate::Store>,
     auth: crate::AuthContext,
     budget: ReadBudget,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    let slice = slice.into();
+    let position = if chunk_digests.is_some() {
+        chunk_offset(slice.start)
+    } else {
+        slice.start
+    };
+    let first_witness = (position / ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
     let stream_state = StreamState {
         reader,
-        remaining: length,
-        chunk_digests: chunk_digests.map(Vec::into_iter),
+        slice,
+        position,
+        chunk_digests: chunk_digests.map(|digests| digests.into_iter().skip(first_witness)),
         sent: false,
         store,
         auth,
     };
     futures_util::stream::unfold(Some((stream_state, budget)), |state| async move {
         let (mut state, budget) = state?;
-        if state.remaining == 0 {
+        if state.position >= state.slice.end {
             return None;
         }
         let read = budget
@@ -363,8 +444,9 @@ fn artifact_body_stream(
 
 struct StreamState<R> {
     reader: R,
-    remaining: u64,
-    chunk_digests: Option<std::vec::IntoIter<[u8; 32]>>,
+    slice: ArtifactSlice,
+    position: u64,
+    chunk_digests: Option<std::iter::Skip<std::vec::IntoIter<[u8; 32]>>>,
     sent: bool,
     store: Arc<crate::Store>,
     auth: crate::AuthContext,
@@ -386,14 +468,22 @@ impl<R: Read> StreamState<R> {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let len = self.remaining.min(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
+        // For disk-backed reads, hash the complete original chunk before
+        // taking its intersection with the requested byte interval.
+        let read_end = if self.chunk_digests.is_some() {
+            self.slice.total
+        } else {
+            self.slice.end
+        };
+        let len = (read_end - self.position).min(ARTIFACT_STREAM_CHUNK_BYTES as u64) as usize;
         let mut bytes = vec![0; len];
         self.reader.read_exact(&mut bytes)?;
-        let remaining = self.remaining - len as u64;
+        let next_position = self.position + len as u64;
         if let Some(digests) = &mut self.chunk_digests {
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             if digests.next() != Some(digest)
-                || (remaining == 0 && (digests.len() != 0 || self.reader.read(&mut [0])? != 0))
+                || (next_position == self.slice.total
+                    && (digests.len() != 0 || self.reader.read(&mut [0])? != 0))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -401,9 +491,11 @@ impl<R: Read> StreamState<R> {
                 ));
             }
         }
-        self.remaining = remaining;
+        let first = self.slice.start.saturating_sub(self.position) as usize;
+        let last = (next_position.min(self.slice.end) - self.position) as usize;
+        self.position = next_position;
         self.sent = true;
-        Ok(axum::body::Bytes::from(bytes))
+        Ok(axum::body::Bytes::from(bytes).slice(first..last))
     }
 }
 

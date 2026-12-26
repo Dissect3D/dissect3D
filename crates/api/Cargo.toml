@@ -16,6 +16,9 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 
 [dev-dependencies]
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["net"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [features]
 default = []

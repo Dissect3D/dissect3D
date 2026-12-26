@@ -16,6 +16,7 @@ use dissect3d_api::{
 use dissect3d_platform::{ClientOutputDirectory, ClientOutputError, OutputFilename};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 const MANIFEST_CHUNK_BYTES: usize = 65_536;
@@ -188,6 +189,12 @@ pub(crate) fn storage_show(
 trait DownloadStream {
     fn content_length(&self) -> u64;
     fn sha256(&self) -> &ContentDigest;
+    fn supports_ranges(&self) -> bool {
+        false
+    }
+    fn is_partial(&self) -> bool {
+        false
+    }
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ClientError>;
 }
 
@@ -198,6 +205,14 @@ impl DownloadStream for ArtifactStream {
 
     fn sha256(&self) -> &ContentDigest {
         ArtifactStream::sha256(self)
+    }
+
+    fn supports_ranges(&self) -> bool {
+        ArtifactStream::supports_ranges(self)
+    }
+
+    fn is_partial(&self) -> bool {
+        ArtifactStream::is_partial(self)
     }
 
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
@@ -214,6 +229,16 @@ trait DownloadSource {
         artifact_id: &str,
         max_bytes: u64,
     ) -> Result<Self::Stream, ClientError>;
+
+    async fn resume_artifact(
+        &self,
+        _artifact_id: &str,
+        _interval: RangeInclusive<u64>,
+        _size: u64,
+        _sha256: &ContentDigest,
+    ) -> Result<Self::Stream, ClientError> {
+        Err(ClientError::InvalidResponse)
+    }
 }
 
 impl DownloadSource for Client {
@@ -228,7 +253,19 @@ impl DownloadSource for Client {
         artifact_id: &str,
         max_bytes: u64,
     ) -> Result<Self::Stream, ClientError> {
-        Client::artifact(self, artifact_id, max_bytes).await
+        self.artifact_with_range_support(artifact_id, max_bytes)
+            .await
+    }
+
+    async fn resume_artifact(
+        &self,
+        artifact_id: &str,
+        interval: RangeInclusive<u64>,
+        size: u64,
+        sha256: &ContentDigest,
+    ) -> Result<Self::Stream, ClientError> {
+        self.artifact_range(artifact_id, interval, size, sha256, Some(sha256))
+            .await
     }
 }
 
@@ -241,8 +278,8 @@ impl DownloadSource for Client {
 ///    `manifest.json`, and reject any case-insensitive collision.
 /// 3. Open/create `destination` with OS-level no-follow confinement.
 /// 4. Stream each artifact in `<= 64 KiB` chunks under its manifest profile's
-///    cap. Verify exact byte length and SHA-256 independently before atomic
-///    no-replace install.
+///    cap. Allow one negotiated resume from a private staged prefix. Verify
+///    the full length and SHA-256 before atomic no-replace install.
 /// 5. Stage `manifest.json` verbatim from `VerifiedAnyManifest.raw_bytes`, verify
 ///    exact length and SHA-256, and install atomically with no-replace.
 /// 6. Any partial staging is cleaned up on drop; existing user files are never
@@ -336,12 +373,14 @@ async fn download_result_with<S: DownloadSource>(
         .map_err(|error| output_directory_error(result_id, &job_id, error, Vec::new()))?;
 
     for (output_name, file) in planned {
+        let transfer_error =
+            |error| artifact_transfer_error(result_id, &job_id, error, completed_files.clone());
+        let output_error =
+            |error| output_directory_error(result_id, &job_id, error, completed_files.clone());
         let mut stream = source
             .artifact(file.artifact_id, max_bytes)
             .await
-            .map_err(|error| {
-                artifact_transfer_error(result_id, &job_id, error, completed_files.clone())
-            })?;
+            .map_err(transfer_error)?;
         if stream.content_length() != file.byte_length || stream.sha256() != file.sha256 {
             return Err(local_save_error(
                 result_id,
@@ -352,19 +391,15 @@ async fn download_result_with<S: DownloadSource>(
             ));
         }
 
-        let mut staged = directory.begin_staged_file().map_err(|error| {
-            output_directory_error(result_id, &job_id, error, completed_files.clone())
-        })?;
+        let mut staged = directory.begin_staged_file().map_err(output_error)?;
         let mut hasher = Sha256::new();
-        let mut received: u64 = 0;
+        let mut can_resume = stream.supports_ranges();
 
         loop {
-            let chunk = stream.next_chunk().await.map_err(|error| {
-                artifact_transfer_error(result_id, &job_id, error, completed_files.clone())
-            })?;
-            match chunk {
-                Some(bytes) => {
-                    let Some(next) = received.checked_add(bytes.len() as u64) else {
+            let staged_bytes = staged.bytes_written();
+            match stream.next_chunk().await {
+                Ok(Some(bytes)) => {
+                    let Some(next) = staged_bytes.checked_add(bytes.len() as u64) else {
                         return Err(local_save_error(
                             result_id,
                             &job_id,
@@ -373,7 +408,7 @@ async fn download_result_with<S: DownloadSource>(
                             completed_files,
                         ));
                     };
-                    if next > file.byte_length || next > max_bytes {
+                    if next > file.byte_length {
                         return Err(local_save_error(
                             result_id,
                             &job_id,
@@ -382,16 +417,39 @@ async fn download_result_with<S: DownloadSource>(
                             completed_files,
                         ));
                     }
+                    staged.write_chunk(&bytes).map_err(output_error)?;
                     hasher.update(&bytes);
-                    staged.write_chunk(&bytes).map_err(|error| {
-                        output_directory_error(result_id, &job_id, error, completed_files.clone())
-                    })?;
-                    received = next;
                 }
-                None => break,
+                Ok(None) => break,
+                Err(ClientError::Transport)
+                    if can_resume && staged_bytes > 0 && staged_bytes < file.byte_length =>
+                {
+                    can_resume = false;
+                    drop(stream);
+                    stream = source
+                        .resume_artifact(
+                            file.artifact_id,
+                            staged_bytes..=file.byte_length - 1,
+                            file.byte_length,
+                            file.sha256,
+                        )
+                        .await
+                        .map_err(|error| DownloadError {
+                            exit_code: 16,
+                            ..transfer_error(error)
+                        })?;
+                    if !stream.is_partial() {
+                        // A full 200 replaces the prefix, including its hash state.
+                        drop(staged);
+                        staged = directory.begin_staged_file().map_err(output_error)?;
+                        hasher = Sha256::new();
+                    }
+                }
+                Err(error) => return Err(transfer_error(error)),
             }
         }
 
+        let received = staged.bytes_written();
         let actual_digest = format_sha256(&hasher.finalize().into());
         if received != file.byte_length || actual_digest != file.sha256.as_str() {
             return Err(local_save_error(
@@ -403,9 +461,9 @@ async fn download_result_with<S: DownloadSource>(
             ));
         }
 
-        staged.install_no_replace(&output_name).map_err(|error| {
-            output_directory_error(result_id, &job_id, error, completed_files.clone())
-        })?;
+        staged
+            .install_no_replace(&output_name)
+            .map_err(output_error)?;
 
         completed_files.push(SavedFile {
             filename: output_name.as_str().to_owned(),
