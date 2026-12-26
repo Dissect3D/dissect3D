@@ -1,9 +1,8 @@
 # Architecture
 
 This map describes the Rust workspace, the Python packages, and their
-verification fixtures. The [architecture constraints](CLAUDE.md#architecture-to-preserve)
-guide changes to these boundaries. See the [documentation index](docs/index.md)
-for operator and contributor guides.
+verification fixtures. See the [documentation index](docs/index.md) for
+operator and contributor guides.
 
 ## Request flow
 
@@ -80,7 +79,7 @@ and Windows.
 | `submission` | Durable submission orchestration, bounded OBJ fixture validation, and typed media inspection in `submission/media.rs` using shared OBJ and GLB parsers. |
 | `queued_admission` | Validates closed schemas, cross-input constraints and captured input bytes. The Store sees the immutable candidate facts in `queued_admission/verified.rs`, and the candidate holds input pins through the Store reply. The Store recomputes exact replay using `domain/equivalence.rs`. |
 | `inputs` | Input upload capture and publication, budgets, policy limits and conservative recovery. |
-| `jobs` | Private job inspection. Polling reads retained snapshots only. |
+| `jobs` | Scoped job inspection. Polling reads retained snapshots. The Store checks creator or explicit owner read authority. |
 | `execution` | Owns attempt files, launch inputs, session legality, FIFO scheduling among eligible jobs, cancellation, reclamation, holds, shutdown and restart recovery. `execution/production_source.rs` resolves the verified installation, binds its Store reference before launch and supplies inherited input handles to the managed worker. On macOS, restart recovery requires a matching durable guardian cleanup verdict to confirm a prior worker's cleanup. |
 | `supervision` | Owns the controller, worker supervisor, progress, stop handles and construction of the attempt-bound `NeverLaunched` proof. These modules use source files under `execution/` through path declarations in `supervision.rs`. The controller launches each committed attempt once and hands result candidates to publication for validation and terminal outcomes to the Store. |
 | `resources` | Device inventory, health and bounded crash-isolated probe children. |

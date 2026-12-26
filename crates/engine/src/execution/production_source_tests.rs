@@ -888,7 +888,7 @@ async fn production_prepared_provider() {
                 std::env::var_os("DISSECT3D_S09_EXISTING_ROOT").unwrap(),
             )),
         ),
-        _ => panic!("unknown S-09 provider case"),
+        _ => panic!("unknown managed observation scenario"),
     };
     let replay = existing.is_some();
     let provider = boot(case, existing).await;

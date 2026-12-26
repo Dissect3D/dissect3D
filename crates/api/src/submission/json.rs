@@ -67,7 +67,7 @@ impl Serialize for SubmissionValue {
 pub enum SubmissionDecodeError {
     #[error("invalid or unsupported submission JSON")]
     InvalidJson,
-    #[error("job request does not match the Stage 3 contract")]
+    #[error("job request does not match the submission format")]
     InvalidRequest,
 }
 

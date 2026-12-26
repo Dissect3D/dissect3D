@@ -16,7 +16,7 @@ unrelated work.
 The engine owns local state, runtime preparation, durable jobs and results.
 Keep native operations in the platform crate, persistence under the Store
 actor and worker execution in supervised child processes. See the
-[architecture boundaries](CLAUDE.md#architecture-to-preserve).
+[dependency rules](ARCHITECTURE.md#dependency-rules).
 
 Keep documentation usable from a clean checkout. Link to the source that
 owns each rule or interface. Tie support claims to the exact host, profile and
