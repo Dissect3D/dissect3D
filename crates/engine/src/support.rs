@@ -5,8 +5,6 @@ pub(crate) mod declarations;
 pub(crate) mod evidence;
 pub(crate) use declarations::EvidenceAttachment;
 pub(crate) mod intake;
-// The explicit execution host's engine-owned discovery facts.
-#[cfg(feature = "test-support")]
 pub(crate) mod live_facts;
 mod observations;
 mod pagination;

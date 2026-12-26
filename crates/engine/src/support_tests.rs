@@ -813,3 +813,4 @@ fn mutate_index(package: &mut ControlledPackage, mutate: impl FnOnce(&mut Value)
 include!("support/schema_regressions.rs");
 include!("support/selection_regressions.rs");
 include!("support/numeric_regressions.rs");
+include!("support/variant_observation_regressions.rs");

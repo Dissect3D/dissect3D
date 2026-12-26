@@ -34,6 +34,20 @@ a release decision. Build with the [lockfile](../Cargo.lock) and the
 | **CLI recovery records.** The [pending record dispatcher](../crates/cli/src/submissions.rs) selects the queued reader for `record_version` `1.0` and the [execution reader](../crates/cli/src/submissions/execution.rs) for `1.1`. | The CLI rejects unknown record versions. The execution reader also requires `job_contract` `we-0.1`. Supported records preserve the exact pending request and its recovery identity. | Check recovery for both supported versions and refusal of unsupported versions. The reader modules contain focused validation and round-trip tests. Review the affected record version when fields or replay semantics change. |
 | **Results and adapter outputs.** The engine publishes [results](../crates/api/src/results.rs) under `rp-0.1` with manifest `1.0`. The [adapter platform capability](../crates/api/src/types.rs) uses `ap-1.0`. Part-set descriptions and results use `part-set-description/1.0` and `part-set-1.0`. | Publication validates worker descriptions and candidate artifacts. Result clients read the committed manifest and artifacts with their required features and digests. | Check historical manifests, unsupported features, and artifact integrity using the [result protocol tests](../crates/api/tests/result_protocol.rs) and [pinned schemas](../dissect3d_conformance/schemas/PROVENANCE.md). Review the affected version when required features, file roles, or artifact interpretation change. |
 
+### Managed model discovery
+
+The [model list](../crates/engine/src/support/pagination.rs) reports the
+default observation for each task and the active selection when it differs.
+Match observations by support reference, task and version, runtime reference
+and variant. Use model detail with an explicit selection to inspect another
+variant. The loaded-only list includes only confirmed loaded selections.
+
+[Managed observations](../crates/engine/src/execution/production_source.rs)
+report installation, recorded readiness and current eligibility separately.
+A temporarily missing device can block execution while a check remains fresh.
+A confirmed hardware replacement invalidates the check. During unconfirmed
+cleanup, the loaded status is `unknown` and the allocation remains held.
+
 ### Storage lifecycle
 
 The optional [storage lifecycle capability](../crates/api/src/storage_lifecycle.rs)

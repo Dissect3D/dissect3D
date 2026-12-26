@@ -4,7 +4,7 @@ use super::attempt_files::{AttemptInput, attempt_folder, prepare_attempt_files_f
 use super::controller::{AttemptSource, BoundAttempt, PreparedAttempt};
 use super::launcher::PlatformLauncher;
 use super::legality::WorkerExpectation;
-use super::loaded::LoadedWorkers;
+use super::loaded::{LoadedProfile, LoadedWorkers, now_ms};
 use super::scheduler::{Eligibility, QueueEligibility, QueuedDevice};
 use super::shutdown::ShutdownClock;
 use super::types::{AttemptPlan, SupervisionLimits, VerifiedAttemptInput};
@@ -19,12 +19,13 @@ use crate::domain::qualification_observation::{
 };
 use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
 use crate::preparation::{PreparationService, PreparedExecution};
-use crate::resources::{DeviceSelector, ResourceMonitor, SampleError};
+use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::Store;
 use crate::store::allocations::DispatchEvidence;
 use crate::store::execution::{DispatchRecord, QueuedCandidate};
-use crate::support::Catalog;
 use crate::support::declarations::evidence_attachment::{asset_digests, component_digests};
+use crate::support::live_facts::{LoadedFacts, project_device};
+use crate::support::{Catalog, InspectionScope, ModelRecord, ObservationFacts, ObservationSource};
 use dissect3d_api::{AcceleratorKind, ErrorCode, ResolvedJob};
 use dissect3d_platform::{OwnedRoot, RelativePath, WorkerCommand};
 #[cfg(test)]
@@ -41,15 +42,67 @@ pub(super) use crate::preparation::worker_resolution::sealed_host_digest;
 use crate::preparation::worker_resolution::{HOST_FILES, HOST_PACKAGE, hex};
 use crate::preparation::worker_resolution::{member_path, read_module};
 
-pub(crate) struct ProductionFacts;
+/// Managed discovery overlays live worker and device facts on the Store's
+/// recorded preparation observations.
+pub(crate) struct ProductionFacts {
+    pub(crate) base: Arc<dyn ObservationSource>,
+    pub(crate) catalog: Arc<Catalog>,
+    pub(crate) loaded: Arc<LoadedWorkers>,
+    pub(crate) resources: Arc<ResourceMonitor>,
+}
 
-impl crate::support::ObservationSource for ProductionFacts {
-    fn facts(&self, scope: &crate::support::InspectionScope) -> crate::support::ObservationFacts {
-        let mut facts = crate::support::ObservationFacts::phase_two(scope);
+impl ObservationSource for ProductionFacts {
+    fn active_model(&self, model: &ModelRecord) -> Option<(String, String)> {
+        self.base.active_model(model)
+    }
+
+    fn facts(&self, scope: &InspectionScope) -> ObservationFacts {
+        let mut facts = self.base.facts(scope);
         facts
             .blockers
             .retain(|reason| reason.code != "execution_unavailable");
+        let InspectionScope::Selection(selection) = scope else {
+            return facts;
+        };
+        let now = now_ms();
+        let profile = LoadedProfile {
+            support_ref: selection.support_ref.clone(),
+            task_id: selection.task.id().into(),
+            task_version: selection.task.version().into(),
+            runtime_ref: selection.runtime_ref.clone(),
+            variant: selection.variant.clone(),
+        };
+        LoadedFacts::for_profile(&self.loaded, &profile).project(&mut facts, now);
+        facts.observed_at_ms = Some(now);
+        if facts.installation_status == "installed" {
+            self.project_availability(&mut facts, &selection.support_ref);
+        }
         facts
+    }
+}
+
+impl ProductionFacts {
+    fn project_availability(&self, facts: &mut ObservationFacts, support_ref: &str) {
+        let (state, required_bytes) = match facts.verified_device_id.as_deref() {
+            Some(device_id) => {
+                let tracked = self
+                    .loaded
+                    .device_usage()
+                    .get(device_id)
+                    .map_or(0, |usage| usage.tracked_bytes);
+                let required = self
+                    .catalog
+                    .model(support_ref)
+                    .and_then(|model| discrete_requirement(&model.declaration, device_id));
+                (self.resources.device_state(device_id, tracked), required)
+            }
+            None => (DeviceDispatchState::ProbeFailed, None),
+        };
+        facts.unknowns.retain(|reason| {
+            !(reason.code == "hardware_unknown"
+                && reason.guidance == "resource_checks_not_implemented")
+        });
+        project_device(facts, state, required_bytes);
     }
 }
 

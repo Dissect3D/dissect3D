@@ -18,6 +18,10 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 use tokio::sync::oneshot;
 
+#[path = "observation_capture.rs"]
+mod observation_capture;
+#[path = "production_observation_regressions.rs"]
+mod production_observation_regressions;
 #[path = "queued_dispatch_scenarios.rs"]
 mod queued_dispatch_scenarios;
 #[path = "production_source_regressions.rs"]

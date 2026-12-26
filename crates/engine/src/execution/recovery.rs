@@ -62,7 +62,17 @@ pub(crate) struct RecoveryReport {
 pub(crate) struct Recovered {
     pub(crate) report: RecoveryReport,
     pub(crate) holds: Vec<UnresolvedHold>,
+    /// Grants that remain held without a native verdict. They are observable
+    /// as unconfirmed but cannot enter the memory reclamation queue.
+    pub(crate) faulted_jobs: Vec<FaultedJobHold>,
     pub(crate) standalone: Vec<crate::store::allocations::AllocationRecovery>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FaultedJobHold {
+    pub(crate) attempt_id: String,
+    pub(crate) profile: LoadedProfile,
+    pub(crate) grant: crate::store::allocations::AllocationGrant,
 }
 
 /// Reconcile every earlier attempt with unconfirmed cleanup (blocking).
@@ -227,6 +237,13 @@ fn reconcile_one(
         return Ok(());
     }
     let confirmed = matches!(outcome, CleanupOutcome::Confirmed(_));
+    let faulted_job = candidate.grant.and_then(|held| {
+        Some(FaultedJobHold {
+            attempt_id: candidate.attempt.attempt_id.clone(),
+            profile: LoadedProfile::of_resolution(&held.resolved_json)?,
+            grant: held.grant,
+        })
+    });
     store.record_attempt_cleanup(CleanupReport {
         attempt: candidate.attempt,
         outcome,
@@ -235,6 +252,7 @@ fn reconcile_one(
         recovered.report.confirmed += 1;
     } else {
         recovered.report.faulted += 1;
+        recovered.faulted_jobs.extend(faulted_job);
     }
     Ok(())
 }

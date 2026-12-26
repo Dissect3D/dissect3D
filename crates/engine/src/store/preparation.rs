@@ -213,6 +213,7 @@ pub(super) enum PreparationCommand {
         ResolvedPreparationTarget,
         Reply<Option<PreparedRealizationRecord>>,
     ),
+    QueryActiveModelTarget(String, Reply<Option<ResolvedPreparationTarget>>),
     QueryActiveReadiness(
         ResolvedPreparationTarget,
         String,
@@ -824,6 +825,9 @@ pub(super) fn handle(
         QueryActiveInstallation(target, reply) => {
             let _ = reply.send(read_active(db, &target));
         }
+        QueryActiveModelTarget(model, reply) => {
+            let _ = reply.send(installations::read_active_model_target(db, &model));
+        }
         QueryActiveReadiness(target, revision, reply) => {
             let _ = reply.send(active_readiness(db, &target, &revision));
         }
@@ -1055,6 +1059,15 @@ impl Store {
                 catalog_revision,
                 reply,
             ))
+        })
+    }
+
+    pub(crate) fn query_active_model_target(
+        &self,
+        model_id: String,
+    ) -> Result<Option<ResolvedPreparationTarget>, CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::QueryActiveModelTarget(model_id, reply))
         })
     }
 

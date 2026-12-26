@@ -367,34 +367,42 @@ impl HttpServer {
             .collect();
         #[cfg(not(feature = "test-support"))]
         let prepared = Default::default();
-        let observations: Arc<dyn crate::support::ObservationSource> = match &execution {
-            #[cfg(feature = "test-support")]
-            Some(handle) => match &prepared_readiness {
-                Some((readiness, python)) => {
-                    Arc::new(crate::execution_fixture::observations::host_facts(
-                        readiness,
-                        python,
-                        handle.loaded(),
-                        device.map(|(device_id, required_vram_bytes)| {
-                            crate::support::live_facts::DeviceRequirement {
-                                resources: resources.clone(),
-                                device_id,
-                                required_vram_bytes,
-                            }
-                        }),
-                    ))
-                }
-                None => Arc::new(crate::execution::production_source::ProductionFacts),
-            },
-            #[cfg(not(feature = "test-support"))]
-            Some(_) => Arc::new(crate::execution::production_source::ProductionFacts),
-            _ => Arc::new(crate::support::PhaseTwoFacts),
+        let managed_observations = || -> Arc<dyn crate::support::ObservationSource> {
+            let base = preparation.observations(Arc::new(crate::support::PhaseTwoFacts));
+            match &execution {
+                Some(handle) => Arc::new(crate::execution::production_source::ProductionFacts {
+                    base,
+                    catalog: catalog.clone(),
+                    loaded: handle.loaded(),
+                    resources: resources.clone(),
+                }),
+                None => base,
+            }
         };
+        #[cfg(feature = "test-support")]
+        let observations = match (&execution, &prepared_readiness) {
+            (Some(handle), Some((readiness, python))) => preparation.observations(Arc::new(
+                crate::execution_fixture::observations::host_facts(
+                    readiness,
+                    python,
+                    handle.loaded(),
+                    device.map(|(device_id, required_vram_bytes)| {
+                        crate::support::live_facts::DeviceRequirement {
+                            resources: resources.clone(),
+                            device_id,
+                            required_vram_bytes,
+                        }
+                    }),
+                ),
+            )),
+            _ => managed_observations(),
+        };
+        #[cfg(not(feature = "test-support"))]
+        let observations = managed_observations();
         let jobs = Arc::new(crate::jobs::JobsService::new(
             store.clone(),
             diagnostic_root.clone(),
         ));
-        let observations = preparation.observations(observations);
         let submissions = Arc::new(
             crate::submission::service::SubmissionService::with_prepared_set(
                 store.clone(),

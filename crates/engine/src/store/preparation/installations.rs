@@ -63,6 +63,30 @@ pub(super) fn read_active(
     }))
 }
 
+/// Read the selection of the one active installation keyed by model ID.
+pub(super) fn read_active_model_target(
+    db: &Connection,
+    model_id: &str,
+) -> Result<Option<ResolvedPreparationTarget>, CoreError> {
+    let json: Option<String> = sql(db
+        .query_row(
+            "SELECT r.target_json FROM active_installations a
+             JOIN prepared_realizations r USING(realization_id)
+             WHERE a.target_kind='model' AND a.target_id=?1",
+            [model_id],
+            |row| row.get(0),
+        )
+        .optional())?;
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    let target: ResolvedPreparationTarget = read_json(&json)?;
+    if target.key() != ("model", model_id) {
+        return Err(CoreError::InvalidStore);
+    }
+    Ok(Some(target))
+}
+
 pub(super) fn latest_readiness(
     db: &Connection,
     configuration: &str,

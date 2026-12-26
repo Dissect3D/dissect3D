@@ -237,7 +237,10 @@ impl LoadedWorkers {
             .or_insert_with(|| Entry {
                 profile,
                 since_ms: now_ms(),
-                resources: reservation.device_id.iter().cloned().collect(),
+                resources: reservation.allocation.as_ref().map_or_else(
+                    || reservation.device_id.iter().cloned().collect(),
+                    |grant| vec![grant.device_id.clone()],
+                ),
                 kind: LoadedKind::Unconfirmed,
                 reservation,
             });
@@ -269,7 +272,6 @@ impl LoadedWorkers {
                 .and_then(|grant| grant.physical_id.as_ref())
             {
                 entry.reservation.device_id = ordinals.get(physical).copied().flatten().cloned();
-                entry.resources = entry.reservation.device_id.iter().cloned().collect();
             }
         }
     }

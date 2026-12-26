@@ -473,7 +473,11 @@ impl PreparationService {
             return Ok(None);
         }
         let (host, scope) = self.host.observation(&self.store);
-        if !verify::readiness_scope_invalidations(record, host, profile, scope.as_ref()).is_empty()
+        // Discovery can retain a recorded check during a probe outage. Job
+        // admission still needs a live scope, including after the first gate.
+        if scope.is_none()
+            || !verify::readiness_scope_invalidations(record, host, profile, scope.as_ref())
+                .is_empty()
         {
             return Ok(None);
         }

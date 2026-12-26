@@ -5,7 +5,9 @@ use super::coordinator::{
     Coordinator, Work, installation_path, legacy_installation_path, platform_error, store_error,
     update_phase,
 };
-use super::gate::{self, AdmissionContext, GateRequest, HostFacts, ProfileFacts};
+use super::gate::{
+    self, AdmissionContext, GateRequest, HostAccelerator, HostArch, HostFacts, HostOs, ProfileFacts,
+};
 use super::hybrid_realizer::check_inventory_binding;
 use super::realizer::{StagingDir, check_cancelled, run_verify_probes};
 use crate::domain::preparation::{
@@ -17,9 +19,10 @@ use crate::store::{
     Store,
     preparation::{ActiveReadiness, OperationUpdate, VerificationSettlement},
 };
-use crate::support::Catalog;
+use crate::support::{Catalog, evidence::ACTIVE_CONFORMANCE_KIT_VERSION};
 use dissect3d_api::{
-    ErrorCode, ObservationReason, OperationId, PreparationOperationPhase as Phase, ResolvedJob,
+    AcceleratorKind, ErrorCode, ObservationReason, OperationId, PreparationOperationPhase as Phase,
+    ResolvedJob,
 };
 
 use dissect3d_platform::preparation_files::{
@@ -237,18 +240,45 @@ fn installed_member_error(error: PlatformError) -> ErrorCode {
 /// Explicit verification and the bound launch check own file and namespace I/O.
 pub(super) fn readiness_scope_invalidations(
     evidence: &ReadinessRecord,
-    host: super::HostFacts,
-    facts: &super::gate::ProfileFacts,
+    mut host: HostFacts,
+    facts: &ProfileFacts,
     scope: Option<&StoredReadinessScope>,
 ) -> Vec<ReadinessInvalidationReason> {
     use ReadinessInvalidationReason as Reason;
-    let Some(scope) = scope else {
-        return vec![Reason::HostEnvironmentChanged];
+    let mut reasons = match (scope, evidence.scope.as_ref()) {
+        (Some(current), Some(prior)) => current.invalidations_from(prior),
+        (None, Some(StoredReadinessScope::V2(prior)))
+            if matches!(
+                host.accelerator,
+                HostAccelerator::CpuOnly | HostAccelerator::Unknown
+            ) =>
+        {
+            // An absent or unobserved device supplies no replacement identity.
+            // Check the known host and declaration fields without making this
+            // prior accelerator usable for authorization, verification or launch.
+            let mut reasons = Vec::new();
+            if !matches!(
+                (host.os, prior.os.as_str()),
+                (HostOs::Windows, "windows") | (HostOs::Macos, "macos")
+            ) || !matches!(
+                (host.arch, prior.arch.as_str()),
+                (HostArch::X86_64, "x86_64") | (HostArch::Aarch64, "aarch64")
+            ) {
+                reasons.push(Reason::HostEnvironmentChanged);
+            }
+            if prior.active_kit_version != ACTIVE_CONFORMANCE_KIT_VERSION {
+                reasons.push(Reason::ConformanceKitVersionChanged);
+            }
+            host.accelerator = match prior.accelerator_kind {
+                AcceleratorKind::Cuda => HostAccelerator::NvidiaCuda {
+                    driver_version: prior.driver_scope.clone(),
+                },
+                AcceleratorKind::Mps => HostAccelerator::AppleMps,
+            };
+            reasons
+        }
+        _ => return vec![Reason::HostEnvironmentChanged],
     };
-    let mut reasons = evidence.scope.as_ref().map_or_else(
-        || vec![Reason::HostEnvironmentChanged],
-        |prior| scope.invalidations_from(prior),
-    );
     if let Err(error) = compatibility(host, facts)
         && let Some(reason) = VerifyFailure::host(error).invalidation
         && !reasons.contains(&reason)
@@ -969,12 +999,41 @@ pub(in crate::preparation) struct PreparationFacts {
 }
 
 impl crate::support::ObservationSource for PreparationFacts {
+    fn active_model(&self, model: &crate::support::ModelRecord) -> Option<(String, String)> {
+        if model.test_only || model.adapter_entrypoint.is_none() || model.asset_closures.is_empty()
+        {
+            return None;
+        }
+        let ResolvedPreparationTarget::Model {
+            runtime_id,
+            variant: Some(variant),
+            ..
+        } = self
+            .service
+            .store
+            .query_active_model_target(model.id.clone())
+            .ok()
+            .flatten()?
+        else {
+            return None;
+        };
+        let runtime = self.service.catalog.runtime(&runtime_id)?;
+        if runtime.id != runtime_id
+            || runtime.test_only
+            || runtime.realization.is_none()
+            || runtime.declaration["execution_kind"] != "managed_python"
+        {
+            return None;
+        }
+        Some((runtime.runtime_ref.clone(), variant))
+    }
+
     fn facts(&self, scope: &crate::support::InspectionScope) -> crate::support::ObservationFacts {
         use crate::support::InspectionScope;
         use dissect3d_api::PreparationTarget;
         let mut facts = self.base.facts(scope);
         let service = &self.service;
-        let (target, observes_installation) = match scope {
+        let (target, observes_installation, authorization_task) = match scope {
             InspectionScope::Runtime { runtime_ref, .. } => {
                 if !service
                     .catalog
@@ -988,6 +1047,7 @@ impl crate::support::ObservationSource for PreparationFacts {
                         selector: runtime_ref.clone(),
                     },
                     true,
+                    None,
                 )
             }
             InspectionScope::Selection(selection) => {
@@ -999,36 +1059,34 @@ impl crate::support::ObservationSource for PreparationFacts {
                     runtime_selector: Some(selection.runtime_ref.clone()),
                     variant: Some(selection.variant.clone()),
                 };
-                if !model.test_only
+                let observes_authorization = !model.test_only
                     && selection.unresolved_paths.is_empty()
                     && service
                         .catalog
                         .runtime(&selection.runtime_ref)
-                        .is_some_and(|runtime| runtime.realization.is_some())
-                {
-                    let host = service.host.facts();
-                    let task = dissect3d_api::SubmittedTask {
+                        .is_some_and(|runtime| runtime.realization.is_some());
+                (
+                    target,
+                    !model.asset_closures.is_empty(),
+                    observes_authorization.then(|| dissect3d_api::SubmittedTask {
                         id: selection.task.id().into(),
                         version: selection.task.version().into(),
-                    };
-                    if let Ok(profile) = super::profile::resolve_for_task(
-                        &service.catalog,
-                        &target,
-                        &host,
-                        Some(&task),
-                    ) {
-                        facts.project_execution_authorization(
-                            !profile.incompatible_declaration
-                                && compatibility(host, &profile.facts).is_ok(),
-                            profile.facts.tested_support,
-                        );
-                    }
-                }
-                (target, !model.asset_closures.is_empty())
+                    }),
+                )
             }
             InspectionScope::Binding { .. } => return facts,
         };
         let (host, scope) = service.host.observation(&service.store);
+        if let Some(task) = authorization_task.as_ref()
+            && let Ok(profile) =
+                super::profile::resolve_for_task(&service.catalog, &target, &host, Some(task))
+        {
+            facts.project_execution_authorization(
+                !profile.incompatible_declaration
+                    && compatibility(host.clone(), &profile.facts).is_ok(),
+                profile.facts.tested_support,
+            );
+        }
         let Ok(resolved) = super::profile::resolve(&service.catalog, &target, &host) else {
             return facts;
         };
@@ -1085,6 +1143,9 @@ impl crate::support::ObservationSource for PreparationFacts {
         facts.configuration_id = Some(record.configuration_id);
         facts.fingerprint = Some(record.fingerprint.as_str().to_owned());
         facts.check_id = Some(record.check_id);
+        if let Some(StoredReadinessScope::V2(scope)) = &record.scope {
+            facts.verified_device_id = Some(scope.selected_ordinal.clone());
+        }
         facts.checked_at_ms = u64::try_from(record.checked_at_ms).ok();
         facts.findings = record.findings;
         facts.invalidation_reasons = reasons
@@ -1117,6 +1178,10 @@ impl crate::support::ObservationSource for PreparationFacts {
         facts
     }
 }
+
+#[cfg(test)]
+#[path = "discovery_scope_regressions.rs"]
+mod discovery_scope_regressions;
 
 #[cfg(test)]
 mod tests {

@@ -10,32 +10,16 @@ use std::sync::Arc;
 
 impl LoadedLookup for LoadedWorkers {
     fn loaded(&self, profile: &PreparedProfile) -> LoadedFacts {
-        let held = self.for_profile(&LoadedProfile {
-            support_ref: profile.support_ref.clone(),
-            task_id: profile.task.id().to_owned(),
-            task_version: profile.task.version().to_owned(),
-            runtime_ref: profile.runtime_ref.clone(),
-            variant: profile.variant.clone(),
-        });
-        let Some(first) = held.first() else {
-            return LoadedFacts::NotLoaded;
-        };
-        let since_ms = first.since_ms;
-        let mut allocation_ids: Vec<String> =
-            held.iter().flat_map(|w| w.resources.clone()).collect();
-        allocation_ids.sort();
-        allocation_ids.dedup();
-        if held.iter().any(|w| w.cleanup_unconfirmed) {
-            LoadedFacts::Unconfirmed {
-                since_ms,
-                allocation_ids,
-            }
-        } else {
-            LoadedFacts::Loaded {
-                since_ms,
-                allocation_ids,
-            }
-        }
+        LoadedFacts::for_profile(
+            self,
+            &LoadedProfile {
+                support_ref: profile.support_ref.clone(),
+                task_id: profile.task.id().to_owned(),
+                task_version: profile.task.version().to_owned(),
+                runtime_ref: profile.runtime_ref.clone(),
+                variant: profile.variant.clone(),
+            },
+        )
     }
 
     fn tracked_bytes(&self, device_id: &str) -> u64 {

@@ -730,7 +730,7 @@ async fn run_engine_inner(
             // Unresolved discrete holds stay tracked, at the
             // current ordinal of their own GPU, and blocked until released.
             bind_recovered_devices(&resources, &loaded);
-            restore_holds(&recovered.holds, &loaded, &resources);
+            restore_holds(&recovered, &loaded, &resources);
             let idle_profile = crate::execution_fixture::idle_tree::profile(&fixture);
             for row in &recovered.standalone {
                 let grant = &row.grant;
@@ -1058,7 +1058,7 @@ async fn run_engine_inner(
     result
 }
 
-async fn start_catalog_execution(
+pub(crate) async fn start_catalog_execution(
     store: Arc<Store>,
     catalog: Arc<crate::support::Catalog>,
     preparation: Arc<crate::preparation::PreparationService>,
@@ -1078,7 +1078,7 @@ async fn start_catalog_execution(
     .map_err(|_| StartupError::Store)?;
     let loaded = Arc::new(LoadedWorkers::default());
     bind_recovered_devices(&resources, &loaded);
-    restore_holds(&recovered.holds, &loaded, &resources);
+    restore_holds(&recovered, &loaded, &resources);
     let source = Arc::new(ProductionAttemptSource::new(
         store.clone(),
         catalog,
@@ -1122,12 +1122,12 @@ enum LifetimeEnd {
 /// (unattributed if the GPU is absent), and the GPU's reclamation fault.
 /// The Store excludes held devices independently of this view.
 fn restore_holds(
-    holds: &[crate::execution::recovery::UnresolvedHold],
+    recovered: &crate::execution::recovery::Recovered,
     loaded: &crate::execution::loaded::LoadedWorkers,
     resources: &ResourceMonitor,
 ) {
     use crate::execution::recovery::HoldTarget;
-    for hold in holds {
+    for hold in &recovered.holds {
         let (HoldTarget::Job(attempt), Some(profile)) = (&hold.target, &hold.profile) else {
             continue;
         };
@@ -1139,6 +1139,15 @@ fn restore_holds(
             resources,
         );
         restore_device_fault(&hold.grant, hold.reason.as_deref(), resources);
+    }
+    for hold in &recovered.faulted_jobs {
+        restore_hold(
+            &hold.attempt_id,
+            hold.profile.clone(),
+            &hold.grant,
+            loaded,
+            resources,
+        );
     }
 }
 

@@ -7,12 +7,20 @@
 //! Live accelerator availability affects eligibility independently of readiness.
 //! A prepared profile keeps `readiness: passed` while its required device is
 //! missing, unhealthy, short of memory or unobserved.
-use super::observations::{InspectionScope, ObservationFacts, ObservationSource, reason};
-use crate::resources::{DeviceDispatchState, ResourceMonitor};
-use dissect3d_api::{ObservationReason, TaskKey};
-use std::sync::Arc;
+use super::observations::{ObservationFacts, reason};
+use crate::execution::loaded::{LoadedProfile, LoadedWorkers};
+use crate::resources::DeviceDispatchState;
+
+#[cfg(feature = "test-support")]
+use {
+    super::observations::{InspectionScope, ObservationSource},
+    crate::resources::ResourceMonitor,
+    dissect3d_api::{ObservationReason, TaskKey},
+    std::sync::Arc,
+};
 
 /// A verified executable profile of the host.
+#[cfg(feature = "test-support")]
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedProfile {
     pub(crate) support_ref: String,
@@ -42,6 +50,7 @@ pub(crate) enum LoadedFacts {
 }
 
 /// The controller's loaded workers, looked up by exact selection.
+#[cfg(feature = "test-support")]
 pub(crate) trait LoadedLookup: Send + Sync {
     fn loaded(&self, profile: &PreparedProfile) -> LoadedFacts;
     /// Engine-tracked bytes held on `device_id` (active, loaded and
@@ -50,6 +59,7 @@ pub(crate) trait LoadedLookup: Send + Sync {
 }
 
 /// The device a prepared profile needs, as the host declares it.
+#[cfg(feature = "test-support")]
 pub(crate) struct DeviceRequirement {
     pub(crate) resources: Arc<ResourceMonitor>,
     pub(crate) device_id: String,
@@ -57,10 +67,12 @@ pub(crate) struct DeviceRequirement {
     pub(crate) required_vram_bytes: Option<u64>,
 }
 
+#[cfg(feature = "test-support")]
 pub(crate) struct ExecutionHostFacts {
     profiles: Vec<(PreparedProfile, Option<DeviceRequirement>)>,
     loaded: Arc<dyn LoadedLookup>,
 }
+#[cfg(feature = "test-support")]
 impl ExecutionHostFacts {
     #[cfg(test)]
     pub(crate) fn new(profile: PreparedProfile, loaded: Arc<dyn LoadedLookup>) -> Self {
@@ -92,29 +104,11 @@ impl ExecutionHostFacts {
             return;
         };
         let tracked = self.loaded.tracked_bytes(&device.device_id);
-        match device.resources.device_state(&device.device_id, tracked) {
-            DeviceDispatchState::Unavailable => facts.blockers.push(device_unavailable()),
-            DeviceDispatchState::Unhealthy(_) => facts.blockers.push(reason(
-                "device_unhealthy",
-                "hardware",
-                "wait_for_device_recovery",
-            )),
-            DeviceDispatchState::ProbeFailed => facts.unknowns.push(hardware_unknown()),
-            DeviceDispatchState::Available {
-                effective_free_bytes,
-                ..
-            } => match (device.required_vram_bytes, effective_free_bytes) {
-                (Some(required), Some(free)) if free < required => facts.blockers.push(reason(
-                    "insufficient_memory",
-                    "hardware",
-                    "free_device_memory",
-                )),
-                (Some(_), Some(_)) => {}
-                // Unknown requirement or unobserved free memory (unified
-                // memory, missing telemetry): never claimed to fit.
-                (None, _) | (Some(_), None) => facts.unknowns.push(hardware_unknown()),
-            },
-        }
+        project_device(
+            facts,
+            device.resources.device_state(&device.device_id, tracked),
+            device.required_vram_bytes,
+        );
     }
 
     /// Installed, verified and executable: the facts of the prepared
@@ -143,18 +137,100 @@ impl ExecutionHostFacts {
     }
 }
 
-fn device_unavailable() -> ObservationReason {
-    reason(
-        "device_unavailable",
-        "hardware",
-        "connect_supported_accelerator",
-    )
+impl LoadedFacts {
+    pub(crate) fn for_profile(workers: &LoadedWorkers, profile: &LoadedProfile) -> Self {
+        let held = workers.for_profile(profile);
+        let Some(first) = held.first() else {
+            return Self::NotLoaded;
+        };
+        let since_ms = first.since_ms;
+        let unconfirmed = held.iter().any(|worker| worker.cleanup_unconfirmed);
+        let mut allocation_ids: Vec<_> = held
+            .into_iter()
+            .flat_map(|worker| worker.resources)
+            .collect();
+        allocation_ids.sort();
+        allocation_ids.dedup();
+        if unconfirmed {
+            Self::Unconfirmed {
+                since_ms,
+                allocation_ids,
+            }
+        } else {
+            Self::Loaded {
+                since_ms,
+                allocation_ids,
+            }
+        }
+    }
+
+    pub(crate) fn project(self, facts: &mut ObservationFacts, now: u64) {
+        let (status, at, resources) = match self {
+            Self::NotLoaded => ("not_loaded", now, Vec::new()),
+            Self::Loaded {
+                since_ms,
+                allocation_ids,
+            } => ("loaded", since_ms, allocation_ids),
+            Self::Unconfirmed {
+                since_ms,
+                allocation_ids,
+            } => {
+                facts.blockers.push(reason(
+                    "cleanup_unconfirmed",
+                    "execution",
+                    "confirm_worker_cleanup",
+                ));
+                ("unknown", since_ms, allocation_ids)
+            }
+        };
+        facts.loaded_status = status.into();
+        facts.loaded_at_ms = Some(at);
+        facts.allocation_ids = resources;
+    }
 }
 
-fn hardware_unknown() -> ObservationReason {
-    reason("hardware_unknown", "hardware", "retry_device_probe")
+/// Project live availability without touching the recorded verification.
+pub(crate) fn project_device(
+    facts: &mut ObservationFacts,
+    state: DeviceDispatchState,
+    required_vram_bytes: Option<u64>,
+) {
+    match state {
+        DeviceDispatchState::Unavailable => facts.blockers.push(reason(
+            "device_unavailable",
+            "hardware",
+            "connect_supported_accelerator",
+        )),
+        DeviceDispatchState::Unhealthy(_) => facts.blockers.push(reason(
+            "device_unhealthy",
+            "hardware",
+            "wait_for_device_recovery",
+        )),
+        DeviceDispatchState::Available {
+            effective_free_bytes,
+            ..
+        } => match required_vram_bytes.zip(effective_free_bytes) {
+            Some((required, free)) if free < required => facts.blockers.push(reason(
+                "insufficient_memory",
+                "hardware",
+                "free_device_memory",
+            )),
+            Some(_) => {}
+            None => {
+                facts
+                    .unknowns
+                    .push(reason("hardware_unknown", "hardware", "retry_device_probe"))
+            }
+        },
+        DeviceDispatchState::ProbeFailed => {
+            facts
+                .unknowns
+                .push(reason("hardware_unknown", "hardware", "retry_device_probe"));
+        }
+    }
 }
 
+#[cfg(feature = "test-support")]
 fn without(reasons: Vec<ObservationReason>, codes: &[&str]) -> Vec<ObservationReason> {
     reasons
         .into_iter()
@@ -162,6 +238,7 @@ fn without(reasons: Vec<ObservationReason>, codes: &[&str]) -> Vec<ObservationRe
         .collect()
 }
 
+#[cfg(feature = "test-support")]
 impl ObservationSource for ExecutionHostFacts {
     fn facts(&self, scope: &InspectionScope) -> ObservationFacts {
         let now = std::time::SystemTime::now()
@@ -184,31 +261,8 @@ impl ObservationSource for ExecutionHostFacts {
         let unique = matching.clone().next().is_none();
         match (scope, matched) {
             (InspectionScope::Selection(_), Some((profile, device))) if unique => {
-                let (status, at, allocation_ids) = match self.loaded.loaded(profile) {
-                    LoadedFacts::NotLoaded => ("not_loaded", now, Vec::new()),
-                    LoadedFacts::Loaded {
-                        since_ms,
-                        allocation_ids,
-                    } => ("loaded", since_ms, allocation_ids),
-                    LoadedFacts::Unconfirmed {
-                        since_ms,
-                        allocation_ids,
-                    } => ("unknown", since_ms, allocation_ids),
-                };
-                let mut facts = ObservationFacts {
-                    loaded_status: status.into(),
-                    loaded_at_ms: Some(at),
-                    allocation_ids,
-                    ..Self::prepared(profile, base, now)
-                };
-                // Unconfirmed cleanup still holds its allocation.
-                if status == "unknown" {
-                    facts.blockers.push(reason(
-                        "cleanup_unconfirmed",
-                        "execution",
-                        "confirm_worker_cleanup",
-                    ));
-                }
+                let mut facts = Self::prepared(profile, base, now);
+                self.loaded.loaded(profile).project(&mut facts, now);
                 self.overlay_device(&mut facts, device.as_ref());
                 facts
             }
@@ -275,6 +329,7 @@ impl ObservationSource for ExecutionHostFacts {
 }
 
 #[cfg(test)]
+#[cfg(feature = "test-support")]
 mod tests {
     use super::*;
     use crate::support::InspectionSelection;
@@ -438,5 +493,6 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(feature = "test-support")]
 #[path = "live_facts_tests.rs"]
 mod resource_tests;

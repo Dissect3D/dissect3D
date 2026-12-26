@@ -22,6 +22,9 @@ use crate::execution::recovery::reconcile_all;
 #[cfg(not(target_os = "macos"))]
 use crate::execution::recovery::{HoldTarget, Recovered, reconcile};
 
+#[path = "production_hold_observation_regressions.rs"]
+mod production_hold_observation_regressions;
+
 const GIB: u64 = 1 << 30;
 const GPU_A: &str = "GPU-0123abcd-0000-4000-8000-00000000000a";
 #[cfg(not(target_os = "macos"))]

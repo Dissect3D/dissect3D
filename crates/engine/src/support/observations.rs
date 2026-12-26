@@ -36,6 +36,8 @@ pub(crate) struct ObservationFacts {
     pub(crate) configuration_id: Option<String>,
     pub(crate) checked_at_ms: Option<u64>,
     pub(crate) fingerprint: Option<String>,
+    /// Public device selector from the verification scope, used only by the live resource overlay.
+    pub(crate) verified_device_id: Option<String>,
     pub(crate) findings: Vec<ObservationReason>,
     pub(crate) invalidation_reasons: Vec<ObservationReason>,
     pub(crate) blockers: Vec<ObservationReason>,
@@ -50,9 +52,12 @@ pub(crate) struct ObservationFacts {
 }
 
 /// The owner of the operational facts each discovery observation explains.
-/// The normal engine and discovery fixtures use [`PhaseTwoFacts`]. A host with
-/// prepared execution can supply installation and worker observations.
 pub(crate) trait ObservationSource: Send + Sync {
+    /// Runtime and variant of the model's one active realization, if any.
+    fn active_model(&self, _model: &ModelRecord) -> Option<(String, String)> {
+        None
+    }
+
     fn facts(&self, scope: &InspectionScope) -> ObservationFacts;
 }
 
@@ -119,6 +124,7 @@ impl ObservationFacts {
             configuration_id: None,
             checked_at_ms: None,
             fingerprint: None,
+            verified_device_id: None,
             findings: Vec::new(),
             invalidation_reasons: Vec::new(),
             blockers,
@@ -149,9 +155,9 @@ impl ObservationFacts {
     pub(crate) fn eligibility_status(&self) -> &'static str {
         if !self.blockers.is_empty()
             || self.installation_status == "absent"
-            || self.readiness_status == "failed"
+            || matches!(self.readiness_status.as_str(), "failed" | "invalid")
             || self.authorization_status == "denied"
-            || self.freshness == "stale"
+            || matches!(self.freshness.as_str(), "stale" | "invalidated")
         {
             "blocked"
         } else if !self.unknowns.is_empty()
@@ -163,9 +169,9 @@ impl ObservationFacts {
             || self.freshness == "unknown"
         {
             "unknown"
-        } else if self.installation_status == "present"
-            && self.readiness_status == "passed"
-            && self.freshness == "current"
+        } else if matches!(self.installation_status.as_str(), "present" | "installed")
+            && matches!(self.readiness_status.as_str(), "passed" | "ready")
+            && matches!(self.freshness.as_str(), "current" | "fresh")
             && self.authorization_status == "allowed"
         {
             "eligible"
@@ -441,6 +447,10 @@ pub(super) fn reason(code: &str, field: &str, guidance: &str) -> ObservationReas
         guidance: guidance.to_owned(),
     }
 }
+
+#[cfg(test)]
+#[path = "observation_eligibility_regressions.rs"]
+mod eligibility_regressions;
 
 #[cfg(test)]
 mod tests {

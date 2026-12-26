@@ -1,7 +1,7 @@
 //! Stable bounded inventory pages and restart-bound opaque cursors.
 
 use super::observations::{ObservationSource, for_model_binding, for_runtime, observe};
-use super::{Catalog, DiscoveryError};
+use super::{Catalog, DiscoveryError, InspectionScope, Selection};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dissect3d_api::{InventoryPage, ModelSummary, RuntimeSummary, TaskSummary};
@@ -65,8 +65,8 @@ impl Catalog {
         self.list_observed(instance_id, query, &super::observations::PhaseTwoFacts)
     }
 
-    /// A page whose observations explain `facts`. The `loaded` filter matches
-    /// a model when any of its observations reports a loaded worker.
+    /// A loaded-only page exposes only the matching selections, even when
+    /// several variants share a model and task.
     pub(crate) fn list_observed(
         &self,
         instance_id: &str,
@@ -101,6 +101,7 @@ impl Catalog {
                     })
                     .map(|model| {
                         let mut observations = Vec::new();
+                        let active = facts.active_model(model);
                         for binding in &model.tasks {
                             let (scope, evidence, tested) =
                                 for_model_binding(self, model, binding, None)?;
@@ -110,6 +111,42 @@ impl Catalog {
                                 evidence,
                                 tested,
                             ));
+                            // The active realization may differ from the default
+                            // or be explicit when the default is ambiguous.
+                            let Some((runtime, variant)) = &active else {
+                                continue;
+                            };
+                            if !matches!(&scope, InspectionScope::Selection(s)
+                                if s.runtime_ref == *runtime && s.variant == *variant)
+                            {
+                                let selected = Selection {
+                                    support_ref: model.support_ref.clone(),
+                                    task: binding.task.clone(),
+                                    runtime_ref: Some(runtime.clone()),
+                                    variant: Some(variant.clone()),
+                                };
+                                let (scope, evidence, tested) = match for_model_binding(
+                                    self,
+                                    model,
+                                    binding,
+                                    Some(&selected),
+                                ) {
+                                    Ok(row) => row,
+                                    Err(DiscoveryError::NotFound) => continue,
+                                    Err(error) => return Err(error),
+                                };
+                                observations.push(observe(
+                                    &scope,
+                                    &facts.facts(&scope),
+                                    evidence,
+                                    tested,
+                                ));
+                            }
+                        }
+                        if loaded == Some(true) {
+                            observations.retain(|row| {
+                                row.loaded.as_ref().is_some_and(|v| v.status == "loaded")
+                            });
                         }
                         Ok(ModelSummary {
                             id: model.id.clone(),
