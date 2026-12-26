@@ -733,7 +733,20 @@ fn part_set_keeps_two_inputs_and_commits_eighteen_files_atomically() {
     use std::io::Read;
     let _serial = crate::publication::lock_validation_tests();
     let f = Fixture::new();
-    let job = accept(&f, "real-part-set").job_id;
+    // Exercise atomic publication independently of the shared fixture's 1.2 s deadline.
+    let mut submission = f.request(&f.capture());
+    submission.execution.timeout_ms = None;
+    let candidate = f.candidate(&submission);
+    let job = f
+        .store
+        .accept_execution_job(
+            f.auth.clone(),
+            IdempotencyKey::parse("real-part-set").unwrap(),
+            submission,
+            candidate,
+        )
+        .unwrap()
+        .job_id;
     let request = part_set_request(&f, &job, 17, false);
     let attempt = AttemptRef::from(&request.dispatch);
     let outcome = publish_blocking(&f.store, &f.root, request);

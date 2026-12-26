@@ -10,6 +10,7 @@ mod framing;
 mod inputs;
 mod jobs;
 mod operations;
+mod publication_recovery;
 mod results;
 mod storage;
 
@@ -34,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
@@ -59,6 +60,7 @@ pub struct HttpServer {
     recovery_state: Arc<crate::inputs::InputService>,
     job_recovery_state: Arc<crate::jobs::JobsService>,
     storage_lifecycle: Arc<crate::storage_lifecycle::StorageLifecycleService>,
+    publication_recovery: Option<publication_recovery::PublicationRecovery>,
     preparation: Arc<crate::preparation::PreparationService>,
     release_check: Arc<crate::release_check::ReleaseChecker>,
     #[cfg(test)]
@@ -446,6 +448,8 @@ impl HttpServer {
             store.clone(),
             diagnostic_root.clone(),
         ));
+        let publication_recovery =
+            publication_recovery::PublicationRecovery::new(store.clone(), diagnostic_root.clone());
         let release_check = crate::release_check::ReleaseChecker::new(
             diagnostic_root.clone(),
             crate::release_check::ReleaseCheckConfig::production(),
@@ -489,6 +493,7 @@ impl HttpServer {
             recovery_state,
             job_recovery_state,
             storage_lifecycle,
+            publication_recovery: Some(publication_recovery),
             preparation,
             release_check,
             #[cfg(test)]
@@ -560,20 +565,31 @@ impl HttpServer {
         mut shutdown: oneshot::Receiver<Instant>,
         ready: Option<oneshot::Sender<()>>,
     ) -> Result<(), HttpError> {
+        let mut recovery_tasks = JoinSet::new();
         let (recovery_stop, recovery_shutdown) = oneshot::channel();
-        let mut recovery_task = tokio::spawn(crate::inputs::recovery::run(
-            self.recovery_state.clone(),
-            recovery_shutdown,
-        ));
+        recovery_tasks.spawn(async move {
+            crate::inputs::recovery::run(self.recovery_state, recovery_shutdown).await;
+            Ok(())
+        });
         let (job_recovery_stop, job_recovery_shutdown) = oneshot::channel();
-        let mut job_recovery_task =
-            tokio::spawn(self.job_recovery_state.run_recovery(job_recovery_shutdown));
+        recovery_tasks.spawn(async move {
+            self.job_recovery_state
+                .run_recovery(job_recovery_shutdown)
+                .await;
+            Ok(())
+        });
         let (storage_recovery_stop, storage_recovery_shutdown) = oneshot::channel::<Instant>();
-        let mut storage_recovery_task = tokio::spawn(
-            self.storage_lifecycle
-                .clone()
-                .run_recovery(storage_recovery_shutdown),
-        );
+        let storage_lifecycle = self.storage_lifecycle.clone();
+        recovery_tasks.spawn(async move {
+            storage_lifecycle
+                .run_recovery(storage_recovery_shutdown)
+                .await;
+            Ok(())
+        });
+        let (publication_stop, publication_shutdown) = watch::channel(None);
+        if let Some(recovery) = self.publication_recovery {
+            recovery_tasks.spawn(recovery.run(publication_shutdown));
+        }
         let (release_stop, release_shutdown) = oneshot::channel::<()>();
         let release_task =
             tokio::spawn(self.release_check.clone().run_background(release_shutdown));
@@ -584,18 +600,17 @@ impl HttpServer {
         if let Some(ready) = ready {
             let _ = ready.send(());
         }
-        let drain_deadline = loop {
+        let (drain_deadline, mut result) = loop {
             while connections.try_join_next().is_some() {}
             let accepted = tokio::select! {
-                deadline = &mut shutdown => break deadline.unwrap_or_else(|_| Instant::now()),
-                _ = async {
-                    tokio::select! {
-                        _ = &mut recovery_task => {}
-                        _ = &mut job_recovery_task => {}
-                        _ = &mut storage_recovery_task => {}
-                    }
-                } => return Err(HttpError::Store),
-                accepted = self.listener.accept() => accepted.map_err(|_| HttpError::Accept)?,
+                deadline = &mut shutdown => {
+                    break (deadline.unwrap_or_else(|_| Instant::now()), Ok(()));
+                }
+                _ = recovery_tasks.join_next() => break (Instant::now(), Err(HttpError::Store)),
+                accepted = self.listener.accept() => match accepted {
+                    Ok(connection) => connection,
+                    Err(_) => break (Instant::now(), Err(HttpError::Accept)),
+                },
             };
             let (stream, peer) = accepted;
             let request_deadline = Instant::now() + request_timeout;
@@ -644,6 +659,7 @@ impl HttpServer {
         // share the shutdown deadline established by the Store.
         self.storage_lifecycle.begin_shutdown(drain_deadline);
         let _ = storage_recovery_stop.send(drain_deadline);
+        let _ = publication_stop.send(Some(drain_deadline));
         self.preparation.begin_shutdown(drain_deadline);
         let _ = release_stop.send(());
         let _ = tokio::time::timeout(Duration::from_millis(250), release_task).await;
@@ -661,24 +677,20 @@ impl HttpServer {
         while connections.join_next().await.is_some() {}
         let _ = recovery_stop.send(());
         let _ = job_recovery_stop.send(());
-        storage_recovery_task.await.map_err(|_| HttpError::Store)?;
-        job_recovery_task.await.map_err(|_| HttpError::Store)?;
-        recovery_task.await.map_err(|_| HttpError::Store)?;
+        while let Some(joined) = recovery_tasks.join_next().await {
+            result = result.and(joined.unwrap_or(Err(HttpError::Store)));
+        }
         // Hold the Store and its authority lease across active live and
         // recovery file work. A blocked native removal can outlive the
         // deadline; clean completion is then withheld by the coordinator's
         // post-return deadline check, but the root cannot be handed to a
         // successor until this wait observes quiescence.
         self.storage_lifecycle.wait_quiescent().await;
-        if Instant::now() >= drain_deadline {
-            return Ok(());
+        if Instant::now() < drain_deadline {
+            // The coordinator checks the shared deadline after this returns.
+            let _ = self.preparation.drain(drain_deadline).await;
         }
-        if !self.preparation.drain(drain_deadline).await {
-            // The drain's own deadline expired; the coordinator reports the
-            // shared unconfirmed outcome from the same monotonic instant.
-            return Ok(());
-        }
-        Ok(())
+        result
     }
 }
 

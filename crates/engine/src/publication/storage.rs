@@ -32,7 +32,7 @@ use crate::domain::publication_policy::{
     ARTIFACT_BYTES_PER_ATTEMPT_MAX, MANIFEST_BYTES_PER_ATTEMPT_MAX, PublicationLimitsMode,
 };
 use crate::store::results::{
-    FileRole, PublicationReservation, ReclaimBatch, ReservedFile, generated_name,
+    FileRole, PublicationReservation, ReclaimBatch, ReclaimKey, ReservedFile, generated_name,
 };
 use crate::store::results_commit::CommittedFile;
 use crate::store::results_reads::{RawResultRow, StoredResultFile};
@@ -57,6 +57,12 @@ pub(crate) trait ResultLedger {
     fn mark_prepared(&self, result_id: &str) -> Result<(), CoreError>;
     fn abandon(&self, result_id: &str) -> Result<(), CoreError>;
     fn claim_reclaim(&self) -> Result<ReclaimBatch, CoreError>;
+    fn claim_reclaim_after(&self, after: Option<ReclaimKey>) -> Result<ReclaimBatch, CoreError> {
+        if after.is_some() {
+            return Err(CoreError::Conflict);
+        }
+        self.claim_reclaim()
+    }
     fn confirm_reclaimed(&self, objects: Vec<String>) -> Result<u64, CoreError>;
     fn known_objects(&self, names: Vec<String>) -> Result<Vec<String>, CoreError>;
 }
@@ -74,6 +80,9 @@ impl<L: ResultLedger + ?Sized> ResultLedger for Arc<L> {
     }
     fn claim_reclaim(&self) -> Result<ReclaimBatch, CoreError> {
         (**self).claim_reclaim()
+    }
+    fn claim_reclaim_after(&self, after: Option<ReclaimKey>) -> Result<ReclaimBatch, CoreError> {
+        (**self).claim_reclaim_after(after)
     }
     fn confirm_reclaimed(&self, objects: Vec<String>) -> Result<u64, CoreError> {
         (**self).confirm_reclaimed(objects)
@@ -95,6 +104,9 @@ impl ResultLedger for crate::Store {
     }
     fn claim_reclaim(&self) -> Result<ReclaimBatch, CoreError> {
         self.claim_publication_reclaim()
+    }
+    fn claim_reclaim_after(&self, after: Option<ReclaimKey>) -> Result<ReclaimBatch, CoreError> {
+        self.claim_publication_reclaim_after(after)
     }
     fn confirm_reclaimed(&self, objects: Vec<String>) -> Result<u64, CoreError> {
         self.confirm_publication_reclaimed(objects)
@@ -577,45 +589,106 @@ fn prepare_file(
 pub(crate) struct ReclaimReport {
     pub(crate) deleted: usize,
     pub(crate) released_bytes: u64,
-    /// The Store handed out files this turn, so another turn may find more.
+    /// There are later files in this sweep.
     pub(crate) more: bool,
 }
 
-/// Durably delete one bounded batch of reclaimable files, then release the
-/// charge of allocations left with none. A failed deletion stops the turn;
-/// only names already durably removed are confirmed.
+#[derive(Default)]
+pub(crate) struct ReclaimCursor {
+    after: Option<ReclaimKey>,
+    failed: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn reclaim_turn(
     ledger: &impl ResultLedger,
     root: &OwnedRoot,
 ) -> Result<ReclaimReport, PublicationError> {
-    root.check_durable_mutation_support().map_err(storage)?;
-    let batch = ledger.claim_reclaim().map_err(from_store)?;
+    reclaim_turn_until(ledger, root, &mut ReclaimCursor::default(), || false)
+}
+
+/// Visit one bounded batch of reclaimable files and confirm those durably
+/// removed. A blocked file keeps its Store reference and cannot hold up later
+/// files. The cursor is local to the single maintenance owner, and restart
+/// starts a fresh sweep over the durable Store rows.
+pub(crate) fn reclaim_turn_until(
+    ledger: &impl ResultLedger,
+    root: &OwnedRoot,
+    cursor: &mut ReclaimCursor,
+    stop: impl Fn() -> bool,
+) -> Result<ReclaimReport, PublicationError> {
+    if stop() {
+        return Ok(ReclaimReport::default());
+    }
+    if let Err(error) = root.check_durable_mutation_support() {
+        crate::diagnostics::record_publication_reclaim_failure(root, "storage_unavailable");
+        return Err(storage(error));
+    }
+    if stop() {
+        return Ok(ReclaimReport::default());
+    }
+    let batch = match ledger.claim_reclaim_after(cursor.after.clone()) {
+        Ok(batch) => batch,
+        Err(error) => {
+            cursor.failed = true;
+            if !stop() {
+                crate::diagnostics::record_publication_reclaim_failure(root, "storage_unavailable");
+            }
+            return Err(from_store(error));
+        }
+    };
     let mut removed = Vec::with_capacity(batch.objects.len());
     let mut failure = None;
+    let mut stopped = false;
     for name in &batch.objects {
-        match remove_everywhere(root, name) {
-            Ok(()) => removed.push(name.clone()),
-            Err(error) => {
-                failure = Some(error);
+        match remove_everywhere(root, name, &stop) {
+            Ok(true) => removed.push(name.clone()),
+            Ok(false) => {
+                stopped = true;
                 break;
+            }
+            Err(error) => {
+                if failure.replace(error).is_none() {
+                    crate::diagnostics::record_publication_reclaim_failure(
+                        root,
+                        "reclamation_blocked",
+                    );
+                }
             }
         }
     }
     let deleted = removed.len();
     let released = if removed.is_empty() {
-        0
+        Ok(0)
     } else {
-        ledger.confirm_reclaimed(removed).map_err(from_store)?
+        ledger.confirm_reclaimed(removed).map_err(from_store)
     };
+    // The Store accepts confirmations during drain. A failure still leaves
+    // removed content charged and must remain visible across restart.
+    if released.is_err() {
+        crate::diagnostics::record_publication_reclaim_failure(root, "storage_unavailable");
+    }
+    if !stopped {
+        cursor.failed |= failure.is_some() || released.is_err();
+        cursor.after = batch.next;
+        // A clean tail batch says nothing about earlier blocked files. Keep
+        // the on-disk diagnostic through a whole successful sweep, including
+        // across restart and even when other charges have been released.
+        if cursor.after.is_none() && !stop() {
+            if !cursor.failed {
+                crate::diagnostics::clear_publication_reclaim_failure(root);
+            }
+            cursor.failed = false;
+        }
+    }
+    let released = released?;
     if let Some(error) = failure {
-        crate::diagnostics::record_publication_reclaim_failure(root, "reclamation_blocked");
         return Err(error);
     }
-    crate::diagnostics::clear_publication_reclaim_failure(root);
     Ok(ReclaimReport {
         deleted,
         released_bytes: batch.released_bytes.saturating_add(released),
-        more: !batch.objects.is_empty(),
+        more: cursor.after.is_some(),
     })
 }
 
@@ -866,17 +939,24 @@ pub(crate) fn check_result_availability_until(
     })
 }
 
-fn remove_everywhere(root: &OwnedRoot, name: &str) -> Result<(), PublicationError> {
+fn remove_everywhere(
+    root: &OwnedRoot,
+    name: &str,
+    stop: &impl Fn() -> bool,
+) -> Result<bool, PublicationError> {
     if !generated_name(name, "art_") && !generated_name(name, "pub_") {
         return Err(PublicationError::Storage);
     }
     for directory in [OBJECTS_DIR, STAGING_DIR] {
+        if stop() {
+            return Ok(false);
+        }
         match root.remove_durable(&under(directory, name)?) {
             Ok(()) | Err(PlatformError::NotFound) => {}
             Err(error) => return Err(storage(error)),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Position of a bounded sweep over the result directories.
@@ -899,14 +979,30 @@ pub(crate) struct AuditReport {
 /// entry (including links, folders and undecodable names) is moved to
 /// `results/quarantine` without being opened or deleted. A failed lookup is
 /// unknown, not absence: the turn stops and keeps everything.
+#[cfg(test)]
 pub(crate) fn audit_turn(
     ledger: &impl ResultLedger,
     root: &OwnedRoot,
     cursor: &mut AuditCursor,
 ) -> Result<AuditReport, PublicationError> {
+    audit_turn_until(ledger, root, cursor, || false)
+}
+
+pub(crate) fn audit_turn_until(
+    ledger: &impl ResultLedger,
+    root: &OwnedRoot,
+    cursor: &mut AuditCursor,
+    stop: impl Fn() -> bool,
+) -> Result<AuditReport, PublicationError> {
+    if stop() {
+        return Ok(AuditReport::default());
+    }
     root.check_durable_mutation_support().map_err(storage)?;
     let directories = [OBJECTS_DIR, STAGING_DIR];
     while let Some(directory) = directories.get(cursor.directory) {
+        if stop() {
+            return Ok(AuditReport::default());
+        }
         let relative = RelativePath::parse(*directory).map_err(storage)?;
         if cursor.scan.is_none() {
             match root.scan_owned_inputs(&relative) {
@@ -921,6 +1017,9 @@ pub(crate) fn audit_turn(
         let Some(scan) = cursor.scan.as_mut() else {
             return Err(PublicationError::Storage);
         };
+        if stop() {
+            return Ok(AuditReport::default());
+        }
         let batch = scan
             .next_batch(crate::domain::publication_policy::RECLAIM_ENTRIES_PER_TURN)
             .map_err(storage)?;
@@ -928,21 +1027,62 @@ pub(crate) fn audit_turn(
             .entries
             .iter()
             .filter_map(|entry| entry.as_str().rsplit('/').next())
-            .map(str::to_owned)
+            .map(|name| {
+                // A case-insensitive namespace can expose a referenced file
+                // under a different spelling. Keep it for integrity checks.
+                (name, name.to_ascii_lowercase())
+            })
             .collect::<Vec<_>>();
         let generated = names
             .iter()
-            .filter(|n| generated_name(n, "art_") || generated_name(n, "pub_"))
+            .map(|(_, lookup)| lookup)
+            .filter(|name| generated_name(name, "art_") || generated_name(name, "pub_"))
             .cloned()
             .collect::<Vec<_>>();
-        let known = ledger.known_objects(generated).map_err(from_store)?;
-        let mut quarantined = 0;
-        for name in names.iter().filter(|name| !known.contains(name)) {
-            quarantine(root, &relative, std::ffi::OsStr::new(name))?;
-            quarantined += 1;
+        if stop() {
+            return Ok(AuditReport::default());
         }
-        for name in &batch.rejected_names {
-            quarantine(root, &relative, name)?;
+        let known = ledger.known_objects(generated).map_err(from_store)?;
+        let checked = names.len() + batch.rejected_names.len();
+        let mut quarantined = 0;
+        let candidates = names
+            .iter()
+            .map(|(name, lookup)| (std::ffi::OsStr::new(name), Some((name, lookup))))
+            .chain(
+                batch
+                    .rejected_names
+                    .iter()
+                    .map(|name| (name.as_os_str(), None)),
+            );
+        for (entry, comparison) in candidates {
+            if stop() {
+                return Ok(AuditReport {
+                    checked,
+                    quarantined,
+                    exhausted: false,
+                });
+            }
+            if let Some((name, lookup)) = comparison
+                && known.contains(lookup)
+                && (*name == lookup.as_str()
+                    || !matches!(
+                        root.same_private_file(
+                            &under(directory, lookup)?,
+                            &under(directory, name)?
+                        ),
+                        Ok(false)
+                    ))
+            {
+                continue;
+            }
+            if stop() {
+                return Ok(AuditReport {
+                    checked,
+                    quarantined,
+                    exhausted: false,
+                });
+            }
+            quarantine(root, &relative, entry)?;
             quarantined += 1;
         }
         if batch.exhausted {
@@ -950,7 +1090,7 @@ pub(crate) fn audit_turn(
             cursor.directory += 1;
         }
         return Ok(AuditReport {
-            checked: names.len() + batch.rejected_names.len(),
+            checked,
             quarantined,
             exhausted: cursor.directory >= directories.len(),
         });
@@ -977,3 +1117,7 @@ fn quarantine(
 #[cfg(test)]
 #[path = "storage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "storage_reclaim_regressions.rs"]
+mod reclaim_regressions;

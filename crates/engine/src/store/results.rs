@@ -55,7 +55,12 @@ pub(crate) struct PublicationReservation {
 pub(crate) struct ReclaimBatch {
     pub(crate) objects: Vec<String>,
     pub(crate) released_bytes: u64,
+    /// Seek past the last file in this batch, even if its removal failed.
+    /// `None` means the end of this sweep.
+    pub(crate) next: Option<ReclaimKey>,
 }
+
+pub(crate) type ReclaimKey = (String, String);
 
 /// Store-wide publication usage for storage reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +78,10 @@ pub(crate) struct ResultUsage {
 pub(super) enum ResultCommand {
     Reserve(PublicationReservation, SyncSender<Result<(), CoreError>>),
     MarkPrepared(String, SyncSender<Result<(), CoreError>>),
-    ClaimReclaim(SyncSender<Result<ReclaimBatch, CoreError>>),
+    ClaimReclaim(
+        Option<ReclaimKey>,
+        SyncSender<Result<ReclaimBatch, CoreError>>,
+    ),
     Abandon(String, SyncSender<Result<(), CoreError>>),
     ConfirmReclaimed(Vec<String>, SyncSender<Result<u64, CoreError>>),
     KnownObjects(Vec<String>, SyncSender<Result<Vec<String>, CoreError>>),
@@ -101,8 +109,11 @@ pub(super) fn handle(connection: &mut Connection, command: ResultCommand, stoppi
         ResultCommand::Abandon(result_id, reply) => {
             let _ = reply.send(abandon(connection, &result_id));
         }
-        ResultCommand::ClaimReclaim(reply) => {
-            let _ = reply.send(claim_reclaim(connection));
+        ResultCommand::ClaimReclaim(after, reply) => {
+            let _ = reply.send(match after {
+                Some(after) => claim_reclaim_after(connection, Some(&after)),
+                None => claim_reclaim(connection),
+            });
         }
         ResultCommand::ConfirmReclaimed(objects, reply) => {
             let _ = reply.send(confirm_reclaimed(connection, &objects));
@@ -136,7 +147,13 @@ impl Store {
         self.request(|reply| Command::Results(ResultCommand::Abandon(result_id, reply)))
     }
     pub(crate) fn claim_publication_reclaim(&self) -> Result<ReclaimBatch, CoreError> {
-        self.request(|reply| Command::Results(ResultCommand::ClaimReclaim(reply)))
+        self.claim_publication_reclaim_after(None)
+    }
+    pub(crate) fn claim_publication_reclaim_after(
+        &self,
+        after: Option<ReclaimKey>,
+    ) -> Result<ReclaimBatch, CoreError> {
+        self.request(|reply| Command::Results(ResultCommand::ClaimReclaim(after, reply)))
     }
     pub(crate) fn confirm_publication_reclaimed(
         &self,
@@ -392,6 +409,13 @@ fn release_empty(tx: &Transaction<'_>) -> Result<u64, CoreError> {
 /// this session (its preparer may be inside a native write) is never taken.
 /// The move to `reclaiming` is permanent: that identity can no longer publish.
 pub(crate) fn claim_reclaim(connection: &mut Connection) -> Result<ReclaimBatch, CoreError> {
+    claim_reclaim_after(connection, None)
+}
+
+pub(crate) fn claim_reclaim_after(
+    connection: &mut Connection,
+    after: Option<&ReclaimKey>,
+) -> Result<ReclaimBatch, CoreError> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| CoreError::StoreUnavailable)?;
@@ -422,29 +446,50 @@ pub(crate) fn claim_reclaim(connection: &mut Connection) -> Result<ReclaimBatch,
     .map_err(|_| CoreError::StoreUnavailable)?;
     let released_bytes = release_empty(&tx)?;
     let mut objects = Vec::new();
+    let mut last = None;
+    let mut next = None;
     {
         let mut statement = tx
             .prepare(
-                "SELECT f.object_name, f.byte_length FROM result_files f
+                "SELECT f.result_id, f.object_name, f.byte_length FROM result_files f
                  JOIN publication_allocations a USING(result_id)
-                 WHERE a.state='reclaiming' ORDER BY f.result_id, f.object_name LIMIT ?1",
+                 WHERE a.state='reclaiming'
+                   AND (f.result_id, f.object_name) > (?1, ?2)
+                   AND NOT EXISTS (SELECT 1 FROM results r WHERE r.result_id=a.result_id)
+                 ORDER BY f.result_id, f.object_name LIMIT ?3",
             )
             .map_err(|_| CoreError::StoreUnavailable)?;
+        let (result_id, object_name) =
+            after.map_or(("", ""), |(id, name)| (id.as_str(), name.as_str()));
         let rows = statement
-            .query_map([RECLAIM_ENTRIES_PER_TURN as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
+            .query_map(
+                rusqlite::params![
+                    result_id,
+                    object_name,
+                    (RECLAIM_ENTRIES_PER_TURN + 1) as i64
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
             .map_err(|_| CoreError::StoreUnavailable)?;
         let mut bytes = 0_u64;
         for row in rows {
-            let (name, length) = row.map_err(|_| CoreError::StoreUnavailable)?;
-            // Bound each turn by entries and by bytes, but always progress.
-            if !objects.is_empty() && bytes >= RECLAIM_BYTES_PER_TURN {
+            // Read one extra row to distinguish a full batch from the end.
+            // Each eligible object can be visited even if it exceeds the byte target.
+            if objects.len() == RECLAIM_ENTRIES_PER_TURN || bytes >= RECLAIM_BYTES_PER_TURN {
+                next = last;
                 break;
             }
+            let (id, name, length) = row.map_err(|_| CoreError::StoreUnavailable)?;
             bytes = bytes
                 .checked_add(super::stored_policy::file_length(length, false)?)
                 .ok_or(CoreError::InvalidStore)?;
+            last = Some((id, name.clone()));
             objects.push(name);
         }
     }
@@ -452,6 +497,7 @@ pub(crate) fn claim_reclaim(connection: &mut Connection) -> Result<ReclaimBatch,
     Ok(ReclaimBatch {
         objects,
         released_bytes,
+        next,
     })
 }
 
@@ -461,6 +507,8 @@ pub(crate) fn confirm_reclaimed(
     connection: &mut Connection,
     objects: &[String],
 ) -> Result<u64, CoreError> {
+    #[cfg(test)]
+    reclaim_restart_regressions::before_confirmation(objects);
     if objects.len() > RECLAIM_ENTRIES_PER_TURN {
         return Err(CoreError::Conflict);
     }
@@ -480,6 +528,10 @@ pub(crate) fn confirm_reclaimed(
     tx.commit().map_err(|_| CoreError::StoreUnavailable)?;
     Ok(released)
 }
+
+#[cfg(test)]
+#[path = "reclaim_restart_regressions.rs"]
+mod reclaim_restart_regressions;
 
 /// The subset of `names` that some allocation references.
 pub(crate) fn known_objects(

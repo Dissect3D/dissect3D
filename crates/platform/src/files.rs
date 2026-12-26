@@ -340,6 +340,41 @@ impl OwnedRoot {
         }
     }
 
+    /// Compare two confined, no-follow private regular file handles. An
+    /// absent spelling cannot name the same file. Other lookup failures leave
+    /// the identity unknown.
+    pub fn same_private_file(
+        &self,
+        first: &RelativePath,
+        second: &RelativePath,
+    ) -> Result<bool, PlatformError> {
+        let first = match self.open_read_only(first) {
+            Ok(file) => file,
+            Err(PlatformError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let second = match self.open_read_only(second) {
+            Ok(file) => file,
+            Err(PlatformError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        {
+            let first = first.metadata().map_err(|_| PlatformError::Io)?;
+            let second = second.metadata().map_err(|_| PlatformError::Io)?;
+            Ok((first.dev(), first.ino()) == (second.dev(), second.ino()))
+        }
+        #[cfg(windows)]
+        {
+            Ok(crate::windows::file_identity(&first)? == crate::windows::file_identity(&second)?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (first, second);
+            Err(PlatformError::UnsupportedRoot)
+        }
+    }
+
     /// Read a bounded owned file through the held root.
     pub fn read_file(
         &self,
