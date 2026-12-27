@@ -288,7 +288,7 @@ fn private_published_record_and_free_space_limits_refuse_before_recording() {
         [],
     )
     .unwrap();
-    let required = 100 + 400 + 120 + STORAGE_FREE_RESERVE_BYTES;
+    let required = 100 + 400 + UPLOAD_METADATA_RESERVE_BYTES + 120 + STORAGE_FREE_RESERVE_BYTES;
     let mut low = request(1, &job, &attempt, 100, 20);
     low.available_space_bytes = required - 1;
     assert_eq!(

@@ -382,12 +382,7 @@ pub(super) fn observe_wall_time_at(
     Ok(observed)
 }
 
-pub(super) fn check_preparation_space(
-    connection: &Connection,
-    available: u64,
-    already_reserved: u64,
-    requested: u64,
-) -> Result<(), CoreError> {
+pub(super) fn reserved_upload_bytes(connection: &Connection) -> Result<u64, CoreError> {
     let (uploads, bytes): (i64, i64) = connection
         .query_row(
             "SELECT count(*), coalesce(sum(declared_length),0) FROM input_upload_reservations",
@@ -397,9 +392,20 @@ pub(super) fn check_preparation_space(
         .map_err(|_| CoreError::StoreUnavailable)?;
     let uploads = u64::try_from(uploads).map_err(|_| CoreError::InvalidStore)?;
     let bytes = u64::try_from(bytes).map_err(|_| CoreError::InvalidStore)?;
-    let fits = uploads
+    uploads
         .checked_mul(UPLOAD_METADATA_RESERVE_BYTES)
         .and_then(|size| size.checked_add(bytes))
+        .ok_or(CoreError::InvalidStore)
+}
+
+pub(super) fn check_preparation_space(
+    connection: &Connection,
+    available: u64,
+    already_reserved: u64,
+    requested: u64,
+) -> Result<(), CoreError> {
+    let fits = reserved_upload_bytes(connection)?
+        .checked_add(results::unwritten_bytes(connection)?)
         .and_then(|size| size.checked_add(STORAGE_FREE_RESERVE_BYTES))
         .and_then(|size| size.checked_add(already_reserved))
         .and_then(|size| size.checked_add(requested))
@@ -488,7 +494,8 @@ pub(super) fn reserve_upload(
     // probe alone cannot promise those same bytes to another reservation.
     let required_free = u64::try_from(reserved_bytes)
         .map_err(|_| CoreError::InvalidStore)?
-        .checked_add(declared_length)
+        .checked_add(results::unwritten_bytes(&transaction)?)
+        .and_then(|total| total.checked_add(declared_length))
         .and_then(|total| total.checked_add(reserved_metadata))
         .and_then(|total| total.checked_add(STORAGE_FREE_RESERVE_BYTES))
         .ok_or(CoreError::InvalidStore)?;

@@ -4,6 +4,9 @@ use super::retry_tests::{accept, db, dispatch};
 use super::*;
 use crate::store::results::{FileRole, PublicationReservation, ReservedFile, ResultUsage};
 
+#[path = "results_actor_tests/disk_reservations.rs"]
+mod disk_reservations;
+
 fn reservation(job: &JobId, attempt: &str) -> PublicationReservation {
     let file = |object_name: String, role, filename: &str, byte_length| ReservedFile {
         object_name,

@@ -258,6 +258,13 @@ pub(super) struct ActorConfig {
     pub(super) migrations: migrations::Plan,
 }
 
+// The actor serializes all three writers. Native free space alone cannot tell
+// us how much of a live acquisition or expansion has yet to be written.
+fn reserved_preparation_bytes(leases: &mut Vec<(u64, std::sync::Weak<()>)>) -> u64 {
+    leases.retain(|(_, lease)| lease.strong_count() != 0);
+    leases.iter().map(|(bytes, _)| *bytes).sum()
+}
+
 pub(super) fn actor(
     root: Arc<OwnedRoot>,
     // Keep the lease in this stack frame until after the SQLite connection has
@@ -335,7 +342,20 @@ pub(super) fn actor(
             Command::Execution(command) => {
                 live_attempts.handle(&mut connection, command, stopping, deadline.as_ref())
             }
-            Command::Results(command) => results::handle(&mut connection, command, stopping),
+            Command::Results(mut command) => {
+                if !stopping && let results::ResultCommand::Reserve(request, reply) = &mut command {
+                    let reserved = reserved_preparation_bytes(&mut preparation_space);
+                    let Ok(free) = root.available_space_bytes() else {
+                        let _ = reply.send(Err(CoreError::StoreUnavailable));
+                        continue;
+                    };
+                    request.available_space_bytes = request
+                        .available_space_bytes
+                        .min(free)
+                        .saturating_sub(reserved);
+                }
+                results::handle(&mut connection, command, stopping)
+            }
             Command::Allocation(command) => allocations::handle(
                 &mut connection,
                 command,
@@ -502,8 +522,7 @@ pub(super) fn actor(
                     if stopping {
                         return Err(CoreError::Busy);
                     }
-                    preparation_space.retain(|(_, lease)| lease.strong_count() != 0);
-                    let reserved = preparation_space.iter().map(|(bytes, _)| *bytes).sum();
+                    let reserved = reserved_preparation_bytes(&mut preparation_space);
                     let available = match sample {
                         Some(available) => available,
                         None => root
@@ -527,8 +546,7 @@ pub(super) fn actor(
                 let result = if stopping {
                     Err(CoreError::Busy)
                 } else {
-                    preparation_space.retain(|(_, lease)| lease.strong_count() != 0);
-                    let reserved: u64 = preparation_space.iter().map(|(bytes, _)| *bytes).sum();
+                    let reserved = reserved_preparation_bytes(&mut preparation_space);
                     root.available_space_bytes()
                         .map_err(|_| CoreError::StoreUnavailable)
                         .and_then(|current| {

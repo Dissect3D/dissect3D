@@ -227,11 +227,18 @@ fn validate(request: &PublicationReservation) -> Result<u64, CoreError> {
         .ok_or(CoreError::Conflict)
 }
 
-fn sum(tx: &Transaction<'_>, query: &str) -> Result<u64, CoreError> {
+fn sum(tx: &Connection, query: &str) -> Result<u64, CoreError> {
     let value: i64 = tx
         .query_row(query, [], |row| row.get(0))
         .map_err(|_| CoreError::StoreUnavailable)?;
     u64::try_from(value).map_err(|_| CoreError::InvalidStore)
+}
+
+pub(super) fn unwritten_bytes(db: &Connection) -> Result<u64, CoreError> {
+    sum(
+        db,
+        "SELECT coalesce(sum(reserved_bytes),0) FROM publication_allocations WHERE state='preparing'",
+    )
 }
 
 fn usage_in(tx: &Transaction<'_>) -> Result<ResultUsage, CoreError> {
@@ -247,11 +254,7 @@ fn usage_in(tx: &Transaction<'_>) -> Result<ResultUsage, CoreError> {
              JOIN publication_allocations a USING(result_id)
              WHERE a.state IN ('published','deleting')",
         )?,
-        unwritten_bytes: sum(
-            tx,
-            "SELECT coalesce(sum(reserved_bytes),0) FROM publication_allocations
-             WHERE state='preparing'",
-        )?,
+        unwritten_bytes: unwritten_bytes(tx)?,
         records: sum(tx, "SELECT count(*) FROM publication_allocations")?,
     })
 }
@@ -286,10 +289,7 @@ pub(crate) fn reserve(
         return Err(CoreError::Conflict);
     }
     let current = usage_in(&tx)?;
-    let uploads = sum(
-        &tx,
-        "SELECT coalesce(sum(declared_length),0) FROM input_upload_reservations",
-    )?;
+    let uploads = inputs::reserved_upload_bytes(&tx)?;
     let add = |a: u64, b: u64| a.checked_add(b).ok_or(CoreError::InvalidStore);
     let limits = request.limits_mode.limits();
     if add(current.private_bytes, charge)? > limits.private_bytes {
