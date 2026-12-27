@@ -6,6 +6,7 @@
 //! [`escape_terminal_field`]; progress is shown only when the engine reports
 //! it, and missing progress is never presented as a stall or failure.
 
+use super::is_terminal;
 use crate::output::{escape_terminal_field, write_stderr_line};
 use dissect3d_api::{
     CleanupStatus, ExecutionJobSnapshot, ExecutionJobState, ExecutionJobSummary, JobId,
@@ -18,6 +19,8 @@ pub(crate) enum ControlAnnouncement {
     ForegroundEscActive,
     /// Foreground `run` where interactive `Esc` detach is unavailable.
     ForegroundEscUnavailable,
+    /// Foreground `run` after its cancellation interrupt.
+    ForegroundCancelWait,
     /// `jobs watch` / `jobs wait`: Ctrl+C only stops observing.
     ObservationOnly,
 }
@@ -87,28 +90,40 @@ impl ObservationRenderer {
 
     /// The first-snapshot announcement with status fields and controls.
     pub(crate) fn readiness_line(&self, snapshot: &ExecutionJobSnapshot) -> String {
+        const FALLBACK: &str = "interactive Esc detach is unavailable (use `dissect3d run --detach` for non-blocking submission)";
         let summary = &snapshot.summary;
+        let job_id = escape_terminal_field(summary.job_id.as_str());
+        let fields = status_fields(summary, false);
+        if is_terminal(summary.state) {
+            return if self.controls == ControlAnnouncement::ForegroundEscUnavailable {
+                format!("job {job_id}: {fields}; {FALLBACK}")
+            } else {
+                format!("job {job_id}: {fields}")
+            };
+        }
         let verb = match self.controls {
             ControlAnnouncement::ObservationOnly => "observing",
             ControlAnnouncement::ForegroundEscActive
             | ControlAnnouncement::ForegroundEscUnavailable => "running",
+            ControlAnnouncement::ForegroundCancelWait => "observing",
         };
         let controls = match self.controls {
             ControlAnnouncement::ForegroundEscActive => {
                 "press Esc to detach (job continues under engine ownership) or Ctrl+C to request cancellation (press Ctrl+C again to stop waiting)"
             }
-            ControlAnnouncement::ForegroundEscUnavailable => {
-                "interactive Esc detach is unavailable (use `dissect3d run --detach` for non-blocking submission); press Ctrl+C to request cancellation (press Ctrl+C again to stop waiting)"
-            }
+            ControlAnnouncement::ForegroundEscUnavailable => FALLBACK,
+            ControlAnnouncement::ForegroundCancelWait => "press Ctrl+C again to stop waiting",
             ControlAnnouncement::ObservationOnly => {
                 "press Ctrl+C to stop observing (job keeps running)"
             }
         };
-        format!(
-            "{verb} job {} ({}); {controls}",
-            escape_terminal_field(summary.job_id.as_str()),
-            status_fields(summary, false)
-        )
+        let mut line = format!("{verb} job {job_id} ({fields}); {controls}");
+        if self.controls == ControlAnnouncement::ForegroundEscUnavailable {
+            line.push_str(
+                "; press Ctrl+C to request cancellation (press Ctrl+C again to stop waiting)",
+            );
+        }
+        line
     }
 
     /// Returns the line to print for `event`, or `None` when nothing changed.
@@ -151,18 +166,11 @@ impl ObservationRenderer {
             return None;
         }
         let blockers_cleared = !previous.blockers.is_empty() && summary.blockers.is_empty();
-        let mut line = format!(
+        Some(format!(
             "job {}: {}",
             escape_terminal_field(summary.job_id.as_str()),
             status_fields(summary, blockers_cleared)
-        );
-        if let Some(outcome) = &summary.outcome {
-            line.push_str(&format!(
-                " outcome={}",
-                escape_terminal_field(&outcome.code)
-            ));
-        }
-        Some(line)
+        ))
     }
 }
 
@@ -186,8 +194,26 @@ fn status_fields(summary: &ExecutionJobSummary, blockers_cleared: bool) -> Strin
     } else if blockers_cleared {
         fields.push_str(" blockers=none");
     }
+    if let Some(outcome) = &summary.outcome {
+        fields.push_str(&format!(
+            " outcome={}",
+            escape_terminal_field(&outcome.code)
+        ));
+    }
+    if summary.cleanup.status == CleanupStatus::Fault
+        || (is_terminal(summary.state) && summary.cleanup.status == CleanupStatus::Pending)
+    {
+        let job_id = escape_terminal_field(summary.job_id.as_str());
+        fields.push_str(&format!(
+            "; cleanup remains unconfirmed and may retain resources. Recheck with `dissect3d jobs show {job_id}`"
+        ));
+    }
     fields
 }
+
+#[cfg(test)]
+#[path = "control_regressions.rs"]
+mod control_regressions;
 
 /// Distinguishes model loading from inference so loading is never shown as
 /// execution progress.

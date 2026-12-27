@@ -120,7 +120,7 @@ fn cancel_wait_ignores_an_armed_escape_and_never_announces_detach() {
         assert!(!controls.can_esc_detach(boundary + Duration::from_millis(10)));
         assert_eq!(
             controls.announcement(),
-            ControlAnnouncement::ForegroundEscUnavailable
+            ControlAnnouncement::ForegroundCancelWait
         );
     });
 }

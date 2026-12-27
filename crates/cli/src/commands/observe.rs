@@ -385,12 +385,14 @@ impl PollSession {
                         ClientError::InvalidResponse,
                     ))
                 })?;
-            #[cfg(feature = "native-test-hooks")]
-            if self.last.is_none()
-                && let PollControls::Foreground(foreground) = controls
-            {
-                // Only this CLI's validated HTTPS read can publish the witness.
-                foreground.witness_observation_read(&self.job_id);
+            if self.last.is_none() {
+                // Signals and terminal closure can change the available controls
+                // while the first read is pending.
+                renderer = ObservationRenderer::new(controls.announcement());
+                #[cfg(feature = "native-test-hooks")]
+                if let PollControls::Foreground(foreground) = controls {
+                    foreground.witness_observation_read(&self.job_id);
+                }
             }
             if consecutive != 0 {
                 consecutive = 0;

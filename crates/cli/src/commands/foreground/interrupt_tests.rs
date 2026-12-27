@@ -69,11 +69,12 @@ fn accepted_first_interrupt_sends_cancel_once_and_second_exits_detached() {
 #[test]
 fn readiness_lines_describe_accurate_controls_in_every_mode() {
     use crate::commands::observe::renderer::{ControlAnnouncement, ObservationRenderer};
-    let snap: dissect3d_api::ExecutionJobSnapshot = dissect3d_api::decode_execution_json(
+    let mut snap: dissect3d_api::ExecutionJobSnapshot = dissect3d_api::decode_execution_json(
         include_bytes!("../../../../api/tests/fixtures/execution-snapshot.json"),
         262_144,
     )
     .unwrap();
+    snap.summary.state = dissect3d_api::ExecutionJobState::Running;
     let active =
         ObservationRenderer::new(ControlAnnouncement::ForegroundEscActive).readiness_line(&snap);
     assert!(active.contains("request cancellation"), "active={active}");

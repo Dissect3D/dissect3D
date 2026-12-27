@@ -42,6 +42,10 @@ impl InterruptStateMachine {
         matches!(self.phase, ForegroundPhase::Accepted(_))
     }
 
+    pub(crate) fn waiting_for_cancellation(&self) -> bool {
+        matches!(self.phase, ForegroundPhase::CancelRequested(_))
+    }
+
     pub(crate) fn on_accepted(&mut self, job_id: JobId) -> Option<InterruptAction> {
         match &self.phase {
             ForegroundPhase::InFlight {

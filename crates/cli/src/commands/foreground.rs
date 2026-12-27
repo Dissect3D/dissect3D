@@ -506,7 +506,9 @@ impl ForegroundControls {
     }
 
     pub(crate) fn announcement(&self) -> ControlAnnouncement {
-        if self.esc_guard.is_some()
+        if self.state.waiting_for_cancellation() {
+            ControlAnnouncement::ForegroundCancelWait
+        } else if self.esc_guard.is_some()
             && !self.esc.is_closed()
             && self.armed_at.is_some()
             && self.state.can_esc_detach()
