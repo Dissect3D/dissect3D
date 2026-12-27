@@ -8,6 +8,7 @@
 //! A prepared profile keeps `readiness: passed` while its required device is
 //! missing, unhealthy, short of memory or unobserved.
 use super::observations::{ObservationFacts, reason};
+use crate::domain::resources::vram_is_insufficient;
 use crate::execution::loaded::{LoadedProfile, LoadedWorkers};
 use crate::resources::DeviceDispatchState;
 
@@ -108,6 +109,7 @@ impl ExecutionHostFacts {
             facts,
             device.resources.device_state(&device.device_id, tracked),
             device.required_vram_bytes,
+            device.resources.policy().vram_headroom_bytes,
         );
     }
 
@@ -194,6 +196,7 @@ pub(crate) fn project_device(
     facts: &mut ObservationFacts,
     state: DeviceDispatchState,
     required_vram_bytes: Option<u64>,
+    headroom: u64,
 ) {
     match state {
         DeviceDispatchState::Unavailable => facts.blockers.push(reason(
@@ -209,19 +212,20 @@ pub(crate) fn project_device(
         DeviceDispatchState::Available {
             effective_free_bytes,
             ..
-        } => match required_vram_bytes.zip(effective_free_bytes) {
-            Some((required, free)) if free < required => facts.blockers.push(reason(
-                "insufficient_memory",
-                "hardware",
-                "free_device_memory",
-            )),
-            Some(_) => {}
-            None => {
+        } => {
+            if vram_is_insufficient(required_vram_bytes, effective_free_bytes, headroom) {
+                facts.blockers.push(reason(
+                    "insufficient_memory",
+                    "hardware",
+                    "free_device_memory",
+                ));
+            }
+            if required_vram_bytes.zip(effective_free_bytes).is_none() {
                 facts
                     .unknowns
-                    .push(reason("hardware_unknown", "hardware", "retry_device_probe"))
+                    .push(reason("hardware_unknown", "hardware", "retry_device_probe"));
             }
-        },
+        }
         DeviceDispatchState::ProbeFailed => {
             facts
                 .unknowns

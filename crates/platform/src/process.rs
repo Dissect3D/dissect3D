@@ -342,6 +342,8 @@ pub fn current_process_identity() -> Result<ProcessIdentity, PlatformError> {
     })
 }
 
+/// Workstation policy passed to the detached engine as a byte count.
+pub const VRAM_HEADROOM_ENV: &str = "DISSECT3D_VRAM_HEADROOM_BYTES";
 /// Absolute path of the explicitly selected offline preparation set.
 pub const OFFLINE_SET_ENV: &str = "DISSECT3D_OFFLINE_SET";
 
@@ -397,8 +399,10 @@ pub fn launch_engine_with_options(
 ) -> Result<ProcessIdentity, PlatformError> {
     let mut command = engine_command(binary, data_root)?;
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    if let Some(value) = std::env::var_os(OFFLINE_SET_ENV) {
-        command.env(OFFLINE_SET_ENV, value);
+    for name in [VRAM_HEADROOM_ENV, OFFLINE_SET_ENV] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
     if no_update_check {
         command.env("DISSECT3D_NO_UPDATE_CHECK", "1");

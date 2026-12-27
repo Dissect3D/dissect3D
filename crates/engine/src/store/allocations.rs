@@ -8,6 +8,7 @@ use super::launch_identity::{CleanupBasis, encode};
 use super::*;
 use crate::domain::resources::{
     DeviceSample, PhysicalDeviceId, SampledMemory, effective_free_bytes, memory_has_reclaimed,
+    vram_is_insufficient,
 };
 use dissect3d_api::MemoryModel;
 
@@ -396,6 +397,7 @@ pub(super) fn grant_job(
     attempt: &str,
     resources: &[String],
     evidence: Option<&DispatchEvidence>,
+    headroom: u64,
 ) -> Result<DispatchGrant, CoreError> {
     let Some(evidence) = evidence else {
         // Dispatch checks each mapped key at reservation time, including
@@ -407,9 +409,12 @@ pub(super) fn grant_job(
     };
     let mut keyed = keyed(&evidence.sample)?;
     keyed.tracked_bytes = evidence.required_bytes;
-    if let (Some((total, free)), Some(required)) = (keyed.baseline, evidence.required_bytes)
-        && effective_free_bytes(Some(total), Some(free), evidence.tracked_on_device)
-            .is_some_and(|available| available < required)
+    if let Some((total, free)) = keyed.baseline
+        && vram_is_insufficient(
+            evidence.required_bytes,
+            effective_free_bytes(Some(total), Some(free), evidence.tracked_on_device),
+            headroom,
+        )
     {
         return Err(CoreError::Conflict);
     }

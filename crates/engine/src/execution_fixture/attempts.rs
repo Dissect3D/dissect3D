@@ -16,7 +16,9 @@
 use super::packages::{HostLaunch, PythonProfile};
 use super::preparation::PreparedExecutionFixture;
 use super::{ADAPTER_ID, ADAPTER_REVISION, FEATURES, FixtureParameters, STAGES};
-use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
+use crate::domain::resources::{
+    DeviceGrant, SampledMemory, effective_free_bytes, vram_is_insufficient,
+};
 use crate::execution::attempt_files::{AttemptInput, prepare_attempt_files};
 use crate::execution::controller::{AttemptSource, BoundAttempt, PreparedAttempt};
 use crate::execution::launcher::PlatformLauncher;
@@ -110,10 +112,11 @@ impl DeviceGate {
                 free_bytes,
                 ..
             } if self.device_id.starts_with("cuda:") => {
-                if self.required_vram_bytes.is_some_and(|required| {
-                    effective_free_bytes(Some(*total_bytes), Some(*free_bytes), tracked_on_device)
-                        .is_some_and(|free| free < required)
-                }) {
+                if vram_is_insufficient(
+                    self.required_vram_bytes,
+                    effective_free_bytes(Some(*total_bytes), Some(*free_bytes), tracked_on_device),
+                    policy.vram_headroom_bytes,
+                ) {
                     return Eligibility::Blocked("insufficient_memory");
                 }
             }

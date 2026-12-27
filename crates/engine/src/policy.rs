@@ -26,6 +26,7 @@ impl AllocationPolicy {
 #[derive(Clone, Debug)]
 pub struct CorePolicy {
     pub(crate) allocations: AllocationPolicy,
+    pub(crate) vram_headroom_bytes: u64,
     pub(crate) queue_capacity: usize,
     pub(crate) busy_timeout_ms: u32,
     pub(crate) maximum_value_bytes: usize,
@@ -38,6 +39,7 @@ impl Default for CorePolicy {
     fn default() -> Self {
         Self {
             allocations: AllocationPolicy::from_capacity(NonZeroUsize::MIN.saturating_add(1)),
+            vram_headroom_bytes: 0,
             queue_capacity: 64,
             busy_timeout_ms: 2_000,
             maximum_value_bytes: 1_048_576,

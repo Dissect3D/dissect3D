@@ -17,7 +17,9 @@ use crate::domain::preparation::{
 use crate::domain::qualification_observation::{
     AdapterIdentity, CandidateIdentity, QualificationTarget,
 };
-use crate::domain::resources::{DeviceGrant, SampledMemory, effective_free_bytes};
+use crate::domain::resources::{
+    DeviceGrant, SampledMemory, effective_free_bytes, vram_is_insufficient,
+};
 use crate::preparation::{PreparationService, PreparedExecution};
 use crate::resources::{DeviceDispatchState, DeviceSelector, ResourceMonitor, SampleError};
 use crate::store::Store;
@@ -102,7 +104,12 @@ impl ProductionFacts {
             !(reason.code == "hardware_unknown"
                 && reason.guidance == "resource_checks_not_implemented")
         });
-        project_device(facts, state, required_bytes);
+        project_device(
+            facts,
+            state,
+            required_bytes,
+            self.resources.policy().vram_headroom_bytes,
+        );
     }
 }
 
@@ -403,9 +410,10 @@ impl AttemptSource for ProductionAttemptSource {
                 free_bytes,
                 ..
             } if device.starts_with("cuda:") => {
-                if insufficient_vram(
+                if vram_is_insufficient(
                     required_bytes,
                     effective_free_bytes(Some(*total_bytes), Some(*free_bytes), tracked_on_device),
+                    policy.vram_headroom_bytes,
                 ) {
                     return Eligibility::Blocked("insufficient_memory");
                 }
@@ -726,12 +734,6 @@ fn discrete_requirement(
     } else {
         None
     }
-}
-
-fn insufficient_vram(required: Option<u64>, available: Option<u64>) -> bool {
-    required
-        .zip(available)
-        .is_some_and(|(required, available)| available < required)
 }
 
 impl ProductionAttemptSource {

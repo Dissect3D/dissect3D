@@ -33,6 +33,7 @@ pub enum StartupError {
     Https,
     Discovery,
     Runtime,
+    ResourcePolicy,
     OfflineSet,
     ShutdownDeadline,
     #[cfg(feature = "test-support")]
@@ -50,6 +51,7 @@ impl StartupError {
             Self::Https => "https_unavailable",
             Self::Discovery => "discovery_unavailable",
             Self::Runtime => "runtime_unavailable",
+            Self::ResourcePolicy => "invalid_resource_policy",
             Self::OfflineSet => "invalid_offline_set",
             Self::ShutdownDeadline => "shutdown_unconfirmed",
             #[cfg(feature = "test-support")]
@@ -83,14 +85,23 @@ pub async fn run_engine(data_root: &Path) -> Result<(), StartupError> {
 /// executable must handle [`crate::INTERNAL_DEVICE_PROBE_FLAG`] by calling
 /// [`crate::run_internal_device_probe`] before anything else.
 pub async fn run_engine_with_native_probe(data_root: &Path) -> Result<(), StartupError> {
+    let headroom = match std::env::var(dissect3d_platform::VRAM_HEADROOM_ENV) {
+        Ok(value) => value.parse().map_err(|_| StartupError::ResourcePolicy)?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(std::env::VarError::NotUnicode(_)) => return Err(StartupError::ResourcePolicy),
+    };
     let offline_set = std::env::var_os(dissect3d_platform::OFFLINE_SET_ENV).map(PathBuf::from);
-    run_engine_with_deployment_and_set(data_root, None, native_probe_monitor(), offline_set).await
+    run_engine_with_deployment_and_set(data_root, None, native_probe_monitor(headroom), offline_set)
+        .await
 }
 
-fn native_probe_monitor() -> Arc<ResourceMonitor> {
+fn native_probe_monitor(vram_headroom_bytes: u64) -> Arc<ResourceMonitor> {
     Arc::new(ResourceMonitor::new(
         ProbeConfig::NativeSelfExec,
-        crate::domain::resources::ResourcePolicy::default(),
+        crate::domain::resources::ResourcePolicy {
+            vram_headroom_bytes,
+            ..Default::default()
+        },
     ))
 }
 
@@ -102,7 +113,7 @@ pub async fn run_discovery_test_engine(data_root: &Path) -> Result<(), StartupEr
     run_engine_with_catalog(
         data_root,
         std::future::ready(Ok(catalog)),
-        native_probe_monitor(),
+        native_probe_monitor(0),
         None,
     )
     .await
@@ -611,8 +622,12 @@ async fn run_engine_inner(
     #[cfg(windows)]
     let mut interrupt = tokio::signal::windows::ctrl_c().map_err(|_| StartupError::Runtime)?;
     let (shutdown_intent, mut shutdown_requested) = mpsc::unbounded_channel();
+    let policy = CorePolicy {
+        vram_headroom_bytes: resources.policy().vram_headroom_bytes,
+        ..CorePolicy::default()
+    };
     let store = Arc::new(
-        Store::open_with_shutdown(root, lease, &CorePolicy::default(), Some(shutdown_intent))
+        Store::open_with_shutdown(root, lease, &policy, Some(shutdown_intent))
             .map_err(|_| StartupError::Store)?,
     );
     // Store start interrupted old preparation rows in its session transaction.

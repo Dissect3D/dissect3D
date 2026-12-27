@@ -26,6 +26,7 @@ use crate::CoreError;
 use crate::domain::preparation::{
     DispatchReadiness, DispatchReadinessWitness, StoredReadinessScope,
 };
+use crate::domain::resources::vram_is_insufficient;
 use crate::execution::loaded::{DeviceUsage, LoadedWorkers};
 use crate::preparation::HostSource;
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
@@ -230,7 +231,12 @@ pub(crate) struct QueuedDevice {
 }
 
 impl QueuedDevice {
-    fn check(&self, state: &DeviceDispatchState, usage: DeviceUsage) -> Result<(), &'static str> {
+    fn check(
+        &self,
+        state: &DeviceDispatchState,
+        usage: DeviceUsage,
+        headroom: u64,
+    ) -> Result<(), &'static str> {
         if self.fixture && matches!(state, DeviceDispatchState::Unavailable) {
             return Err("device_unavailable");
         }
@@ -242,10 +248,7 @@ impl QueuedDevice {
                 effective_free_bytes,
                 ..
             } if (self.fixture && usage.unloading)
-                || self
-                    .required_bytes
-                    .zip(*effective_free_bytes)
-                    .is_some_and(|(required, available)| available < required) =>
+                || vram_is_insufficient(self.required_bytes, *effective_free_bytes, headroom) =>
             {
                 Err("insufficient_memory")
             }
@@ -267,7 +270,7 @@ impl QueuedDevice {
             .copied()
             .unwrap_or_default();
         let state = monitor.device_state(&self.device_id, usage.tracked_bytes);
-        match self.check(&state, usage) {
+        match self.check(&state, usage, monitor.policy().vram_headroom_bytes) {
             Ok(()) => Eligibility::Ready {
                 resources: vec![self.device_id.clone()],
             },
@@ -282,7 +285,7 @@ impl QueuedDevice {
     ) -> Result<(Option<String>, u64), &'static str> {
         let (state, physical, generation) =
             monitor.device_state_with_identity(&self.device_id, usage.tracked_bytes);
-        self.check(&state, usage)?;
+        self.check(&state, usage, monitor.policy().vram_headroom_bytes)?;
         if self.device_id.starts_with("mps:") {
             return Ok((Some(self.device_id.clone()), generation));
         }

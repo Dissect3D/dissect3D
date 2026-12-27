@@ -308,7 +308,7 @@ pub(super) fn actor(
     let job_limits = admission::AcceptanceLimits::default();
     let _ = ready.send(Ok(()));
     let mut stopping = false;
-    let mut live_attempts = execution::LiveAttempts::default();
+    let mut live_attempts = execution::LiveAttempts::with_vram_headroom(policy.vram_headroom_bytes);
     let mut shutdown_deadline: Option<Instant> = None;
     let mut active_uploads = inputs::ActiveUploads::new();
     let mut preparation_space = Vec::<(u64, std::sync::Weak<()>)>::new();

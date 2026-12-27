@@ -386,6 +386,11 @@ impl ResourceMonitor {
         self.state().initial_probe_pending
     }
 
+    pub(crate) fn needs_inventory_observation(&self) -> bool {
+        !matches!(self.config, ProbeConfig::Disabled)
+            && self.state().probe_status != ProbeStatus::Ok
+    }
+
     fn publish_initial_observation(
         &self,
         outcome: ProbeOutcome,

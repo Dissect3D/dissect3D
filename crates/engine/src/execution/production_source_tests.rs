@@ -74,9 +74,9 @@ fn prepared_profile_honors_discrete_requirements_and_python_310() {
     let declaration = dissect3d_api::decode_json(br#"{"resources":{"vram_bytes":8192}}"#).unwrap();
     assert_eq!(discrete_requirement(&declaration, "cuda:0"), Some(8192));
     assert_eq!(discrete_requirement(&declaration, "mps:0"), None);
-    assert!(insufficient_vram(Some(8192), Some(8191)));
-    assert!(!insufficient_vram(Some(8192), Some(8192)));
-    assert!(!insufficient_vram(None, Some(1)));
+    assert!(vram_is_insufficient(Some(8192), Some(8191), 0));
+    assert!(!vram_is_insufficient(Some(8192), Some(8192), 0));
+    assert!(!vram_is_insufficient(None, Some(1), 0));
     assert!(supports_host_python("3.10.12"));
     assert!(supports_host_python("3.11.9"));
     assert!(!supports_host_python("3.9.21"));

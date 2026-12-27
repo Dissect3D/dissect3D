@@ -91,6 +91,7 @@ fn retained_attempt_blocks_a_second_grant_even_after_release() {
                 required_bytes: None,
                 tracked_on_device: 0,
             }),
+            0,
         )
     };
     grant(0).expect("first");

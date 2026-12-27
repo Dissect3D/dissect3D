@@ -95,6 +95,7 @@ impl SampledMemory {
 /// Bounded probe, reclamation and recovery timing plus device concurrency.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResourcePolicy {
+    pub(crate) vram_headroom_bytes: u64,
     pub(crate) probe_timeout_ms: u64,
     pub(crate) reclamation_timeout_ms: u64,
     pub(crate) recovery_probe_cooldown_ms: u64,
@@ -105,6 +106,7 @@ pub(crate) struct ResourcePolicy {
 impl Default for ResourcePolicy {
     fn default() -> Self {
         Self {
+            vram_headroom_bytes: 0,
             probe_timeout_ms: 15_000,
             reclamation_timeout_ms: 5_000,
             recovery_probe_cooldown_ms: 1_000,
@@ -123,6 +125,19 @@ pub(crate) fn effective_free_bytes(
     tracked: u64,
 ) -> Option<u64> {
     Some(driver_free?.min(total?.saturating_sub(tracked)))
+}
+
+/// Known discrete memory must cover the workstation margin plus any declared
+/// workload estimate. Absence of an estimate still requires the margin.
+pub(crate) fn vram_is_insufficient(
+    required: Option<u64>,
+    effective_free: Option<u64>,
+    headroom: u64,
+) -> bool {
+    effective_free.is_some_and(|free| {
+        free.checked_sub(headroom)
+            .is_none_or(|available| available < required.unwrap_or(0))
+    })
 }
 
 /// Post-exit reclamation tolerance: `min(64 MiB, 5% of total)`.

@@ -198,6 +198,7 @@ pub(crate) fn record_startup_failure(root: &OwnedRoot, error: crate::StartupErro
         #[cfg(feature = "test-support")]
         crate::StartupError::Fixture(_) => (StartupPhase::Discovery, StartupCode::Discovery),
         crate::StartupError::Runtime
+        | crate::StartupError::ResourcePolicy
         | crate::StartupError::OfflineSet
         | crate::StartupError::ShutdownDeadline => (StartupPhase::Runtime, StartupCode::Runtime),
     };

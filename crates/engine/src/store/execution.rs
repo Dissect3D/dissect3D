@@ -106,6 +106,7 @@ pub(crate) struct DeviceReservationFacts {
 #[derive(Default)]
 pub(super) struct LiveAttempts {
     records: HashMap<String, DispatchRecord>,
+    vram_headroom_bytes: u64,
     /// Test-only stand-in for a slow success COMMIT: entered, then release.
     #[cfg(test)]
     hold_commit: Option<(SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
@@ -285,6 +286,13 @@ impl Store {
     }
 }
 impl LiveAttempts {
+    pub(super) fn with_vram_headroom(vram_headroom_bytes: u64) -> Self {
+        Self {
+            vram_headroom_bytes,
+            ..Self::default()
+        }
+    }
+
     /// Drop a finished attempt's live record; only confirmed cleanup calls this.
     pub(super) fn forget(&mut self, attempt_id: &str) {
         self.records.remove(attempt_id);
@@ -675,7 +683,13 @@ pub(super) fn dispatch_with(
         ],
     ))?;
     // Allocation checks see every held grant, independent of any projection.
-    let allocation = super::allocations::grant_job(&tx, &attempt, &request.resources, evidence)?;
+    let allocation = super::allocations::grant_job(
+        &tx,
+        &attempt,
+        &request.resources,
+        evidence,
+        live.vram_headroom_bytes,
+    )?;
     if let Some(crate::domain::preparation::StoredReadinessScope::V2(scope)) =
         witness.as_deref().map(|witness| &witness.scope)
     {

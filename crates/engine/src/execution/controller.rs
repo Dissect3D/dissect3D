@@ -842,13 +842,18 @@ fn recovery_cooldown(owned: &Owned) -> Option<Duration> {
         return None;
     }
     let unhealthy = resources.any_unhealthy();
+    let missing_managed_scope =
+        owned.preparation_host.is_some() && resources.needs_inventory_observation();
     let blocked = owned.blocked.lock().unwrap_or_else(|e| e.into_inner());
     let usage = owned.loaded.device_usage();
     let waiting =
         blocked.values().any(
             |blocker| match observe_blocker(blocker, Some(resources), &usage) {
                 Err("device_unhealthy") => unhealthy,
-                Err("insufficient_memory" | "hardware_unknown") => true,
+                Err("insufficient_memory" | "hardware_unknown" | "device_unavailable") => true,
+                // Managed admission requires a live physical scope. An absent
+                // inventory temporarily hides it even for a verified profile.
+                Err("not_prepared") => missing_managed_scope,
                 _ => false,
             },
         );
@@ -1177,3 +1182,7 @@ async fn run_attempt<S: ControllerStore, A: AttemptSource>(
 #[cfg(test)]
 #[path = "controller_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "inventory_recovery_regressions.rs"]
+mod inventory_recovery_regressions;

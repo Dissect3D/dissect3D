@@ -1412,3 +1412,6 @@ mod physical_launch_regressions;
 
 #[path = "physical_readiness_replay.rs"]
 mod physical_readiness_replay;
+
+#[path = "vram_headroom_regressions.rs"]
+mod vram_headroom_regressions;
