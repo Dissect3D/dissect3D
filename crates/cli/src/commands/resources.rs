@@ -7,7 +7,8 @@ use crate::connection::ControlLease;
 use crate::connection::resources::ResourceAuthorizationFailure;
 use dissect3d_api::{
     ClientError, ErrorCode, IdempotencyKey, MaintenanceOperationSnapshot,
-    MaintenanceOperationTarget, OperationState, RESOURCE_MANAGEMENT_GRANT,
+    MaintenanceOperationTarget, OperationState, RESOURCE_MANAGEMENT_CAPABILITY_VERSION,
+    RESOURCE_MANAGEMENT_GRANT, ResourceManagementCapability,
 };
 use std::time::{Duration, Instant};
 
@@ -116,12 +117,7 @@ pub(crate) fn unload_models(
         |client| {
             tokio_runtime().block_on(async {
             let info = client.info().await.map_err(unload_error)?;
-            if info.resource_management.is_none()
-                || !info
-                    .supported_operations
-                    .iter()
-                    .any(|op| op == RESOURCE_MANAGEMENT_GRANT)
-            {
+            if !supports_unload(info.resource_management.as_ref(), &info.supported_operations) {
                 return Err(failure(
                     "operation_unavailable",
                     "The selected engine does not offer models.unload",
@@ -171,6 +167,20 @@ pub(crate) fn unload_models(
         })
         },
     )
+}
+
+fn supports_unload(
+    capability: Option<&ResourceManagementCapability>,
+    supported: &[String],
+) -> bool {
+    capability.is_some_and(|capability| {
+        capability.contract_version == RESOURCE_MANAGEMENT_CAPABILITY_VERSION
+            && capability
+                .operations
+                .iter()
+                .any(|op| op == RESOURCE_MANAGEMENT_GRANT)
+            && supported.iter().any(|op| op == RESOURCE_MANAGEMENT_GRANT)
+    })
 }
 
 fn finished(snapshot: MaintenanceOperationSnapshot) -> Result<serde_json::Value, CommandError> {
@@ -369,6 +379,10 @@ fn failure(category: &'static str, message: &'static str, exit_code: i32) -> Com
         context: Some(Box::new(CommandErrorContext::default())),
     }
 }
+
+#[cfg(test)]
+#[path = "resource_capability_regressions.rs"]
+mod resource_capability_regressions;
 
 #[cfg(test)]
 mod tests {
