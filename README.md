@@ -58,6 +58,55 @@ qualification remain open.
 For an incompatible data root, follow the
 [development store recovery procedure](ARCHITECTURE.md#earlier-development-stores).
 
+## Offline preparation
+
+For a supported, pinned catalog profile, place all declared runtime and
+model files in one directory outside the managed root. Name each file by
+its 64-character lowercase SHA-256 digest, without an extension. Keep your
+originals. Set `DISSECT3D_OFFLINE_SET` to that directory's absolute path
+before starting the engine. Restart a running engine to change sources.
+
+Use `runtimes prepare` or `models prepare` with the matching catalog
+selection. Omit acquisition credentials. The engine verifies the local
+components against the catalog and refuses missing or changed files
+without fetching replacements. A local set cannot add a catalog entry
+or a custom driver. The default checkout ships an empty catalog.
+Unset the variable and restart to restore online acquisition.
+
+## Local maintenance
+
+Select an absolute private data directory with `dissect3d config set
+connection.data_root PATH` before starting the engine. Changing this setting
+selects another store. It does not move data or stop an existing engine.
+Keep the CLI and engine binaries together or configure `connection.engine_binary`.
+
+Stop the selected engine before previewing or applying maintenance.
+Omit `--yes` to see eligible logical bytes and blockers. Use the exact
+installed ID from discovery. Remove dependent models before their runtime.
+
+```sh
+dissect3d models remove MODEL_ID
+dissect3d models remove MODEL_ID --yes
+dissect3d runtimes remove RUNTIME_ID
+dissect3d runtimes remove RUNTIME_ID --yes
+dissect3d storage retention
+dissect3d storage retention --days 30
+dissect3d storage retention --days 30 --yes
+dissect3d storage retention --keep --yes
+```
+
+New stores retain job-bound captured inputs for 30 days from capture by
+default. Existing stores keep them until you opt in. Expiry waits for
+terminal jobs, confirmed cleanup and released pins. It can prevent linked
+retries and new submissions from reusing those copies. Receipts, results,
+original files and exports survive. See [storage lifecycle](docs/compatibility.md#storage-lifecycle)
+for recovery and compatibility details.
+
+To leave GPU memory for other applications, set
+`DISSECT3D_VRAM_HEADROOM_BYTES` to a nonnegative byte count before engine
+startup. The default is zero. This setting affects admission against observed
+free memory. It does not reserve memory in the driver.
+
 ## Getting started today
 
 For a walkthrough from source build to enrollment, discovery and shutdown,

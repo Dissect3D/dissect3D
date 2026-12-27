@@ -110,6 +110,33 @@ with code 16 and leaves the engine job outcome unchanged.
 
 ### Storage lifecycle
 
+[Local maintenance](../README.md#local-maintenance) uses the selected engine
+binary and owner-protected root. It adds no HTTP grants. The
+[Store removal handler](../crates/engine/src/store/preparation/removal.rs)
+checks dependencies under the exclusive lease and commits deactivation
+before reclaiming files. Preview reports logical file bytes, which may differ
+from the change in free space. Rerun the same confirmed removal after
+interruption. Historical records remain in Store v5. Prepare again to run
+the removed model. Unloading a worker does not remove files.
+
+The [retention policy](../crates/engine/src/store/retention.rs) uses
+`input-retention.json` version 1. A missing policy on an existing store
+preserves job-bound copies. Use `storage retention --keep --yes` to repair
+an invalid policy after stopping the engine. A setting of 1–3650 days
+applies to eligible existing copies as well as future ones. Changing to
+`--keep` cannot undo a committed deletion. Unbound captures retain their
+separate upload expiry. [Cleanup](../crates/engine/src/store/inputs.rs)
+retains tombstones for referenced inputs and resumes interrupted deletions.
+An existing receipt can still identify an accepted job after input expiry.
+
+[Offline preparation](../README.md#offline-preparation) selects the
+[local reader](../crates/engine/src/preparation/acquisition/local.rs)
+at engine startup. The trusted catalog still owns identity, allowed files
+and driver selection. The successful operation records `verified_local_set`
+without the source path. The managed installation stays independent of
+the external directory. A warm blob cache cannot replace a missing
+file in a requested set.
+
 The optional [storage lifecycle capability](../crates/api/src/storage_lifecycle.rs)
 advertises `sl-0.1` and supported deletion kinds. The
 [API client](../crates/api/src/client/storage_lifecycle.rs) checks both before

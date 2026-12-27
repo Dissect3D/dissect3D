@@ -130,6 +130,15 @@ The new root creates a new installation identity and CA. See the
 
 ## Dependency rules
 
+The [local maintenance CLI](crates/cli/src/commands/maintenance.rs) invokes
+the configured engine against the selected root. The engine obtains exclusive
+authority for mutations. [Removal](crates/engine/src/store/preparation/removal.rs)
+uses the Store actor without starting a serving session. The platform
+[reclaims](crates/platform/src/preparation_files/directories/reclaim.rs)
+only the selected realization trees and unshared blobs. The
+[input retention policy](crates/engine/src/store/retention.rs) feeds the
+existing bounded capture cleanup loop.
+
 These are the intended directions inside the engine. "A → B" means code in A
 may use items from B.
 
