@@ -25,6 +25,8 @@ class BundleTests(unittest.TestCase):
             host.mkdir()
             (source / "partcrafter_object").mkdir()
             (source / "partcrafter_object/__init__.py").write_bytes(b"")
+            for name in ("LICENSE", "LICENSE-TripoSG", "LICENSE-Apache-2.0", "NOTICE", "PROVENANCE.md"):
+                (source / "partcrafter_object" / name).write_bytes(name.encode())
             (source / "partcrafter_adapter.py").write_bytes(b"class Adapter: pass\r\n")
             for name in ("__init__.py", "__main__.py", "context.py", "gate.py", "host.py", "protocol.py"):
                 (host / name).write_bytes(name.encode())

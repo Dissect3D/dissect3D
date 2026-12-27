@@ -92,6 +92,8 @@
 # Please note that the use of this code is subject to the terms and conditions
 # of the Tencent Hunyuan Community License Agreement, including the Acceptable Use Policy.
 
+# Modified by Dissect3D for local object inference. See PROVENANCE.md.
+
 from typing import *
 
 import torch
@@ -252,13 +254,6 @@ class DiTBlock(nn.Module):
         # let chunk size default to None
         self._chunk_size = None
         self._chunk_dim = 0
-
-    def set_topk(self, topk):
-        self.flash_processor.topk = topk
-
-    def set_flash_processor(self, flash_processor):
-        self.flash_processor = flash_processor
-        self.attn2.processor = self.flash_processor
 
     # Copied from diffusers.models.attention.BasicTransformerBlock.set_chunk_feed_forward
     def set_chunk_feed_forward(self, chunk_size: Optional[int], dim: int = 0):

@@ -32,9 +32,9 @@
         "sha256": "b096950fcc68bb9452dcba4418a8927f2b7365005a3d512c3e49bf8f4f46f950"
       },
       {
-        "byte_length": 1091345,
+        "byte_length": 1098986,
         "filename": "partcrafter-overlay-win-amd64.zip",
-        "sha256": "a82f905b6b9130873b6455996ed5e0d969e43a17c18b3f02bdbf14f0837515c4"
+        "sha256": "cb0228b1d3fa31d5876de1930f11513700952b9e55bec9e0a16139e49c462d20"
       }
     ],
     "host_closure_sha256": "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2",
@@ -416,19 +416,6 @@
       "sha256": "cd25bcecc4974d09257ffcd1f098ee778f7834c3ad767fe5db785be9a4aa9cb2",
       "source_uri": "https://files.pythonhosted.org/packages/3f/6b/5610004206cf7f8e7ad91c5a85a8c71b2f2f8051a0c0c4d5916b76d6cbb2/numpy-1.26.4-cp311-cp311-win_amd64.whl",
       "version": "1.26.4"
-    },
-    {
-      "byte_length": 254152,
-      "filename": "omegaconf-2.4.0-py3-none-any.whl",
-      "license_id": "upstream-omegaconf",
-      "license_metadata": null,
-      "name": "omegaconf",
-      "provenance": "https://pypi.org/pypi/omegaconf/2.4.0/json",
-      "provider_id": "pypi",
-      "role": "wheel",
-      "sha256": "f141a664c777582405e3cc6e0545ecc79429e79f844995b1a6e71c35946a025c",
-      "source_uri": "https://files.pythonhosted.org/packages/4f/bd/0d9f8247b0819385213d09564eda5c52d3673313c2414d51f72883ec24cd/omegaconf-2.4.0-py3-none-any.whl",
-      "version": "2.4.0"
     },
     {
       "byte_length": 39488044,

@@ -51,3 +51,6 @@
 # Sealed worker releases hash the six Python sources byte for byte.
 /dissect3d_adapter_host/*.py text eol=lf
 /adapters/partcrafter/packaging/bytes_only/dissect3d_adapter_host/*.py text eol=lf
+
+# Keep the upstream license text, including its final blank line.
+/adapters/partcrafter/partcrafter_object/LICENSE-TripoSG whitespace=-blank-at-eof

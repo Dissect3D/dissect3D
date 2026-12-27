@@ -1,5 +1,7 @@
 """C-02 conditioning paths from the pinned PartCrafter object CLI."""
 
+# Modified by Dissect3D for local object inference. See PROVENANCE.md.
+
 from io import BytesIO
 
 

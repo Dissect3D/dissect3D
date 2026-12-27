@@ -120,11 +120,11 @@ macOS dependency closure and import checks remain separate evidence.
 
 | Decision | Evidence to carry forward |
 | --- | --- |
-| R1 | Preserve the Hunyuan agreement and territory conditions embedded in the PartCrafter transformer. Resolve downstream notice and distribution obligations. |
-| R2 | Keep the object model card and exact object revision. Resolve the terms inherited from TripoSG weights before distribution. |
-| R3 | Resolve the bundled DINOv2 encoder and image-processor terms at the pinned asset revision. |
-| R4 | The package locks original publisher sources for weights and prebuilt wheels. Record approval for any distribution of the maintainer wheel, app-local CRT overlay and other redistributed bytes. |
-| R5 | Review Diffusers and MIDI-3D source attribution and notices in the vendored inference path. Preserve upstream notices in distribution artifacts. |
+| Hunyuan terms | Preserve the Hunyuan agreement and territory conditions embedded in the PartCrafter transformer. Resolve downstream notice and distribution obligations. |
+| Weight terms | Keep the object model card and exact object revision. Resolve the terms inherited from TripoSG weights before distribution. |
+| Image encoder terms | Resolve the bundled DINOv2 encoder and image-processor terms at the pinned asset revision. |
+| Redistribution rights | The package locks original publisher sources for weights and prebuilt wheels. Record approval for any distribution of the maintainer wheel, app-local CRT overlay and other redistributed bytes. |
+| Component notices | Review Diffusers and MIDI-3D source attribution and notices in the vendored inference path. Preserve upstream notices in distribution artifacts. |
 
 [PartCrafter code](https://github.com/wgsxm/PartCrafter/tree/3d773bf02fad51c7ab31a5615573fec93b287b30) ·
 [Pinned model files](https://huggingface.co/wgsxm/PartCrafter/tree/69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f)

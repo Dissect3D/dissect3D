@@ -165,59 +165,54 @@ class AdapterTests(unittest.TestCase):
 
 
 class DecoderTests(unittest.TestCase):
-    def test_fixed_off_keeps_ordinary_processor_and_enabled_control_switches(self):
-        from partcrafter_object.models.attention_processor import (
-            FlashTripo2AttnProcessor2_0, TripoSGAttnProcessor2_0,
-        )
+    def test_fixed_off_keeps_ordinary_processor_at_decode(self):
+        from partcrafter_object.models.attention_processor import TripoSGAttnProcessor2_0
         from partcrafter_object.models.autoencoders.autoencoder_kl_triposg import TripoSGVAEModel
 
         self.assertTrue(PIPELINE.is_file(), "maintained pinned pipeline missing")
-        for enabled, expected in [(False, TripoSGAttnProcessor2_0),
-                                  (True, FlashTripo2AttnProcessor2_0)]:
-            with self.subTest(enabled=enabled):
-                processor_at_decode = []
-                vae = TripoSGVAEModel(
-                    width_encoder=32, width_decoder=32, num_attention_heads=2,
-                    num_layers_encoder=1, num_layers_decoder=1,
-                )
+        processor_at_decode = []
+        vae = TripoSGVAEModel(
+            width_encoder=32, width_decoder=32, num_attention_heads=2,
+            num_layers_encoder=1, num_layers_decoder=1,
+        )
 
-                def decode(*_args, **_kwargs):
-                    processor = vae.decoder.blocks[-1].attn2.processor
-                    return SimpleNamespace(sample=type(processor))
+        def decode(*_args, **_kwargs):
+            processor = vae.decoder.blocks[-1].attn2.processor
+            return SimpleNamespace(sample=type(processor))
 
-                vae.decode = decode
-                latents = MagicMock(shape=(1,))
-                latents.dtype = "dtype"
-                scheduler = Mock(order=1)
-                scheduler.step.return_value = (latents,)
-                pipeline = MagicMock(
-                    vae=vae,
-                    scheduler=scheduler,
-                    image_encoder_dinov2=Mock(dtype="dtype"),
-                    do_classifier_free_guidance=False,
-                    interrupt=False,
-                )
-                pipeline.encode_image.return_value = (SimpleNamespace(dtype="dtype"), object())
-                pipeline.prepare_latents.return_value = latents
-                pipeline.transformer.return_value = (Mock(),)
+        vae.decode = decode
+        latents = MagicMock(shape=(1,))
+        latents.dtype = "dtype"
+        scheduler = Mock(order=1)
+        scheduler.step.return_value = (latents,)
+        pipeline = MagicMock(
+            vae=vae,
+            scheduler=scheduler,
+            image_encoder_dinov2=Mock(dtype="dtype"),
+            do_classifier_free_guidance=False,
+            interrupt=False,
+        )
+        pipeline.encode_image.return_value = (SimpleNamespace(dtype="dtype"), object())
+        pipeline.prepare_latents.return_value = latents
+        pipeline.transformer.return_value = (Mock(),)
 
-                def geometry(decoder, *args, **kwargs):
-                    processor_at_decode.append(decoder(None))
-                    return Mock(), []
+        def geometry(decoder, *args, **kwargs):
+            processor_at_decode.append(decoder(None))
+            return Mock(), []
 
-                values = {
-                    "PIL": SimpleNamespace(Image=SimpleNamespace(Image=type("Image", (), {}))),
-                    "retrieve_timesteps": lambda *a: ([Mock()], 1),
-                    "hierarchical_extract_geometry": geometry,
-                    "trimesh": Mock(), "np": Mock(), "torch": Mock(),
-                    "PartCrafterPipelineOutput": SimpleNamespace,
-                }
-                call = pipeline_call(values)
-                steps = []
-                call(pipeline, [object()], use_flash_decoder=enabled,
-                     callback_on_step_end=lambda _p, i, _t, _k: steps.append(i) or {})
-                self.assertEqual(steps, [0])
-                self.assertEqual(processor_at_decode, [expected])
+        values = {
+            "PIL": SimpleNamespace(Image=SimpleNamespace(Image=type("Image", (), {}))),
+            "retrieve_timesteps": lambda *a: ([Mock()], 1),
+            "hierarchical_extract_geometry": geometry,
+            "trimesh": Mock(), "np": Mock(), "torch": Mock(),
+            "PartCrafterPipelineOutput": SimpleNamespace,
+        }
+        call = pipeline_call(values)
+        steps = []
+        call(pipeline, [object()], use_flash_decoder=False,
+             callback_on_step_end=lambda _p, i, _t, _k: steps.append(i) or {})
+        self.assertEqual(steps, [0])
+        self.assertEqual(processor_at_decode, [TripoSGAttnProcessor2_0])
 
 
 class ConditioningTests(unittest.TestCase):

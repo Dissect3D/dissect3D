@@ -1,3 +1,5 @@
+# Modified by Dissect3D for local object inference. See PROVENANCE.md.
+
 from typing import Callable, List, Tuple, Union
 
 import numpy as np

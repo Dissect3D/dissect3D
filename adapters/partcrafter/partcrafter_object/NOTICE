@@ -1,0 +1,20 @@
+PartCrafter object inference subset, modified by Dissect3D.
+See PROVENANCE.md for the pin and changes. Reviewed 2026-12-27.
+
+PartCrafter, Copyright (c) 2025 Yuchen Lin (LICENSE).
+TripoSG, Copyright (c) 2025 VAST-AI-Research and contributors
+(LICENSE-TripoSG, from commit a2fce33522cebc080247ad35ab811aeeedc19581).
+
+Hugging Face Diffusers v0.30.3 (LICENSE-Apache-2.0)
+Copyright 2024 HunyuanDiT Authors, Qixun Wang and The HuggingFace Team.
+Includes adaptations in transformer, attention, scheduler, pipeline
+and autoencoder code. See https://github.com/VAST-AI-Research/TripoSG/pull/77
+and https://github.com/huggingface/diffusers/tree/v0.30.3
+Attention also adapts VAST-AI-Research/MIDI-3D (LICENSE-Apache-2.0).
+https://github.com/VAST-AI-Research/MIDI-3D/blob/main/midi/models/attention_processor.py
+
+Distribution review remains open. TripoSG corrected the attribution of
+its own transformer. The pinned PartCrafter derivative retains the
+HunyuanDiT statement and agreement in models/transformers/partcrafter_transformer.py.
+This notice does not resolve the applicability of those terms or grant
+worldwide redistribution rights. Model weights have separate terms.

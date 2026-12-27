@@ -1,3 +1,5 @@
+# Modified by Dissect3D for local object inference. See PROVENANCE.md.
+
 import inspect
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -196,11 +198,13 @@ class PartCrafterPipeline(DiffusionPipeline, TransformerDiffusionMixin):
         dense_octree_depth: int = 8,
         hierarchical_octree_depth: int = 9,
         max_num_expanded_coords: int = 1e8,
-        flash_octree_depth: int = 9,
-        use_flash_decoder: bool = True,
+        use_flash_decoder: bool = False,
         return_dict: bool = True,
         before_decode: Optional[Callable[[int], None]] = None,
     ):
+        if use_flash_decoder:
+            raise ValueError("the PartCrafter object adapter supports only the ordinary decoder")
+
         # 1. Define call parameters
         self._guidance_scale = guidance_scale
         self._attention_kwargs = attention_kwargs
@@ -310,8 +314,6 @@ class PartCrafterPipeline(DiffusionPipeline, TransformerDiffusionMixin):
 
 
         # 7. decoder mesh
-        if use_flash_decoder:
-            self.vae.set_flash_decoder()
         output, meshes = [], []
         self.set_progress_bar_config(
             desc="Decoding",

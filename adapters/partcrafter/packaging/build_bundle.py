@@ -86,9 +86,8 @@ def write_overlay(output, source, host, crt, notices):
     backend = source / "partcrafter_object"
     members = {SITE_PACKAGES + file.relative_to(source).as_posix(): text_file(file)
                for file in backend.rglob("*.py")}
-    for file in ("LICENSE", "PROVENANCE.md"):
-        if (backend / file).is_file():
-            members[SITE_PACKAGES + "partcrafter_object/" + file] = text_file(backend / file)
+    for file in ("LICENSE", "LICENSE-TripoSG", "LICENSE-Apache-2.0", "NOTICE", "PROVENANCE.md"):
+        members[SITE_PACKAGES + "partcrafter_object/" + file] = text_file(backend / file)
     members.update({SITE_PACKAGES + "dissect3d_adapter_host/" + name: data
                     for name, data in host_members(host).items()})
     members.update(crt)
@@ -198,12 +197,12 @@ def assemble_catalog(output, catalog, runtime_lock, assets_lock, archive_dir, or
         {"id": "partcrafter-object-assets", "component_ids": [assets_lock["asset_id"]],
          "license": "PartCrafter repository model card (MIT)", "source": assets_lock["source"],
          "notices": [], "access_prerequisites": [], "distribution": "unknown",
-         "unresolved": ["R2 inherited weight terms", "R3 auxiliary encoder", "R4 redistribution"]},
+         "unresolved": ["Inherited weight terms", "Auxiliary encoder terms", "Redistribution rights"]},
         {"id": "partcrafter-object-code", "component_ids": [support["adapter"]["id"]],
          "license": "Upstream MIT with inherited component notices",
          "source": support["code"]["upstream_repository"], "notices": ["See the overlay provenance"],
          "access_prerequisites": [], "distribution": "unknown",
-         "unresolved": ["R1 Hunyuan terms and territory", "R5 inherited notices"]},
+         "unresolved": ["Hunyuan terms and territorial scope", "Inherited component notices"]},
     ]
 
     documents = []

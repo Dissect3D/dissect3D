@@ -4,8 +4,8 @@ The inference modules in this directory come from PartCrafter commit
 `3d773bf02fad51c7ab31a5615573fec93b287b30`, inspected 2026-12-17.
 The upstream ZIP had SHA-256
 `cbf17814a3c6a4077df90b31a8d21dcd2d2a6af86e3834337b9d052af2ff9052`.
-Python source uses LF and trims trailing whitespace. The upstream license and
-third-party notices in the retained source accompany this copy.
+Python source uses LF and trims trailing whitespace. The upstream license,
+third-party notices in the retained source, and NOTICE accompany this copy.
 [PartCrafter source at the pinned revision](https://github.com/wgsxm/PartCrafter/tree/3d773bf02fad51c7ab31a5615573fec93b287b30)
 
 | Change | Upstream preimage and local behavior |
@@ -18,7 +18,7 @@ third-party notices in the retained source accompany this copy.
 | M6 | The pipeline's decoder swallows all exceptions and the object CLI supplies dummy geometry. The adapter reports indexed failed slots, preserves typed infrastructure failures and exits cooperatively at step and decode boundaries. Its step callback keeps the live latents path and removes lookups of undefined scene embeddings. |
 | M7 | `src/models/autoencoders/autoencoder_kl_triposg.py` imports `torch_cluster.fps` at module scope. The maintained copy imports it only in the encoder. |
 | M8 | Upstream `scripts/inference_partcrafter.py:105` transfers the pipeline with an explicit dtype (inspected 2026-12-24). After loading FP16 weights, the adapter also converts the VAE's floating buffers to FP16 before device transfer. This keeps the nonpersistent frequencies in `src/models/embeddings.py` at the same precision as the decoder query projection. |
-| C-03 | At `src/pipelines/pipeline_partcrafter.py:319`, the upstream preimage calls `self.vae.set_flash_decoder()` unconditionally. The maintained copy guards that call. A fresh FP16 decoder retains its ordinary last-block processor across fixed-off calls. |
+| Flash decoder | At `src/pipelines/pipeline_partcrafter.py:319`, the upstream preimage calls `self.vae.set_flash_decoder()` unconditionally. The adapter removes the optional FlashVDM processor from `src/models/attention_processor.py` and its setters from the VAE and transformer. The adapter still passes `False` explicitly. The pipeline defaults to the ordinary decoder and rejects `True` before encoding or denoising. The ordinary last-block processor and its attention calculations remain as pinned upstream. |
 
 The remaining module edits restrict imports to this package or to the
 dependencies used by the object inference path. The original Hunyuan
