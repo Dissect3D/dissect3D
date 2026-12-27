@@ -565,6 +565,12 @@ pub(crate) enum AuthCommand {
     },
     /// Read this profile's authentication status.
     Status,
+    /// Export the bearer secret of the enrolled DISSECT3D_CONFIG_FILE profile to a trusted app.
+    Connection {
+        /// Confirm that the calling application exclusively owns the receiving pipe.
+        #[arg(long, required = true)]
+        pipe: bool,
+    },
     /// Confirm the selected installation's first trust pin for this profile.
     VerifyTrust {
         /// Approve saving the trust pin verified through native local discovery.

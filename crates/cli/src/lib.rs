@@ -293,14 +293,26 @@ pub fn run() -> i32 {
                 args::AuthCommand::Setup { .. } => "auth setup",
                 args::AuthCommand::Authorize { .. } => "auth authorize",
                 args::AuthCommand::Status => "auth status",
+                args::AuthCommand::Connection { .. } => "auth connection",
                 args::AuthCommand::VerifyTrust { .. } => "auth verify-trust",
                 args::AuthCommand::Revoke => "auth revoke",
             };
-            run_connected_command(
-                name,
-                commands::auth(command, &config, &config_path, client_limits),
-                json_output,
-            )
+            let handoff = matches!(command, args::AuthCommand::Connection { .. });
+            let result = if handoff && !explicitly_selected {
+                Err(commands::CommandError {
+                    category: "usage_error",
+                    message: "Set DISSECT3D_CONFIG_FILE to an enrolled application profile",
+                    exit_code: 2,
+                    context: None,
+                })
+            } else {
+                commands::auth(command, &config, &config_path, client_limits)
+            };
+            if handoff && result.is_ok() {
+                0
+            } else {
+                run_connected_command(name, result, json_output)
+            }
         }
         Some(Command::Models {
             command: ModelsCommand::Prepare(args),

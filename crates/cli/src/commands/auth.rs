@@ -3,6 +3,7 @@
 use super::*;
 use crate::connection::ControlLease;
 use crate::connection::preparation::ScopeAuthorizationFailure;
+use std::io::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EnrollmentAccess {
@@ -257,4 +258,42 @@ pub(super) fn hex(bytes: &[u8]) -> String {
         encoded.push(DIGITS[(byte & 15) as usize] as char);
     }
     encoded
+}
+
+pub(super) fn write_connection_handoff(
+    discovery: &dissect3d_api::DiscoveryRecord,
+    credential: &crate::connection::AccessCredential,
+) -> Result<(), super::CommandError> {
+    #[derive(serde::Serialize)]
+    struct ConnectionHandoff<'a> {
+        connection_version: &'static str,
+        base_url: &'a str,
+        installation_id: &'a dissect3d_api::InstallationId,
+        instance_id: &'a dissect3d_api::InstanceId,
+        client_id: &'a dissect3d_api::ClientId,
+        trust_anchor_der: &'a [u8],
+        trust_anchor_sha256: &'a [u8],
+        secret_hex: &'a str,
+    }
+
+    let handoff = ConnectionHandoff {
+        connection_version: "1.0",
+        base_url: &discovery.base_url,
+        installation_id: &credential.installation_id,
+        instance_id: &credential.instance_id,
+        client_id: &credential.client_id,
+        trust_anchor_der: &discovery.trust_anchor_der,
+        trust_anchor_sha256: &discovery.trust_anchor_sha256,
+        secret_hex: &credential.secret_hex,
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &handoff)
+        .and_then(|()| stdout.write_all(b"\n").map_err(serde_json::Error::io))
+        .and_then(|()| stdout.flush().map_err(serde_json::Error::io))
+        .map_err(|_| super::CommandError {
+            category: "output_error",
+            message: "Could not write connection material to the private pipe",
+            exit_code: 6,
+            context: None,
+        })
 }

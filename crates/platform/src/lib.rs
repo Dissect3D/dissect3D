@@ -22,6 +22,7 @@ mod probe;
 mod process;
 mod root;
 pub mod secret_file;
+mod stdout_pipe;
 #[cfg(test)]
 mod survivor_tests;
 #[cfg(windows)]
@@ -61,6 +62,7 @@ pub use process::{
     run_engine_maintenance, wait_for_process_exit,
 };
 pub use root::{OwnedRoot, PlatformError, RootPurpose};
+pub use stdout_pipe::stdout_is_pipe;
 pub use worker::{
     CleanupConfirmed, CleanupFault, GUARDIAN_VERDICT_ENV, MAX_WORKER_INPUTS, START_GATE_OPEN,
     StartGateOpened, SurvivorsAbsent, WORKER_CONTROL_ENV, WORKER_GATE_ENV, WORKER_INPUTS_ENV,

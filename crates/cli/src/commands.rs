@@ -266,6 +266,14 @@ pub(crate) fn auth(
     config_path: &Path,
     client_limits: ClientLimits,
 ) -> Result<serde_json::Value, CommandError> {
+    if matches!(&command, AuthCommand::Connection { .. }) && !dissect3d_platform::stdout_is_pipe() {
+        return Err(CommandError {
+            category: "usage_error",
+            message: "Connection material requires an application-owned stdout pipe",
+            exit_code: 2,
+            context: None,
+        });
+    }
     if matches!(&command, AuthCommand::VerifyTrust { yes: false }) {
         return Err(CommandError {
             category: "usage_error",
@@ -294,6 +302,7 @@ pub(crate) fn auth(
         AuthCommand::Setup { .. }
         | AuthCommand::Authorize { .. }
         | AuthCommand::Revoke
+        | AuthCommand::Connection { .. }
         | AuthCommand::VerifyTrust { .. } => unconfigured(),
     })?;
     let profile = Profile::open(config_path).map_err(CommandError::connection)?;
@@ -478,6 +487,14 @@ pub(crate) fn auth(
                 .block_on(client.auth_status())
                 .map_err(api_error)?;
             serde_json::to_value(status).map_err(|_| invalid_error())
+        }
+        AuthCommand::Connection { .. } => {
+            let credential = profile
+                .selected_credential(&profile_control, config, &engine)
+                .map_err(CommandError::connection)?;
+            drop(profile_control);
+            write_connection_handoff(&engine.discovery, &credential)?;
+            Ok(serde_json::Value::Null)
         }
         AuthCommand::Revoke => {
             if config
