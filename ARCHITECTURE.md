@@ -188,6 +188,12 @@ http ──▶ services (submission, inputs, jobs, execution, publication, prepa
 
 ## Python packages and adapter packages
 
+[dissect3d_client](dissect3d_client/__init__.py) uses the CLI for native
+discovery and application-profile credential handoff. It calls the public HTTPS API
+directly. Its [tests](dissect3d_client/tests/) run without model weights.
+The [adapter packaging tests](adapters/partcrafter/packaging/tests/)
+inspect wheel and overlay contents without installing a runtime.
+
 The shared adapter host, CPU reference packages and conformance kit live
 outside the Rust workspace. Managed launches use the shared host when the
 selection has a verified installation and an executable catalog entry.

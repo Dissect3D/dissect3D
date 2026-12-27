@@ -11,6 +11,12 @@ captured inputs and result files on disk.
 
 ## Current capabilities
 
+- Use the [Python client](docs/independent-clients.md) to connect with an enrolled
+  profile, call the local HTTPS API, recover submissions and download
+  verified artifacts. It uses the standard library and the local CLI.
+- [Export and reopen a whole mesh](docs/portable-mesh.md) with the
+  controlled GLB copy task. Its position-only profile demonstrates
+  verified recapture for a second job.
 - Start, inspect and stop the engine, and enroll and revoke CLI access.
 - Discover declared models, runtimes and tasks, and explicitly prepare and
   verify declared profiles. A source build ships without a catalog pin.
@@ -135,7 +141,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows.ps1
 
 The runners check the protected inputs, format, build, run strict Clippy,
 and test the default, engine `test-support` and platform `native-test-hooks`
-graphs. They also run the Python adapter-host, conformance and verifier suites.
+graphs. They also run the Python adapter-host, conformance, client,
+adapter packaging and verifier suites.
 They fail on missing or empty suites and check for leftover files and processes.
 A surviving worker fixture whose ownership is uncertain fails the cleanup check.
 For isolated verification, use an absolute `CARGO_TARGET_DIR`
@@ -164,3 +171,10 @@ unverified cases in your change.
 Dissect3D's code and documentation use the [MIT license](LICENSE).
 Third-party code, model weights and runtime components retain their own
 licenses and access terms.
+
+The [PartCrafter backend](adapters/partcrafter/partcrafter_object/NOTICE)
+contains third-party Python code. Its worldwide redistribution review is
+open, including for source archives. The evaluation wheel contains the
+adapter entry point. The Windows overlay carries the backend and notices.
+The [weights](adapters/partcrafter/packaging/assets-lock.json) are obtained
+separately. Review the publisher's terms before obtaining or using them.

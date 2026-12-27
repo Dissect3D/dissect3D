@@ -6,8 +6,10 @@ catalog](compatibility.md#local-catalog-selection). See the [README](../README.m
 for capabilities and tested hosts.
 
 - **Get started:** [Build, enroll and discover](getting-started.md).
+- **Build an integration:** [Python and direct API access](independent-clients.md).
 - **Operate the local service:** use the walkthrough for startup and shutdown;
   run `dissect3d engine --help` and `dissect3d auth --help` for commands.
+- **Work with portable assets:** [export, reopen and recapture a controlled GLB](portable-mesh.md).
 - **Troubleshoot:** see the walkthrough's [errors and recovery](getting-started.md#errors-and-recovery)
   and the [development store recovery procedure](../ARCHITECTURE.md#earlier-development-stores).
 - **CLI and API reference:** use `dissect3d --help` and command-specific

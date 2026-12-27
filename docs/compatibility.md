@@ -48,6 +48,22 @@ A temporarily missing device can block execution while a check remains fresh.
 A confirmed hardware replacement invalidates the check. During unconfirmed
 cleanup, the loaded status is `unknown` and the allocation remains held.
 
+### Application connections
+
+The [Python client](../dissect3d_client/__init__.py) starts the selected
+CLI with `auth connection --pipe` and captures its stdout privately.
+This [version 1.0 handoff](../crates/cli/src/commands/auth.rs) carries
+the selected profile's **reusable bearer secret**. Set `DISSECT3D_CONFIG_FILE`
+explicitly to a trusted application profile. If it references a credential
+file, the recipient inherits that credential's full grants, including
+`engine.shutdown`. Never run it in an interactive
+pipeline, log its output or forward it to another process. The
+[pipe check](../crates/platform/src/stdout_pipe.rs) detects ordinary files
+and terminals. It cannot authenticate the reader of a pipe.
+Reconnection can select another engine instance under the same installation,
+trust anchor and client identity. A changed identity requires a new connection.
+Older CLIs without this command need an upgrade for this Python client.
+
 ### Owner access and recovery
 
 New enrollment pins the installation and trust anchor in the
@@ -87,6 +103,24 @@ On upgrade, the Store retires per-job grants from development builds in the
 startup transaction. They never confer owner-wide access. Older engines may refuse to
 open a Store containing newer authorization policies, even after credential
 revocation. Keep a compatible engine for that Store.
+
+### Whole-mesh results
+
+The controlled `dissect3d.mesh.glb-copy` task uses the existing manifest
+version with the required feature `result_publication.whole-mesh-1.0`.
+Clients must [recognize the feature](../crates/api/src/results/part_set.rs)
+before interpreting the manifest. Older readers can reject it. The
+[validator](../crates/engine/src/domain/media/glb.rs) accepts a narrow
+GLB 2.0 subset up to 1 MiB, with one embedded position-only triangle
+list, no indices, transforms, textures or external references. Bytes and
+topology are preserved. The glTF coordinate convention does not establish
+the object's physical size.
+
+For sequential reuse, keep the original manifest, verify the export,
+and upload it as a new input to a compatible task. Compare the new input
+length and SHA-256 with the original artifact. Retain both manifests to
+document the relationship. Matching bytes alone cannot identify a unique
+parent job. This path grants no additional access and pins no prior result.
 
 ### Artifact downloads
 
