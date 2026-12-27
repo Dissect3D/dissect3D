@@ -814,3 +814,4 @@ include!("support/schema_regressions.rs");
 include!("support/selection_regressions.rs");
 include!("support/numeric_regressions.rs");
 include!("support/variant_observation_regressions.rs");
+include!("support/task_availability_regressions.rs");

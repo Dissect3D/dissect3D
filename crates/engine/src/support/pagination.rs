@@ -1,7 +1,7 @@
 //! Stable bounded inventory pages and restart-bound opaque cursors.
 
-use super::observations::{ObservationSource, for_model_binding, for_runtime, observe};
-use super::{Catalog, DiscoveryError, InspectionScope, Selection};
+use super::observations::{ObservationSource, append_binding_observations, for_runtime, observe};
+use super::{Catalog, DiscoveryError};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dissect3d_api::{InventoryPage, ModelSummary, RuntimeSummary, TaskSummary};
@@ -103,45 +103,14 @@ impl Catalog {
                         let mut observations = Vec::new();
                         let active = facts.active_model(model);
                         for binding in &model.tasks {
-                            let (scope, evidence, tested) =
-                                for_model_binding(self, model, binding, None)?;
-                            observations.push(observe(
-                                &scope,
-                                &facts.facts(&scope),
-                                evidence,
-                                tested,
-                            ));
-                            // The active realization may differ from the default
-                            // or be explicit when the default is ambiguous.
-                            let Some((runtime, variant)) = &active else {
-                                continue;
-                            };
-                            if !matches!(&scope, InspectionScope::Selection(s)
-                                if s.runtime_ref == *runtime && s.variant == *variant)
-                            {
-                                let selected = Selection {
-                                    support_ref: model.support_ref.clone(),
-                                    task: binding.task.clone(),
-                                    runtime_ref: Some(runtime.clone()),
-                                    variant: Some(variant.clone()),
-                                };
-                                let (scope, evidence, tested) = match for_model_binding(
-                                    self,
-                                    model,
-                                    binding,
-                                    Some(&selected),
-                                ) {
-                                    Ok(row) => row,
-                                    Err(DiscoveryError::NotFound) => continue,
-                                    Err(error) => return Err(error),
-                                };
-                                observations.push(observe(
-                                    &scope,
-                                    &facts.facts(&scope),
-                                    evidence,
-                                    tested,
-                                ));
-                            }
+                            append_binding_observations(
+                                &mut observations,
+                                self,
+                                model,
+                                binding,
+                                facts,
+                                active.as_ref(),
+                            )?;
                         }
                         if loaded == Some(true) {
                             observations.retain(|row| {
@@ -236,15 +205,22 @@ impl Catalog {
                             .models
                             .get(&task.support_ref)
                             .ok_or(DiscoveryError::NotFound)?;
-                        let (scope, evidence, tested) = for_model_binding(self, model, task, None)?;
-                        let observation = observe(&scope, &facts.facts(&scope), evidence, tested);
+                        let mut observations = Vec::new();
+                        append_binding_observations(
+                            &mut observations,
+                            self,
+                            model,
+                            task,
+                            facts,
+                            facts.active_model(model).as_ref(),
+                        )?;
                         Ok(TaskSummary {
                             id: task.id.clone(),
                             task: task.task.clone(),
                             support_ref: task.support_ref.clone(),
                             description: task.description.clone(),
                             test_only: model.test_only,
-                            observations: vec![observation],
+                            observations,
                         })
                     })
                     .collect::<Result<Vec<_>, DiscoveryError>>()?;

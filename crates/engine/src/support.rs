@@ -20,7 +20,8 @@ use std::collections::BTreeMap;
 
 pub(crate) use observations::ObservationFacts;
 pub(crate) use observations::{
-    InspectionScope, ObservationSource, PhaseTwoFacts, for_model_binding, for_runtime, observe,
+    InspectionScope, ObservationSource, PhaseTwoFacts, append_binding_observations,
+    for_model_binding, for_runtime, observe,
 };
 pub(crate) use pagination::{InventoryQuery, InventoryResult};
 

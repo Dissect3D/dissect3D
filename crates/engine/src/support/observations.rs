@@ -263,6 +263,42 @@ pub(crate) fn observe(
     }
 }
 
+/// Append the default observation and, when different, the one active
+/// managed selection supported by this task binding.
+pub(crate) fn append_binding_observations(
+    observations: &mut Vec<DiscoveryObservation>,
+    catalog: &Catalog,
+    model: &ModelRecord,
+    binding: &TaskBindingRecord,
+    facts: &dyn ObservationSource,
+    active: Option<&(String, String)>,
+) -> Result<(), DiscoveryError> {
+    let (scope, evidence, tested) = for_model_binding(catalog, model, binding, None)?;
+    observations.push(observe(&scope, &facts.facts(&scope), evidence, tested));
+    let Some((runtime, variant)) = active else {
+        return Ok(());
+    };
+    if matches!(&scope, InspectionScope::Selection(s)
+        if s.runtime_ref == *runtime && s.variant == *variant)
+    {
+        return Ok(());
+    }
+    let selection = Selection {
+        support_ref: model.support_ref.clone(),
+        task: binding.task.clone(),
+        runtime_ref: Some(runtime.clone()),
+        variant: Some(variant.clone()),
+    };
+    match for_model_binding(catalog, model, binding, Some(&selection)) {
+        Ok((scope, evidence, tested)) => {
+            observations.push(observe(&scope, &facts.facts(&scope), evidence, tested));
+            Ok(())
+        }
+        Err(DiscoveryError::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn for_model_binding(
     catalog: &Catalog,
     model: &ModelRecord,

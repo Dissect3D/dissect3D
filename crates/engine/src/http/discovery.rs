@@ -3,7 +3,8 @@
 use super::{AuthorizedRequest, ServiceState, access};
 use crate::support::{
     Catalog, DiscoveryError, InventoryQuery, InventoryResult, ModelRecord, ObservationSource,
-    Selection, TaskBindingRecord, for_model_binding, for_runtime, observe,
+    Selection, TaskBindingRecord, append_binding_observations, for_model_binding, for_runtime,
+    observe,
 };
 use axum::Router;
 use axum::body::Body;
@@ -320,19 +321,24 @@ fn read_task_detail(state: Arc<ServiceState>, request: Request<Body>) -> Respons
         let Some(model) = state.catalog.models.get(&binding.support_ref) else {
             return discovery_error(DiscoveryError::NotFound);
         };
-        let (scope, evidence, tested) =
-            match for_model_binding(&state.catalog, model, binding, None) {
-                Ok(parts) => parts,
-                Err(error) => return discovery_error(error),
-            };
-        let observation = observe(&scope, &state.observations.facts(&scope), evidence, tested);
+        let mut observations = Vec::new();
+        if let Err(error) = append_binding_observations(
+            &mut observations,
+            &state.catalog,
+            model,
+            binding,
+            state.observations.as_ref(),
+            state.observations.active_model(model).as_ref(),
+        ) {
+            return discovery_error(error);
+        }
         let detail = TaskBindingDetail {
             id: binding.id.clone(),
             task: binding.task.clone(),
             support_ref: binding.support_ref.clone(),
             description: binding.description.clone(),
             test_only: model.test_only,
-            observations: vec![observation],
+            observations,
             binding: binding.binding.clone(),
             schemas: binding.schemas.clone(),
         };
@@ -476,14 +482,16 @@ fn model_observations(
             tested,
         ));
     } else {
+        let active = state_facts.active_model(model);
         for binding in &model.tasks {
-            let (scope, evidence, tested) = for_model_binding(catalog, model, binding, None)?;
-            observations.push(observe(
-                &scope,
-                &state_facts.facts(&scope),
-                evidence,
-                tested,
-            ));
+            append_binding_observations(
+                &mut observations,
+                catalog,
+                model,
+                binding,
+                state_facts,
+                active.as_ref(),
+            )?;
         }
     }
     Ok(observations)
