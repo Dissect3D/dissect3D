@@ -317,6 +317,23 @@ fn validate_support_inner(
             .and_then(Value::as_str)
             .and_then(super::super::task_registry::builtin);
         let task_shape = registered.and_then(|entry| TaskShape::parse(entry.alias()));
+        let whole_mesh = registered.is_some_and(|entry| {
+            entry.alias() == super::super::task_registry::WHOLE_MESH_ALIAS
+                && entry.validator().identity().0 == validator_id
+                && validator["revision"] == entry.validator().identity().1
+        });
+        if whole_mesh {
+            if task.id() != dissect3d_api::WHOLE_MESH_TASK_ID
+                || task.version() != "1.0"
+                || !binding["constraints"].as_array().is_some_and(Vec::is_empty)
+                || !binding["preprocessing"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+            {
+                return Err(CatalogError::InvalidPackage);
+            }
+            validate_whole_mesh_schema(&input_schema, &parameter_schema, &output_schema)?;
+        }
         let buffered = test_only
             && registered.is_some_and(|entry| {
                 let (id, revision) = entry.validator().identity();
@@ -325,7 +342,11 @@ fn validate_support_inner(
                     && entry.validator().buffered_format().is_some()
                     && entry.alias() != super::super::task_registry::COPY
             });
-        if !buffered && task_shape.is_none() && (part_set || binding.get("task_shape").is_some()) {
+        if !buffered
+            && !whole_mesh
+            && task_shape.is_none()
+            && (part_set || binding.get("task_shape").is_some())
+        {
             unresolved.push(format!("tasks[{index}].task_shape"));
         }
         let output_policy = if part_set {
@@ -336,7 +357,7 @@ fn validate_support_inner(
         } else {
             None
         };
-        if !part_set && !legacy_validator && !buffered {
+        if !part_set && !legacy_validator && !buffered && !whole_mesh {
             unresolved.push(format!("tasks[{index}].validator"));
         }
         validate_constraints(

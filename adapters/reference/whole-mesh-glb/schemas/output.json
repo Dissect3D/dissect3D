@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "id": "ref.whole-mesh-glb.output",
+  "version": "1.0",
+  "required_features": [],
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "mesh"
+    ],
+    "properties": {
+      "mesh": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 1,
+        "x-output-policy": {
+          "mandatory": true,
+          "partial_allowed": false,
+          "formats": [
+            "glb"
+          ]
+        }
+      }
+    }
+  }
+}

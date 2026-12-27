@@ -350,12 +350,9 @@ impl super::PreparationService {
             .iter()
             .find(|task| task.id == selection.task_binding_id)
             .ok_or(ErrorCode::NotPrepared)?;
-        let shape = task.registered_shape().ok_or(ErrorCode::NotPrepared)?;
-        let policy = task
-            .registered()
-            .ok_or(ErrorCode::NotPrepared)?
-            .policy()
-            .candidate_policy();
+        let binding = task.registered().ok_or(ErrorCode::NotPrepared)?;
+        let shape = binding.managed_alias().ok_or(ErrorCode::NotPrepared)?;
+        let policy = binding.policy().candidate_policy();
         let coordinator = self.coordinator.as_ref().ok_or(ErrorCode::NotPrepared)?;
         let path = installation_path(&active.target, &active.realization_id)?;
         let context = StagingDir {
@@ -403,12 +400,9 @@ impl super::PreparationService {
             .iter()
             .find(|task| task.id == selection.task_binding_id)
             .ok_or(ErrorCode::NotPrepared)?;
-        let shape = task.registered_shape().ok_or(ErrorCode::NotPrepared)?;
-        let policy = task
-            .registered()
-            .ok_or(ErrorCode::NotPrepared)?
-            .policy()
-            .candidate_policy();
+        let binding = task.registered().ok_or(ErrorCode::NotPrepared)?;
+        let shape = binding.managed_alias().ok_or(ErrorCode::NotPrepared)?;
+        let policy = binding.policy().candidate_policy();
         let digest = super::worker_resolution::sealed_host_digest(
             &self.store.preparation_root(),
             installed,

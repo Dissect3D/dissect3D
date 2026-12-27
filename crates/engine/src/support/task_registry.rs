@@ -1,6 +1,6 @@
 //! Only engine code installs validators. Package bytes name an existing binding.
 use crate::domain::{adapter_platform::TaskShape, publication_policy::PublicationLimitsMode};
-use crate::publication::validator::{MESH_COPY, OutputValidator, PART_SET};
+use crate::publication::validator::{MESH_COPY, OutputValidator, PART_SET, WHOLE_MESH};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +13,7 @@ pub(crate) struct TaskBinding {
     schema: &'static str,
     policy: PublicationLimitsMode,
     validator: &'static dyn OutputValidator,
+    managed: bool,
 }
 
 impl TaskBinding {
@@ -36,6 +37,9 @@ impl TaskBinding {
     }
     pub(crate) fn alias(&self) -> &str {
         &self.wire_alias
+    }
+    pub(crate) fn managed_alias(&self) -> Option<&str> {
+        self.managed.then_some(&self.wire_alias)
     }
 }
 
@@ -89,11 +93,13 @@ impl TaskRegistry {
             schema,
             policy: PublicationLimitsMode::Rp01,
             validator,
+            managed: false,
         })
     }
 }
 
 pub(crate) const COPY: &str = "dissect3d.test.mesh-copy";
+pub(crate) const WHOLE_MESH_ALIAS: &str = "dissect3d.mesh.glb-copy@1";
 static BUILTINS: LazyLock<TaskRegistry> = LazyLock::new(|| {
     let mut registry = TaskRegistry::default();
     for (shape, name) in [
@@ -110,6 +116,7 @@ static BUILTINS: LazyLock<TaskRegistry> = LazyLock::new(|| {
                     schema: "part-set-1.0",
                     policy: PublicationLimitsMode::PartSet10,
                     validator: &PART_SET,
+                    managed: true,
                 })
                 .is_ok()
         );
@@ -122,6 +129,19 @@ static BUILTINS: LazyLock<TaskRegistry> = LazyLock::new(|| {
                 schema: dissect3d_api::RESULT_CONTRACT,
                 policy: PublicationLimitsMode::Rp01,
                 validator: &MESH_COPY,
+                managed: false,
+            })
+            .is_ok()
+    );
+    assert!(
+        registry
+            .register(TaskBinding {
+                id: TaskType(WHOLE_MESH_ALIAS.into()),
+                wire_alias: WHOLE_MESH_ALIAS.into(),
+                schema: dissect3d_api::WHOLE_MESH_SCHEMA,
+                policy: PublicationLimitsMode::Rp01,
+                validator: &WHOLE_MESH,
+                managed: true,
             })
             .is_ok()
     );

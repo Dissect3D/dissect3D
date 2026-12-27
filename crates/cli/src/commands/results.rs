@@ -139,7 +139,7 @@ pub(crate) fn show(
         let text = String::from_utf8(verified.raw_bytes).map_err(|_| invalid_error())?;
         let raw = serde_json::value::RawValue::from_string(text).map_err(|_| invalid_error())?;
         let part_set = match verified.manifest {
-            ParsedResultManifest::Rp01(_) => None,
+            ParsedResultManifest::Rp01(_) | ParsedResultManifest::WholeMesh10(_) => None,
             ParsedResultManifest::PartSet10(manifest) => Some(manifest),
         };
         Ok(ShowResult { raw, part_set })
@@ -313,7 +313,9 @@ async fn download_result_with<S: DownloadSource>(
         .await
         .map_err(|error| manifest_fetch_error(result_id, error))?;
     let (job_id, attempt_id, publication_id) = match &verified.manifest {
-        ParsedResultManifest::Rp01(m) => (&m.job_id, &m.attempt_id, &m.publication_id),
+        ParsedResultManifest::Rp01(m) | ParsedResultManifest::WholeMesh10(m) => {
+            (&m.job_id, &m.attempt_id, &m.publication_id)
+        }
         ParsedResultManifest::PartSet10(m) => (&m.job_id, &m.attempt_id, &m.publication_id),
     };
     let job_id = job_id.as_str().to_owned();

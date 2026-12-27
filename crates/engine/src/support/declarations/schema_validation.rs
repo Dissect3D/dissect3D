@@ -87,6 +87,46 @@ pub(super) fn validate_schema_use(
     Ok(())
 }
 
+pub(super) fn validate_whole_mesh_schema(
+    input: &Value,
+    parameters: &Value,
+    output: &Value,
+) -> Result<(), CatalogError> {
+    let mesh_role = serde_json::json!({
+        "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1,
+    });
+    let mut input_role = mesh_role.clone();
+    input_role["x-role"] = "mesh".into();
+    input_role["x-media-types"] = serde_json::json!([dissect3d_api::GLB_MEDIA_TYPE]);
+    input_role["x-representations"] = serde_json::json!(["glb"]);
+    let mut output_role = mesh_role;
+    output_role["x-output-policy"] = serde_json::json!({
+        "mandatory": true, "partial_allowed": false, "formats": ["glb"],
+    });
+    let object = |properties, required| {
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object", "additionalProperties": false,
+            "required": required, "properties": properties,
+        })
+    };
+    if input
+        != &object(
+            serde_json::json!({"mesh": input_role}),
+            serde_json::json!(["mesh"]),
+        )
+        || parameters != &object(serde_json::json!({}), serde_json::json!([]))
+        || output
+            != &object(
+                serde_json::json!({"mesh": output_role}),
+                serde_json::json!(["mesh"]),
+            )
+    {
+        return Err(CatalogError::InvalidPackage);
+    }
+    Ok(())
+}
+
 fn validate_output_policy(policy: &Value) -> Result<(), CatalogError> {
     if exact_keys(policy, &["mandatory", "partial_allowed", "formats"]) {
         policy_fields(policy)?;

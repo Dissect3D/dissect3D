@@ -1,0 +1,108 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "support_ref": "ref.whole-mesh-glb@1.0",
+  "family": "reference",
+  "implementation": "ref.whole-mesh-glb",
+  "description": "Controlled CPU operation that preserves a bounded whole-mesh GLB byte for byte",
+  "limitations": [
+    "Controlled position-only triangle geometry",
+    "Test-support reference"
+  ],
+  "test_only": true,
+  "code": {
+    "upstream_repository": "repository:adapters",
+    "upstream_revision": "1.0",
+    "executed_repository": "repository:adapters",
+    "executed_revision": "1.0",
+    "patches": [],
+    "build_provenance": "test-support"
+  },
+  "adapter": {
+    "id": "ref.whole-mesh-glb.adapter",
+    "revision": "1.0",
+    "sha256": "67560f792cbd1372ce838e0308f5485c8c22dd01fcfaa94f186e877a54c73628",
+    "interface_version": "1.0",
+    "required_worker_features": [],
+    "entrypoint": {
+      "module": "ref_whole_mesh_glb",
+      "class": "Adapter"
+    }
+  },
+  "tasks": [
+    {
+      "task": {
+        "id": "dissect3d.mesh.glb-copy",
+        "version": "1.0"
+      },
+      "pipeline": {
+        "id": "ref.whole-mesh-glb.pipeline",
+        "revision": "1"
+      },
+      "input_schema": {
+        "id": "ref.whole-mesh-glb.input",
+        "version": "1.0",
+        "sha256": "904c8a1fda954804c80cc566dfdb48db149c23a9afcba4be99677f464ecc6f29"
+      },
+      "parameter_schema": {
+        "id": "ref.whole-mesh-glb.params",
+        "version": "1.0",
+        "sha256": "4ac192c6434b73344b0b3eb11e8738b0868c2617bde440e36a679e201ffe20a2"
+      },
+      "output_schema": {
+        "id": "ref.whole-mesh-glb.output",
+        "version": "1.0",
+        "sha256": "965b16e52b2da913c705530b3ef05b73d54e2cc125c36b7413e3bb3d319dbd18"
+      },
+      "constraints": [],
+      "preprocessing": [],
+      "required_features": [],
+      "validator": {
+        "id": "dissect3d.mesh.glb-copy.validator",
+        "revision": "1"
+      },
+      "task_shape": "dissect3d.mesh.glb-copy@1"
+    }
+  ],
+  "assets": [],
+  "runtime_refs": [
+    "test.python-cpu@1.0"
+  ],
+  "default_runtime_ref": "test.python-cpu@1.0",
+  "variants": [
+    {
+      "id": "cpu-ref",
+      "components": [],
+      "offload": false,
+      "task_keys": [
+        {
+          "id": "dissect3d.mesh.glb-copy",
+          "version": "1.0"
+        }
+      ],
+      "runtime_refs": [
+        "test.python-cpu@1.0"
+      ],
+      "constraints": [],
+      "evidence_ids": []
+    }
+  ],
+  "default_variant": "cpu-ref",
+  "rights": [],
+  "resources": {
+    "device": "cpu",
+    "ram_bytes": null,
+    "vram_bytes": null,
+    "workload": "reference",
+    "evidence_ids": []
+  },
+  "lifecycle": {
+    "cancellation": "cooperative",
+    "progress": "activity",
+    "reuse": false,
+    "reset": "unsupported",
+    "cleanup": "process_exit"
+  },
+  "tested_profiles": [],
+  "evidence": []
+}

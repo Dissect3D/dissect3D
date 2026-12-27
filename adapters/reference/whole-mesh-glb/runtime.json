@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "required_features": [],
+  "runtime_ref": "test.python-cpu@1.0",
+  "description": "Test-support CPU Python runtime for the shared adapter host; the interpreter is supplied explicitly with --python-bin.",
+  "test_only": true,
+  "execution_kind": "managed_python",
+  "interpreter": {
+    "version": "3",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "dependencies": [
+    {
+      "id": "dissect3d_adapter_host",
+      "version": "1.0",
+      "build": "repository",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "source": "repository:dissect3d_adapter_host",
+      "rights_id": "project-mit"
+    }
+  ],
+  "platform_constraints": [
+    {
+      "os": null,
+      "architecture": null,
+      "driver": null,
+      "device": "cpu"
+    }
+  ],
+  "asset_requirements": [],
+  "checks": [],
+  "rights": [
+    {
+      "id": "project-mit",
+      "component_ids": [
+        "dissect3d_adapter_host"
+      ],
+      "license": "MIT",
+      "notices": [],
+      "source": "repository:LICENSE",
+      "access_prerequisites": [],
+      "distribution": "allowed",
+      "unresolved": []
+    }
+  ],
+  "limitations": [
+    "Not production support",
+    "Interpreter and host identities are not pinned in test support; the zero digests are placeholders, and the engine verifies the host build digest at worker handshake"
+  ],
+  "evidence": [],
+  "declared_cpu_fallbacks": []
+}

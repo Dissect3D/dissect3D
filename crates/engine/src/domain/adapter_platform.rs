@@ -45,7 +45,7 @@ pub(crate) fn resolution_byte_ceiling_for_host_digest(digest: &str) -> usize {
 /// The digest must come from bytes verified against sealed inventory.
 pub(crate) fn bounded_prepared_resolution(
     selection: &SelectionSnapshot,
-    task_shape: TaskShape,
+    task_shape: impl AsRef<str>,
     declared_cpu_fallbacks: &[String],
     asset_files: &BTreeMap<String, Vec<PathBuf>>,
     verified_host_digest: &str,
@@ -71,7 +71,7 @@ pub(crate) enum ResolutionError {
 
 pub(crate) fn serialize_prepared_resolution(
     selection: &SelectionSnapshot,
-    task_shape: TaskShape,
+    task_shape: impl AsRef<str>,
     declared_cpu_fallbacks: &[String],
     asset_files: &BTreeMap<String, Vec<PathBuf>>,
     verified_host_digest: &str,
@@ -87,7 +87,7 @@ pub(crate) fn serialize_prepared_resolution(
         runtime_ref: &'a str,
         support_ref: &'a str,
         task: &'a SubmittedTask,
-        task_shape: &'static str,
+        task_shape: &'a str,
         variant: &'a str,
     }
 
@@ -111,7 +111,7 @@ pub(crate) fn serialize_prepared_resolution(
             runtime_ref: &selection.runtime_ref,
             support_ref: &selection.support_ref,
             task: &selection.task,
-            task_shape: task_shape.as_str(),
+            task_shape: task_shape.as_ref(),
             variant: &selection.variant,
         },
     )
@@ -182,6 +182,12 @@ impl TaskShape {
             "mesh_part_completion" => Self::MeshPartCompletion,
             _ => return None,
         })
+    }
+}
+
+impl AsRef<str> for TaskShape {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 

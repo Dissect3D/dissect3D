@@ -557,6 +557,55 @@ async fn actual_cli_downloads_both_profiles_and_reports_partial_local_failures()
 }
 
 #[tokio::test]
+async fn actual_cli_downloads_portable_glb_for_offline_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("portable-glb");
+    let manifest = include_bytes!("../../../api/tests/fixtures/whole-mesh-manifest.json");
+    let bytes = include_bytes!("../fixtures/whole-mesh/triangle.glb");
+    let artifact = Reply {
+        path: format!("/v1/artifacts/{FIRST}"),
+        body: bytes.to_vec(),
+        media: dissect3d_api::GLB_MEDIA_TYPE,
+        digest: sha256(bytes),
+        filename: Some("mesh.glb"),
+    };
+    let output = command(
+        &download(&destination),
+        vec![Reply::manifest(manifest), artifact],
+    )
+    .await;
+    let report: Value = serde_json::from_str(&checked(output, 0)).unwrap();
+    assert_eq!(report["data"]["complete"], true);
+    let files = report["data"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["filename"], "mesh.glb");
+    assert_eq!(files[1]["filename"], "manifest.json");
+    assert_eq!(
+        fs::read(destination.join("manifest.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(fs::read(destination.join("mesh.glb")).unwrap(), bytes);
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/reopen_portable_mesh.py");
+    let python = std::env::var_os("DISSECT3D_TEST_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let reopened = Command::new(python)
+        .args(["-I", "-B"])
+        .arg(script)
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(
+        reopened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reopened.stderr)
+    );
+    let reopened: Value = serde_json::from_slice(&reopened.stdout).unwrap();
+    assert_eq!(reopened["sha256"], sha256(bytes));
+    assert_eq!(reopened["triangle_count"], 1);
+}
+
+#[tokio::test]
 async fn actual_cli_refuses_unknown_required_manifest_features() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("out");

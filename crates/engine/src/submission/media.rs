@@ -103,7 +103,7 @@ pub(crate) fn parse_glb_until(
     parse_glb_reader_until(std::io::Cursor::new(bytes), bytes.len() as u64, deadline)
 }
 
-fn mesh(stats: ParsedMeshStats) -> InspectedMedia {
+pub(crate) fn mesh(stats: ParsedMeshStats) -> InspectedMedia {
     InspectedMedia::Mesh {
         vertex_count: stats.vertex_count,
         face_count: stats.face_count,

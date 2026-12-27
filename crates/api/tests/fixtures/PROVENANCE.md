@@ -13,3 +13,14 @@ The hashes cover checkout bytes under the stated line-ending rules.
 
 Changes to expected semantics require contract review. Keep the literal
 expectations independent of the implementation.
+
+## Whole-mesh manifest
+
+[`whole-mesh-manifest.json`](whole-mesh-manifest.json) is a synthetic
+manifest `1.0` fixture for `result_publication.whole-mesh-1.0`, created on
+2026-12-27. It uses the existing `complete_mesh_copy` vector for the
+shared wire shape and fixture identities. Its GLB descriptor, captured
+input and validation refer to the new profile and the original
+[triangle fixture](../../../engine/tests/fixtures/whole-mesh/PROVENANCE.md).
+The bytes use UTF-8 with LF and SHA-256
+`832ab3259bb8ec7b819e4bd1cb7a6515f2cfb88982db31cfb64d59ff7b158753`.

@@ -1,7 +1,10 @@
 //! Closed `result_publication.part-set-1.0` manifest interpretation
 //! (`part-set-manifest.schema.json`). The `rp-0.1` records in the
 //! parent module stay untouched; the two closed shapes never share a struct.
-use super::{bounded, id, invalid, required_nullable, same_shape, validate_result_filename};
+use super::{
+    WHOLE_MESH_FEATURE, bounded, id, invalid, required_nullable, same_shape,
+    validate_result_filename,
+};
 use crate::{
     ContentDigest, DeclarationValue, InputIdentity, JobId, MANIFEST_BYTES_MAX, RESULT_FEATURE,
     ResolvedJob, ResultManifest, SubmissionDecodeError, SubmissionValue,
@@ -499,11 +502,11 @@ pub enum ManifestDecodeError {
     Invalid,
 }
 
-/// One of the two closed manifest interpretations, dispatched by
-/// `required_features` so the two `additionalProperties: false` shapes never mix.
+/// Closed manifest interpretations, dispatched by `required_features`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ParsedResultManifest {
     Rp01(Box<ResultManifest>),
+    WholeMesh10(Box<ResultManifest>),
     PartSet10(Box<PartSetManifest>),
 }
 
@@ -541,13 +544,18 @@ pub fn decode_any_result_manifest(
     let features = header.required_features.unwrap_or_default();
     if features
         .iter()
-        .any(|f| f != RESULT_FEATURE && f != PART_SET_MANIFEST_FEATURE)
+        .any(|f| f != RESULT_FEATURE && f != PART_SET_MANIFEST_FEATURE && f != WHOLE_MESH_FEATURE)
     {
         return Err(ManifestDecodeError::UnsupportedFeature);
     }
     if features.iter().any(|f| f == PART_SET_MANIFEST_FEATURE) {
         return decode_part_set_manifest(bytes)
             .map(|m| ParsedResultManifest::PartSet10(Box::new(m)))
+            .map_err(|_| ManifestDecodeError::Invalid);
+    }
+    if features.iter().any(|f| f == WHOLE_MESH_FEATURE) {
+        return super::decode_whole_mesh_manifest(bytes)
+            .map(|m| ParsedResultManifest::WholeMesh10(Box::new(m)))
             .map_err(|_| ManifestDecodeError::Invalid);
     }
     super::decode_result_manifest(bytes)
@@ -558,14 +566,14 @@ pub fn decode_any_result_manifest(
 impl ParsedResultManifest {
     pub fn result_id(&self) -> &str {
         match self {
-            Self::Rp01(m) => &m.result_id,
+            Self::Rp01(m) | Self::WholeMesh10(m) => &m.result_id,
             Self::PartSet10(m) => &m.result_id,
         }
     }
 
     pub fn required_features(&self) -> &[String] {
         match self {
-            Self::Rp01(m) => &m.required_features,
+            Self::Rp01(m) | Self::WholeMesh10(m) => &m.required_features,
             Self::PartSet10(m) => &m.required_features,
         }
     }
@@ -573,14 +581,14 @@ impl ParsedResultManifest {
     /// Per-artifact download ceiling for this interpretation.
     pub fn max_artifact_bytes(&self) -> u64 {
         match self {
-            Self::Rp01(_) => RP01_ARTIFACT_BYTES_MAX,
+            Self::Rp01(_) | Self::WholeMesh10(_) => RP01_ARTIFACT_BYTES_MAX,
             Self::PartSet10(_) => PART_SET_ARTIFACT_BYTES_MAX,
         }
     }
 
     pub fn files(&self) -> Vec<ManifestFileRef<'_>> {
         match self {
-            Self::Rp01(m) => m
+            Self::Rp01(m) | Self::WholeMesh10(m) => m
                 .files
                 .iter()
                 .map(|f| ManifestFileRef {

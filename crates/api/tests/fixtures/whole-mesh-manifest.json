@@ -1,0 +1,157 @@
+{
+  "manifest_version": "1.0",
+  "required_features": [
+    "result_publication.whole-mesh-1.0"
+  ],
+  "result_id": "res_11111111111111111111111111111111",
+  "job_id": "job_22222222222222222222222222222222",
+  "attempt_id": "att_33333333333333333333333333333333",
+  "publication_id": "pub_44444444444444444444444444444444",
+  "published_at_ms": 1,
+  "files": [
+    {
+      "artifact_id": "art_55555555555555555555555555555555",
+      "filename": "mesh.glb",
+      "role": "mesh",
+      "format": "glb",
+      "media_type": "model/gltf-binary",
+      "byte_length": 384,
+      "sha256": "3cace8a7b35a60d93efc5ea0f6581eac5af0640c591dd508063ae482bb8cd7d6",
+      "mandatory": true,
+      "availability": "available",
+      "fidelity": "byte_preserving_copy"
+    }
+  ],
+  "components": [
+    {
+      "component_id": "mesh",
+      "artifact_ids": [
+        "art_55555555555555555555555555555555"
+      ],
+      "parent_id": null,
+      "status": "valid",
+      "local_transform": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "assembly": {
+    "matrix_storage": "column_major",
+    "vectors": "column",
+    "composition": "parent_world_times_local"
+  },
+  "coordinates": {
+    "axes": "y_up_z_forward_minus_x_right",
+    "handedness": "right_handed",
+    "units": "meters",
+    "scale_assumption": "declared_glTF"
+  },
+  "materials": {
+    "status": "none",
+    "artifact_ids": []
+  },
+  "provenance": {
+    "resolved": {
+      "selection": {
+        "support_id": "mdl_1111111111111111111111111111111111111111111111111111111111111111",
+        "support_ref": "test.mesh-copy@fixture-r2",
+        "support_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "code": {
+          "upstream_repository": "urn:dissect3d:test:mesh-copy",
+          "upstream_revision": "fixture-r2",
+          "executed_repository": "urn:dissect3d:test:mesh-copy",
+          "executed_revision": "fixture-r2",
+          "patches": [],
+          "build_provenance": "illustrative-only"
+        },
+        "adapter": {
+          "id": "dissect3d.test.mesh-copy",
+          "revision": "fixture-r2",
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+          "interface_version": "1.0",
+          "required_worker_features": []
+        },
+        "assets": [],
+        "task_binding_id": "tsk_4444444444444444444444444444444444444444444444444444444444444444",
+        "task": {
+          "id": "dissect3d.mesh.glb-copy",
+          "version": "1.0"
+        },
+        "schemas": [
+          {
+            "id": "dissect3d.test.mesh-copy.parameters",
+            "version": "1.0",
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+          }
+        ],
+        "runtime_id": "rtp_6666666666666666666666666666666666666666666666666666666666666666",
+        "runtime_ref": "test.cpu@fixture-r2",
+        "runtime_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+        "variant": "fixture"
+      },
+      "effective_parameters": {},
+      "inputs": {
+        "mesh": [
+          {
+            "input_id": "inp_11111111111111111111111111111111",
+            "media_type": "model/gltf-binary",
+            "byte_length": 384,
+            "sha256": "3cace8a7b35a60d93efc5ea0f6581eac5af0640c591dd508063ae482bb8cd7d6"
+          }
+        ]
+      },
+      "readiness": {
+        "check_id": "fixture-check-r1",
+        "fingerprint": "8888888888888888888888888888888888888888888888888888888888888888",
+        "runtime_realization": "test.cpu@fixture-r2:local",
+        "integrity_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+      },
+      "validation": [
+        {
+          "validator_id": "dissect3d.mesh.glb-copy.validator",
+          "revision": "1",
+          "status": "passed"
+        }
+      ],
+      "evidence_scope": "controlled-test-only"
+    },
+    "input_identities": [
+      {
+        "input_id": "inp_11111111111111111111111111111111",
+        "media_type": "model/gltf-binary",
+        "byte_length": 384,
+        "sha256": "3cace8a7b35a60d93efc5ea0f6581eac5af0640c591dd508063ae482bb8cd7d6"
+      }
+    ],
+    "effective_seed": null,
+    "transformations": [],
+    "reproducibility_limits": [
+      "Controlled byte copy only; no model support or physical-durability evidence."
+    ]
+  },
+  "validation": {
+    "validator_id": "dissect3d.mesh.glb-copy.validator",
+    "validator_revision": "1",
+    "policy": "embedded-position-triangles-glb-v1",
+    "geometry_valid": true,
+    "copy_fidelity": true,
+    "partial": false,
+    "missing_components": [],
+    "findings": []
+  }
+}

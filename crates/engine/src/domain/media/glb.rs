@@ -13,10 +13,40 @@ use std::time::Instant;
 const MAX_JSON: usize = 4 * 1024 * 1024;
 const MAX_TABLE_ENTRIES: usize = 65_536;
 
+#[cfg(test)]
+#[path = "whole_mesh_tests.rs"]
+mod whole_mesh_tests;
+
 pub(crate) fn parse_reader_until(
     reader: impl Read + Seek,
     length: u64,
     deadline: Instant,
+) -> Result<ParsedMeshStats, MediaError> {
+    parse(reader, length, deadline, false)
+}
+
+pub(crate) fn parse_whole_mesh_until(
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<ParsedMeshStats, MediaError> {
+    if bytes.len() as u64 > dissect3d_api::RP01_ARTIFACT_BYTES_MAX {
+        return Err(MediaError::Invalid);
+    }
+    parse(
+        std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        deadline,
+        true,
+    )
+}
+
+type PositionBounds = [[f64; 3]; 2];
+
+fn parse(
+    reader: impl Read + Seek,
+    length: u64,
+    deadline: Instant,
+    whole_mesh: bool,
 ) -> Result<ParsedMeshStats, MediaError> {
     check_deadline(deadline)?;
     if !(28..=MAX_INPUT_BYTES).contains(&length) {
@@ -41,6 +71,7 @@ pub(crate) fn parse_reader_until(
         .read_exact(&mut json)
         .map_err(|_| MediaError::Invalid)?;
     let root: Value = serde_json::from_slice(&json).map_err(|_| MediaError::Invalid)?;
+    let bounds = whole_mesh.then(|| whole_mesh_bounds(&root)).transpose()?;
     drop(json);
     let binary = take::<8>(&mut reader)?;
     let binary_size = read32(&binary, 0) as u64;
@@ -118,7 +149,7 @@ pub(crate) fn parse_reader_until(
                 binary_offset,
                 positions,
                 indices,
-                optional_integer(primitive, "mode", 4)?,
+                (optional_integer(primitive, "mode", 4)?, bounds),
                 &mut stats,
                 deadline,
             )?;
@@ -128,6 +159,76 @@ pub(crate) fn parse_reader_until(
         return Err(MediaError::Invalid);
     }
     Ok(stats)
+}
+
+/// The portable profile carries one identity-transformed, position-only mesh
+/// in the default scene. Refuse unsupported content instead of stripping it.
+fn whole_mesh_bounds(root: &Value) -> Result<PositionBounds, MediaError> {
+    fn keys(value: &Value, names: &[&str]) -> bool {
+        value.as_object().is_some_and(|map| {
+            map.len() == names.len() && names.iter().all(|name| map.contains_key(*name))
+        })
+    }
+    fn single(value: &Value) -> Result<&Value, MediaError> {
+        let [item] = array(value)? else {
+            return Err(MediaError::Invalid);
+        };
+        Ok(item)
+    }
+    let scene = single(&root["scenes"])?;
+    let node = single(&root["nodes"])?;
+    let mesh = single(&root["meshes"])?;
+    let primitive = single(&mesh["primitives"])?;
+    let position = single(&root["accessors"])?;
+    let view = single(&root["bufferViews"])?;
+    let buffer = single(&root["buffers"])?;
+    let zero = |value: &Value| value.as_u64() == Some(0);
+    if !keys(
+        root,
+        &[
+            "asset",
+            "scene",
+            "scenes",
+            "nodes",
+            "meshes",
+            "accessors",
+            "bufferViews",
+            "buffers",
+        ],
+    ) || !keys(&root["asset"], &["version"])
+        || !zero(&root["scene"])
+        || !keys(scene, &["nodes"])
+        || !zero(single(&scene["nodes"])?)
+        || !keys(node, &["mesh"])
+        || !zero(&node["mesh"])
+        || !keys(mesh, &["primitives"])
+        || !keys(primitive, &["attributes"])
+        || !keys(&primitive["attributes"], &["POSITION"])
+        || !zero(&primitive["attributes"]["POSITION"])
+        || !keys(
+            position,
+            &["bufferView", "componentType", "count", "type", "min", "max"],
+        )
+        || !keys(view, &["buffer", "byteLength"])
+        || !keys(buffer, &["byteLength"])
+        || integer(position, "count")?.checked_mul(12) != Some(integer(view, "byteLength")?)
+        || view["byteLength"] != buffer["byteLength"]
+    {
+        return Err(MediaError::Invalid);
+    }
+    let bound = |name| {
+        let [x, y, z] = array(&position[name])? else {
+            return Err(MediaError::Invalid);
+        };
+        let coord = |v: &Value| {
+            v.as_f64()
+                .map(|v| f64::from(v as f32))
+                .filter(|v| v.is_finite())
+                .ok_or(MediaError::Invalid)
+        };
+        Ok([coord(x)?, coord(y)?, coord(z)?])
+    };
+    Ok([bound("min")?, bound("max")?])
 }
 
 #[derive(Clone, Copy)]
@@ -234,7 +335,7 @@ fn inspect_primitive(
     binary: u64,
     coordinates: &Accessor<'_>,
     indices: Option<&Accessor<'_>>,
-    mode: u64,
+    (mode, bounds): (u64, Option<PositionBounds>),
     stats: &mut ParsedMeshStats,
     deadline: Instant,
 ) -> Result<(), MediaError> {
@@ -257,6 +358,19 @@ fn inspect_primitive(
         }
         Ok(vertex)
     })?;
+    if let Some(expected) = bounds {
+        let mut min = vertices[0];
+        let mut max = vertices[0];
+        for vertex in &vertices {
+            for i in 0..3 {
+                min[i] = min[i].min(vertex[i]);
+                max[i] = max[i].max(vertex[i]);
+            }
+        }
+        if expected != [min, max] {
+            return Err(MediaError::Invalid);
+        }
+    }
     let ordered = if let Some(indices) = indices {
         if indices.kind != "SCALAR" || indices.normalized {
             return Err(MediaError::Invalid);
@@ -296,7 +410,11 @@ fn inspect_primitive(
             5 => [face, face + 1, face + 2],
             _ => [0, face + 1, face + 2],
         };
-        stats.has_non_degenerate_triangle |= non_degenerate(indices.map(vertex));
+        let non_degenerate = non_degenerate(indices.map(vertex));
+        if bounds.is_some() && !non_degenerate {
+            return Err(MediaError::Invalid);
+        }
+        stats.has_non_degenerate_triangle |= non_degenerate;
     }
     stats.vertex_count += coordinates.count;
     stats.face_count += faces;

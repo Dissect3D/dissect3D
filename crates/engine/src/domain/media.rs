@@ -6,6 +6,7 @@ mod glb;
 mod part_obj;
 
 pub(crate) use glb::parse_reader_until as parse_glb_reader_until;
+pub(crate) use glb::parse_whole_mesh_until;
 pub(crate) use part_obj::parse_reader_until as parse_part_set_obj_reader_until;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

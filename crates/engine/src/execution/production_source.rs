@@ -458,8 +458,17 @@ impl AttemptSource for ProductionAttemptSource {
             .ok_or(())?;
         let binding = task.registered().ok_or(())?;
         let candidate_policy = binding.policy().candidate_policy();
-        let task_shape = task.registered_shape().ok_or(())?;
-        let output_policy = task.output_policy.clone().ok_or(())?;
+        let task_alias = binding.managed_alias().ok_or(())?;
+        let part_set_policy = if binding.policy()
+            == crate::domain::publication_policy::PublicationLimitsMode::PartSet10
+        {
+            Some((
+                task.registered_shape().ok_or(())?,
+                task.output_policy.clone().ok_or(())?,
+            ))
+        } else {
+            None
+        };
         let folder = attempt_folder(&record.attempt_id).map_err(|_| ())?;
         let scratch = member_path(&folder, "scratch")?;
         let mut required_features = selected.adapter.required_worker_features.clone();
@@ -473,7 +482,7 @@ impl AttemptSource for ProductionAttemptSource {
             .map_err(|_| ())?;
         let resolution = bounded_prepared_resolution(
             selected,
-            task_shape,
+            task_alias,
             &runtime.declared_cpu_fallbacks,
             &installation.asset_files,
             &host_digest,
@@ -615,7 +624,7 @@ impl AttemptSource for ProductionAttemptSource {
                     &root,
                     &installation,
                     &selection,
-                    task_shape,
+                    task_alias,
                     &declared_cpu_fallbacks,
                     (&resolution, &prepared_host_digest, candidate_policy),
                     cancelled,
@@ -663,19 +672,21 @@ impl AttemptSource for ProductionAttemptSource {
                         reader,
                     })
                     .collect(),
-                part_set: Some(PartSetPublishContext {
-                    task_shape,
-                    output_policy,
-                    declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
-                    intentional_modifications: selected
-                        .code
-                        .patches
-                        .iter()
-                        .map(|patch| format!("patch:{}", patch.id))
-                        .collect(),
-                    conformance_kit_version,
-                    #[cfg(feature = "test-support")]
-                    extra_required_features: Vec::new(),
+                part_set: part_set_policy.map(|(task_shape, output_policy)| {
+                    PartSetPublishContext {
+                        task_shape,
+                        output_policy,
+                        declared_cpu_fallbacks: runtime.declared_cpu_fallbacks.clone(),
+                        intentional_modifications: selected
+                            .code
+                            .patches
+                            .iter()
+                            .map(|patch| format!("patch:{}", patch.id))
+                            .collect(),
+                        conformance_kit_version,
+                        #[cfg(feature = "test-support")]
+                        extra_required_features: Vec::new(),
+                    }
                 }),
             },
             binding,
@@ -696,7 +707,7 @@ pub(super) fn recheck_prepared_resolution(
     root: &OwnedRoot,
     installation: &PreparedExecution,
     selection: &dissect3d_api::SelectionSnapshot,
-    task_shape: crate::domain::adapter_platform::TaskShape,
+    task_shape: impl AsRef<str>,
     declared_cpu_fallbacks: &[String],
     (expected_bytes, expected_digest, policy): (
         &[u8],

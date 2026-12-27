@@ -94,3 +94,40 @@ impl OutputValidator for MeshCopy {
         )))
     }
 }
+
+pub(crate) struct WholeMesh;
+pub(crate) static WHOLE_MESH: WholeMesh = WholeMesh;
+
+impl OutputValidator for WholeMesh {
+    fn identity(&self) -> (&'static str, &'static str) {
+        super::CopyProfile::WholeMesh.validator()
+    }
+
+    fn accepts(&self, task: &str, schema: &str, policy: PublicationLimitsMode) -> bool {
+        task == "dissect3d.mesh.glb-copy@1"
+            && schema == dissect3d_api::WHOLE_MESH_SCHEMA
+            && policy == PublicationLimitsMode::Rp01
+    }
+
+    fn validate(
+        &self,
+        candidate: CapturedCandidate,
+        context: &ValidationContext<'_>,
+    ) -> Result<ValidatedPublication, PartSetValidationError> {
+        let CapturedCandidate::Buffered(closed, inputs) = candidate else {
+            return Err(PublicationError::InvalidCandidate.into());
+        };
+        let deadline = context
+            .deadline
+            .min(Instant::now() + super::VALIDATION_BUDGET);
+        Ok(ValidatedPublication::Buffered(Box::new(
+            super::validate_copy(
+                context.dispatch,
+                &closed,
+                &inputs,
+                deadline,
+                super::CopyProfile::WholeMesh,
+            )?,
+        )))
+    }
+}

@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::preparation::ResolvedPreparationTarget;
-use crate::execution::controller::PreparedAttempt;
+use crate::execution::controller::{BoundAttempt, PreparedAttempt};
 use dissect3d_platform::PlatformError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,10 +48,14 @@ impl AttemptSource for HeldSource {
     }
 
     fn prepare(&self, record: &DispatchRecord) -> Result<PreparedAttempt<Self::Launcher>, ()> {
+        self.prepare_bound(record).map(|(prepared, _)| prepared)
+    }
+
+    fn prepare_bound(&self, record: &DispatchRecord) -> Result<BoundAttempt<Self::Launcher>, ()> {
         if let Some(before_prepare) = self.before_prepare {
             before_prepare(&self.inner, record);
         }
-        self.inner.prepare(record)
+        self.inner.prepare_bound(record)
     }
 }
 

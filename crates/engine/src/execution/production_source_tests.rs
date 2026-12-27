@@ -37,6 +37,10 @@ const PIN: &str = "0123456789012345678901234567890123456789";
 
 #[path = "qualification_provenance_tests.rs"]
 mod qualification_provenance_tests;
+#[path = "whole_mesh_composition_tests.rs"]
+mod whole_mesh_composition_tests;
+#[path = "whole_mesh_recovery_tests.rs"]
+mod whole_mesh_recovery_tests;
 
 #[test]
 fn managed_worker_environment_has_only_private_paths_and_offline_controls() {
@@ -209,12 +213,19 @@ fn build_wheel(case: Case, visible_device: Option<&str>) -> (Vec<u8>, String) {
         std::fs::read(repo.join("adapters/reference/image-part-count/ref_image_part_count.py"))
             .unwrap();
     let adapter = case.source(&adapter);
+    build_adapter_wheel("ref_image_part_count", &adapter, visible_device)
+}
+
+fn build_adapter_wheel(
+    module: &str,
+    adapter: &[u8],
+    visible_device: Option<&str>,
+) -> (Vec<u8>, String) {
+    let repo = source_root();
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
-    writer
-        .start_file("ref_image_part_count.py", options)
-        .unwrap();
-    writer.write_all(&adapter).unwrap();
+    writer.start_file(format!("{module}.py"), options).unwrap();
+    writer.write_all(adapter).unwrap();
     for name in HOST_FILES {
         let file = format!("{HOST_PACKAGE}/{name}");
         writer.start_file(&file, options).unwrap();
@@ -247,7 +258,25 @@ fn controlled_catalog(
     wheel: &[u8],
     adapter: &str,
 ) -> Catalog {
-    let package = source_root().join("adapters/reference/image-part-count");
+    controlled_catalog_for(
+        base,
+        version,
+        archive,
+        wheel,
+        adapter,
+        ("image-part-count", MODEL),
+    )
+}
+
+fn controlled_catalog_for(
+    base: &url::Url,
+    version: &str,
+    archive: &[u8],
+    wheel: &[u8],
+    adapter: &str,
+    (package, model_ref): (&str, &str),
+) -> Catalog {
+    let package = source_root().join("adapters/reference").join(package);
     let docs = [
         "schemas/input.json",
         "schemas/parameters.json",
@@ -266,7 +295,7 @@ fn controlled_catalog(
         DiscoveryLimits::default(),
     )
     .unwrap();
-    let model = catalog.models.get_mut(MODEL).unwrap();
+    let model = catalog.models.get_mut(model_ref).unwrap();
     model.test_only = false;
     let mut support = serde_json::to_value(&model.declaration).unwrap();
     support["test_only"] = false.into();
@@ -404,33 +433,37 @@ async fn json_response(response: Response, expected: StatusCode) -> Value {
 }
 
 fn enroll(store: &Store) -> String {
+    enroll_with(store, 0x33, &[ScopeBundle::Preparation])
+}
+
+fn enroll_with(store: &Store, seed: u8, bundles: &[ScopeBundle]) -> String {
     let identity = store.identity().unwrap();
     let owner = current_owner_identity().unwrap();
-    let client = ClientId::parse(format!("cli_{}", "33".repeat(16))).unwrap();
-    let token = [0x33; 32];
+    let client = ClientId::parse(format!("cli_{}", hex(&[seed; 16]))).unwrap();
+    let token = [seed; 32];
     let digest = TokenDigest::new(Sha256::digest(token).into());
     store
         .enroll(VerifiedEnrollment::new_submission_access(
             owner.clone(),
             identity.installation_id.clone(),
             identity.instance_id.clone(),
-            EnrollmentId::parse(format!("enr_{}", "33".repeat(16))).unwrap(),
+            EnrollmentId::parse(format!("enr_{}", hex(&[seed; 16]))).unwrap(),
             client.clone(),
             digest.clone(),
         ))
         .unwrap();
-    let authorization = |counter: &str| VerifiedAuthorization {
+    let authorization = |offset| VerifiedAuthorization {
         owner: owner.clone(),
         installation_id: identity.installation_id.clone(),
         instance_id: identity.instance_id.clone(),
         client_id: client.clone(),
         token_digest: digest.clone(),
-        authorization_id: format!("aut_{}", counter.repeat(16)),
+        authorization_id: format!("aut_{}", hex(&[seed + offset; 16])),
     };
-    store.authorize_execution(authorization("34")).unwrap();
-    store
-        .authorize_scopes(authorization("35"), &[ScopeBundle::Preparation])
-        .unwrap();
+    store.authorize_execution(authorization(1)).unwrap();
+    if !bundles.is_empty() {
+        store.authorize_scopes(authorization(2), bundles).unwrap();
+    }
     format!("{}.{}", client.as_str(), hex(&token))
 }
 

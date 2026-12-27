@@ -338,7 +338,7 @@ fn prepare_publication_with(
                 object_name: artifact_id,
                 role: FileRole::Artifact,
                 filename: filename.to_owned(),
-                media_type: "application/octet-stream".to_owned(),
+                media_type: candidate.media_type().to_owned(),
                 byte_length: artifact.len() as u64,
                 sha256: digest(&artifact, deadline)?,
             },

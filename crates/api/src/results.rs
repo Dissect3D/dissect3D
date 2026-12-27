@@ -1,4 +1,4 @@
-//! Closed complete-only mesh-copy interpretation. This is not publication authority.
+//! Closed single-mesh manifest interpretations. This is not publication authority.
 use crate::{InputIdentity, JobId, ResolvedJob, SubmissionDecodeError, SubmissionValue};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,13 @@ pub const MANIFEST_BYTES_MAX: usize = 262_144;
 pub const TEST_OUTPUT_VALIDATOR_ID: &str = "dissect3d.test.validator";
 pub const TEST_OUTPUT_VALIDATOR_REVISION: &str = "1";
 pub const TEST_OUTPUT_POLICY: &str = "positive-index-triangular-obj-v1";
+pub const WHOLE_MESH_TASK_ID: &str = "dissect3d.mesh.glb-copy";
+pub const WHOLE_MESH_SCHEMA: &str = "whole-mesh-1.0";
+pub const WHOLE_MESH_FEATURE: &str = "result_publication.whole-mesh-1.0";
+pub const WHOLE_MESH_VALIDATOR_ID: &str = "dissect3d.mesh.glb-copy.validator";
+pub const WHOLE_MESH_VALIDATOR_REVISION: &str = "1";
+pub const WHOLE_MESH_POLICY: &str = "embedded-position-triangles-glb-v1";
+pub const GLB_MEDIA_TYPE: &str = "model/gltf-binary";
 pub fn copy_identity_transform() -> [crate::DeclarationValue; 16] {
     [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1].map(crate::DeclarationValue::from)
 }
@@ -151,8 +158,19 @@ pub fn validate_result_filename(name: &str) -> Result<(), SubmissionDecodeError>
 
 /// Decode once with duplicate-key/depth/byte bounds and semantic interpretation.
 pub fn decode_result_manifest(bytes: &[u8]) -> Result<ResultManifest, SubmissionDecodeError> {
+    decode_single_mesh_manifest(bytes, false)
+}
+
+pub fn decode_whole_mesh_manifest(bytes: &[u8]) -> Result<ResultManifest, SubmissionDecodeError> {
+    decode_single_mesh_manifest(bytes, true)
+}
+
+fn decode_single_mesh_manifest(
+    bytes: &[u8],
+    whole_mesh: bool,
+) -> Result<ResultManifest, SubmissionDecodeError> {
     let manifest: ResultManifest = crate::decode_submission_json(bytes, MANIFEST_BYTES_MAX)?;
-    manifest.validate()?;
+    manifest.validate_profile(whole_mesh)?;
     // ResolvedJob is a legacy wire type. Reject any ignored extension fields here
     // without weakening or changing the queued-only decoder's compatibility policy.
     let raw: SubmissionValue = crate::decode_submission_json(bytes, MANIFEST_BYTES_MAX)?;
@@ -180,9 +198,44 @@ fn same_shape(a: &SubmissionValue, b: &SubmissionValue) -> bool {
 }
 impl ResultManifest {
     pub fn validate(&self) -> Result<(), SubmissionDecodeError> {
+        self.validate_profile(false)
+    }
+
+    pub fn validate_whole_mesh(&self) -> Result<(), SubmissionDecodeError> {
+        self.validate_profile(true)
+    }
+
+    fn validate_profile(&self, whole_mesh: bool) -> Result<(), SubmissionDecodeError> {
         self.provenance.resolved.validate().map_err(|_| invalid())?;
+        let (feature, format, media_type, task_id, validator_id, policy, coordinates) =
+            if whole_mesh {
+                (
+                    WHOLE_MESH_FEATURE,
+                    "glb",
+                    GLB_MEDIA_TYPE,
+                    WHOLE_MESH_TASK_ID,
+                    WHOLE_MESH_VALIDATOR_ID,
+                    WHOLE_MESH_POLICY,
+                    [
+                        "y_up_z_forward_minus_x_right",
+                        "right_handed",
+                        "meters",
+                        "declared_glTF",
+                    ],
+                )
+            } else {
+                (
+                    RESULT_FEATURE,
+                    "obj",
+                    "application/octet-stream",
+                    "dissect3d.test.mesh-copy",
+                    TEST_OUTPUT_VALIDATOR_ID,
+                    TEST_OUTPUT_POLICY,
+                    ["unknown"; 4],
+                )
+            };
         if self.manifest_version != crate::MANIFEST_VERSION
-            || self.required_features != [RESULT_FEATURE]
+            || self.required_features != [feature]
             || !id(&self.result_id, "res_")
             || !id(&self.attempt_id, "att_")
             || !id(&self.publication_id, "pub_")
@@ -196,8 +249,9 @@ impl ResultManifest {
         validate_result_filename(&file.filename)?;
         if !id(&file.artifact_id, "art_")
             || file.role != "mesh"
-            || file.format != "obj"
-            || file.media_type != "application/octet-stream"
+            || file.format != format
+            || file.media_type != media_type
+            || (whole_mesh && file.filename != "mesh.glb")
             || !(1..=1_048_576).contains(&file.byte_length)
             || !file.mandatory
             || file.availability != "available"
@@ -224,9 +278,11 @@ impl ResultManifest {
                 &self.coordinates.units,
                 &self.coordinates.scale_assumption,
             ]
-            .iter()
-            .any(|v| v.as_str() != "unknown")
-            || !["none", "unknown"].contains(&self.materials.status.as_str())
+            .into_iter()
+            .zip(coordinates)
+            .any(|(declared, expected)| declared != expected)
+            || (self.materials.status != "none"
+                && (whole_mesh || self.materials.status != "unknown"))
             || !self.materials.artifact_ids.is_empty()
         {
             return Err(invalid());
@@ -242,9 +298,9 @@ impl ResultManifest {
             return Err(invalid());
         }
         let input = &p.input_identities[0];
-        if p.resolved.selection.task.id != "dissect3d.test.mesh-copy"
+        if p.resolved.selection.task.id != task_id
             || p.resolved.selection.task.version != "1.0"
-            || input.media_type != "application/octet-stream"
+            || input.media_type != media_type
             || p.resolved.inputs.len() != 1
             || p.resolved.inputs.get("mesh") != Some(&p.input_identities)
             || input.byte_length != file.byte_length
@@ -253,9 +309,9 @@ impl ResultManifest {
             return Err(invalid());
         }
         let v = &self.validation;
-        if v.validator_id != TEST_OUTPUT_VALIDATOR_ID
+        if v.validator_id != validator_id
             || !bounded(&v.validator_revision, 128)
-            || v.policy != TEST_OUTPUT_POLICY
+            || v.policy != policy
             || !v.geometry_valid
             || !v.copy_fidelity
             || v.partial
@@ -264,6 +320,17 @@ impl ResultManifest {
             || v.findings.iter().any(|f| {
                 !["info", "warning"].contains(&f.severity.as_str()) || !bounded(&f.code, 128)
             })
+        {
+            return Err(invalid());
+        }
+        if whole_mesh
+            && (v.validator_revision != WHOLE_MESH_VALIDATOR_REVISION
+                || !p.resolved.effective_parameters.is_empty()
+                || !p.resolved.validation.iter().any(|e| {
+                    e.validator_id == WHOLE_MESH_VALIDATOR_ID
+                        && e.revision == WHOLE_MESH_VALIDATOR_REVISION
+                        && e.status == "passed"
+                }))
         {
             return Err(invalid());
         }

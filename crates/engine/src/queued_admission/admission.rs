@@ -246,7 +246,9 @@ fn build_candidate_inner(
     let (validator_id, revision) = binding.validator().identity();
     let part_set =
         binding.policy() == crate::domain::publication_policy::PublicationLimitsMode::PartSet10;
-    let effective_parameters = if part_set {
+    let whole_mesh = binding.alias() == crate::support::task_registry::WHOLE_MESH_ALIAS;
+    let typed = part_set || whole_mesh;
+    let effective_parameters = if typed {
         if occurrence_count > PART_SET_ATTEMPT_INPUTS_MAX {
             return Err(AdmissionError::InvalidInput);
         }
@@ -316,9 +318,17 @@ fn build_candidate_inner(
             Ok((role.clone(), identities))
         })
         .collect::<Result<BTreeMap<_, _>, AdmissionError>>()?;
-    check_input_sizes(&resolved_inputs, part_set)?;
+    check_input_sizes(&resolved_inputs, typed)?;
+    if whole_mesh
+        && identities.values().any(|input| {
+            input.media_type != dissect3d_api::GLB_MEDIA_TYPE
+                || input.byte_length > dissect3d_api::RP01_ARTIFACT_BYTES_MAX
+        })
+    {
+        return Err(AdmissionError::InvalidInput);
+    }
 
-    let validated_input_ids = if part_set {
+    let validated_input_ids = if typed {
         let schema = schema_for_binding(task_binding, "input_schema")?;
         validate_inputs_against_schema(schema, &resolved_inputs).map_err(map_constraint_error)?;
         let variant = model.declaration["variants"]
@@ -357,7 +367,8 @@ fn build_candidate_inner(
             .flatten()
             .map(|input| input.input_id.as_str())
             .collect();
-        let inspected = validate_typed_inputs(&identities, input_readers, &opencv_inputs)?;
+        let inspected =
+            validate_typed_inputs(&identities, input_readers, &opencv_inputs, whole_mesh)?;
         validate_input_representations(schema, &resolved_inputs, &inspected)
             .map_err(map_constraint_error)?;
         let inspected_roles = resolved_inputs
@@ -510,6 +521,7 @@ fn validate_typed_inputs(
     inputs: &VerifiedInputMap,
     readers: InputReaders,
     opencv_inputs: &BTreeSet<&str>,
+    whole_mesh: bool,
 ) -> Result<BTreeMap<String, InspectedMedia>, AdmissionError> {
     let mut inspected = BTreeMap::new();
     let deadline = Instant::now() + VALIDATION_WALL_BUDGET;
@@ -530,12 +542,17 @@ fn validate_typed_inputs(
             bytes.extend_from_slice(batch)
         })?;
         verify_integrity(reader, identity)?;
-        let media = inspect_input_for_admission(
-            &identity.media_type,
-            &bytes,
-            deadline,
-            opencv_inputs.contains(id.as_str()),
-        )
+        let media = if whole_mesh {
+            crate::domain::media::parse_whole_mesh_until(&bytes, deadline)
+                .map(crate::submission::media::mesh)
+        } else {
+            inspect_input_for_admission(
+                &identity.media_type,
+                &bytes,
+                deadline,
+                opencv_inputs.contains(id.as_str()),
+            )
+        }
         .map_err(|error| match error {
             MediaError::Invalid => AdmissionError::InvalidInput,
             MediaError::Deadline => AdmissionError::CapacityExceeded,

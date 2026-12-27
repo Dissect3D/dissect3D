@@ -77,12 +77,37 @@ pub(crate) struct ValidatedCandidate {
     bytes: Arc<[u8]>,
     resolved: ResolvedJob,
     input: InputIdentity,
+    profile: CopyProfile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyProfile {
+    Obj,
+    WholeMesh,
+}
+
+impl CopyProfile {
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::Obj => "application/octet-stream",
+            Self::WholeMesh => GLB_MEDIA_TYPE,
+        }
+    }
+    fn validator(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Obj => (OUTPUT_VALIDATOR_ID, OUTPUT_VALIDATOR_REVISION),
+            Self::WholeMesh => (WHOLE_MESH_VALIDATOR_ID, WHOLE_MESH_VALIDATOR_REVISION),
+        }
+    }
 }
 
 /// One bounded artifact and its typed manifest builder. Streaming results
 /// retain their own file handles through preparation.
 pub(crate) trait BufferedOutput {
     fn schema(&self) -> &'static str;
+    fn media_type(&self) -> &'static str {
+        "application/octet-stream"
+    }
     fn artifact(&self) -> (&JobId, &str, &str, &Arc<[u8]>);
     fn build(
         &self,
@@ -95,7 +120,13 @@ pub(crate) trait BufferedOutput {
 
 impl BufferedOutput for ValidatedCandidate {
     fn schema(&self) -> &'static str {
-        RESULT_CONTRACT
+        match self.profile {
+            CopyProfile::Obj => RESULT_CONTRACT,
+            CopyProfile::WholeMesh => WHOLE_MESH_SCHEMA,
+        }
+    }
+    fn media_type(&self) -> &'static str {
+        self.profile.media_type()
     }
     fn artifact(&self) -> (&JobId, &str, &str, &Arc<[u8]>) {
         (&self.job_id, &self.attempt_id, &self.filename, &self.bytes)
@@ -199,6 +230,16 @@ fn validate_candidate_until(
     inputs: &VerifiedInputSet,
     deadline: Instant,
 ) -> Result<ValidatedCandidate, PublicationError> {
+    validate_copy(dispatch, candidate, inputs, deadline, CopyProfile::Obj)
+}
+
+fn validate_copy(
+    dispatch: &DispatchRecord,
+    candidate: &ClosedCandidate,
+    inputs: &VerifiedInputSet,
+    deadline: Instant,
+    profile: CopyProfile,
+) -> Result<ValidatedCandidate, PublicationError> {
     let _slot = ValidationSlot::acquire()?;
     budget(deadline)?;
     if dispatch.timing.expired() {
@@ -229,32 +270,49 @@ fn validate_candidate_until(
     resolved
         .validate()
         .map_err(|_| PublicationError::InvalidCandidate)?;
-    if resolved.selection.task.id != "dissect3d.test.mesh-copy"
+    let (validator_id, validator_revision) = profile.validator();
+    let expected_task = match profile {
+        CopyProfile::Obj => "dissect3d.test.mesh-copy",
+        CopyProfile::WholeMesh => WHOLE_MESH_TASK_ID,
+    };
+    if resolved.selection.task.id != expected_task
         || resolved.selection.task.version != "1.0"
         || resolved.inputs.len() != 1
         || resolved.inputs.get("mesh") != Some(&inputs.identities)
-        || !resolved.validation.iter().any(|v| {
-            v.validator_id == OUTPUT_VALIDATOR_ID && v.revision == OUTPUT_VALIDATOR_REVISION
-        })
-        || resolved.validation.iter().any(|v| {
-            v.validator_id == OUTPUT_VALIDATOR_ID && v.revision != OUTPUT_VALIDATOR_REVISION
-        })
+        || !resolved
+            .validation
+            .iter()
+            .any(|v| v.validator_id == validator_id && v.revision == validator_revision)
+        || resolved
+            .validation
+            .iter()
+            .any(|v| v.validator_id == validator_id && v.revision != validator_revision)
+        || (profile == CopyProfile::WholeMesh && file.filename != "mesh.glb")
     {
         return Err(PublicationError::InvalidCandidate);
     }
-    if input.media_type != "application/octet-stream"
+    if input.media_type != profile.media_type()
         || input.byte_length != inputs.bytes.len() as u64
         || input.sha256.as_str() != hex(digest(&inputs.bytes, deadline)?)
     {
         return Err(PublicationError::InputIntegrity);
     }
-    parse_obj_until(file.bytes.as_ref(), deadline).map_err(|e| {
-        if e == ObjError::Deadline {
-            PublicationError::Deadline
-        } else {
-            PublicationError::InvalidGeometry
+    match profile {
+        CopyProfile::Obj => parse_obj_until(file.bytes.as_ref(), deadline)
+            .map(|_| ())
+            .map_err(|e| match e {
+                ObjError::Deadline => PublicationError::Deadline,
+                _ => PublicationError::InvalidGeometry,
+            })?,
+        CopyProfile::WholeMesh => {
+            crate::domain::media::parse_whole_mesh_until(&file.bytes, deadline)
+                .map(|_| ())
+                .map_err(|e| match e {
+                    crate::domain::media::MediaError::Deadline => PublicationError::Deadline,
+                    _ => PublicationError::InvalidGeometry,
+                })?
         }
-    })?;
+    }
     if file.bytes.as_ref() != inputs.bytes.as_ref()
         || input.sha256.as_str() != hex(digest(&file.bytes, deadline)?)
     {
@@ -271,6 +329,7 @@ fn validate_candidate_until(
         bytes: file.bytes.clone(),
         resolved,
         input: input.clone(),
+        profile,
     })
 }
 impl ValidatedCandidate {
@@ -281,9 +340,24 @@ impl ValidatedCandidate {
         artifact_id: &str,
         published_at_ms: u64,
     ) -> Result<ManifestBytes, PublicationError> {
+        let whole_mesh = self.profile == CopyProfile::WholeMesh;
+        let (validator_id, validator_revision) = self.profile.validator();
+        let (required_feature, validation_policy, format) = if whole_mesh {
+            (WHOLE_MESH_FEATURE, WHOLE_MESH_POLICY, "glb")
+        } else {
+            (RESULT_FEATURE, OUTPUT_POLICY, "obj")
+        };
+        let reproducibility_limit = if whole_mesh {
+            "Controlled position-only mesh. Topology and file bytes preserved. \
+             The glTF coordinate convention is declared by the format. Real-world scale is unmeasured. \
+             Scene hierarchy, transforms, normals, UVs, colors, materials, textures, animation, \
+             rigging and custom data are outside this profile. No repairs or normalization applied."
+        } else {
+            "Controlled byte-preserving copy only; no inference or determinism guarantee for future adapters."
+        };
         let m = ResultManifest {
             manifest_version: MANIFEST_VERSION.into(),
-            required_features: vec![RESULT_FEATURE.into()],
+            required_features: vec![required_feature.into()],
             result_id: result_id.into(),
             job_id: self.job_id.clone(),
             attempt_id: self.attempt_id.clone(),
@@ -293,8 +367,8 @@ impl ValidatedCandidate {
                 artifact_id: artifact_id.into(),
                 filename: self.filename.clone(),
                 role: "mesh".into(),
-                format: "obj".into(),
-                media_type: "application/octet-stream".into(),
+                format: format.into(),
+                media_type: self.profile.media_type().into(),
                 byte_length: self.bytes.len() as u64,
                 sha256: self.input.sha256.clone(),
                 mandatory: true,
@@ -314,23 +388,41 @@ impl ValidatedCandidate {
                 composition: "parent_world_times_local".into(),
             },
             coordinates: ResultCoordinates {
-                axes: "unknown".into(),
-                handedness: "unknown".into(),
-                units: "unknown".into(),
-                scale_assumption: "unknown".into(),
+                axes: if whole_mesh {
+                    "y_up_z_forward_minus_x_right"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                handedness: if whole_mesh {
+                    "right_handed"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                units: if whole_mesh { "meters" } else { "unknown" }.into(),
+                scale_assumption: if whole_mesh {
+                    "declared_glTF"
+                } else {
+                    "unknown"
+                }
+                .into(),
             },
-            materials: ResultMaterials {status: "none".into(), artifact_ids: vec![]},
+            materials: ResultMaterials {
+                status: "none".into(),
+                artifact_ids: vec![],
+            },
             provenance: ResultProvenance {
                 resolved: self.resolved.clone(),
                 input_identities: vec![self.input.clone()],
                 effective_seed: None,
                 transformations: vec![],
-                reproducibility_limits: vec!["Controlled byte-preserving copy only; no inference or determinism guarantee for future adapters.".into()],
+                reproducibility_limits: vec![reproducibility_limit.into()],
             },
             validation: ResultValidation {
-                validator_id: OUTPUT_VALIDATOR_ID.into(),
-                validator_revision: OUTPUT_VALIDATOR_REVISION.into(),
-                policy: OUTPUT_POLICY.into(),
+                validator_id: validator_id.into(),
+                validator_revision: validator_revision.into(),
+                policy: validation_policy.into(),
                 geometry_valid: true,
                 copy_fidelity: true,
                 partial: false,
@@ -338,8 +430,12 @@ impl ValidatedCandidate {
                 findings: vec![],
             },
         };
-        m.validate()
-            .map_err(|_| PublicationError::InvalidManifest)?;
+        if whole_mesh {
+            m.validate_whole_mesh()
+        } else {
+            m.validate()
+        }
+        .map_err(|_| PublicationError::InvalidManifest)?;
         let bytes = serde_json::to_vec(&m).map_err(|_| PublicationError::InvalidManifest)?;
         if bytes.len() > MANIFEST_BYTES_MAX {
             return Err(PublicationError::Limit);

@@ -42,6 +42,9 @@ fn both_manifest_readers_preserve_their_closed_vectors() {
                 assert!(!parts);
                 serde_json::to_value(m).unwrap()
             }
+            ParsedResultManifest::WholeMesh10(_) => {
+                panic!("legacy fixture used the whole-mesh profile")
+            }
             ParsedResultManifest::PartSet10(m) => {
                 assert!(parts);
                 serde_json::to_value(m).unwrap()
