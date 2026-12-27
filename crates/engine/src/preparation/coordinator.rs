@@ -1,8 +1,8 @@
 //! Engine-owned preparation tasks and the verified-file/Store commit boundary.
 
 use super::acquisition::{
-    AcquisitionConfig, AcquisitionEngine, AcquisitionError, BlobFetchSpec, HttpTransport,
-    OriginCredential, ResolvedRevision, resolve_file_url,
+    AcquisitionConfig, AcquisitionEngine, AcquisitionError, AcquisitionSource, BlobFetchSpec,
+    HttpTransport, OriginCredential, ResolvedRevision, resolve_file_url,
 };
 use super::hybrid_realizer::{INVENTORY_FILE, read_inventory, staging_entry_reserve};
 use super::realizer::{RuntimeRealizer, StagingDir, check_cancelled, run_staged_verify_probes};
@@ -24,7 +24,7 @@ use dissect3d_platform::preparation_files::{
     return_short_runtime_candidate, runtime_short_id, stage_preparation_blob,
     verify_preparation_tree,
 };
-use dissect3d_platform::{OwnedRoot, PlatformError, RelativePath};
+use dissect3d_platform::{DeploymentDir, OwnedRoot, PlatformError, RelativePath};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,20 +49,34 @@ pub(super) struct Coordinator {
 }
 
 impl Coordinator {
+    #[cfg(test)]
     pub(super) fn new(
         store: Arc<Store>,
         realizer: Option<Arc<dyn RuntimeRealizer>>,
         provider: Url,
         config: AcquisitionConfig,
     ) -> Result<Self, AcquisitionError> {
+        Self::with_set(store, realizer, provider, config, None)
+    }
+
+    pub(super) fn with_set(
+        store: Arc<Store>,
+        realizer: Option<Arc<dyn RuntimeRealizer>>,
+        provider: Url,
+        config: AcquisitionConfig,
+        set: Option<Arc<DeploymentDir>>,
+    ) -> Result<Self, AcquisitionError> {
         let root = store.preparation_root();
         let (stop_fetches, shutdown) = watch::channel(false);
-        let transport = Arc::new(HttpTransport::new(&config)?);
+        let source = match set {
+            Some(set) => AcquisitionSource::Local(set),
+            None => AcquisitionSource::Online(Arc::new(HttpTransport::new(&config)?)),
+        };
         Ok(Self {
-            acquisition: AcquisitionEngine::new(
+            acquisition: AcquisitionEngine::with_source(
                 root.clone(),
                 store.clone(),
-                transport,
+                source,
                 config,
                 shutdown,
             ),
@@ -76,6 +90,10 @@ impl Coordinator {
             admission: Mutex::new(()),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE as usize)),
         })
+    }
+
+    pub(super) fn uses_local_set(&self) -> bool {
+        self.acquisition.is_local()
     }
 
     pub(super) fn reserve(&self) -> Result<OwnedSemaphorePermit, CoreError> {
@@ -425,7 +443,14 @@ impl Coordinator {
             digest: digest.clone(),
             blobs: digests,
         };
-        let readiness = work.readiness(operation, &realization_id, &digest)?;
+        let mut readiness = work.readiness(operation, &realization_id, &digest)?;
+        if self.uses_local_set() {
+            readiness.findings.push(dissect3d_api::ObservationReason {
+                code: "verified_local_set".into(),
+                field: "acquisition".into(),
+                guidance: "declared_component_digests_verified".into(),
+            });
+        }
         let active = self
             .store
             .query_active_installation(work.target.clone())

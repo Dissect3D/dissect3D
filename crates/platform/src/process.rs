@@ -342,6 +342,9 @@ pub fn current_process_identity() -> Result<ProcessIdentity, PlatformError> {
     })
 }
 
+/// Absolute path of the explicitly selected offline preparation set.
+pub const OFFLINE_SET_ENV: &str = "DISSECT3D_OFFLINE_SET";
+
 /// Launch one explicitly selected engine binary without inheriting terminal I/O.
 pub fn launch_engine(binary: &Path, data_root: &Path) -> Result<ProcessIdentity, PlatformError> {
     launch_engine_with_options(binary, data_root, false)
@@ -394,6 +397,9 @@ pub fn launch_engine_with_options(
 ) -> Result<ProcessIdentity, PlatformError> {
     let mut command = engine_command(binary, data_root)?;
     command.stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(value) = std::env::var_os(OFFLINE_SET_ENV) {
+        command.env(OFFLINE_SET_ENV, value);
+    }
     if no_update_check {
         command.env("DISSECT3D_NO_UPDATE_CHECK", "1");
     }

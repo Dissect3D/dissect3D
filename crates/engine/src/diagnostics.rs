@@ -197,9 +197,9 @@ pub(crate) fn record_startup_failure(root: &OwnedRoot, error: crate::StartupErro
         crate::StartupError::Discovery => (StartupPhase::Discovery, StartupCode::Discovery),
         #[cfg(feature = "test-support")]
         crate::StartupError::Fixture(_) => (StartupPhase::Discovery, StartupCode::Discovery),
-        crate::StartupError::Runtime | crate::StartupError::ShutdownDeadline => {
-            (StartupPhase::Runtime, StartupCode::Runtime)
-        }
+        crate::StartupError::Runtime
+        | crate::StartupError::OfflineSet
+        | crate::StartupError::ShutdownDeadline => (StartupPhase::Runtime, StartupCode::Runtime),
     };
     let record = DiagnosticRecord {
         timestamp_ms: std::time::SystemTime::now()

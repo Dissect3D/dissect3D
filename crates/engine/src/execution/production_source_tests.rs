@@ -20,6 +20,8 @@ use tokio::sync::oneshot;
 
 #[path = "observation_capture.rs"]
 mod observation_capture;
+#[path = "offline_removal_regressions.rs"]
+mod offline_removal_regressions;
 #[path = "production_observation_regressions.rs"]
 mod production_observation_regressions;
 #[path = "queued_dispatch_scenarios.rs"]
@@ -618,14 +620,26 @@ async fn start_provider(
     held: Option<Arc<std::sync::atomic::AtomicBool>>,
     before_prepare: Option<regressions::PrepareHook>,
 ) -> RunningProvider {
+    start_provider_with_local_set(store, origin, bearer, held, before_prepare, None).await
+}
+
+async fn start_provider_with_local_set(
+    store: Arc<Store>,
+    origin: &ControlledOrigin,
+    bearer: String,
+    held: Option<Arc<std::sync::atomic::AtomicBool>>,
+    before_prepare: Option<regressions::PrepareHook>,
+    local_set: Option<Arc<dissect3d_platform::DeploymentDir>>,
+) -> RunningProvider {
     let catalog = origin.catalog.clone();
     let resources = ResourceMonitor::disabled();
     let (host, profile) = test_host();
-    let preparation = Arc::new(
-        PreparationService::new(store.clone(), catalog.clone(), HostSource::Fixed(host))
-            .with_profile_override(profile)
-            .with_fixture_realizer(origin.endpoint.clone()),
-    );
+    let service = PreparationService::new(store.clone(), catalog.clone(), HostSource::Fixed(host))
+        .with_profile_override(profile);
+    let preparation = Arc::new(match local_set {
+        Some(set) => service.with_local_fixture_realizer(origin.endpoint.clone(), set),
+        None => service.with_fixture_realizer(origin.endpoint.clone()),
+    });
     let loaded = Arc::new(LoadedWorkers::default());
     let root = store.preparation_root();
     let mut source = ProductionAttemptSource::new(

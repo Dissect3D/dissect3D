@@ -34,7 +34,8 @@ impl ReleaseCheckConfig {
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
             host_target: current_target(),
             feed_url: DEFAULT_MANIFEST_URL.to_owned(),
-            opt_out: std::env::var(NO_UPDATE_CHECK_ENV).ok().as_deref() == Some("1"),
+            opt_out: std::env::var(NO_UPDATE_CHECK_ENV).ok().as_deref() == Some("1")
+                || std::env::var_os(dissect3d_platform::OFFLINE_SET_ENV).is_some(),
             #[cfg(test)]
             custom_ca_der: None,
             #[cfg(test)]

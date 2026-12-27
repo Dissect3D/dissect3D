@@ -1,6 +1,6 @@
 //! Read-only access to files beneath an opened deployment directory.
 
-use crate::{PlatformError, RelativePath};
+use crate::{OwnedRoot, PlatformError, RelativePath};
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -34,6 +34,28 @@ impl DeploymentDir {
         Ok(Self { directory })
     }
 
+    /// Open a selected component set outside storage managed by this engine.
+    pub fn open_external_local(
+        dir: &Path,
+        managed_root: &OwnedRoot,
+    ) -> Result<Self, PlatformError> {
+        if !dir.is_absolute() || dir.components().any(|part| part == Component::ParentDir) {
+            return Err(PlatformError::InvalidPath);
+        }
+        #[cfg(windows)]
+        let set = Self {
+            directory: native::open_local_path(dir, true)?,
+        };
+        #[cfg(not(windows))]
+        let set = Self::open(dir)?;
+        let directory = dir.canonicalize().map_err(map_io)?;
+        let managed = managed_root.path().canonicalize().map_err(map_io)?;
+        if directory.starts_with(managed) {
+            return Err(PlatformError::InvalidPath);
+        }
+        Ok(set)
+    }
+
     /// Read a regular file, returning `None` only when a component is missing.
     pub fn read_optional_file(
         &self,
@@ -56,15 +78,24 @@ impl DeploymentDir {
         self.read_bounded(path, max_bytes)
     }
 
+    /// Open a regular file below this retained directory for streaming reads.
+    pub fn open_file(&self, path: &RelativePath) -> Result<File, PlatformError> {
+        self.open_descendant_file(path).map(|(file, _)| file)
+    }
+
+    fn open_descendant_file(&self, path: &RelativePath) -> Result<(File, Metadata), PlatformError> {
+        if path.as_str().contains('\0') {
+            return Err(PlatformError::InvalidPath);
+        }
+        open_descendant(&self.directory, path.components().map(OsStr::new), false)
+    }
+
     fn read_bounded(
         &self,
         path: &RelativePath,
         max_bytes: usize,
     ) -> Result<Vec<u8>, PlatformError> {
-        if path.as_str().contains('\0') {
-            return Err(PlatformError::InvalidPath);
-        }
-        let (file, metadata) = open_descendant(&self.directory, path.components().map(OsStr::new))?;
+        let (file, metadata) = self.open_descendant_file(path)?;
 
         let limit = max_bytes as u64;
         if metadata.len() > limit {
@@ -85,15 +116,17 @@ impl DeploymentDir {
 fn open_descendant<'a>(
     directory: &File,
     components: impl Iterator<Item = &'a OsStr>,
+    final_directory: bool,
 ) -> Result<(File, Metadata), PlatformError> {
     let mut components = components.peekable();
     let mut parent = None;
     loop {
         let name = components.next().ok_or(PlatformError::InvalidPath)?;
-        let is_directory = components.peek().is_some();
+        let last = components.peek().is_none();
+        let is_directory = final_directory || !last;
         let entry = native::open_entry(parent.as_ref().unwrap_or(directory), name, is_directory)?;
         let metadata = checked_metadata(&entry, is_directory)?;
-        if !is_directory {
+        if last {
             return Ok((entry, metadata));
         }
         parent = Some(entry);
@@ -246,6 +279,10 @@ mod native {
     }
 
     pub(super) fn open_local_file(path: &Path) -> Result<File, PlatformError> {
+        open_local_path(path, false)
+    }
+
+    pub(super) fn open_local_path(path: &Path, directory: bool) -> Result<File, PlatformError> {
         // Windows ordinary paths use Win32 lexical normalization. This
         // resolves . and .. without opening any path component.
         let path = std::path::absolute(path).map_err(map_io)?;
@@ -269,7 +306,11 @@ mod native {
         }
         let root = open_directory(&drive_volume_root(letter)?)?;
         checked_metadata(&root, true)?;
-        super::open_descendant(&root, components.map(|part| part.as_os_str())).map(|(file, _)| file)
+        if directory && components.clone().next().is_none() {
+            return Ok(root);
+        }
+        super::open_descendant(&root, components.map(|part| part.as_os_str()), directory)
+            .map(|(file, _)| file)
     }
 
     fn drive_volume_root(letter: u8) -> Result<PathBuf, PlatformError> {

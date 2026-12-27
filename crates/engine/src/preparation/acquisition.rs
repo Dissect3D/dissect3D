@@ -10,8 +10,8 @@
 
 use crate::{CoreError, Store, domain::preparation::PreparedBlobRecord};
 use dissect3d_api::{ContentDigest, RedactedString};
-use dissect3d_platform::OwnedRoot;
 use dissect3d_platform::preparation_files::{BlobError, VerifiedBlobFile};
+use dissect3d_platform::{DeploymentDir, OwnedRoot};
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, Stream, StreamExt};
 use std::collections::HashMap;
@@ -21,6 +21,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
+
+mod local;
 
 /// Fixed acquisition bounds.
 #[derive(Clone, Debug)]
@@ -279,17 +281,24 @@ const MAX_INFLIGHT_BLOBS: usize = 64;
 
 type SharedFetch = Shared<BoxFuture<'static, Result<VerifiedBlobFile, AcquisitionError>>>;
 
+#[derive(Clone)]
+pub(crate) enum AcquisitionSource {
+    Online(Arc<dyn Transport>),
+    Local(Arc<DeploymentDir>),
+}
+
 /// Digest-deduplicated, shutdown-aware blob acquisition into one data root.
 pub(crate) struct AcquisitionEngine {
     root: Arc<OwnedRoot>,
     store: Arc<Store>,
-    transport: Arc<dyn Transport>,
+    source: AcquisitionSource,
     config: AcquisitionConfig,
     inflight: Arc<Mutex<HashMap<String, SharedFetch>>>,
     shutdown: watch::Receiver<bool>,
 }
 
 impl AcquisitionEngine {
+    #[cfg(test)]
     pub(crate) fn new(
         root: Arc<OwnedRoot>,
         store: Arc<Store>,
@@ -297,14 +306,34 @@ impl AcquisitionEngine {
         config: AcquisitionConfig,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
+        Self::with_source(
+            root,
+            store,
+            AcquisitionSource::Online(transport),
+            config,
+            shutdown,
+        )
+    }
+
+    pub(crate) fn with_source(
+        root: Arc<OwnedRoot>,
+        store: Arc<Store>,
+        source: AcquisitionSource,
+        config: AcquisitionConfig,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             root,
             store,
-            transport,
+            source,
             config,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             shutdown,
         }
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.source, AcquisitionSource::Local(_))
     }
 
     /// Fetch and verify one blob, or reuse it when already published. A
@@ -346,7 +375,7 @@ impl AcquisitionEngine {
                 let fetch = fetch_blob(
                     Arc::clone(&self.root),
                     Arc::clone(&self.store),
-                    Arc::clone(&self.transport),
+                    self.source.clone(),
                     self.config.clone(),
                     spec,
                     credential,
@@ -401,6 +430,9 @@ impl AcquisitionEngine {
         mutable_ref: &str,
         credential: Option<Arc<OriginCredential>>,
     ) -> Result<ResolvedRevision, AcquisitionError> {
+        let AcquisitionSource::Online(transport) = &self.source else {
+            return Err(AcquisitionError::InvalidSource);
+        };
         let url = provider_url(
             endpoint,
             &["api", "models"],
@@ -411,7 +443,7 @@ impl AcquisitionEngine {
             return Err(AcquisitionError::InvalidSource);
         }
         let read_revision = async {
-            let mut stream = self.transport.get(url, credential).await?;
+            let mut stream = transport.get(url, credential).await?;
             let mut body = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
@@ -501,7 +533,7 @@ const RETRY_BACKOFFS: [Duration; 3] = [
 async fn fetch_blob(
     root: Arc<OwnedRoot>,
     store: Arc<Store>,
-    transport: Arc<dyn Transport>,
+    source: AcquisitionSource,
     config: AcquisitionConfig,
     spec: BlobFetchSpec,
     credential: Option<Arc<OriginCredential>>,
@@ -535,33 +567,42 @@ async fn fetch_blob(
         .await
         .map_err(|_| AcquisitionError::Storage)??
     };
-    let blob = if let Some(blob) = cached {
-        blob
-    } else {
-        let mut delays = RETRY_BACKOFFS.into_iter();
-        loop {
-            match fetch_once(
-                Arc::clone(&root),
-                transport.as_ref(),
-                &config,
-                &spec,
-                credential.clone(),
-                &mut shutdown,
-            )
+    let blob = match (source, cached) {
+        (AcquisitionSource::Local(set), cached) => {
+            let shutdown = shutdown.clone();
+            tokio::task::spawn_blocking(move || {
+                local::import(&root, &set, &spec, &shutdown, cached)
+            })
             .await
-            {
-                Ok(blob) => break blob,
-                Err(error) if error.retryable() => {
-                    let Some(backoff) = delays.next() else {
-                        return Err(error);
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.wait_for(|stop| *stop) => return Err(AcquisitionError::Cancelled),
-                        () = tokio::time::sleep(backoff) => {}
+            .map_err(|_| AcquisitionError::Storage)??
+        }
+        (AcquisitionSource::Online(_), Some(blob)) => blob,
+        (AcquisitionSource::Online(transport), None) => {
+            let mut delays = RETRY_BACKOFFS.into_iter();
+            loop {
+                match fetch_once(
+                    Arc::clone(&root),
+                    transport.as_ref(),
+                    &config,
+                    &spec,
+                    credential.clone(),
+                    &mut shutdown,
+                )
+                .await
+                {
+                    Ok(blob) => break blob,
+                    Err(error) if error.retryable() => {
+                        let Some(backoff) = delays.next() else {
+                            return Err(error);
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.wait_for(|stop| *stop) => return Err(AcquisitionError::Cancelled),
+                            () = tokio::time::sleep(backoff) => {}
+                        }
                     }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             }
         }
     };

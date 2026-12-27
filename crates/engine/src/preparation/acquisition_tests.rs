@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "local_set_regressions.rs"]
+mod local_set_regressions;
 use dissect3d_platform::{AuthorityLease, RootPurpose};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};

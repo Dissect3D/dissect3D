@@ -11,14 +11,12 @@ use dissect3d_api::{
     BootstrapAddress, DiscoveryRecord, MAX_DISCOVERY_BYTES, ProcessReference, decode_json,
 };
 use dissect3d_platform::{
-    AuthorityLease, BootstrapEndpoint, BootstrapListener, OwnedRoot, PlatformError, RelativePath,
-    RootPurpose, current_process_identity,
+    AuthorityLease, BootstrapEndpoint, BootstrapListener, DeploymentDir, OwnedRoot, PlatformError,
+    RelativePath, RootPurpose, current_process_identity,
 };
 #[cfg(feature = "test-support")]
 use std::ffi::OsString;
-use std::path::Path;
-#[cfg(feature = "test-support")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -35,6 +33,7 @@ pub enum StartupError {
     Https,
     Discovery,
     Runtime,
+    OfflineSet,
     ShutdownDeadline,
     #[cfg(feature = "test-support")]
     Fixture(crate::submission_fixture::FixtureError),
@@ -51,6 +50,7 @@ impl StartupError {
             Self::Https => "https_unavailable",
             Self::Discovery => "discovery_unavailable",
             Self::Runtime => "runtime_unavailable",
+            Self::OfflineSet => "invalid_offline_set",
             Self::ShutdownDeadline => "shutdown_unconfirmed",
             #[cfg(feature = "test-support")]
             Self::Fixture(error) => error.safe_code(),
@@ -83,7 +83,8 @@ pub async fn run_engine(data_root: &Path) -> Result<(), StartupError> {
 /// executable must handle [`crate::INTERNAL_DEVICE_PROBE_FLAG`] by calling
 /// [`crate::run_internal_device_probe`] before anything else.
 pub async fn run_engine_with_native_probe(data_root: &Path) -> Result<(), StartupError> {
-    run_engine_with_deployment(data_root, None, native_probe_monitor()).await
+    let offline_set = std::env::var_os(dissect3d_platform::OFFLINE_SET_ENV).map(PathBuf::from);
+    run_engine_with_deployment_and_set(data_root, None, native_probe_monitor(), offline_set).await
 }
 
 fn native_probe_monitor() -> Arc<ResourceMonitor> {
@@ -102,6 +103,7 @@ pub async fn run_discovery_test_engine(data_root: &Path) -> Result<(), StartupEr
         data_root,
         std::future::ready(Ok(catalog)),
         native_probe_monitor(),
+        None,
     )
     .await
 }
@@ -115,6 +117,7 @@ pub async fn run_selection_test_engine(data_root: &Path) -> Result<(), StartupEr
         data_root,
         std::future::ready(Ok(catalog)),
         ResourceMonitor::disabled(),
+        None,
     )
     .await
 }
@@ -484,6 +487,15 @@ async fn run_engine_with_deployment(
     deploy_dir: Option<&Path>,
     resources: Arc<ResourceMonitor>,
 ) -> Result<(), StartupError> {
+    run_engine_with_deployment_and_set(data_root, deploy_dir, resources, None).await
+}
+
+async fn run_engine_with_deployment_and_set(
+    data_root: &Path,
+    deploy_dir: Option<&Path>,
+    resources: Arc<ResourceMonitor>,
+    offline_set: Option<PathBuf>,
+) -> Result<(), StartupError> {
     let catalog = async {
         let deploy_dir = deploy_dir.map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || {
@@ -497,13 +509,14 @@ async fn run_engine_with_deployment(
         .map_err(|_| StartupError::Discovery)?
         .map_err(|_| StartupError::Discovery)
     };
-    run_engine_with_catalog(data_root, catalog, resources).await
+    run_engine_with_catalog(data_root, catalog, resources, offline_set).await
 }
 
 async fn run_engine_with_catalog(
     data_root: &Path,
     catalog: impl Future<Output = Result<Catalog, StartupError>>,
     resources: Arc<ResourceMonitor>,
+    offline_set: Option<PathBuf>,
 ) -> Result<(), StartupError> {
     dissect3d_platform::ensure_independent_engine().map_err(|_| StartupError::Runtime)?;
     if !data_root.is_absolute() {
@@ -518,14 +531,15 @@ async fn run_engine_with_catalog(
     let result = async {
         let lease = AuthorityLease::acquire(&root).map_err(|_| StartupError::Authority)?;
         let catalog = Arc::new(catalog.await?);
-        run_engine_inner(
-            data_root,
-            root,
-            lease,
-            Composition::Catalog(catalog),
-            resources,
-        )
-        .await
+        let composition = match offline_set {
+            Some(path) => {
+                let set = DeploymentDir::open_external_local(&path, &root)
+                    .map_err(|_| StartupError::OfflineSet)?;
+                Composition::OfflineCatalog(catalog, Arc::new(set))
+            }
+            None => Composition::Catalog(catalog),
+        };
+        run_engine_inner(data_root, root, lease, composition, resources).await
     }
     .await;
     if let Err(error) = result
@@ -539,6 +553,7 @@ async fn run_engine_with_catalog(
 /// What the HTTP host is composed with.
 enum Composition {
     Catalog(Arc<crate::support::Catalog>),
+    OfflineCatalog(Arc<crate::support::Catalog>, Arc<DeploymentDir>),
     #[cfg(feature = "test-support")]
     Prepared(
         Arc<crate::support::Catalog>,
@@ -644,12 +659,17 @@ async fn run_engine_inner(
     let resource_management = false;
     // The execution controller, when this host composes one.
     let mut execution: Option<Arc<crate::execution::controller::ExecutionHandle>> = None;
+    let offline_set = match &composition {
+        Composition::OfflineCatalog(_, set) => Some(set.clone()),
+        _ => None,
+    };
     let server = match composition {
-        Composition::Catalog(catalog) => {
-            let preparation = Arc::new(crate::preparation::PreparationService::live(
+        Composition::Catalog(catalog) | Composition::OfflineCatalog(catalog, _) => {
+            let preparation = Arc::new(crate::preparation::PreparationService::live_with_set(
                 store.clone(),
                 catalog.clone(),
                 resources.clone(),
+                offline_set,
             ));
             if catalog
                 .models

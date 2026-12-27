@@ -56,9 +56,9 @@ pub use probe::{
 };
 pub use process::{
     AdapterWorkerCensus, AdapterWorkerSelector, CensusCounts, MANAGED_HOST_BOOTSTRAP,
-    ProcessIdentity, ProcessWatcher, current_process_identity, ensure_independent_engine,
-    launch_engine, launch_engine_with_options, process_matches, run_engine_maintenance,
-    wait_for_process_exit,
+    OFFLINE_SET_ENV, ProcessIdentity, ProcessWatcher, current_process_identity,
+    ensure_independent_engine, launch_engine, launch_engine_with_options, process_matches,
+    run_engine_maintenance, wait_for_process_exit,
 };
 pub use root::{OwnedRoot, PlatformError, RootPurpose};
 pub use worker::{

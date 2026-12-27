@@ -30,6 +30,7 @@ use dissect3d_api::{
     PreparationOperationReceipt, PreparationOperationRequest, PreparationOperationSnapshot,
     RedactedString,
 };
+use dissect3d_platform::DeploymentDir;
 use gate::{AdmissionContext, GateError, GateRequest, HostFacts};
 use std::sync::Arc;
 
@@ -142,15 +143,25 @@ impl PreparationService {
         catalog: Arc<Catalog>,
         resources: Arc<ResourceMonitor>,
     ) -> Self {
+        Self::live_with_set(store, catalog, resources, None)
+    }
+
+    pub(crate) fn live_with_set(
+        store: Arc<Store>,
+        catalog: Arc<Catalog>,
+        resources: Arc<ResourceMonitor>,
+        set: Option<Arc<DeploymentDir>>,
+    ) -> Self {
         let mut service = Self::new(store, catalog, HostSource::Live(resources));
         service.coordinator = url::Url::parse("https://huggingface.co/")
             .ok()
             .and_then(|provider| {
-                coordinator::Coordinator::new(
+                coordinator::Coordinator::with_set(
                     service.store.clone(),
                     Some(Arc::new(hybrid_realizer::HybridRealizer)),
                     provider,
                     acquisition::AcquisitionConfig::default(),
+                    set,
                 )
                 .ok()
             })
@@ -159,7 +170,21 @@ impl PreparationService {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_fixture_realizer(mut self, provider: url::Url) -> Self {
+    pub(crate) fn with_fixture_realizer(self, provider: url::Url) -> Self {
+        self.with_fixture_source(provider, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_local_fixture_realizer(
+        self,
+        provider: url::Url,
+        set: Arc<DeploymentDir>,
+    ) -> Self {
+        self.with_fixture_source(provider, Some(set))
+    }
+
+    #[cfg(test)]
+    fn with_fixture_source(mut self, provider: url::Url, set: Option<Arc<DeploymentDir>>) -> Self {
         let config = acquisition::AcquisitionConfig {
             allow_loopback_http: true,
             ..acquisition::AcquisitionConfig::default()
@@ -175,8 +200,14 @@ impl PreparationService {
                 Arc::new(realizer::FixtureRealizer)
             };
         self.coordinator = Some(Arc::new(
-            coordinator::Coordinator::new(self.store.clone(), Some(realizer), provider, config)
-                .unwrap(),
+            coordinator::Coordinator::with_set(
+                self.store.clone(),
+                Some(realizer),
+                provider,
+                config,
+                set,
+            )
+            .unwrap(),
         ));
         self
     }
@@ -265,23 +296,30 @@ impl PreparationService {
         let store = self.store.clone();
         let consent = request.options.evaluation_consent;
         if needs_acquisition {
+            let local = self
+                .coordinator
+                .as_ref()
+                .is_some_and(|coordinator| coordinator.uses_local_set());
             let holds_qualify_grant = context
                 .granted_operations()
                 .iter()
                 .any(|g| g == "evaluation.qualify");
-            let admission = if resolved.incompatible_declaration {
-                Err(GateError::IncompatibleProfile)
+            let admission = if local && acquisition.is_some() {
+                Err(SubmitError::InvalidRequest)
+            } else if resolved.incompatible_declaration {
+                Err(SubmitError::Gate(GateError::IncompatibleProfile))
             } else {
                 gate::evaluate_admission(
                     &AdmissionContext { host: host.clone() },
                     &GateRequest {
                         profile: &resolved.facts,
-                        needs_acquisition,
+                        needs_acquisition: !local,
                         acquisition_provider: acquisition.as_ref().map(|a| a.provider_id.as_str()),
                         holds_qualify_grant,
                         evaluation_consent: consent == Some(true),
                     },
                 )
+                .map_err(SubmitError::Gate)
             };
             if let Err(gate) = admission {
                 // Live host facts gate new work. The Store still checks the
@@ -291,7 +329,7 @@ impl PreparationService {
                 })
                 .await
                 .map_err(|_| SubmitError::Unavailable)??;
-                return replay.ok_or(SubmitError::Gate(gate));
+                return replay.ok_or(gate);
             }
         }
         let coordinator = self.coordinator.clone();
