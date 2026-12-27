@@ -313,7 +313,7 @@ fn seed_committed_result(db_path: &Path, root: &OwnedRoot, spec: SeedSpec<'_>) -
     conn.execute(
         "INSERT INTO captured_inputs
          (input_id,client_id,media_type,byte_length,sha256,completed_at_ms,expires_at_ms,cleanup_state)
-         VALUES(?1,?2,'application/octet-stream',?3,?4,100,999999999,'complete')",
+         VALUES(?1,?2,'application/octet-stream',?3,?4,unixepoch()*1000,(unixepoch()+86400)*1000,'complete')",
         rusqlite::params![input_id, client_id, artifact_bytes.len() as i64, art_sha.as_slice()],
     )
     .unwrap();

@@ -167,7 +167,7 @@ fn deferred_lifecycle_commands_exit_5_with_one_envelope() {
     let temporary = TempDir::new().expect("temporary profile root");
     let profile = temporary.path().join("profile.json");
     for group in ["models", "runtimes"] {
-        for op in ["update", "repair", "remove"] {
+        for op in ["update", "repair"] {
             let output = run_cli(&profile, &["--json", group, op, "x", "--anything"]);
             assert_eq!(output.status.code(), Some(5), "{group} {op}");
             let value = envelope(&output);

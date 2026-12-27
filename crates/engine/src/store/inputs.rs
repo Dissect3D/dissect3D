@@ -1,5 +1,6 @@
 //! Actor-owned input pins, expiry claims and confirmed cleanup state.
 
+use super::retention::BLOCKER_SQL;
 use super::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +38,7 @@ pub(super) fn input_file_known(
             "SELECT EXISTS(
                 SELECT 1 FROM input_upload_reservations WHERE input_id=?1
                 UNION ALL
-                SELECT 1 FROM captured_inputs WHERE input_id=?1
+                SELECT 1 FROM captured_inputs WHERE input_id=?1 AND cleanup_state<>'deleted'
              )",
             [input_id.as_str()],
             |row| row.get(0),
@@ -183,6 +184,7 @@ pub(super) fn claim_input_cleanup(
     pin_counts: &mut InputPinCounts,
     cursor: &mut CleanupCursor,
     requested_time_ms: Option<i64>,
+    retention: InputRetention,
 ) -> Result<Vec<InputCleanupClaim>, CoreError> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -231,21 +233,24 @@ pub(super) fn claim_input_cleanup(
 
     if file_entries < MAX_CLEANUP_BATCH {
         let expired = {
+            let query = format!(
+                "SELECT c.input_id,c.cleanup_state,c.expires_at_ms FROM captured_inputs c
+                     WHERE c.deleting_operation_id IS NULL
+                       AND (c.cleanup_state='deleting'
+                            OR (c.cleanup_state='complete' AND c.expires_at_ms<=?1
+                                AND (NOT EXISTS (SELECT 1 FROM job_inputs WHERE input_id=c.input_id)
+                                     OR (c.completed_at_ms<=?2 AND ({BLOCKER_SQL}) IS NULL))))
+                       AND (?3 IS NULL OR (c.expires_at_ms,c.input_id)>(?3,?4))
+                     ORDER BY c.expires_at_ms,c.input_id LIMIT ?5"
+            );
             let mut statement = transaction
-                .prepare(
-                    "SELECT input_id,cleanup_state,expires_at_ms FROM captured_inputs
-                     WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE job_inputs.input_id=captured_inputs.input_id)
-                       AND deleting_operation_id IS NULL
-                       AND cleanup_state<>'deleted'
-                       AND (cleanup_state='deleting' OR expires_at_ms<=?1)
-                       AND (?2 IS NULL OR (expires_at_ms,input_id)>(?2,?3))
-                     ORDER BY expires_at_ms,input_id LIMIT ?4",
-                )
+                .prepare(&query)
                 .map_err(|_| CoreError::StoreUnavailable)?;
             let rows = statement
                 .query_map(
                     rusqlite::params![
                         now,
+                        retention.cutoff(now),
                         cursor.0.as_ref().map(|value| value.0),
                         cursor.0.as_ref().map(|value| value.1.as_str()),
                         MAX_CLEANUP_BATCH as i64
@@ -326,13 +331,23 @@ pub(super) fn confirm_input_cleanup(
                 .map_err(|_| CoreError::StoreUnavailable)?;
         }
         InputCleanupKind::Captured => {
-            transaction
+            let removed = transaction
                 .execute(
                     "DELETE FROM captured_inputs
-                     WHERE input_id=?1 AND cleanup_state='deleting' AND deleting_operation_id IS NULL",
+                     WHERE input_id=?1 AND cleanup_state='deleting' AND deleting_operation_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM job_inputs WHERE input_id=?1)",
                     [claim.input_id.as_str()],
                 )
                 .map_err(|_| CoreError::StoreUnavailable)?;
+            if removed == 0 {
+                transaction
+                    .execute(
+                        "UPDATE captured_inputs SET cleanup_state='deleted',deleted_at_ms=?2
+                         WHERE input_id=?1 AND cleanup_state='deleting' AND deleting_operation_id IS NULL",
+                        rusqlite::params![claim.input_id.as_str(), now_ms()?],
+                    )
+                    .map_err(|_| CoreError::StoreUnavailable)?;
+            }
         }
     }
     transaction

@@ -21,6 +21,7 @@ use dissect3d_api::{
 use serde::{Deserialize, Serialize};
 
 mod installations;
+mod removal;
 use installations::{
     activate, active_readiness, latest_readiness, read_active, record_blob, record_readiness,
 };
@@ -28,6 +29,7 @@ pub(super) use installations::{
     invalidate_job_readiness_in_tx, matches_dispatch_witness, matches_installed_job,
     validate_attempt_device,
 };
+pub use removal::remove_installation;
 
 pub(super) fn add_tables(tx: &Transaction<'_>) -> Result<(), CoreError> {
     sql(tx.execute_batch(
@@ -173,6 +175,7 @@ pub(super) struct PreparationAdmission {
 }
 
 pub(super) enum PreparationCommand {
+    RemoveInstallation(String, String, bool, Reply<serde_json::Value>),
     ReadInstallationKey(Reply<crate::domain::preparation::InstallationHmacKey>),
     AcceptOperation(PreparationAdmission, Reply<PreparationAcceptance>),
     ReplayOperation(
@@ -761,13 +764,23 @@ fn has_nonterminal_job_ref(db: &Connection, realization_id: &str) -> Result<bool
 }
 
 pub(super) fn handle(
+    root: &OwnedRoot,
     db: &mut Connection,
     command: PreparationCommand,
     live: &execution::LiveAttempts,
     stopping: bool,
+    maintenance_only: bool,
 ) {
     use PreparationCommand::*;
     match command {
+        RemoveInstallation(kind, id, apply, reply) => {
+            let result = if maintenance_only {
+                removal::remove(root, db, &kind, &id, apply)
+            } else {
+                Err(CoreError::Busy)
+            };
+            let _ = reply.send(result);
+        }
         ReadInstallationKey(reply) => {
             let _ = reply.send(super::schema::read_installation_key(db));
         }

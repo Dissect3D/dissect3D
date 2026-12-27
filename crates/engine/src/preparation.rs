@@ -33,6 +33,7 @@ use dissect3d_api::{
 use gate::{AdmissionContext, GateError, GateRequest, HostFacts};
 use std::sync::Arc;
 
+pub(crate) use coordinator::{installation_path, legacy_installation_path};
 pub(crate) use host::HostSource;
 pub(crate) use verify::PreparedExecution;
 

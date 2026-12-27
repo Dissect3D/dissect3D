@@ -196,6 +196,15 @@ pub(crate) struct RuntimeVerificationArgs {
     pub(crate) run: PreparationRunArgs,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct RemovalArgs {
+    /// Exact installed identifier. Stop the local engine first.
+    pub(crate) id: String,
+    /// Apply the removal. Without this flag, preview only.
+    #[arg(long)]
+    pub(crate) yes: bool,
+}
+
 /// Arguments for unavailable model and runtime lifecycle commands.
 #[derive(Debug, Args)]
 pub(crate) struct DeferredLifecycleArgs {
@@ -366,6 +375,19 @@ pub(crate) enum StorageInputsCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum StorageCommand {
+    /// Show or change retention of completed jobs' captured inputs. Expiry prevents reuse.
+    #[command(group(clap::ArgGroup::new("change").args(["days", "keep"])))]
+    Retention {
+        /// Expire eligible copies after this many days.
+        #[arg(long, conflicts_with = "keep", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        days: Option<u32>,
+        /// Disable automatic expiry for these copies.
+        #[arg(long)]
+        keep: bool,
+        /// Apply the change with the local engine stopped.
+        #[arg(long, requires = "change")]
+        yes: bool,
+    },
     /// Show creator-scoped storage usage, limits, and measurement status.
     Show,
     /// Inspect and explicitly manage captured inputs.
@@ -415,8 +437,8 @@ pub(crate) enum ModelsCommand {
     Update(DeferredLifecycleArgs),
     /// Not available yet.
     Repair(DeferredLifecycleArgs),
-    /// Not available yet.
-    Remove(DeferredLifecycleArgs),
+    /// Preview or remove a local installation and its unshared files.
+    Remove(RemovalArgs),
     /// Release loaded model memory, keeping installed files.
     #[command(group(
         clap::ArgGroup::new("target")
@@ -451,8 +473,8 @@ pub(crate) enum RuntimesCommand {
     Update(DeferredLifecycleArgs),
     /// Not available yet.
     Repair(DeferredLifecycleArgs),
-    /// Not available yet.
-    Remove(DeferredLifecycleArgs),
+    /// Preview or remove a local installation and its unshared files.
+    Remove(RemovalArgs),
 }
 
 #[derive(Debug, Subcommand)]

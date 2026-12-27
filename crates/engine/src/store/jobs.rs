@@ -76,9 +76,13 @@ pub(super) fn audit_batch(connection: &Connection, after: String) -> Result<Vec<
 }
 
 pub(super) fn mark_fault(connection: &Connection, id: dissect3d_api::InputId) -> Result<()> {
+    // File verification runs outside the Store. Deletion may have claimed
+    // the input after the audit captured it but before the file was read.
     sql(connection.execute(
         "UPDATE jobs SET storage_status='storage_integrity_fault' WHERE job_id IN
-        (SELECT job_id FROM job_inputs WHERE input_id=?1)",
+        (SELECT job_id FROM job_inputs WHERE input_id=?1)
+        AND NOT EXISTS (SELECT 1 FROM captured_inputs
+                        WHERE input_id=?1 AND cleanup_state IN ('deleting','deleted'))",
         [id.as_str()],
     ))?;
     Ok(())

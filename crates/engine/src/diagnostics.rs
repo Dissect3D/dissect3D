@@ -33,6 +33,16 @@ pub(crate) fn record_input_recovery_failure(root: &OwnedRoot, code: &'static str
     }
 }
 
+pub(crate) fn record_storage_recovery_failure(root: &OwnedRoot, code: &'static str) {
+    let Ok(path) = RelativePath::parse("run/storage-recovery.json") else {
+        return;
+    };
+    let record = serde_json::json!({"timestamp_ms": timestamp_ms(), "phase": "storage_recovery", "code": code});
+    if let Ok(bytes) = serde_json::to_vec(&record) {
+        let _ = root.write_atomic(&path, &bytes);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum StartupPhase {

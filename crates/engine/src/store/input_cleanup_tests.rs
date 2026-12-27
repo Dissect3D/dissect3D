@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+#[path = "input_retention_regressions.rs"]
+mod retention_regressions;
+
 #[test]
 fn exhausted_record_capacity_identifies_its_limit_without_a_new_reservation() {
     let fixture = InputFixture::new();

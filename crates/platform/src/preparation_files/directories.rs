@@ -2,6 +2,8 @@
 
 use crate::{OwnedRoot, PlatformError, RelativePath};
 
+mod reclaim;
+
 /// Seal a completed preparation tree and publish its directory without
 /// replacing an existing realization. The caller owns the staging tree
 /// exclusively until the verified publication is committed to the store.

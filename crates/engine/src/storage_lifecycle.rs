@@ -358,6 +358,7 @@ impl StorageLifecycleService {
     /// is always awaited: the blocking native removal cannot be cancelled, and
     /// the authority lease must stay held until it is quiescent.
     pub(crate) async fn run_recovery(self: Arc<Self>, mut shutdown: oneshot::Receiver<Instant>) {
+        let mut last_failure = None;
         loop {
             if self.activity.shutdown_started() {
                 break;
@@ -374,7 +375,20 @@ impl StorageLifecycleService {
                 }
                 result = &mut turn => result,
             };
-            let _ = outcome;
+            let failure = match outcome {
+                Ok(Ok(_)) => None,
+                Ok(Err(CoreError::Busy)) => Some("busy"),
+                Ok(Err(_)) => Some("store_unavailable"),
+                Err(_) => Some("recovery_task_failed"),
+            };
+            if let Some(code) = failure.filter(|_| failure != last_failure) {
+                let root = self.root.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::diagnostics::record_storage_recovery_failure(&root, code);
+                })
+                .await;
+            }
+            last_failure = failure;
             if self.activity.shutdown_started() {
                 break;
             }

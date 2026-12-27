@@ -7,6 +7,7 @@ pub(crate) mod foreground;
 pub(crate) mod job_control;
 pub(crate) mod job_outcome;
 pub(crate) mod jobs;
+pub(crate) mod maintenance;
 pub(crate) mod observe;
 pub(crate) mod owner_recovery;
 pub(crate) mod preparation;

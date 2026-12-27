@@ -123,8 +123,13 @@ fn terminal_inputs_stay_counted_once_and_a_retry_adds_no_captured_bytes() {
 }
 
 #[test]
-fn inputs_referenced_by_terminal_jobs_are_never_cleanup_eligible() {
-    let f = Fixture::new();
+fn keep_policy_protects_terminal_job_inputs_indefinitely() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+        OwnedRoot::create_private(&dir.path().join("engine"), RootPurpose::EngineData).unwrap();
+    Store::set_input_retention(&root, InputRetention::Keep).unwrap();
+    drop(root);
+    let f = Fixture::create(dir);
     let auth = authorize(&f);
     let source = canceled_source(&f, &auth, "source");
     let retried = retry(&f, &auth, "retry", &source).unwrap();

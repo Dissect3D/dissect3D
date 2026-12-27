@@ -90,7 +90,8 @@ pub use startup::{
     run_execution_test_engine_with_polling_fixture,
 };
 pub use startup::{StartupError, run_engine, run_engine_with_native_probe};
-pub use store::{CoreError, Store, StoreIdentity};
+pub use store::preparation::remove_installation;
+pub use store::{CoreError, InputRetention, InputRetentionPreview, Store, StoreIdentity};
 #[cfg(feature = "test-support")]
 pub use store::{observe_migration, probe::observe_store};
 #[cfg(feature = "test-support")]

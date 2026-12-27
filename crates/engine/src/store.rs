@@ -157,6 +157,8 @@ mod image;
 mod image_regressions;
 mod migrations;
 mod preflight;
+mod retention;
+pub use retention::{InputRetention, InputRetentionPreview};
 pub(crate) mod preparation;
 #[cfg(test)]
 mod preparation_v3_tests;
@@ -283,6 +285,17 @@ impl Store {
         shutdown: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
         plan: migrations::Plan,
     ) -> Result<Self, CoreError> {
+        Self::start_with_mode(root, lease, policy, shutdown, plan, false)
+    }
+
+    fn start_with_mode(
+        root: OwnedRoot,
+        lease: AuthorityLease,
+        policy: &CorePolicy,
+        shutdown: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
+        plan: migrations::Plan,
+        maintenance_only: bool,
+    ) -> Result<Self, CoreError> {
         // Startup is acknowledged only after the database has been opened,
         // validated, and initialized; callers never receive a half-ready store.
         let (sender, receiver) = mpsc::sync_channel(policy.queue_capacity);
@@ -304,6 +317,7 @@ impl Store {
                     ActorConfig {
                         policy,
                         migrations: plan,
+                        maintenance_only,
                     },
                     receiver,
                     ready_tx,

@@ -1427,6 +1427,46 @@ pub(crate) fn publish_preparation_directory(
     Ok(())
 }
 
+/// Accept only private entries, including a partially unsealed removal.
+pub(crate) fn measure_installation(
+    root: &OwnedRoot,
+    path: &RelativePath,
+) -> Result<u64, PlatformError> {
+    let (parent, name) = open_relative_parent(root, path, false)?;
+    let bytes = measure_private_dir(&verbatim(&parent.join(name))?, 0)?;
+    drop(verify_root_identity(root)?);
+    Ok(bytes)
+}
+
+fn measure_private_dir(path: &Path, depth: usize) -> Result<u64, PlatformError> {
+    if depth > 128 {
+        return Err(PlatformError::InvalidPath);
+    }
+    let (held, _) = open_directory(path, false, true)?;
+    validate_directory_type(&held)?;
+    validate_owner_acl(&held, true, OwnerAclAccess::OwnerOnly)?;
+    let mut bytes = 0u64;
+    for entry in fs::read_dir(path).map_err(map_io)? {
+        let entry = entry.map_err(map_io)?;
+        let length = if entry.file_type().map_err(map_io)?.is_dir() {
+            measure_private_dir(&entry.path(), depth + 1)?
+        } else {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(entry.path())
+                .map_err(map_io)?;
+            validate_regular_file(&file)?;
+            validate_owner_acl(&file, true, OwnerAclAccess::OwnerOnly)?;
+            file.metadata().map_err(map_io)?.len()
+        };
+        bytes = bytes
+            .checked_add(length)
+            .ok_or(PlatformError::InvalidFile)?;
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn open_installation_file(
     root: &OwnedRoot,
     relative: &RelativePath,

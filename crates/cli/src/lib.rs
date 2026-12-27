@@ -445,6 +445,13 @@ pub fn run() -> i32 {
             commands::resources::unload_models(selector, all, &config, &config_path, client_limits),
             json_output,
         ),
+        Some(Command::Models {
+            command: ModelsCommand::Remove(args),
+        }) => run_connected_command(
+            "models remove",
+            commands::maintenance::run(&config, &settings_path, "model", &args.id, args.yes),
+            json_output,
+        ),
         Some(Command::Models { command }) => {
             let name = match &command {
                 ModelsCommand::List { .. } => "models list",
@@ -463,6 +470,13 @@ pub fn run() -> i32 {
                 json_output,
             )
         }
+        Some(Command::Runtimes {
+            command: RuntimesCommand::Remove(args),
+        }) => run_connected_command(
+            "runtimes remove",
+            commands::maintenance::run(&config, &settings_path, "runtime", &args.id, args.yes),
+            json_output,
+        ),
         Some(Command::Runtimes { command }) => {
             let name = match &command {
                 RuntimesCommand::List { .. } => "runtimes list",
@@ -745,6 +759,18 @@ pub fn run() -> i32 {
             json_output,
         ),
         Some(Command::Storage {
+            command: StorageCommand::Retention { days, keep, yes },
+        }) => {
+            let policy = days
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| if keep { "keep" } else { "show" }.to_owned());
+            run_connected_command(
+                "storage retention",
+                commands::maintenance::run(&config, &settings_path, "retention", &policy, yes),
+                json_output,
+            )
+        }
+        Some(Command::Storage {
             command: StorageCommand::Show,
         }) => match commands::results::storage_show(&config, &config_path, client_limits) {
             Ok(success) => {
@@ -823,15 +849,11 @@ fn preflight_command(
     match command {
         // Return the unavailable-operation error before a configuration error can mask it.
         Some(Command::Models {
-            command:
-                command @ (ModelsCommand::Update(_)
-                | ModelsCommand::Repair(_)
-                | ModelsCommand::Remove(_)),
+            command: command @ (ModelsCommand::Update(_) | ModelsCommand::Repair(_)),
         }) => {
             let name = match command {
                 ModelsCommand::Update(_) => "models update",
-                ModelsCommand::Repair(_) => "models repair",
-                _ => "models remove",
+                _ => "models repair",
             };
             let error = commands::preparation::deferred_lifecycle();
             Some(failure(
@@ -842,15 +864,11 @@ fn preflight_command(
             ))
         }
         Some(Command::Runtimes {
-            command:
-                command @ (RuntimesCommand::Update(_)
-                | RuntimesCommand::Repair(_)
-                | RuntimesCommand::Remove(_)),
+            command: command @ (RuntimesCommand::Update(_) | RuntimesCommand::Repair(_)),
         }) => {
             let name = match command {
                 RuntimesCommand::Update(_) => "runtimes update",
-                RuntimesCommand::Repair(_) => "runtimes repair",
-                _ => "runtimes remove",
+                _ => "runtimes repair",
             };
             let error = commands::preparation::deferred_lifecycle();
             Some(failure(

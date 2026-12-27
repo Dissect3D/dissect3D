@@ -347,11 +347,9 @@ pub fn launch_engine(binary: &Path, data_root: &Path) -> Result<ProcessIdentity,
     launch_engine_with_options(binary, data_root, false)
 }
 
-pub fn launch_engine_with_options(
-    binary: &Path,
-    data_root: &Path,
-    no_update_check: bool,
-) -> Result<ProcessIdentity, PlatformError> {
+/// Use the same validated binary, selected root and restricted environment
+/// for foreground maintenance and detached service startup.
+fn engine_command(binary: &Path, data_root: &Path) -> Result<Command, PlatformError> {
     if !binary.is_absolute() || !data_root.is_absolute() || !binary.is_file() {
         return Err(PlatformError::InvalidPath);
     }
@@ -361,16 +359,41 @@ pub fn launch_engine_with_options(
         .arg("--data-root")
         .arg(data_root)
         .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Storage admission needs the same home context in the detached engine.
-    // Do not inherit proxies, loader overrides, or arbitrary client settings.
+        .stdin(Stdio::null());
     for name in ["HOME", "USERPROFILE", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
+    Ok(command)
+}
+
+/// Run one owner-local command synchronously without starting a service.
+pub fn run_engine_maintenance(
+    binary: &Path,
+    data_root: &Path,
+    kind: &str,
+    id: &str,
+    apply: bool,
+) -> Result<std::process::Output, PlatformError> {
+    engine_command(binary, data_root)?
+        .args([
+            "--maintenance",
+            kind,
+            id,
+            if apply { "--yes" } else { "--preview" },
+        ])
+        .output()
+        .map_err(|_| PlatformError::Io)
+}
+
+pub fn launch_engine_with_options(
+    binary: &Path,
+    data_root: &Path,
+    no_update_check: bool,
+) -> Result<ProcessIdentity, PlatformError> {
+    let mut command = engine_command(binary, data_root)?;
+    command.stdout(Stdio::null()).stderr(Stdio::null());
     if no_update_check {
         command.env("DISSECT3D_NO_UPDATE_CHECK", "1");
     }

@@ -35,6 +35,24 @@ pub(super) fn open_with_plan(
     open_database_inner(root, policy, plan, || Ok(()))
 }
 
+/// Open an already initialized Store without starting an engine session,
+/// interrupting work, or applying migrations.
+pub(super) fn open_for_maintenance(
+    root: &OwnedRoot,
+    policy: &CorePolicy,
+    plan: &migrations::Plan,
+) -> Result<Connection, CoreError> {
+    match preflight::inspect(root, plan)? {
+        preflight::PreflightStatus::Compatible => {}
+        preflight::PreflightStatus::FreshMissing | preflight::PreflightStatus::FreshEmpty => {
+            return Err(CoreError::NotFound);
+        }
+        preflight::PreflightStatus::Migratable { .. } => return Err(CoreError::StoreIncompatible),
+    }
+    let database = RelativePath::parse(DATABASE_NAME).map_err(CoreError::Platform)?;
+    open_configured_connection(&root.path_for_native_vfs(&database), policy)
+}
+
 #[cfg(test)]
 pub(super) fn open_database(
     root: &OwnedRoot,
@@ -181,6 +199,9 @@ fn initialize_fresh_database(
         .read_file(&staged, MAX_FRESH_INIT_DB_BYTES)
         .map_err(CoreError::Platform)?;
     verify_staged_header(&bytes)?;
+    // Commit the new-root default before publishing the database. A restart
+    // can then never mistake an interrupted initialization for a legacy root.
+    retention::initialize(root)?;
     root.write_atomic(database, &bytes)
         .map_err(CoreError::Platform)?;
     remove_init_staging(root)?;

@@ -107,6 +107,10 @@ pub(super) enum Command {
         Option<i64>,
         mpsc::SyncSender<Result<Vec<inputs::InputCleanupClaim>, CoreError>>,
     ),
+    PreviewInputRetention(
+        InputRetention,
+        mpsc::SyncSender<Result<InputRetentionPreview, CoreError>>,
+    ),
     ConfirmInputCleanup(
         inputs::InputCleanupClaim,
         mpsc::SyncSender<Result<(), CoreError>>,
@@ -229,6 +233,7 @@ impl Command {
                 | preparation::PreparationCommand::QueryDispatchVerification(..),
             )
             | Command::InputFileKnown(..)
+            | Command::PreviewInputRetention(..)
             | Command::JobAuditBatch(..) => Keeps,
             // In-memory pins plus a forward clock write; finish rechecks expiry
             // with its own clock observation.
@@ -256,6 +261,7 @@ impl Command {
 pub(super) struct ActorConfig {
     pub(super) policy: CorePolicy,
     pub(super) migrations: migrations::Plan,
+    pub(super) maintenance_only: bool,
 }
 
 // The actor serializes all three writers. Native free space alone cannot tell
@@ -277,8 +283,20 @@ pub(super) fn actor(
     stopping_flag: Arc<AtomicBool>,
 ) {
     let policy = config.policy;
-    let mut connection = match open_with_plan(&root, &policy, &config.migrations) {
+    let opened = if config.maintenance_only {
+        schema::open_for_maintenance(&root, &policy, &config.migrations)
+    } else {
+        open_with_plan(&root, &policy, &config.migrations)
+    };
+    let mut connection = match opened {
         Ok(connection) => connection,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let input_retention = match retention::load(&root) {
+        Ok(policy) => policy,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
@@ -371,9 +389,14 @@ pub(super) fn actor(
                 };
                 let _ = reply.send(result);
             }
-            Command::Preparation(command) => {
-                preparation::handle(&mut connection, command, &live_attempts, stopping)
-            }
+            Command::Preparation(command) => preparation::handle(
+                &root,
+                &mut connection,
+                command,
+                &live_attempts,
+                stopping,
+                config.maintenance_only,
+            ),
             Command::Operations(command) => operations::handle(
                 &mut connection,
                 command,
@@ -598,11 +621,15 @@ pub(super) fn actor(
                     &mut input_pin_counts,
                     &mut input_cleanup_cursor,
                     requested_time_ms,
+                    input_retention,
                 );
                 let _ = response.send(result);
             }
             Command::ConfirmInputCleanup(claim, response) => {
                 let _ = response.send(inputs::confirm_input_cleanup(&mut connection, claim));
+            }
+            Command::PreviewInputRetention(requested, response) => {
+                let _ = response.send(retention::preview(&connection, input_retention, requested));
             }
             Command::InputFileKnown(input_id, response) => {
                 let _ = response.send(inputs::input_file_known(&connection, &input_id));

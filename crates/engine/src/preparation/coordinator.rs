@@ -646,7 +646,7 @@ fn repo_name(asset: &AssetClosure) -> Result<&str, ErrorCode> {
     Ok(name)
 }
 
-pub(super) fn installation_path(
+pub(crate) fn installation_path(
     target: &ResolvedPreparationTarget,
     realization_id: &str,
 ) -> Result<RelativePath, ErrorCode> {
@@ -657,7 +657,7 @@ pub(super) fn installation_path(
     legacy_installation_path(target, realization_id)
 }
 
-pub(super) fn legacy_installation_path(
+pub(crate) fn legacy_installation_path(
     target: &ResolvedPreparationTarget,
     realization_id: &str,
 ) -> Result<RelativePath, ErrorCode> {
