@@ -115,6 +115,8 @@ fi
 step "protected inputs" "$PYTHON" -B scripts/verify_protected_inputs.py
 scoped_step "Python adapter host" "$PYTHON" -B scripts/verify_suites.py python dissect3d_adapter_host/tests
 scoped_step "Python conformance" "$PYTHON" -B scripts/verify_suites.py python dissect3d_conformance/tests
+scoped_step "Python client" "$PYTHON" -B scripts/verify_suites.py python dissect3d_client/tests
+scoped_step "Adapter packaging" "$PYTHON" -B scripts/verify_suites.py python adapters/partcrafter/packaging/tests
 scoped_step "Python verifier" "$PYTHON" -B scripts/verify_suites.py python scripts/tests
 step "fmt" cargo fmt --all -- --check
 step "build workspace" cargo build --workspace --locked
@@ -127,6 +129,7 @@ step "clippy platform native-test-hooks" cargo clippy -p dissect3d-platform --al
     --features native-test-hooks --locked -- -D warnings
 
 export DISSECT3D_TEST_ENGINE="$TARGET/debug/dissect3d-engine"
+export DISSECT3D_TEST_PYTHON="$PYTHON"
 export DISSECT3D_TEST_CLI="$TARGET/debug/dissect3d"
 export DISSECT3D_TEST_DISCOVERY_ENGINE="$TARGET/debug/examples/discovery_test_host"
 export DISSECT3D_TEST_SUBMISSION_ENGINE="$TARGET/debug/examples/submission_test_host"
@@ -146,7 +149,8 @@ scoped_step "tests platform native-test-hooks" rust_graph -p dissect3d-platform 
 # Detect an omitted or duplicate required step as well as failed commands.
 REQUIRED_STEPS=(
     "protected inputs" "Python adapter host" "Python adapter host cleanup"
-    "Python conformance" "Python conformance cleanup" "Python verifier" "Python verifier cleanup"
+    "Python conformance" "Python conformance cleanup" "Python client" "Python client cleanup"
+    "Adapter packaging" "Adapter packaging cleanup" "Python verifier" "Python verifier cleanup"
     "fmt" "build workspace" "build test-support examples" "clippy default"
     "clippy engine test-support" "clippy platform native-test-hooks" "fixture binary SHA-256"
     "tests default workspace" "tests default workspace cleanup"

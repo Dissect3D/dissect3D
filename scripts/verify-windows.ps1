@@ -381,6 +381,8 @@ if ($LASTEXITCODE -ne 0 -or -not $target) {
 Step 'protected inputs' { & $Python -B scripts/verify_protected_inputs.py }
 ScopedStep 'Python adapter host' { & $Python -B scripts/verify_suites.py python dissect3d_adapter_host/tests }
 ScopedStep 'Python conformance' { & $Python -B scripts/verify_suites.py python dissect3d_conformance/tests }
+ScopedStep 'Python client' { & $Python -B scripts/verify_suites.py python dissect3d_client/tests }
+ScopedStep 'Adapter packaging' { & $Python -B scripts/verify_suites.py python adapters/partcrafter/packaging/tests }
 ScopedStep 'Python verifier' { & $Python -B scripts/verify_suites.py python scripts/tests }
 Step 'fmt' { & cargo fmt --all -- --check }
 Step 'build workspace' { & cargo build --workspace --locked }
@@ -391,6 +393,7 @@ Step 'clippy engine test-support' { & cargo clippy -p dissect3d-engine --all-tar
 Step 'clippy platform native-test-hooks' { & cargo clippy -p dissect3d-platform --all-targets --features native-test-hooks --locked -- -D warnings }
 
 $env:DISSECT3D_TEST_ENGINE = Join-Path $target 'debug/dissect3d-engine.exe'
+$env:DISSECT3D_TEST_PYTHON = $Python
 $env:DISSECT3D_TEST_CLI = Join-Path $target 'debug/dissect3d.exe'
 $env:DISSECT3D_TEST_DISCOVERY_ENGINE = Join-Path $target 'debug/examples/discovery_test_host.exe'
 $env:DISSECT3D_TEST_SUBMISSION_ENGINE = Join-Path $target 'debug/examples/submission_test_host.exe'
@@ -417,7 +420,8 @@ TestGraph 'tests platform native-test-hooks' @('-p', 'dissect3d-platform', '--fe
 # Detect an omitted or duplicate required step as well as failed commands.
 $requiredSteps = @(
     'protected inputs', 'Python adapter host', 'Python adapter host cleanup',
-    'Python conformance', 'Python conformance cleanup', 'Python verifier', 'Python verifier cleanup',
+    'Python conformance', 'Python conformance cleanup', 'Python client', 'Python client cleanup',
+    'Adapter packaging', 'Adapter packaging cleanup', 'Python verifier', 'Python verifier cleanup',
     'fmt', 'build workspace', 'build test-support examples', 'build console interrupt probe', 'clippy default',
     'clippy engine test-support', 'clippy platform native-test-hooks', 'fixture binary SHA-256',
     'tests default workspace', 'tests default workspace cleanup',
