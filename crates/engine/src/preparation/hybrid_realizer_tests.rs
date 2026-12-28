@@ -7,11 +7,15 @@ use dissect3d_platform::{OwnedRoot, RootPurpose};
 use std::io::{Cursor, Write};
 use std::sync::atomic::AtomicBool;
 
+#[path = "hybrid_python_module_tests.rs"]
+mod hybrid_python_module_tests;
+
 fn role_tag(role: Role) -> &'static str {
     match role {
         Role::InterpreterArchive => "interpreter_archive",
         Role::Wheel => "wheel",
         Role::Overlay => "overlay",
+        Role::PythonModule => "python_module",
     }
 }
 

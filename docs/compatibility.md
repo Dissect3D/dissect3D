@@ -267,6 +267,24 @@ the dispatcher's load ceiling. Managed Windows CUDA workers can take up
 to 120 seconds to load. Controlled CPU workers retain their 30-second
 limit. A shorter remaining job deadline still applies.
 
+## Managed Python modules
+
+A hybrid runtime can declare a `python_module` alongside wheels and archives.
+Use a matching engine and catalog. Older engines reject the new role during
+catalog validation. Existing catalogs keep their original component pins.
+
+The [catalog reader](../crates/engine/src/support/declarations/preparation_validation.rs)
+requires a dotted package name, a matching Python filename, an HTTPS source,
+length and SHA-256. Each module is limited to 1 MiB. The
+[hybrid installer](../crates/engine/src/preparation/hybrid_realizer.rs)
+places the verified file under the managed interpreter's site-packages before
+import probes. A conflicting installed file fails preparation.
+
+For offline preparation, include the publisher's exact file under its SHA-256
+name in the recognized local set alongside all other declared components.
+Only the pinned catalog chooses executable modules and destinations. A new
+module changes the runtime identity and requires fresh verification.
+
 ## Model and runtime identities
 
 Part-set catalog declarations can select

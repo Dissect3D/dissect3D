@@ -1,4 +1,4 @@
-//! Realize pinned interpreter, wheel and overlay archives in private staging.
+//! Realize pinned interpreter, wheels, overlays and Python modules in private staging.
 
 use super::coordinator::platform_error;
 use super::realizer::{
@@ -180,7 +180,12 @@ fn extract(
     write: bool,
 ) -> Result<Extraction, ErrorCode> {
     let mut tree = Extraction::default();
-    for role in [Role::InterpreterArchive, Role::Wheel, Role::Overlay] {
+    for role in [
+        Role::InterpreterArchive,
+        Role::Wheel,
+        Role::Overlay,
+        Role::PythonModule,
+    ] {
         for component in manifest
             .components
             .iter()
@@ -203,7 +208,7 @@ fn extract(
             }
             source.seek(SeekFrom::Start(0)).map_err(|_| INTEGRITY)?;
             let name = component.filename.to_ascii_lowercase();
-            let mut component = Component {
+            let mut extractor = Component {
                 role,
                 site_packages: site_packages(manifest),
                 staging,
@@ -211,12 +216,15 @@ fn extract(
                 seen: BTreeSet::new(),
                 write,
             };
-            if name.ends_with(".tar.gz") {
-                component.tar(flate2::read::MultiGzDecoder::new(source))?;
+            if role == Role::PythonModule {
+                let path = component.python_module_path().ok_or(INTEGRITY)?;
+                extractor.python_module(&path, length, source)?;
+            } else if name.ends_with(".tar.gz") {
+                extractor.tar(flate2::read::MultiGzDecoder::new(source))?;
             } else if name.ends_with(".tar.zst") {
                 let mut decoder =
                     ruzstd::decoding::StreamingDecoder::new(source).map_err(|_| INTEGRITY)?;
-                component.tar(&mut decoder)?;
+                extractor.tar(&mut decoder)?;
                 let (mut source, frame) = decoder.into_parts();
                 if !frame.is_finished()
                     || source.read(&mut [0]).map_err(|_| INTEGRITY)? != 0
@@ -227,7 +235,7 @@ fn extract(
                     return Err(INTEGRITY);
                 }
             } else {
-                component.zip(source)?;
+                extractor.zip(source)?;
             }
         }
     }
@@ -284,10 +292,15 @@ fn component_binding(manifest: &RealizationDescriptor) -> Vec<String> {
         .components
         .iter()
         .map(|entry| {
-            format!(
+            let binding = format!(
                 "{}:{}:{}:{}",
                 entry.role, entry.filename, entry.sha256, entry.byte_length
-            )
+            );
+            if Role::parse(&entry.role) == Some(Role::PythonModule) {
+                format!("{binding}:{}", entry.name)
+            } else {
+                binding
+            }
         })
         .collect()
 }
@@ -375,6 +388,46 @@ impl Extraction {
         }
         Ok(())
     }
+
+    fn check_module_target(&self, base: &str, module: &str) -> Result<(), ErrorCode> {
+        let target = format!("{base}{module}").to_ascii_lowercase();
+        if self.directories.contains_key(&target) {
+            return Err(INTEGRITY);
+        }
+        let (parent, leaf) = target.rsplit_once('/').ok_or(INTEGRITY)?;
+        // Python can read an existing bytecode cache even with writes disabled.
+        let cache = format!("{parent}/__pycache__/{leaf}.");
+        if self
+            .files
+            .range(cache.clone()..)
+            .map_while(|(path, _)| path.strip_prefix(&cache))
+            .any(|suffix| suffix == "pyc" || suffix.ends_with(".pyc"))
+        {
+            return Err(INTEGRITY);
+        }
+        // A source, bytecode or extension module at any segment can shadow
+        // the imported module or one of its parent packages.
+        for end in module
+            .match_indices('/')
+            .map(|(end, _)| end)
+            .chain(std::iter::once(module.len()))
+        {
+            let prefix = format!("{base}{}.", &module[..end]).to_ascii_lowercase();
+            let shadowed = self
+                .files
+                .range(prefix.clone()..)
+                .map_while(|(path, _)| path.strip_prefix(&prefix))
+                .any(|suffix| {
+                    matches!(suffix, "py" | "pyc" | "pyd" | "so")
+                        || suffix.ends_with(".pyd")
+                        || suffix.ends_with(".so")
+                });
+            if shadowed {
+                return Err(INTEGRITY);
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Component<'a, 'root> {
@@ -387,6 +440,21 @@ struct Component<'a, 'root> {
 }
 
 impl Component<'_, '_> {
+    fn python_module(
+        &mut self,
+        member: &str,
+        length: u64,
+        reader: impl Read,
+    ) -> Result<(), ErrorCode> {
+        self.tree.account(length)?;
+        let base = format!("runtime/{}/", self.site_packages);
+        let module = member.strip_suffix(".py").ok_or(INTEGRITY)?;
+        self.tree.check_module_target(&base, module)?;
+        let path = format!("{base}{member}");
+        self.tree.check_path(&path, false, false)?;
+        self.stage_member(path, length, false, reader)
+    }
+
     fn zip(&mut self, source: impl Read + Seek) -> Result<(), ErrorCode> {
         let mut archive = hybrid_zip::open(source, MAX_ENTRIES - self.tree.entries)?;
         for index in 0..archive.len() {
@@ -502,6 +570,7 @@ impl Component<'_, '_> {
                 None => return Ok(()),
             },
             Role::Overlay => format!("runtime/{name}"),
+            Role::PythonModule => return Err(INTEGRITY),
         };
         validate_manifest_relative_path(&path).map_err(|_| INTEGRITY)?;
         self.tree
@@ -509,8 +578,18 @@ impl Component<'_, '_> {
         if directory {
             return Ok(());
         }
-        let destination = self.staging.child(&path)?;
         let executable = mode & 0o111 != 0 || path == "runtime/python.exe";
+        self.stage_member(path, length, executable, reader)
+    }
+
+    fn stage_member(
+        &mut self,
+        path: String,
+        length: u64,
+        executable: bool,
+        reader: impl Read,
+    ) -> Result<(), ErrorCode> {
+        let destination = self.staging.child(&path)?;
         if !self.write {
             self.tree.files.insert(
                 path.to_ascii_lowercase(),

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "python_module_declaration_tests.rs"]
+mod python_module_declaration_tests;
+
 /// Manifest paths that escape the installation root or use ambiguous syntax.
 const PROHIBITED_MANIFEST_PATHS: [&str; 8] = [
     "../escape.safetensors",

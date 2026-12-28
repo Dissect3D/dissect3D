@@ -35,6 +35,7 @@ pub(crate) enum HybridComponentRole {
     InterpreterArchive,
     Wheel,
     Overlay,
+    PythonModule,
 }
 
 impl HybridComponentRole {
@@ -43,6 +44,7 @@ impl HybridComponentRole {
             "interpreter_archive" => Some(Self::InterpreterArchive),
             "wheel" => Some(Self::Wheel),
             "overlay" => Some(Self::Overlay),
+            "python_module" => Some(Self::PythonModule),
             _ => None,
         }
     }
@@ -79,6 +81,25 @@ pub(crate) struct RealizationComponent {
     pub(crate) byte_length: u64,
     pub(crate) license_id: String,
     pub(crate) provenance: String,
+}
+
+impl RealizationComponent {
+    pub(crate) fn python_module_path(&self) -> Option<String> {
+        let (_, leaf) = self.name.rsplit_once('.')?;
+        if !module_name(&self.name)
+            || self.filename.strip_suffix(".py") != Some(leaf)
+            || !(1..=1_048_576).contains(&self.byte_length)
+            || matches!(
+                leaf.to_ascii_lowercase().as_str(),
+                "__init__" | "__main__" | "sitecustomize" | "usercustomize"
+            )
+        {
+            return None;
+        }
+        let path = format!("{}.py", self.name.replace('.', "/"));
+        validate_manifest_relative_path(&path).ok()?;
+        Some(path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -381,6 +402,12 @@ pub(super) fn validate_realization(
         }
         https_source(&component.source_uri)?;
         let lower = component.filename.to_ascii_lowercase();
+        let hybrid_role = HybridComponentRole::parse(&component.role);
+        if hybrid_role == Some(HybridComponentRole::PythonModule)
+            && realization.kind != RealizationKind::Hybrid
+        {
+            return Err(CatalogError::InvalidPackage);
+        }
         let packaged = match realization.kind {
             // Binary wheels only: an sdist, VCS checkout or editable install
             // would compile or execute upstream code at preparation time.
@@ -392,7 +419,7 @@ pub(super) fn validate_realization(
                 let archive = [".zip", ".tar.gz", ".tar.zst"]
                     .iter()
                     .any(|suffix| lower.ends_with(suffix));
-                match HybridComponentRole::parse(&component.role) {
+                match hybrid_role {
                     Some(HybridComponentRole::InterpreterArchive) => {
                         interpreter_count += 1;
                         archive && component.sha256 == python.sha256
@@ -402,6 +429,9 @@ pub(super) fn validate_realization(
                         wheel_matches(&lower, python)
                     }
                     Some(HybridComponentRole::Overlay) => archive,
+                    Some(HybridComponentRole::PythonModule) => {
+                        component.python_module_path().is_some()
+                    }
                     None => false,
                 }
             }
