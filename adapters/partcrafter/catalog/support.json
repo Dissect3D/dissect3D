@@ -5,7 +5,10 @@
   "family": "partcrafter",
   "implementation": "partcrafter.object",
   "description": "PartCrafter object image-to-parts evaluation",
-  "limitations": ["Private evaluation candidate. Platform qualification and measurements are pending."],
+  "limitations": [
+    "Private evaluation candidate. Platform qualification and measurements are pending.",
+    "This model uses a separately acquired PartCrafter transformer. Review applicable publisher terms and confirm authorization for local use before preparation."
+  ],
   "test_only": false,
   "release_stage": "development",
   "code": {

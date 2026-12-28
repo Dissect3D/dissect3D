@@ -10,7 +10,10 @@
   "asset_requirements": [],
   "checks": [],
   "evidence": [],
-  "limitations": ["Decode-only evaluation closure. Clean-host and exact-profile qualification are pending."],
+  "limitations": [
+    "Decode-only evaluation closure. Clean-host and exact-profile qualification are pending.",
+    "Preparation acquires a pinned transformer from the PartCrafter publisher or a supplied offline set. Review the terms embedded in that file, including the Tencent Hunyuan Community License Agreement, before preparing or using it."
+  ],
   "realization": {
     "kind": "hybrid",
     "accelerator_target": {"kind": "nvidia_cuda", "os": "windows", "arch": "x86_64", "cuda_runtime_family": "cu124"},

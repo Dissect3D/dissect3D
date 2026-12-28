@@ -32,9 +32,9 @@
         "sha256": "50a686b814bc35391783934ff12c0ee95cc89d4d33625f3c0d860c538219ac6b"
       },
       {
-        "byte_length": 1099420,
+        "byte_length": 1053972,
         "filename": "partcrafter-overlay-win-amd64.zip",
-        "sha256": "b7377fcb20116c302687f9d3060b0a30fcd69bb872bbafb640d03e7c8bde8b5b"
+        "sha256": "3267b471ef1460a4e107815c1e6e605771bc0b7a9f679055ed0fafb3d644457d"
       }
     ],
     "host_closure_sha256": "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2",
@@ -49,6 +49,18 @@
     "architecture": "x86_64-pc-windows-msvc",
     "sha256": "cde5153f59a67d9e108f2ed964526e9aed100eba180f54bee0496b4fd73a8b29",
     "version": "3.11.13"
+  },
+  "publisher_transformer": {
+    "byte_length": 45772,
+    "filename": "partcrafter_transformer.py",
+    "license_id": "partcrafter-publisher-transformer",
+    "name": "partcrafter_object.models.transformers.partcrafter_transformer",
+    "provenance": "Unmodified PartCrafter transformer at upstream commit 3d773bf02fad51c7ab31a5615573fec93b287b30",
+    "provider_id": "github",
+    "role": "python_module",
+    "sha256": "34f383d87380a32e5b7e4c54662ca307ae5950af1ed8f3dc6374b4ff8dc493c8",
+    "source_uri": "https://raw.githubusercontent.com/wgsxm/PartCrafter/3d773bf02fad51c7ab31a5615573fec93b287b30/src/models/transformers/partcrafter_transformer.py",
+    "version": "3d773bf02fad51c7ab31a5615573fec93b287b30"
   },
   "representative_e1_only_wheels": [
     {

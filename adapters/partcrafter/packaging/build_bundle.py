@@ -19,6 +19,7 @@ CONFIG = PROJECT["tool"]["dissect3d"]["bundle"]
 HOST_FILES = CONFIG["host-files"]
 DLLS = ("msvcp140.dll", "vcomp140.dll")
 SITE_PACKAGES = "Lib/site-packages/"
+PUBLISHER_TRANSFORMER = "models/transformers/partcrafter_transformer.py"
 
 
 def digest(data):
@@ -85,7 +86,8 @@ def write_overlay(output, source, host, crt, notices):
         raise ValueError("the pinned overlay requires both app-local VC++ DLLs")
     backend = source / "partcrafter_object"
     members = {SITE_PACKAGES + file.relative_to(source).as_posix(): text_file(file)
-               for file in backend.rglob("*.py")}
+               for file in backend.rglob("*.py")
+               if file.relative_to(backend).as_posix().lower() != PUBLISHER_TRANSFORMER}
     for file in ("LICENSE", "LICENSE-TripoSG", "LICENSE-Apache-2.0", "NOTICE", "PROVENANCE.md"):
         members[SITE_PACKAGES + "partcrafter_object/" + file] = text_file(backend / file)
     members.update({SITE_PACKAGES + "dissect3d_adapter_host/" + name: data
@@ -163,19 +165,29 @@ def assemble_catalog(output, catalog, runtime_lock, assets_lock, archive_dir, or
 
     runtime = json.loads((catalog / "runtime.json").read_bytes())
     runtime["interpreter"] = {field: base[field] for field in ("version", "sha256")}
-    runtime["realization"].update(python_spec=base, components=components)
+    publisher = runtime_lock["publisher_transformer"]
+    runtime["realization"].update(python_spec=base, components=[*components, publisher])
     licenses = {wheel["name"]: wheel["license_metadata"] for wheel in wheels}
     runtime["dependencies"] = [{
         "id": component["name"], "version": component["version"], "build": component["filename"],
         "sha256": component["sha256"], "source": component["source_uri"],
         "rights_id": component["license_id"],
-    } for component in components]
+    } for component in runtime["realization"]["components"]]
     runtime["rights"] = [{
         "id": component["license_id"], "component_ids": [component["name"]],
         "license": licenses.get(component["name"]) or "See pinned upstream component notices",
         "source": component["source_uri"], "notices": [], "access_prerequisites": [],
         "distribution": "unknown", "unresolved": ["Redistribution review before release"],
     } for component in components]
+    runtime["rights"].append({
+        "id": publisher["license_id"], "component_ids": [publisher["name"]],
+        "license": "PartCrafter repository MIT license; file carries the Tencent Hunyuan Community License Agreement",
+        "source": publisher["source_uri"],
+        "notices": ["Read the license and acceptable use policy embedded in the pinned publisher file."],
+        "access_prerequisites": ["Confirm applicable publisher terms, permitted territory, and authorization for local use before preparation."],
+        "distribution": "unknown",
+        "unresolved": ["Applicability of inherited terms, territorial scope, and redistribution rights"],
+    })
 
     support = json.loads((catalog / "support.json").read_bytes())
     support["adapter"]["sha256"] = local["adapter_sha256"]

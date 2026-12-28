@@ -14,7 +14,8 @@ Attention also adapts VAST-AI-Research/MIDI-3D (LICENSE-Apache-2.0).
 https://github.com/VAST-AI-Research/MIDI-3D/blob/main/midi/models/attention_processor.py
 
 Distribution review remains open. TripoSG corrected the attribution of
-its own transformer. The pinned PartCrafter derivative retains the
-HunyuanDiT statement and agreement in models/transformers/partcrafter_transformer.py.
-This notice does not resolve the applicability of those terms or grant
-worldwide redistribution rights. Model weights have separate terms.
+its own transformer. The separately acquired, pinned PartCrafter transformer
+retains its HunyuanDiT statement and Tencent Hunyuan Community License Agreement.
+Refer to the runtime catalog and the publisher file for the source and terms.
+Applicability, territorial scope and redistribution rights remain open.
+Model weights have separate terms.
