@@ -224,6 +224,8 @@ def hierarchical_extract_geometry(
     if verbose:
         print("final grids shape = ", grid_logits.shape)
     vertices, faces, normals, _ = measure.marching_cubes(grid_logits.float().cpu().numpy(), 0, method="lewiner")
+    # Per axis, divide the grid coordinate by 2 ** depth, scale by the
+    # configured bounds extent and add the lower bound before the FP32 cast.
     vertices = vertices / (2**hierarchical_octree_depth) * bbox_size.cpu().numpy() + bbox_min.cpu().numpy()
     mesh_v_f = (vertices.astype(np.float32), np.ascontiguousarray(faces))
 

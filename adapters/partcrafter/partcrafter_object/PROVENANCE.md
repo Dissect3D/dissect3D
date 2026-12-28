@@ -19,6 +19,7 @@ third-party notices in the retained source, and NOTICE accompany this copy.
 | M7 | `src/models/autoencoders/autoencoder_kl_triposg.py` imports `torch_cluster.fps` at module scope. The maintained copy imports it only in the encoder. |
 | M8 | Upstream `scripts/inference_partcrafter.py:105` transfers the pipeline with an explicit dtype (inspected 2026-12-24). After loading FP16 weights, the adapter also converts the VAE's floating buffers to FP16 before device transfer. This keeps the nonpersistent frequencies in `src/models/embeddings.py` at the same precision as the decoder query projection. |
 | Flash decoder | At `src/pipelines/pipeline_partcrafter.py:319`, the upstream preimage calls `self.vae.set_flash_decoder()` unconditionally. The adapter removes the optional FlashVDM processor from `src/models/attention_processor.py` and its setters from the VAE and transformer. The adapter still passes `False` explicitly. The pipeline defaults to the ordinary decoder and rejects `True` before encoding or denoising. The ordinary last-block processor and its attention calculations remain as pinned upstream. |
+| Raw OBJ | The upstream pipeline constructs Trimesh with default processing, which merges coincident vertices. The local pipeline disables that processing. The adapter exports vertices in decoded bounds with FP32 round-trip precision, preserving vertex order and face winding with OBJ's one-based indices. |
 
 The remaining module edits restrict imports to this package or to the
 dependencies used by the object inference path. The original Hunyuan

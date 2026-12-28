@@ -107,8 +107,7 @@ class AdapterTests(unittest.TestCase):
                 context = Mock(staging_dir=Path(path))
                 context.is_canceled.return_value = False
                 context.record_fallback.side_effect = AssertionError("unexpected CPU fallback")
-                mesh = Mock()
-                mesh.export.return_value = "v 0 0 0\n"
+                mesh = SimpleNamespace(vertices=[(0, 0, 0)], faces=[])
 
                 def pipeline(**settings):
                     settings["before_decode"](0)
@@ -131,8 +130,7 @@ class AdapterTests(unittest.TestCase):
             context.is_canceled.return_value = False
             context.read_input.return_value = b"captured PNG"
             pipeline = Mock()
-            mesh = Mock()
-            mesh.export.return_value = "v 0 0 0\n"
+            mesh = SimpleNamespace(vertices=[(0, 0, 0)], faces=[])
             pipeline.return_value.meshes = [mesh, None]
             adapter.pipeline = pipeline
             adapter.generator = Mock()
@@ -152,7 +150,11 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(call["guidance_scale"], 7.0)
             self.assertEqual(call["max_num_expanded_coords"], 1_000_000_000)
             self.assertIs(call["use_flash_decoder"], False)
-            adapter.generator.assert_called_once_with(0)
+            with self.subTest(boundary="pipeline generator"):
+                adapter.generator.assert_called_once_with(42)
+                self.assertIs(call["generator"], adapter.generator.return_value)
+            with self.subTest(boundary="candidate provenance"):
+                self.assertEqual(result["description"]["provenance_notes"]["effective_seed"], 42)
             self.assertEqual([part["status"] for part in result["description"]["parts"]],
                              ["valid", "failed"])
             failure = result["description"]["parts"][1]

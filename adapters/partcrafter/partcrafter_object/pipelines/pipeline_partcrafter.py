@@ -4,7 +4,6 @@ import inspect
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-import numpy as np
 import PIL
 import PIL.Image
 import torch
@@ -336,7 +335,7 @@ class PartCrafterPipeline(DiffusionPipeline, TransformerDiffusionMixin):
                         max_num_expanded_coords=max_num_expanded_coords,
                         # verbose=True
                     )
-                    mesh = trimesh.Trimesh(mesh_v_f[0].astype(np.float32), mesh_v_f[1])
+                    mesh = trimesh.Trimesh(mesh_v_f[0], mesh_v_f[1], process=False)
                 except (AdapterDeviceLostError, AdapterOutOfMemoryError, NetworkDeniedError,
                         OfflineDependencyMissingError, UndeclaredFallbackError, torch.OutOfMemoryError):
                     raise

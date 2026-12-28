@@ -12,7 +12,7 @@
     "version": "3.11.13"
   },
   "local_package": {
-    "adapter_sha256": "b08ff4045eaac4477766c756c4a08561505e9a6c710b0965959f73c4585fc3e7",
+    "adapter_sha256": "011769d3f775f2b25d853fd2d45849ef41b4618aaadcfb1d98970568840eb232",
     "app_local_crt": [
       {
         "byte_length": 642720,
@@ -27,14 +27,14 @@
     ],
     "artifacts": [
       {
-        "byte_length": 10663,
+        "byte_length": 11193,
         "filename": "dissect3d_partcrafter-1.0-py3-none-any.whl",
-        "sha256": "b096950fcc68bb9452dcba4418a8927f2b7365005a3d512c3e49bf8f4f46f950"
+        "sha256": "50a686b814bc35391783934ff12c0ee95cc89d4d33625f3c0d860c538219ac6b"
       },
       {
-        "byte_length": 1098986,
+        "byte_length": 1099420,
         "filename": "partcrafter-overlay-win-amd64.zip",
-        "sha256": "cb0228b1d3fa31d5876de1930f11513700952b9e55bec9e0a16139e49c462d20"
+        "sha256": "b7377fcb20116c302687f9d3060b0a30fcd69bb872bbafb640d03e7c8bde8b5b"
       }
     ],
     "host_closure_sha256": "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2",

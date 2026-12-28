@@ -12,7 +12,7 @@
     "upstream_repository": "https://github.com/wgsxm/PartCrafter",
     "upstream_revision": "3d773bf02fad51c7ab31a5615573fec93b287b30",
     "executed_repository": "repository:Dissect3D/adapters/partcrafter",
-    "build_provenance": "Fixed object CLI choices: seed 0, 1024 tokens, 50 steps, guidance 7.0, expansion cap 1000000000, flash decoder disabled."
+    "build_provenance": "Dissect3D uses seed 42 by default. The upstream object CLI defaults to seed 0. Other inference settings: 1024 tokens, 50 steps, guidance 7.0, expansion cap 1000000000, flash decoder disabled. The OBJ retains FP32 decoded positions in model bounds. Per axis the decoder divides grid coordinates by 2 to the octree depth, scales by the configured bounds extent and adds the lower bound before casting to FP32."
   },
   "adapter": {
     "id": "partcrafter.object.adapter",

@@ -12,6 +12,7 @@ from partcrafter_object.conditioning import condition_image
 ADAPTER_ID = "partcrafter.object.adapter"
 ADAPTER_REVISION = "1.0"
 ASSET_ID = "partcrafter-object"
+DEFAULT_SEED = 42
 SELECTION = {
     "support_ref": "partcrafter.object@1.0",
     "runtime_ref": "partcrafter.win-cuda@1.0",
@@ -89,6 +90,18 @@ def write_file(root, name, data):
             "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def export_obj(mesh):
+    vertices = getattr(mesh, "vertices", None)
+    faces = getattr(mesh, "faces", None)
+    if vertices is None or faces is None:
+        return mesh.export(file_type="obj")
+
+    # Nine significant digits round-trip FP32, including values near zero.
+    positions = "".join(f"v {x:.9g} {y:.9g} {z:.9g}\n" for x, y, z in vertices)
+    triangles = "".join(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in faces)
+    return "# PartCrafter decoded geometry\n" + positions + triangles
+
+
 def candidate_for(meshes, mode, count, captured, context):
     parts, files = [], []
     for index in range(count):
@@ -98,7 +111,7 @@ def candidate_for(meshes, mode, count, captured, context):
         name = f"{component}.obj" if mesh is not None else None
         if name is not None:
             files.append(write_file(context.staging_dir, name,
-                                    mesh.export(file_type="obj").encode("utf-8")))
+                                    export_obj(mesh).encode("utf-8")))
         parts.append({
             "component_id": component, "part_index": index, "parent_id": None,
             "filename": name, "format": "obj" if name else None, "role": "part_mesh",
@@ -118,7 +131,7 @@ def candidate_for(meshes, mode, count, captured, context):
                         "scale_assumption": "unknown"},
         "materials": {"status": "none", "filenames": []},
         "provenance_notes": {
-            "preprocessing_path": mode, "effective_seed": 0, "declared_cpu_fallbacks": [],
+            "preprocessing_path": mode, "effective_seed": DEFAULT_SEED, "declared_cpu_fallbacks": [],
             "pipeline_stages": pipeline_stages,
             "transformations": [],
             "reproducibility_limits": ["numerical results depend on the exact runtime and device"],
@@ -195,7 +208,7 @@ class Adapter:
             checkpoint(context)
             outputs = self.pipeline(
                 image=[image] * count, attention_kwargs={"num_parts": count},
-                generator=self.generator(0), num_tokens=1024, num_inference_steps=50,
+                generator=self.generator(DEFAULT_SEED), num_tokens=1024, num_inference_steps=50,
                 guidance_scale=7.0, max_num_expanded_coords=1_000_000_000,
                 use_flash_decoder=False, callback_on_step_end=after_step,
                 callback_on_step_end_tensor_inputs=[], before_decode=before_decode,
