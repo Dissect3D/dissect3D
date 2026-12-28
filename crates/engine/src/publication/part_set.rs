@@ -9,7 +9,10 @@ use crate::domain::adapter_platform::{
     PartCountRule, PartSetOutputPolicy, PartSetPublishContext, SegmentationFaceRefs, TaskShape,
     ValidationFindings,
 };
-use crate::domain::media::{MediaError, parse_glb_reader_until, parse_part_set_obj_reader_until};
+use crate::domain::media::{
+    MediaError, parse_generated_obj_reader_until, parse_glb_reader_until,
+    parse_part_set_obj_reader_until,
+};
 use crate::store::execution::DispatchRecord;
 use dissect3d_api::*;
 mod description;
@@ -170,7 +173,8 @@ pub(super) fn validate_part_set(
         return Err(finding("part_set_validator_not_resolved", None, None));
     }
     let mut files = PartFiles::new(closed.files);
-    let components = validate_parts(&description.parts, &resolved, context, &mut files, deadline)?;
+    let (components, findings) =
+        validate_parts(&description.parts, &resolved, context, &mut files, deadline)?;
     files.add_auxiliary(&description.auxiliary_files, deadline)?;
     let (segmentation, materials) = (
         segmentation(&description, &inputs, &files, context, deadline)?,
@@ -217,7 +221,7 @@ pub(super) fn validate_part_set(
                 .then_some(true),
             partial: false,
             missing_components: vec![],
-            findings: vec![],
+            findings,
         },
         task_extensions: description.task_extensions,
     };
@@ -273,7 +277,7 @@ fn validate_parts(
     context: &PartSetPublishContext,
     files: &mut PartFiles,
     deadline: Instant,
-) -> ValidationResult<Vec<PartSetComponent>> {
+) -> ValidationResult<(Vec<PartSetComponent>, Vec<ValidationFinding>)> {
     let policy = &context.output_policy;
     let (min, max) = allowed_count(policy, resolved)
         .ok_or_else(|| finding("invalid_part_count_policy", None, None))?;
@@ -293,6 +297,7 @@ fn validate_parts(
     }
     let mut parents = BTreeMap::new();
     let mut components = Vec::with_capacity(parts.len());
+    let mut findings = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let invalid = |code| finding(code, Some(part), None);
         if part.part_index != i as u32
@@ -347,8 +352,24 @@ fn validate_parts(
             )
             .map_err(|_| invalid("missing_or_invalid_part_artifact"))?;
         let artifact = &files.artifacts[index];
-        face_count(&artifact.file, artifact.length, format, deadline)
-            .map_err(|error| geometry_error(error, "invalid_part_geometry", Some(part)))?;
+        let generated_image_count =
+            context.task_shape == TaskShape::ImagePartCount && policy.mandatory;
+        let (_, has_zero_area_faces) = inspect_mesh(
+            &artifact.file,
+            artifact.length,
+            format,
+            generated_image_count,
+            deadline,
+        )
+        .map_err(|error| geometry_error(error, "invalid_part_geometry", Some(part)))?;
+        if has_zero_area_faces {
+            findings.push(ValidationFinding {
+                severity: "warning".into(),
+                code: "zero_area_faces_preserved".into(),
+                component_id: Some(part.component_id.clone()),
+                part_index: Some(part.part_index),
+            });
+        }
         components.push(PartSetComponent {
             component_id: part.component_id.clone(),
             part_index: part.part_index,
@@ -374,7 +395,7 @@ fn validate_parts(
                 .ok_or_else(|| finding("component_parent_missing", Some(part), None))?;
         }
     }
-    Ok(components)
+    Ok((components, findings))
 }
 
 struct PartFiles {
@@ -509,17 +530,19 @@ fn safe_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn face_count(
+fn inspect_mesh(
     mut file: &File,
     length: u64,
     format: &str,
+    generated_image_count: bool,
     deadline: Instant,
-) -> Result<usize, PublicationError> {
+) -> Result<(usize, bool), PublicationError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|_| PublicationError::Storage)?;
-    let stats = match format {
-        "obj" => parse_part_set_obj_reader_until(file, deadline),
-        "glb" => parse_glb_reader_until(file, length, deadline),
+    let (stats, has_zero_area_faces) = match format {
+        "obj" if generated_image_count => parse_generated_obj_reader_until(file, deadline),
+        "obj" => parse_part_set_obj_reader_until(file, deadline).map(|stats| (stats, false)),
+        "glb" => parse_glb_reader_until(file, length, deadline).map(|stats| (stats, false)),
         _ => return Err(PublicationError::InvalidGeometry),
     }
     .map_err(|e| match e {
@@ -529,7 +552,7 @@ fn face_count(
     if stats.vertex_count < 3 || stats.face_count == 0 || !stats.has_non_degenerate_triangle {
         return Err(PublicationError::InvalidGeometry);
     }
-    Ok(stats.face_count)
+    Ok((stats.face_count, has_zero_area_faces))
 }
 
 fn geometry_error(
@@ -600,7 +623,7 @@ fn segmentation(
             target.map(|_| None),
         )
     };
-    let count = face_count(file, length, format, deadline)
+    let (count, _) = inspect_mesh(file, length, format, false, deadline)
         .map_err(|error| geometry_error(error, "invalid_segmentation_target_geometry", None))?;
     let mut seen = vec![false; count];
     let mut assigned = 0;
@@ -683,3 +706,7 @@ fn mark_face_indices(
 #[cfg(test)]
 #[path = "part_set_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "part_set_raw_obj_regressions.rs"]
+mod raw_obj_regressions;

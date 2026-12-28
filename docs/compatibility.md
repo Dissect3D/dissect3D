@@ -104,6 +104,17 @@ startup transaction. They never confer owner-wide access. Older engines may refu
 open a Store containing newer authorization policies, even after credential
 revocation. Keep a compatible engine for that Store.
 
+### Generated OBJ parts
+
+For image generation with a requested part count, the [OBJ validator](../crates/engine/src/domain/media/part_obj.rs)
+accepts up to 2,500,000 vertices and 5,000,000 faces per mandatory OBJ
+within the existing 256 MiB file limit. Each part must contain a usable
+triangle. The manifest records one `zero_area_faces_preserved` warning
+per part with distinct-index zero-area faces. The engine preserves the
+original bytes, including those faces.
+Invalid indices, nonfinite geometry or a missing or unusable part still
+fail the entire set. Input, segmentation and mesh-copy checks are unchanged.
+
 ### Whole-mesh results
 
 The controlled `dissect3d.mesh.glb-copy` task uses the existing manifest
