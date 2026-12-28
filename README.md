@@ -172,9 +172,18 @@ Dissect3D's code and documentation use the [MIT license](LICENSE).
 Third-party code, model weights and runtime components retain their own
 licenses and access terms.
 
-The [PartCrafter backend](adapters/partcrafter/partcrafter_object/NOTICE)
-contains third-party Python code. Its worldwide redistribution review is
-open, including for source archives. The evaluation wheel contains the
-adapter entry point. The Windows overlay carries the backend and notices.
-The [weights](adapters/partcrafter/packaging/assets-lock.json) are obtained
-separately. Review the publisher's terms before obtaining or using them.
+Before preparing a model, review the publisher, revision, rights and limitations
+in `dissect3d --json models show` and `dissect3d --json runtimes show` for
+your selection. Users are responsible for complying with the terms governing
+acquisition, use and onward sharing. Distributors must review the materials
+they supply, including source archives and offline packages.
+
+The [PartCrafter integration](adapters/partcrafter/partcrafter_object/NOTICE)
+is under review for worldwide distribution. Its evaluation wheel supplies
+the adapter entry point. The new Windows profile obtains the
+[transformer](https://github.com/wgsxm/PartCrafter/blob/3d773bf02fad51c7ab31a5615573fec93b287b30/src/models/transformers/partcrafter_transformer.py)
+as executable Python code from the publisher during runtime preparation.
+Review its embedded territorial restrictions before proceeding. The
+[weights](adapters/partcrafter/packaging/assets-lock.json) remain separate.
+See [managed Python modules](docs/compatibility.md#managed-python-modules)
+for engine compatibility and offline setup.
