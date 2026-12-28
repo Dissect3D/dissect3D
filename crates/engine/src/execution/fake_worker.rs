@@ -18,6 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHal
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnLoad {
     Loaded,
+    #[cfg(windows)]
+    LoadedAfterPing,
     LoadedTwice,
     Fail,
     /// `load_failed` with this exact `code`.
@@ -123,6 +125,7 @@ pub(crate) struct FakeLauncher {
     pub(crate) record: Arc<Record>,
     pub(crate) mode: LaunchMode,
     pub(crate) cleanup: Result<(), CleanupFault>,
+    pub(crate) managed_installation: bool,
     /// Injected start-gate write failure (not an OS observation).
     pub(crate) gate: Result<(), StartGateFailed>,
 }
@@ -135,6 +138,7 @@ impl FakeLauncher {
                 record: Arc::clone(&record),
                 mode: LaunchMode::Ok,
                 cleanup: Ok(()),
+                managed_installation: false,
                 gate: Ok(()),
             },
             record,
@@ -226,6 +230,10 @@ impl WorkerLauncher for FakeLauncher {
     type Reader = ReadHalf<DuplexStream>;
     type Writer = WriteHalf<DuplexStream>;
     type Diagnostics = DuplexStream;
+    fn installation_check_budget(&self) -> Option<std::time::Duration> {
+        self.managed_installation
+            .then(|| std::time::Duration::from_secs(120))
+    }
     fn launch(
         self,
         session: &SessionIdentity,
@@ -328,6 +336,8 @@ async fn run(
         return;
     }
     let mut lines = BufReader::new(reader).lines();
+    #[cfg(windows)]
+    let mut pending_loaded = None;
     while let Ok(Some(text)) = lines.next_line().await {
         let Ok(command) = serde_json::from_str::<Value>(&text) else {
             return;
@@ -353,6 +363,8 @@ async fn run(
                 );
                 match behavior.on_load {
                     OnLoad::Loaded => out.push(loaded),
+                    #[cfg(windows)]
+                    OnLoad::LoadedAfterPing => pending_loaded = Some(loaded),
                     OnLoad::LoadedTwice => out.extend([loaded.clone(), loaded]),
                     OnLoad::Fail => out.push(line(
                         &session,
@@ -429,6 +441,8 @@ async fn run(
                         &[("in_reply_to", id.into())],
                     ));
                 }
+                #[cfg(windows)]
+                out.extend(pending_loaded.take());
             }
             "cancel" => {
                 record

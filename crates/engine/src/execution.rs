@@ -42,6 +42,9 @@ pub(crate) mod fake_worker;
 #[cfg(test)]
 #[path = "execution/legality_tests.rs"]
 mod legality_tests;
+#[cfg(all(test, windows))]
+#[path = "execution/managed_load_regressions.rs"]
+mod managed_load_regressions;
 #[cfg(test)]
 #[path = "execution/process_fixture_tests.rs"]
 mod process_fixture_tests;

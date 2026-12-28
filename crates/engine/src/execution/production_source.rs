@@ -342,6 +342,14 @@ impl AttemptSource for ProductionAttemptSource {
         Some(self.preparation.dispatch_host())
     }
 
+    fn worker_load_ceiling(&self) -> Duration {
+        #[cfg(test)]
+        if self.controlled_cpu {
+            return SupervisionLimits::CONTRACT.load;
+        }
+        SupervisionLimits::managed(Some(AcceleratorKind::Cuda)).load
+    }
+
     fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
         match self.queue_selection(candidate) {
             QueueSelection::Device { selection, .. } => QueueEligibility::Device(selection),
@@ -520,6 +528,8 @@ impl AttemptSource for ProductionAttemptSource {
             })
             .collect();
         let device = self.device_grant(record, &installation)?;
+        let limits =
+            SupervisionLimits::managed(device.as_ref().map(|grant| grant.accelerator_kind));
         let handles = prepare_attempt_files_for_host(
             &self.root,
             &record.attempt_id,
@@ -656,7 +666,7 @@ impl AttemptSource for ProductionAttemptSource {
                     effective_parameters_handle: handles.effective_parameters_handle,
                     stage_policy: super::progress::StagePolicy::BoundedSafeCode,
                     publication_mode: binding.policy(),
-                    limits: SupervisionLimits::CONTRACT,
+                    limits,
                     device_grant: device,
                     qualification,
                     #[cfg(feature = "test-support")]

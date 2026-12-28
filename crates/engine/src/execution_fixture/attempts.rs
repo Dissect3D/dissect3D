@@ -220,7 +220,10 @@ impl FixtureAttempts {
     /// Test-only supervision bounds capped by `SupervisionLimits::CONTRACT`.
     #[cfg(test)]
     pub(crate) fn with_limits(mut self, limits: SupervisionLimits) -> Self {
-        assert!(limits.within_contract(), "test limits above the contract");
+        assert!(
+            limits.within(SupervisionLimits::CONTRACT),
+            "test limits above the contract"
+        );
         self.limits = limits;
         self
     }

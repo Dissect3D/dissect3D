@@ -21,7 +21,9 @@ use crate::domain::qualification_observation::{
 use crate::domain::resources::DeviceSample;
 use crate::execution::legality::{Observation, Phase, Session, SessionIdentity};
 use crate::execution::shutdown::ShutdownClock;
-use crate::execution::types::{AttemptEnd, AttemptExit, AttemptPlan, StopIntent};
+use crate::execution::types::{
+    AttemptEnd, AttemptExit, AttemptPlan, StopIntent, SupervisionLimits,
+};
 use crate::resources::ResourceMonitor;
 #[cfg(feature = "test-support")]
 use crate::store::cleanup::conformance_launch_id;
@@ -334,6 +336,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
         Verdict::End(AttemptEnd::ProtocolError)
     }
 
+    async fn send_control(
+        &mut self,
+        frame: Vec<u8>,
+        write_bound: Duration,
+    ) -> Result<bool, Verdict> {
+        tokio::select! {
+            biased;
+            () = sleep_until(self.dispatch.timing.deadline()) => {
+                self.note(DiagnosticCategory::DeadlineExceeded);
+                Err(Verdict::End(AttemptEnd::DeadlineExceeded))
+            }
+            sent = self.control.send(frame, write_bound) => Ok(sent),
+        }
+    }
+
     /// Advance the protocol, returning the attempt's verdict.
     async fn drive(&mut self) -> Verdict {
         let limits = self.plan.limits;
@@ -371,13 +388,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                 let Ok(frame) = command else {
                     return self.violation();
                 };
-                if !self
-                    .control
-                    .send(frame, remaining(phase_deadline, limits.handshake))
-                    .await
-                {
-                    self.note(DiagnosticCategory::ControlUnresponsive);
-                    return Verdict::End(AttemptEnd::WorkerFailed);
+                // A longer model load should not extend the control-pipe write.
+                let write_bound = remaining(phase_deadline, limits.handshake)
+                    .min(SupervisionLimits::CONTRACT.load);
+                match self.send_control(frame, write_bound).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.note(DiagnosticCategory::ControlUnresponsive);
+                        return Verdict::End(AttemptEnd::WorkerFailed);
+                    }
+                    Err(verdict) => return verdict,
                 }
                 continue;
             }
@@ -463,10 +483,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Attempt<'_, R, W> {
                     if self.session.ping_outstanding() {
                         // Unresponsive control warns; it never fails the job.
                         self.note(DiagnosticCategory::ControlUnresponsive);
-                    } else if let Ok(Some(ping)) = self.session.ping()
-                        && !self.control.send(ping, limits.handshake).await
-                    {
-                        self.note(DiagnosticCategory::ControlUnresponsive);
+                    } else if let Ok(Some(ping)) = self.session.ping() {
+                        let write_bound = remaining(phase_deadline, limits.handshake).min(limits.handshake);
+                        match self.send_control(ping, write_bound).await {
+                            Ok(true) => {}
+                            Ok(false) => self.note(DiagnosticCategory::ControlUnresponsive),
+                            Err(verdict) => return verdict,
+                        }
                     }
                 }
                 () = sleep_until(flush_at) => {
@@ -701,7 +724,17 @@ impl WorkerSupervisor {
             );
         }
         let limits = plan.limits;
-        if !limits.within_contract() {
+        let installation_budget = launcher.installation_check_budget();
+        let ceiling = if installation_budget.is_some() {
+            SupervisionLimits::managed(
+                plan.device_grant
+                    .as_ref()
+                    .map(|grant| grant.accelerator_kind),
+            )
+        } else {
+            SupervisionLimits::CONTRACT
+        };
+        if !limits.within(ceiling) {
             note(DiagnosticCategory::LaunchFailed);
             return ended(
                 AttemptEnd::LaunchFailed,
@@ -719,7 +752,6 @@ impl WorkerSupervisor {
         };
         let launch_identity = identity.clone();
         let start = tokio::time::Instant::now();
-        let installation_budget = launcher.installation_check_budget();
         let preflight_deadline = start + installation_budget.unwrap_or(limits.launch);
         // Until preflight completes we alone own the launcher. Revoking it
         // establishes non-start even if an in-flight file read finishes late.

@@ -108,8 +108,10 @@ pub(crate) async fn cancel<S: ControlStore>(
 }
 
 /// The `job_execution` capability an execution host advertises,
-/// with the effective values this engine enforces; none is raised silently.
-pub(crate) fn capability() -> dissect3d_api::ExecutionCapability {
+/// with the ceilings this engine enforces. The load ceiling can depend on the dispatch source.
+pub(crate) fn capability(
+    worker_load_ceiling: std::time::Duration,
+) -> dissect3d_api::ExecutionCapability {
     use super::types::SupervisionLimits;
     use crate::store::admission::AcceptanceLimits;
     use crate::store::execution::EVENT_RETENTION;
@@ -133,7 +135,7 @@ pub(crate) fn capability() -> dissect3d_api::ExecutionCapability {
         ("worker_diagnostic_bytes_max", DIAGNOSTIC_BYTES_MAX as u64),
         ("worker_launch_ms", ms(c.launch)),
         ("worker_handshake_ms", ms(c.handshake)),
-        ("worker_load_ms", ms(c.load)),
+        ("worker_load_ms", ms(worker_load_ceiling)),
         ("worker_cooperative_cancel_ms", ms(c.cooperative_cancel)),
         ("worker_termination_ms", ms(c.termination)),
         ("worker_shutdown_ms", ms(c.shutdown)),

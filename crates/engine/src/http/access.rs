@@ -529,7 +529,7 @@ async fn info(
     };
     info.has_active_jobs = Some(has_active_jobs);
     info.update_status = Some(state.release_check.status());
-    if state.execution.is_some() {
+    if let Some(execution) = state.execution.as_ref() {
         // Submission-only clients refuse an engine that dispatches jobs.
         if let Some(submission) = info.submission.as_mut() {
             submission.dispatch_enabled = true;
@@ -543,7 +543,7 @@ async fn info(
         }
         return Json(ExecutionInfo {
             core: info,
-            job_execution: crate::execution::control::capability(),
+            job_execution: crate::execution::control::capability(execution.worker_load_ceiling),
         })
         .into_response();
     }

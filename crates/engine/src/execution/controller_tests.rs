@@ -46,7 +46,11 @@ async fn pre_receipt_hold_waits_and_aborts_on_shutdown() {
         },
         shutdown_signal: watch::channel(false).0,
     });
-    let handle = ExecutionHandle { wake, owned };
+    let handle = ExecutionHandle {
+        wake,
+        worker_load_ceiling: SupervisionLimits::CONTRACT.load,
+        owned,
+    };
     let start = Instant::now();
     handle.wait_pre_receipt_hold().await;
     assert!(start.elapsed() >= Duration::from_millis(60));
@@ -73,6 +77,7 @@ async fn pre_receipt_hold_waits_and_aborts_on_shutdown() {
     });
     let handle2 = Arc::new(ExecutionHandle {
         wake: wake2,
+        worker_load_ceiling: SupervisionLimits::CONTRACT.load,
         owned: owned2,
     });
     let waiter_handle = Arc::clone(&handle2);
@@ -116,7 +121,11 @@ async fn cancel_wait_hold_delays_user_cancel_only() {
     });
     let record = dispatch(None);
     let mut stop = owned.stops.register(&record).unwrap();
-    let handle = ExecutionHandle { wake, owned };
+    let handle = ExecutionHandle {
+        wake,
+        worker_load_ceiling: SupervisionLimits::CONTRACT.load,
+        owned,
+    };
     let start = Instant::now();
     assert!(handle.signal(&record.job_id, StopIntent::UserCancel));
     assert_eq!(

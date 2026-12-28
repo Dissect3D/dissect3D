@@ -3,6 +3,7 @@ use crate::domain::publication_policy::PublicationLimitsMode;
 use crate::store::cleanup::CleanupEvidence;
 use crate::store::finalize::AttemptCleanup;
 use crate::worker_protocol::{CandidateReport, DiagnosticSummary, ExecuteInput};
+use dissect3d_api::AcceleratorKind;
 use std::time::Duration;
 
 pub(crate) use crate::domain::attempt_outcome::{AttemptEnd, StopIntent};
@@ -37,9 +38,20 @@ impl SupervisionLimits {
         silence_warning: Duration::from_secs(60),
         progress_interval: Duration::from_secs(1),
     };
-    /// Effective values never exceed the accepted ceilings.
-    pub(crate) fn within_contract(&self) -> bool {
-        let c = Self::CONTRACT;
+    /// Native Windows CUDA workers can spend longer importing their prepared runtime.
+    pub(crate) fn managed(accelerator: Option<AcceleratorKind>) -> Self {
+        if cfg!(windows) && accelerator == Some(AcceleratorKind::Cuda) {
+            Self {
+                load: Duration::from_secs(120),
+                ..Self::CONTRACT
+            }
+        } else {
+            Self::CONTRACT
+        }
+    }
+
+    /// Effective values never exceed the ceilings for the current path.
+    pub(crate) fn within(&self, c: Self) -> bool {
         self.launch <= c.launch
             && self.handshake <= c.handshake
             && self.load <= c.load

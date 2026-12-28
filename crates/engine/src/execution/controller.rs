@@ -44,7 +44,8 @@ use crate::execution::scheduler::{
 };
 use crate::execution::shutdown::ShutdownClock;
 use crate::execution::types::{
-    AttemptEnd, AttemptExit, AttemptPlan, StopIntent, VerifiedAttemptInput, attempt_inputs_max,
+    AttemptEnd, AttemptExit, AttemptPlan, StopIntent, SupervisionLimits, VerifiedAttemptInput,
+    attempt_inputs_max,
 };
 use crate::publication::service::{PublicationStore, PublishOutcome, PublishRequest, publish};
 use crate::resources::{DeviceDispatchState, ResourceMonitor};
@@ -121,6 +122,10 @@ pub(crate) trait AttemptSource: Send + Sync + 'static {
     fn eligibility(&self, candidate: &QueuedCandidate) -> Eligibility;
     fn dispatch_host(&self) -> Option<crate::preparation::HostSource> {
         None
+    }
+
+    fn worker_load_ceiling(&self) -> Duration {
+        SupervisionLimits::CONTRACT.load
     }
 
     fn queued_eligibility(&self, candidate: &QueuedCandidate) -> QueueEligibility {
@@ -293,6 +298,7 @@ pub(crate) struct ExecutionDependencies<S, A> {
 /// already dispatched still run to their outcome.
 pub(crate) struct ExecutionHandle {
     pub(crate) wake: mpsc::Sender<()>,
+    pub(crate) worker_load_ceiling: Duration,
     owned: Arc<Owned>,
 }
 
@@ -548,6 +554,7 @@ fn start_controller<S: ControllerStore, A: AttemptSource>(
     #[cfg(feature = "test-support")] holds: ExecutionTestHolds,
 ) -> ExecutionHandle {
     let (wake, wakes) = mpsc::channel(1);
+    let worker_load_ceiling = deps.source.worker_load_ceiling();
     let owned = Arc::new(Owned {
         stops: StopRegistry::default(),
         report: Mutex::new(Report::default()),
@@ -565,7 +572,11 @@ fn start_controller<S: ControllerStore, A: AttemptSource>(
         shutdown_signal: watch::channel(false).0,
     });
     tokio::spawn(own_turns(deps, wakes, Arc::clone(&owned)));
-    let handle = ExecutionHandle { wake, owned };
+    let handle = ExecutionHandle {
+        wake,
+        worker_load_ceiling,
+        owned,
+    };
     handle.wake();
     handle
 }

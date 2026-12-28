@@ -262,6 +262,11 @@ installed model with missing or invalid readiness returns `not_prepared` on
 fresh submission. Managed execution verifies the exact bound installed files
 and directory contents again before starting a worker.
 
+The `job_execution.limits.worker_load_ms` value in `/v1/info` reports
+the dispatcher's load ceiling. Managed Windows CUDA workers can take up
+to 120 seconds to load. Controlled CPU workers retain their 30-second
+limit. A shorter remaining job deadline still applies.
+
 ## Model and runtime identities
 
 Part-set catalog declarations can select
