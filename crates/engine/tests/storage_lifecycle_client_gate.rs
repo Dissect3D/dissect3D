@@ -1,6 +1,6 @@
-//! T-01 capability gate: the shared API client must verify a compatible
-//! `sl-0.1` `storage_lifecycle` capability that advertises the requested
-//! delete kind before any destructive `POST /v1/operations`.
+//! Before sending a destructive `POST /v1/operations`, the API client checks
+//! that the engine advertises the requested deletion kind through the
+//! `sl-0.1` version of the `storage_lifecycle` capability.
 //!
 //! A counting loopback HTTPS server serves only `/v1/info` (and, for the
 //! supported control, the expected operation POST), so the recorded request

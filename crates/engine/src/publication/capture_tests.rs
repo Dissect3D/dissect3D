@@ -7,6 +7,9 @@ use dissect3d_platform::{OwnedRoot, RootPurpose};
 use sha2::{Digest, Sha256};
 use std::fs;
 
+#[path = "part_set_report_tests.rs"]
+mod part_set_report;
+
 const DESCRIPTION: &[u8] = br#"{"mesh":["mesh.obj"]}"#;
 
 fn hex(bytes: &[u8]) -> String {
