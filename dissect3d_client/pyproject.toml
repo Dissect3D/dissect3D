@@ -7,8 +7,8 @@ name = "dissect3d-client"
 version = "0.1.0.dev0"
 description = "Standard-library client for the Dissect3D local HTTPS API"
 requires-python = ">=3.9"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 
 [tool.setuptools]
 packages = ["dissect3d_client"]

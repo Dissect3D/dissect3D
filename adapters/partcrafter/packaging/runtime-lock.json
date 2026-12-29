@@ -27,14 +27,14 @@
     ],
     "artifacts": [
       {
-        "byte_length": 11193,
+        "byte_length": 24418,
         "filename": "dissect3d_partcrafter-1.0-py3-none-any.whl",
-        "sha256": "50a686b814bc35391783934ff12c0ee95cc89d4d33625f3c0d860c538219ac6b"
+        "sha256": "7a04592855e6ccd7aede2d9f45edf3461059b1e38c2ce5e15e3bf0f80ba1624e"
       },
       {
-        "byte_length": 1053972,
+        "byte_length": 1066926,
         "filename": "partcrafter-overlay-win-amd64.zip",
-        "sha256": "3267b471ef1460a4e107815c1e6e605771bc0b7a9f679055ed0fafb3d644457d"
+        "sha256": "cbc1431d78d54930ad5e36e0381f42b2f1a7eafe90b76f168246cd14c1364c95"
       }
     ],
     "host_closure_sha256": "66f53048115a57e62a7c58ace1e59b0927f5043a272da85775a71d803b05f2f2",

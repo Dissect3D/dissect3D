@@ -5,11 +5,8 @@ backend. Managed preparation installs the exact upstream transformer as a
 separate `python_module` component. Use an engine that supports that component
 and the matching evaluation catalog. The package stays at development status.
 
-Check `runtimes show` for the component source and rights information. Before
-preparation, read the applicable publisher terms and confirm that acquisition
-and use are authorized for your situation. The file carries the Tencent Hunyuan
-Community License Agreement and acceptable use policy. The rights review for
-the remainder of the backend, weights, CRTs, and other dependencies is separate.
+Use `runtimes show` for source and license details. The publisher file includes
+the Tencent Hunyuan Community License Agreement and acceptable use policy.
 
 The [runtime lock](runtime-lock.json) pins the exact publisher URL, byte length,
 and SHA-256 under `publisher_transformer`. An ordinary online preparation
@@ -36,3 +33,14 @@ Maintainer archive verification with `build_bundle.py --artifact-origin`
 checks only the two archives at that origin. The publisher transformer has
 its own source in the generated catalog. Local catalog assembly and the
 standard-library packaging tests require no publisher file or network access.
+
+## Model terms
+
+The [builder](build_bundle.py) publishes one shared `LICENSE_NOTICE` in the
+model and runtime declarations. Follow [the consent contract](../../../docs/compatibility.md#license-acceptance).
+[Full terms and Exhibit A](terms/LICENSE-Tencent-Hunyuan.txt) and the
+[section 3(d) notice](terms/Notice) come from the verified [publisher file](https://github.com/wgsxm/PartCrafter/blob/3d773bf02fad51c7ab31a5615573fec93b287b30/src/models/transformers/partcrafter_transformer.py#L12-L88).
+Only the Python comment markers and surrounding whitespace were removed.
+The original policy has a placeholder modification date. Recheck the
+applicable policy before release and reissue the catalog when terms change.
+Keep the publisher file outside the maintainer archives. See [publication review](../../../packaging/README.md).

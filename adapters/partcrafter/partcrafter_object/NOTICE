@@ -1,5 +1,5 @@
 PartCrafter object inference subset, modified by Dissect3D.
-See PROVENANCE.md for the pin and changes. Reviewed 2026-12-27.
+See PROVENANCE.md for the pin and changes. Reviewed 2026-12-29.
 
 PartCrafter, Copyright (c) 2025 Yuchen Lin (LICENSE).
 TripoSG, Copyright (c) 2025 VAST-AI-Research and contributors
@@ -7,15 +7,25 @@ TripoSG, Copyright (c) 2025 VAST-AI-Research and contributors
 
 Hugging Face Diffusers v0.30.3 (LICENSE-Apache-2.0)
 Copyright 2024 HunyuanDiT Authors, Qixun Wang and The HuggingFace Team.
-Includes adaptations in transformer, attention, scheduler, pipeline
-and autoencoder code. See https://github.com/VAST-AI-Research/TripoSG/pull/77
+The rectified flow scheduler adapts scheduling_flow_match_euler_discrete.py
+and scheduling_dpmsolver_multistep.py.
+Copyright 2024 Stability AI, Katherine Crowson and The HuggingFace Team. All rights reserved.
+Copyright 2024 TSAIL Team and The HuggingFace Team. All rights reserved.
+The pipeline, autoencoder and attention code include Diffusers adaptations.
+Copyright 2024 The HuggingFace Team. All rights reserved.
+See https://github.com/VAST-AI-Research/TripoSG/pull/77
 and https://github.com/huggingface/diffusers/tree/v0.30.3
 Attention also adapts VAST-AI-Research/MIDI-3D (LICENSE-Apache-2.0).
-https://github.com/VAST-AI-Research/MIDI-3D/blob/main/midi/models/attention_processor.py
+https://github.com/VAST-AI-Research/MIDI-3D/blob/cb48ad235582e9cd66d11c1615940d05b5a8d27c/midi/models/attention_processor.py
 
-Distribution review remains open. TripoSG corrected the attribution of
-its own transformer. The separately acquired, pinned PartCrafter transformer
-retains its HunyuanDiT statement and Tencent Hunyuan Community License Agreement.
-Refer to the runtime catalog and the publisher file for the source and terms.
-Applicability, territorial scope and redistribution rights remain open.
-Model weights have separate terms.
+Auxiliary image encoder weights (image_encoder_dinov2 / feature_extractor_dinov2)
+use Meta DINOv2 (LICENSE-Apache-2.0), Copyright (c) Meta Platforms, Inc. and
+affiliates (https://github.com/facebookresearch/dinov2).
+
+Windows runtime overlays include Microsoft Visual C++ Redistributable DLLs
+(msvcp140.dll, vcomp140.dll) from Visual Studio Build Tools x64 VC/Redist,
+accompanied by dissect3d-notices/vc-redist.html inside the overlay archive.
+
+The separately downloaded PartCrafter transformer retains its HunyuanDiT
+statement and Tencent Hunyuan Community License Agreement, including territorial
+restrictions. See the publisher file for terms. Model weights have separate terms.

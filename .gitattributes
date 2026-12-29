@@ -6,6 +6,12 @@
 * text=auto
 
 /scripts/verify-unix.sh text eol=lf
+/packaging/**/*.sh text eol=lf
+/packaging/catalogs/** -text
+/LICENSE text eol=lf
+/NOTICE text eol=lf
+/dissect3d_client/LICENSE text eol=lf
+/dissect3d_client/NOTICE text eol=lf
 
 # Test fixtures are hashed or embedded byte for byte (include_bytes!, digests,
 # support-discovery vectors), so they stay LF even under Windows autocrlf.

@@ -16,10 +16,24 @@ from zipfile import ZipFile, ZipInfo
 PACKAGING = Path(__file__).resolve().parent
 PROJECT = tomllib.loads((PACKAGING / "pyproject.toml").read_text(encoding="utf-8"))
 CONFIG = PROJECT["tool"]["dissect3d"]["bundle"]
+PROJECT_ROOT = PACKAGING.parents[2]
 HOST_FILES = CONFIG["host-files"]
 DLLS = ("msvcp140.dll", "vcomp140.dll")
 SITE_PACKAGES = "Lib/site-packages/"
 PUBLISHER_TRANSFORMER = "models/transformers/partcrafter_transformer.py"
+
+
+# One acceptance covers both acquisition paths. Bump the revision whenever
+# substantive terms change, even when the displayed summary stays the same.
+LICENSE_NOTICE = (
+    "Accept license: PartCrafter v1. Dissect3D applies the Tencent Hunyuan Community License Agreement "
+    "and Acceptable Use Policy provisionally to this integration. No use in the European Union. "
+    "Do not use, reproduce, modify, distribute or display covered outputs or results in the EU. "
+    "Commercial conditions and restrictions on improving other large language models apply. "
+    "Review all component terms in models show and runtimes show. Agreement and policy: "
+    "https://github.com/wgsxm/PartCrafter/blob/3d773bf02fad51c7ab31a5615573fec93b287b30/"
+    "src/models/transformers/partcrafter_transformer.py"
+)
 
 
 def digest(data):
@@ -56,11 +70,15 @@ def write_wheel(output, source):
     members = {
         "partcrafter_adapter.py": text_file(source / "partcrafter_adapter.py"),
         f"{dist}/METADATA": (
-            "Metadata-Version: 2.1\n"
+            "Metadata-Version: 2.4\n"
             f"Name: {project['name']}\nVersion: {version}\n"
             f"Summary: {project['description']}\n"
             f"Requires-Python: {project['requires-python']}\n"
+            f"License-Expression: {project['license']}\n"
+            "License-File: LICENSE\nLicense-File: NOTICE\n"
         ).encode("utf-8"),
+        f"{dist}/licenses/LICENSE": text_file(PROJECT_ROOT / "LICENSE"),
+        f"{dist}/licenses/NOTICE": text_file(PROJECT_ROOT / "NOTICE"),
         f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
     record = io.StringIO(newline="")
@@ -94,6 +112,8 @@ def write_overlay(output, source, host, crt, notices):
                     for name, data in host_members(host).items()})
     members.update(crt)
     members.update({"dissect3d-notices/" + name: data for name, data in notices.items()})
+    for name in ("LICENSE", "NOTICE"):
+        members["dissect3d-notices/" + name] = text_file(PROJECT_ROOT / name)
     return write_zip(output / "partcrafter-overlay-win-amd64.zip", members)
 
 
@@ -158,7 +178,7 @@ def assemble_catalog(output, catalog, runtime_lock, assets_lock, archive_dir, or
         if identify(archive_dir / filename) != artifact:
             raise ValueError(f"artifact bytes do not match the lock: {filename}")
         components.append({
-            **artifact, "name": name, "version": PROJECT["project"]["version"], "role": role,
+            **artifact, "name": name, "version": project["version"], "role": role,
             "provider_id": "dissect3d", "source_uri": origin + "/" + filename,
             "license_id": f"local-{name}", "provenance": "maintainer source and local runtime lock",
         })
@@ -166,28 +186,45 @@ def assemble_catalog(output, catalog, runtime_lock, assets_lock, archive_dir, or
     runtime = json.loads((catalog / "runtime.json").read_bytes())
     runtime["interpreter"] = {field: base[field] for field in ("version", "sha256")}
     publisher = runtime_lock["publisher_transformer"]
-    runtime["realization"].update(python_spec=base, components=[*components, publisher])
     licenses = {wheel["name"]: wheel["license_metadata"] for wheel in wheels}
-    runtime["dependencies"] = [{
-        "id": component["name"], "version": component["version"], "build": component["filename"],
-        "sha256": component["sha256"], "source": component["source_uri"],
-        "rights_id": component["license_id"],
-    } for component in runtime["realization"]["components"]]
-    runtime["rights"] = [{
-        "id": component["license_id"], "component_ids": [component["name"]],
-        "license": licenses.get(component["name"]) or "See pinned upstream component notices",
-        "source": component["source_uri"], "notices": [], "access_prerequisites": [],
-        "distribution": "unknown", "unresolved": ["Redistribution review before release"],
-    } for component in components]
+    runtime["rights"] = [
+        {
+            "id": component["license_id"],
+            "component_ids": [component["name"]],
+            "license": licenses.get(component["name"]) or "See pinned upstream component notices",
+            "source": component["source_uri"],
+            "notices": [],
+            "access_prerequisites": [],
+            "distribution": "unknown",
+            "unresolved": ["Redistribution rights"],
+        }
+        for component in components
+    ]
+    # The publisher supplies this module separately. Its notice must also appear
+    # on the model so users can review it from either preparation command.
     runtime["rights"].append({
-        "id": publisher["license_id"], "component_ids": [publisher["name"]],
+        "id": publisher["license_id"],
+        "component_ids": [publisher["name"]],
         "license": "PartCrafter repository MIT license; file carries the Tencent Hunyuan Community License Agreement",
         "source": publisher["source_uri"],
         "notices": ["Read the license and acceptable use policy embedded in the pinned publisher file."],
-        "access_prerequisites": ["Confirm applicable publisher terms, permitted territory, and authorization for local use before preparation."],
+        "access_prerequisites": [LICENSE_NOTICE],
         "distribution": "unknown",
         "unresolved": ["Applicability of inherited terms, territorial scope, and redistribution rights"],
     })
+    components.append(publisher)
+    runtime["realization"].update(python_spec=base, components=components)
+    runtime["dependencies"] = [
+        {
+            "id": component["name"],
+            "version": component["version"],
+            "build": component["filename"],
+            "sha256": component["sha256"],
+            "source": component["source_uri"],
+            "rights_id": component["license_id"],
+        }
+        for component in components
+    ]
 
     support = json.loads((catalog / "support.json").read_bytes())
     support["adapter"]["sha256"] = local["adapter_sha256"]
@@ -206,15 +243,34 @@ def assemble_catalog(output, catalog, runtime_lock, assets_lock, archive_dir, or
         "access_prerequisite": assets_lock["access_prerequisite"], "files": members,
     }]
     support["rights"] = [
-        {"id": "partcrafter-object-assets", "component_ids": [assets_lock["asset_id"]],
-         "license": "PartCrafter repository model card (MIT)", "source": assets_lock["source"],
-         "notices": [], "access_prerequisites": [], "distribution": "unknown",
-         "unresolved": ["Inherited weight terms", "Auxiliary encoder terms", "Redistribution rights"]},
-        {"id": "partcrafter-object-code", "component_ids": [support["adapter"]["id"]],
-         "license": "Upstream MIT with inherited component notices",
-         "source": support["code"]["upstream_repository"], "notices": ["See the overlay provenance"],
-         "access_prerequisites": [], "distribution": "unknown",
-         "unresolved": ["Hunyuan terms and territorial scope", "Inherited component notices"]},
+        {
+            "id": "partcrafter-object-assets",
+            "component_ids": [assets_lock["asset_id"]],
+            "license": "PartCrafter model card (MIT); upstream TripoSG (MIT) and Meta DINOv2 (Apache-2.0)",
+            "source": assets_lock["source"],
+            "notices": [
+                "PartCrafter, Copyright (c) 2025 Yuchen Lin (MIT).",
+                "TripoSG, Copyright (c) 2025 VAST-AI-Research and contributors (MIT).",
+                "Meta DINOv2, Copyright (c) Meta Platforms, Inc. and affiliates (Apache-2.0).",
+            ],
+            "access_prerequisites": [],
+            "distribution": "unknown",
+            "unresolved": ["Inherited weight terms", "Auxiliary encoder terms", "Redistribution rights"],
+        },
+        {
+            "id": "partcrafter-object-code",
+            "component_ids": [support["adapter"]["id"]],
+            "license": "Dissect3D adapter (Apache-2.0); upstream PartCrafter/TripoSG (MIT) and Diffusers/MIDI-3D (Apache-2.0)",
+            "source": support["code"]["upstream_repository"],
+            "notices": ["See partcrafter_object/NOTICE, PROVENANCE.md, and dissect3d-notices/vc-redist.html."],
+            "access_prerequisites": [LICENSE_NOTICE],
+            "distribution": "unknown",
+            "unresolved": [
+                "Publisher transformer terms and territorial scope",
+                "Inherited component notices",
+                "Redistribution rights",
+            ],
+        },
     ]
 
     documents = []
