@@ -46,6 +46,11 @@ jobs:
           print(f"DISSECT3D_CENSUS_PYTHON={executable}")
           PY
 
+      - name: Check bootstrap routes and packaging
+        run: |
+          python3 -B -m unittest discover -s packaging/tests -v
+          python3 -B -m unittest discover -s adapters/partcrafter/packaging/tests -v
+
       - name: Run Dissect3D verifier
         shell: bash
         run: |

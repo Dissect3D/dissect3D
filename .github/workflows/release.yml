@@ -1,0 +1,203 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      promote_draft_id:
+        description: Existing approved draft ID (blank builds a new draft from the tag)
+        required: false
+        default: ""
+      expected_evidence_sha256:
+        description: SHA-256 of the independently verified qualification evidence JSON
+        required: false
+        default: ""
+      dry_run:
+        description: Verify without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: ${{ !inputs.promote_draft_id }}
+    runs-on: ubuntu-24.04
+    environment: release-review
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      hosts: ${{ steps.check.outputs.hosts }}
+      compatible_previews: ${{ steps.check.outputs.compatible_previews }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          REVIEW: ${{ vars.RELEASE_REVIEW }}
+        run: |
+          python3 -B packaging/review.py >> "$GITHUB_OUTPUT"
+          python3 -B packaging/release.py compatible-previews >> "$GITHUB_OUTPUT"
+          python3 -B scripts/verify_protected_inputs.py
+          python3 -B -m unittest discover -s packaging/tests -v
+
+  package:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.validate.outputs.hosts) }}
+    environment: release-signing
+    runs-on: ${{ matrix.host == 'windows-x86_64' && 'dissect3d-windows-signing' || matrix.host == 'macos-arm64' && 'dissect3d-macos-signing' || 'ubuntu-24.04' }}
+    env:
+      HOST: ${{ matrix.host }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      COMPATIBLE_PREVIEW_VERSIONS: ${{ needs.validate.outputs.compatible_previews }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build and validate the selected deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries=target/release
+          if [[ "$HOST" == windows-x86_64 ]]; then
+            export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+            binaries="target/$CARGO_BUILD_TARGET/release"
+          fi
+          cargo build --locked --release -p dissect3d-cli -p dissect3d-engine -p dissect3d-platform --bins
+          python -B packaging/release.py stage "$binaries" "packaging/catalogs/$HOST" dist/stage/bin "$HOST" "$VERSION"
+          mkdir -p dist/out
+      - if: matrix.host == 'windows-x86_64'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNER_SHA256: ${{ vars.WINDOWS_SIGNER_SHA256 }}
+          WINDOWS_ALLOWED_BUILDS: ${{ vars.WINDOWS_ALLOWED_BUILDS }}
+          WINDOWS_COMPATIBLE_PREVIEW_VERSIONS: ${{ needs.validate.outputs.compatible_previews }}
+          TIMESTAMP_URL: ${{ vars.TIMESTAMP_URL }}
+        run: ./packaging/windows/sign.ps1
+      - if: matrix.host == 'macos-arm64'
+        env:
+          TEAM: ${{ vars.MACOS_SIGNER_TEAM_ID }}
+          APP: ${{ vars.DEVELOPER_ID_APPLICATION }}
+          INSTALLER: ${{ vars.DEVELOPER_ID_INSTALLER }}
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 && "$TEAM" =~ ^[A-Z0-9]{10}$ ]]
+          for bin in dist/stage/bin/dissect3d{,-engine,-worker-guardian,-maintenance}; do
+            codesign --force --options runtime --timestamp --sign "${APP:?}" "$bin"
+            codesign --verify --strict "$bin"
+            codesign -dv --verbose=4 "$bin" 2>&1 | grep -Fx "TeamIdentifier=$TEAM"
+          done
+          pkg="dist/out/dissect3d-$VERSION-macos-arm64.pkg"
+          sh packaging/macos/build_pkg.sh "$VERSION" dist/stage "$pkg" "${INSTALLER:?}"
+          pkgutil --check-signature "$pkg" | grep -F "Developer ID Installer: " | grep -F "($TEAM)"
+          xcrun notarytool submit "$pkg" --keychain-profile dissect3d --wait
+          xcrun stapler staple "$pkg"
+          xcrun stapler validate "$pkg"
+          spctl --assess --type install "$pkg"
+      - if: matrix.host == 'linux-x86_64'
+        run: |
+          python3 -B packaging/release.py unix-lifecycle dist/stage/uninstall.sh "$VERSION"
+          tar -czf "dist/out/dissect3d-$VERSION-linux-x86_64.tar.gz" -C dist/stage bin uninstall.sh
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: package-${{ matrix.host }}
+          path: dist/out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: inventory-${{ matrix.host }}
+          path: dist/stage
+          if-no-files-found: error
+
+  attest:
+    needs: [validate, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: package-*
+          path: dist/release
+          merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: inventory-*
+          path: dist/inventory
+      - name: Inventory staged payloads and hash final assets
+        env:
+          HOSTS: ${{ needs.validate.outputs.hosts }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          WINDOWS_SIGNER_SHA256: ${{ vars.WINDOWS_SIGNER_SHA256 }}
+          WINDOWS_ALLOWED_BUILDS: ${{ vars.WINDOWS_ALLOWED_BUILDS }}
+          MACOS_SIGNER_TEAM_ID: ${{ vars.MACOS_SIGNER_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz -o syft.tar.gz
+          echo '8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  syft.tar.gz' | sha256sum -c -
+          tar -xzf syft.tar.gz syft
+          cp Cargo.lock dist/inventory/
+          ./syft scan dir:dist/inventory --source-name dissect3d --source-version "$VERSION" -o cyclonedx-json@1.6=dist/release/sbom.cdx.json
+          jq -e 'any(.components[]; (.purl // "") | startswith("pkg:cargo/"))' dist/release/sbom.cdx.json
+          mapfile -t hosts < <(jq -r '.[]' <<< "$HOSTS")
+          python3 -B packaging/release.py assemble dist/release "$VERSION" "${hosts[@]}"
+      - uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2
+        with:
+          subject-path: dist/release/*
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: signed-release
+          path: dist/release/*
+          if-no-files-found: error
+
+  draft:
+    needs: attest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: signed-release
+          path: dist/release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          args=(--draft --verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/release/* "${args[@]}"
+
+  promote:
+    if: ${{ inputs.promote_draft_id != '' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    environment: release-promotion
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.promote_draft_id }}
+          EXPECTED_EVIDENCE_SHA256: ${{ inputs.expected_evidence_sha256 }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          APPROVED_PACKET: ${{ vars.APPROVED_PACKET }}
+          VERIFIED_EVIDENCE: ${{ vars.VERIFIED_EVIDENCE }}
+        run: python3 -B packaging/promote.py

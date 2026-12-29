@@ -17,6 +17,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check bootstrap routes and packaging
+        run: |
+          python -B -m unittest discover -s packaging/tests -v
+          python -B -m unittest discover -s adapters/partcrafter/packaging/tests -v
+
       - name: Run hosted Windows build, lint and API tests
         shell: powershell
         run: |
