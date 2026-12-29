@@ -104,15 +104,38 @@ from an independent PowerShell terminal for detached Windows engine tests and
 ## Testing pyramid and DevSecOps standards
 
 Keep the local verifier scripts (`scripts/verify-unix.sh`,
-`scripts/verify-windows.ps1`) 100% offline and deterministic (`--locked`).
-Layer additional test and security gates by scope so fast PR checks stay quick
-and network-dependent scans never break offline development:
+`scripts/verify-windows.ps1`) usable offline with cached dependencies and
+locked inputs. Cargo's `--locked` does not itself prevent network access.
+The [Unix CI workflow](../.github/workflows/verify-unix.yml) runs the Unix
+verifier. The [Windows workflow](../.github/workflows/verify-windows.yml)
+runs the hosted subset. Keep network-dependent scans separate from local
+verification.
 
 | Layer | Standard / Tool | Scope and cadence |
 | --- | --- | --- |
 | **Unit and contract tests** | `cargo test --locked`, `unittest` | For each change, start with a failing test, make it pass and then refactor. Add defect regressions in new `*_regressions.rs` files without rewriting protected suites. |
 | **Store migration & rollback tests** | `crates/engine/tests/` | Distinguish pre-`0.1.0` monotonic fresh-init cutovers (e.g., `v4 → v5`: fresh `v5` initialization + read-only zero-write refusal of dev `v4`, earlier, foreign, corrupt, and future stores; no pre-`0.1.0` migration chain) from post-`0.1.0` supported upgrades (`v5 → v6+`: separate populated forward-migration and simulated mid-migration crash/rollback witness). |
 | **Wire & manifest golden tests** | `crates/api/tests/` | Golden JSON fixtures for `/v1/info`, `ApiError`, and Result Manifest `1.0` proving additive compatibility and fail-closed `required_features` handling. Treat golden diffs with code-review rigor. |
-| **Boundary property & fuzz testing** | `proptest` (deterministic PR), `cargo-fuzz` (nightly/async CI) | Target untrusted parsers and boundaries: strict `decode_json`, `domain/media.rs` (OBJ/GLB/PNG), `worker_protocol` framing, and `AttemptRoot` path confinement. |
-| **Supply-chain & secret scanning** | `cargo-deny` (`deny.toml` v2: advisories, SPDX licenses, bans, sources), `cargo-audit`, `gitleaks` | Separate CI workflow (PR + weekly schedule) and opt-in local hook; never required by offline `scripts/verify-*`. |
-| **CI hardening & release SBOM** | SHA-pinned GitHub Actions, `permissions: contents: read`, `persist-credentials: false`, CycloneDX SBOM + `SHA256SUMS` + OS code signing + GitHub Artifact Attestations (Sigstore OIDC) | Use read-only defaults and no release secrets in PRs. Only the protected attestation job needs `id-token: write` and `attestations: write` for provenance. Restrict `contents: write` to release publication. Verify publisher identity and notarization where applicable before hashing final artifacts. Verify checksums, SBOM and attestations against the expected source revision and workflow before publication. See [GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) (inspected 2026-12-24). |
+| **Property tests** | `proptest` | See the tests for [API decoding](../crates/api/tests/decode_properties.rs), [worker protocol](../crates/engine/src/worker_protocol/policy_properties.rs) and [artifact files](../crates/platform/src/artifact_files_properties.rs). |
+| **Supply-chain and secret scanning** | `cargo-deny` ([policy](../deny.toml)), `cargo-audit`, `gitleaks` | The [security workflow](../.github/workflows/security.yml) runs on pull requests and weekly. These scans are separate from the offline verifier. |
+
+### Release checks
+
+The [release workflow](../.github/workflows/release.yml) defines the checks
+for signed packages, the CycloneDX SBOM, SHA-256 checksums and attestations.
+Verify the publisher and any required notarization before hashing final files.
+Before publication, match the checksums, SBOM and attestations to the expected
+revision and workflow. Keep the results for the exact assets reviewed.
+
+Pin actions by SHA, disable persisted checkout credentials and default to
+read-only access. Keep release secrets out of pull requests. Grant
+`id-token: write` and `attestations: write` only to the attestation job.
+Limit `contents: write` to creating a release draft and publishing it.
+See [GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) (inspected 2026-12-24).
+
+### Planned checks
+
+Nightly or asynchronous `cargo-fuzz` runs and an optional local security hook
+are proposed. Neither is configured in this repository. Prioritize strict JSON
+decoding, OBJ/GLB/PNG parsing, worker frames and attempt path confinement
+when adding fuzz targets.

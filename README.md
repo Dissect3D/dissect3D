@@ -200,10 +200,11 @@ Commercial conditions and restrictions on improving
 other large language models also apply. These conditions concern this
 integration. Project-owned Core remains Apache-2.0.
 
-In an interactive terminal, `models prepare` and `runtimes prepare` ask you
-to accept the current terms, including for offline imports. The engine remembers
-your acceptance for that client until the notice changes. Declining stops
-preparation.
+When a model or runtime requires additional terms, the interactive CLI asks
+you to accept them before acquiring files, including during offline imports.
+Declining stops preparation. The engine skips the prompt for the same client
+while it retains a matching acceptance record. If the notice changes or the
+record is lost, you must accept the terms again.
 
 For automation, review the terms and confirm your use is permitted before
 passing `--accept-license` to either prepare command. If `run --prepare`
