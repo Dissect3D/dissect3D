@@ -596,3 +596,11 @@ fn remove_empty_dir(root: &OwnedRoot, relative: &RelativePath) -> Result<(), Pla
         Err(PlatformError::UnsupportedRoot)
     }
 }
+
+/// Remove one validated empty managed directory during exclusive maintenance.
+pub(crate) fn remove_empty_managed_directory(
+    root: &OwnedRoot,
+    relative: &RelativePath,
+) -> Result<(), PlatformError> {
+    remove_empty_dir(root, relative)
+}

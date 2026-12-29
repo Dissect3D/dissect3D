@@ -15,6 +15,7 @@ use std::path::PathBuf;
 mod directories;
 #[cfg(windows)]
 pub(crate) use directories::installation_depth;
+pub(crate) use directories::remove_empty_managed_directory;
 pub use directories::{
     StagingSweep, StagingSweepTurn, discard_preparation_candidate, installation_exists,
     publish_immutable_dir, return_preparation_candidate, return_short_runtime_candidate,
@@ -29,15 +30,10 @@ pub fn preparation_probe_executable(
 ) -> Result<PathBuf, PlatformError> {
     let path = root.path_for_native_vfs(relative);
     #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::MAX_PATH;
-
-        // The legacy runtime layout can put the interpreter beyond MAX_PATH.
-        if path.as_os_str().encode_wide().count() >= MAX_PATH as usize {
-            return crate::windows::verbatim(&path);
-        }
-    }
+    // The loader also resolves adjacent DLLs. Use the verbatim path even
+    // when the interpreter's own name fits within MAX_PATH.
+    return crate::windows::verbatim(&path);
+    #[cfg(not(windows))]
     Ok(path)
 }
 

@@ -273,8 +273,14 @@ impl Worker {
             return Err(PlatformError::LaunchRestricted);
         }
 
-        let application: Vec<u16> = command
-            .executable
+        // Managed Python loads adjacent DLLs before its entry point. The
+        // loader can refuse an ordinary path even below MAX_PATH.
+        let application_path = if adapter_source.is_some() {
+            crate::windows::verbatim(&command.executable)?
+        } else {
+            command.executable.clone()
+        };
+        let application: Vec<u16> = application_path
             .as_os_str()
             .encode_wide()
             .chain(Some(0))

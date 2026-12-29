@@ -356,12 +356,12 @@ impl BootstrapListener {
         {
             use std::os::unix::fs::FileTypeExt;
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let relative = RelativePath::parse("run/bootstrap.sock")?;
+            let relative = RelativePath::parse(BOOTSTRAP_SOCKET_PATH)?;
             let path = root.path_for_native_vfs(&relative);
             if path.as_os_str().as_encoded_bytes().len() >= 104 {
                 return Err(PlatformError::InvalidPath);
             }
-            remove_stale_socket(&path)?;
+            remove_stale_bootstrap_socket(root)?;
             let listener =
                 std::os::unix::net::UnixListener::bind(&path).map_err(|_| PlatformError::Io)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -526,23 +526,48 @@ impl BootstrapListener {
     }
 }
 
+/// The native bootstrap endpoint inside an engine data root.
 #[cfg(unix)]
-fn remove_stale_socket(path: &std::path::Path) -> Result<(), PlatformError> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata)
-            if metadata.file_type().is_socket()
-                && metadata.uid() == rustix::process::geteuid().as_raw()
-                && metadata.mode() & 0o7777 == 0o600
-                && metadata.nlink() == 1 =>
+pub const BOOTSTRAP_SOCKET_PATH: &str = "run/bootstrap.sock";
+
+/// Remove the verified native bootstrap socket while holding the engine root's
+/// exclusive authority lease. A missing socket is safe on retry.
+#[cfg(unix)]
+pub fn remove_stale_bootstrap_socket(root: &OwnedRoot) -> Result<(), PlatformError> {
+    inspect_bootstrap_socket(root, true)
+}
+
+#[cfg(unix)]
+pub(crate) fn inspect_bootstrap_socket(
+    root: &OwnedRoot,
+    remove: bool,
+) -> Result<(), PlatformError> {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+
+    let path = RelativePath::parse(BOOTSTRAP_SOCKET_PATH)?;
+    let (parent, name) = match root.open_parent(&path, false) {
+        Ok(entry) => entry,
+        Err(PlatformError::NotFound) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match statat(&parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Socket
+                && stat.st_uid == rustix::process::geteuid().as_raw()
+                && stat.st_mode & 0o7777 == 0o600
+                && stat.st_nlink == 1 =>
         {
-            // The caller owns the engine lease before binding, so a matching
-            // private socket cannot belong to another live engine instance.
-            std::fs::remove_file(path).map_err(|_| PlatformError::Io)
+            if remove {
+                // The authority lease excludes a live engine using this socket.
+                unlinkat(&parent, name.as_str(), AtFlags::empty())
+                    .map_err(crate::root::map_errno)?;
+                crate::input_files::sync_directory(&parent)?;
+            }
+            Ok(())
         }
         Ok(_) => Err(PlatformError::UnsafeRoot),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(PlatformError::Io),
+        Err(rustix::io::Errno::NOENT) if remove => crate::input_files::sync_directory(&parent),
+        Err(error) => Err(crate::root::map_errno(error)),
     }
 }
 

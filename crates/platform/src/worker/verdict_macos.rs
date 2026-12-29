@@ -76,7 +76,7 @@ impl GuardianVerdictRecord {
     /// Strict parse; `None` for anything malformed (an extra, duplicate or
     /// reordered line, no final LF, CR or non-ASCII bytes, an oversized
     /// record, a non-canonical pid or a bad marker).
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > GUARDIAN_VERDICT_BYTES_MAX || !bytes.is_ascii() || bytes.contains(&b'\r') {
             return None;
         }

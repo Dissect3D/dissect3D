@@ -461,11 +461,19 @@ fn open_directory(
     create: bool,
     parent_owned: bool,
 ) -> Result<(File, bool), PlatformError> {
+    let encoded = if path.as_os_str().encode_wide().count()
+        >= windows_sys::Win32::Foundation::MAX_PATH as usize
+    {
+        // Scanning and removing a published realization can reach directories
+        // below an absolute path Windows cannot open in its ordinary form.
+        wide_path(&verbatim(path)?)
+    } else {
+        wide_path(path)
+    };
     let mut created = false;
     if create {
         let descriptor = private_descriptor()?;
         let attributes = private_security_attributes(&descriptor);
-        let encoded = wide_path(path);
         // SAFETY: the encoded path and security descriptor remain alive for the call.
         if unsafe { CreateDirectoryW(encoded.as_ptr(), &attributes) } == 0 {
             let error = std::io::Error::last_os_error();
@@ -486,7 +494,6 @@ fn open_directory(
         }
     }
 
-    let encoded = wide_path(path);
     // SAFETY: CreateFileW receives a valid NUL-terminated path; the returned
     // handle is checked before ownership is transferred to `File`.
     let handle = unsafe {
@@ -615,6 +622,8 @@ pub(crate) fn open_private_secret(path: &Path) -> Result<File, PlatformError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OwnerAclAccess {
     Full,
+    Owner,
+    InstallationLock,
     OwnerOnly,
     Sealed,
 }
@@ -628,7 +637,8 @@ fn validate_owner_acl(
     require_protected_dacl: bool,
     access: OwnerAclAccess,
 ) -> Result<(), PlatformError> {
-    use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
+    use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ};
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinCreatorOwnerRightsSid};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
     };
@@ -664,6 +674,9 @@ fn validate_owner_acl(
     // SAFETY: both SIDs are valid and remain alive for the comparison.
     if unsafe { EqualSid(owner, current.as_ptr().cast_mut().cast()) } == 0 {
         return Err(PlatformError::UnsafeRoot);
+    }
+    if access == OwnerAclAccess::Owner {
+        return Ok(());
     }
     if require_protected_dacl {
         let mut control = 0_u16;
@@ -706,8 +719,14 @@ fn validate_owner_acl(
         let ace = unsafe { &*ace_pointer.cast::<ACCESS_ALLOWED_ACE>() };
         // SAFETY: SidStart is the first aligned DWORD of the SID embedded in the ACE.
         let ace_sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
-        // SAFETY: EqualSid validates both pointers before comparing their SIDs.
-        if unsafe { EqualSid(ace_sid, current.as_ptr().cast_mut().cast()) } == 0 {
+        // SAFETY: both SID pointers are live. The installation lock may also
+        // use OWNER RIGHTS, whose principal is the verified file owner.
+        let owner_ace = unsafe {
+            EqualSid(ace_sid, current.as_ptr().cast_mut().cast()) != 0
+                || (access == OwnerAclAccess::InstallationLock
+                    && IsWellKnownSid(ace_sid, WinCreatorOwnerRightsSid) != 0)
+        };
+        if !owner_ace {
             return Err(PlatformError::UnsafeRoot);
         }
         let sealed_rights =
@@ -715,9 +734,14 @@ fn validate_owner_acl(
         if access == OwnerAclAccess::Sealed && ace.Mask & !sealed_rights != 0 {
             return Err(PlatformError::UnsafeRoot);
         }
-        owner_has_full_access |= ace.Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS;
+        owner_has_full_access |= ace.Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS
+            || (access == OwnerAclAccess::InstallationLock && ace.Mask & GENERIC_ALL != 0);
     }
-    if access == OwnerAclAccess::Full && !owner_has_full_access {
+    if matches!(
+        access,
+        OwnerAclAccess::Full | OwnerAclAccess::InstallationLock
+    ) && !owner_has_full_access
+    {
         return Err(PlatformError::UnsafeRoot);
     }
     Ok(())
@@ -916,7 +940,7 @@ pub(crate) fn file_metadata(
 
 pub(crate) fn remove_file(root: &OwnedRoot, path: &RelativePath) -> Result<(), PlatformError> {
     let _ = file_metadata(root, path)?;
-    let wide = wide_path(&root.path().join(path.as_path()));
+    let wide = wide_path(&verbatim(&root.path().join(path.as_path()))?);
     // The final file was opened without following reparse points and checked
     // against the protected owner DACL immediately before this pathname call.
     // Same-user replacement races remain outside the approved threat model.
@@ -1062,8 +1086,8 @@ fn note(_: impl FnOnce() -> Barrier) {}
 /// file index stable until deletion; ReFS (unsupported) needs 128-bit IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
-    volume_serial: u32,
-    file_index: u64,
+    pub(crate) volume_serial: u32,
+    pub(crate) file_index: u64,
 }
 
 pub(crate) fn file_identity(file: &File) -> Result<FileIdentity, PlatformError> {
@@ -1410,8 +1434,8 @@ pub(crate) fn publish_preparation_directory(
     let _root = verify_root_identity(root)?;
     let (from, source) = open_relative_parent(root, staged, false)?;
     let (to, name) = open_relative_parent(root, destination, true)?;
-    let source = from.join(source);
-    let destination_path = to.join(name);
+    let source = verbatim(&from.join(source))?;
+    let destination_path = verbatim(&to.join(name))?;
     let (staged_dir, _) = open_directory(&source, false, true)?;
     validate_owner_acl(&staged_dir, true, OwnerAclAccess::Sealed)?;
     let identity = file_identity(&staged_dir)?;
@@ -1431,14 +1455,20 @@ pub(crate) fn publish_preparation_directory(
 pub(crate) fn measure_installation(
     root: &OwnedRoot,
     path: &RelativePath,
+    visit: &mut dyn FnMut(&str, bool) -> Result<(), PlatformError>,
 ) -> Result<u64, PlatformError> {
     let (parent, name) = open_relative_parent(root, path, false)?;
-    let bytes = measure_private_dir(&verbatim(&parent.join(name))?, 0)?;
+    let bytes = measure_private_dir(&verbatim(&parent.join(name))?, 0, "", visit)?;
     drop(verify_root_identity(root)?);
     Ok(bytes)
 }
 
-fn measure_private_dir(path: &Path, depth: usize) -> Result<u64, PlatformError> {
+fn measure_private_dir(
+    path: &Path,
+    depth: usize,
+    relative: &str,
+    visit: &mut dyn FnMut(&str, bool) -> Result<(), PlatformError>,
+) -> Result<u64, PlatformError> {
     if depth > 128 {
         return Err(PlatformError::InvalidPath);
     }
@@ -1448,8 +1478,19 @@ fn measure_private_dir(path: &Path, depth: usize) -> Result<u64, PlatformError> 
     let mut bytes = 0u64;
     for entry in fs::read_dir(path).map_err(map_io)? {
         let entry = entry.map_err(map_io)?;
-        let length = if entry.file_type().map_err(map_io)?.is_dir() {
-            measure_private_dir(&entry.path(), depth + 1)?
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| PlatformError::InvalidPath)?;
+        let child = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        let directory = entry.file_type().map_err(map_io)?.is_dir();
+        visit(&child, directory)?;
+        let length = if directory {
+            measure_private_dir(&entry.path(), depth + 1, &child, visit)?
         } else {
             let file = OpenOptions::new()
                 .read(true)
@@ -1680,6 +1721,62 @@ pub(crate) fn open_lease_file_at(
     path: &RelativePath,
 ) -> Result<File, PlatformError> {
     open_relative_file(root, path, true, true, false)
+}
+
+pub(crate) fn open_installation_lock(root: &Path, name: &str) -> Result<File, PlatformError> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::OPEN_ALWAYS;
+
+    let directories = open_directory_chain(root, false)?;
+    let directory = directories.last().ok_or(PlatformError::UnsafeRoot)?;
+    validate_owner_acl(directory, false, OwnerAclAccess::Owner)?;
+    let path = wide_path(&root.join(name));
+    let descriptor = private_descriptor()?;
+    let attributes = private_security_attributes(&descriptor);
+    // SAFETY: the path and security descriptor live through CreateFileW.
+    // The security attributes forbid handle inheritance and protect a new lock.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &attributes,
+            OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    let file = file_from_handle(handle)?;
+    validate_regular_file(&file)?;
+    validate_owner_acl(&file, true, OwnerAclAccess::InstallationLock)?;
+    Ok(file)
+}
+
+pub(crate) fn verify_installation_image_files(
+    first: &File,
+    second: &File,
+) -> Result<(), PlatformError> {
+    validate_regular_file(second)?;
+    let mut first_info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut second_info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: both live handles have matching writable output buffers.
+    if unsafe {
+        GetFileInformationByHandle(first.as_raw_handle(), &mut first_info) == 0
+            || GetFileInformationByHandle(second.as_raw_handle(), &mut second_info) == 0
+    } {
+        return Err(PlatformError::Io);
+    }
+    let identify = |info: BY_HANDLE_FILE_INFORMATION| {
+        (
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        )
+    };
+    if identify(first_info) != identify(second_info) {
+        return Err(PlatformError::InvalidFile);
+    }
+    Ok(())
 }
 
 fn open_relative_file(
