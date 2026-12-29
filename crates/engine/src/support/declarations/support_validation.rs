@@ -167,6 +167,7 @@ fn validate_support_inner(
     }
 
     let rights = array(&value["rights"], 1024).ok_or(CatalogError::InvalidPackage)?;
+    validate_license_notice_count(rights)?;
     let mut right_ids = BTreeSet::new();
     let component_ids: BTreeSet<String> = asset_ids
         .iter()

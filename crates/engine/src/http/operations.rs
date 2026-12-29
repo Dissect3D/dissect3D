@@ -233,6 +233,7 @@ fn submit_error_response(error: SubmitError) -> Response {
         SubmitError::InvalidRequest => (StatusCode::BAD_REQUEST, false),
         SubmitError::IncompatibleContract
         | SubmitError::IdempotencyConflict
+        | SubmitError::LicenseRequired
         | SubmitError::AlreadyPrepared
         | SubmitError::IncompatibleRealization => (StatusCode::CONFLICT, false),
         SubmitError::RequiredFeatureUnsupported

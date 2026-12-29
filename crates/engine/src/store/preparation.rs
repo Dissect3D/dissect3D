@@ -153,6 +153,7 @@ impl From<CoreError> for ListError {
 }
 
 pub(crate) enum PreparationAcceptance {
+    LicenseRequired,
     Receipt(PreparationOperationReceipt),
     AlreadyPrepared,
 }
@@ -165,13 +166,14 @@ pub(crate) struct ManagedPreparationGuard {
     pub(crate) requires_current_physical_scope: bool,
 }
 
-pub(super) struct PreparationAdmission {
-    context: AuthContext,
-    key: IdempotencyKey,
-    kind: Kind,
-    target: ResolvedPreparationTarget,
-    consent: Option<bool>,
-    managed_guard: Option<ManagedPreparationGuard>,
+pub(crate) struct PreparationAdmission {
+    pub(crate) context: AuthContext,
+    pub(crate) key: IdempotencyKey,
+    pub(crate) kind: Kind,
+    pub(crate) target: ResolvedPreparationTarget,
+    pub(crate) consent: Option<bool>,
+    pub(crate) managed_guard: Option<ManagedPreparationGuard>,
+    pub(crate) license: Option<(String, bool)>,
 }
 
 pub(super) enum PreparationCommand {
@@ -313,7 +315,24 @@ pub(super) fn stored_target(
     json: &str,
 ) -> Result<dissect3d_api::PreparationTarget, CoreError> {
     use dissect3d_api::PreparationTarget;
-    let target = read_json(json)?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AcceptedTarget {
+        target: PreparationTarget,
+        accepted_license: String,
+    }
+    let target = match read_json::<AcceptedTarget>(json) {
+        Ok(record)
+            if record.accepted_license.starts_with("Accept license: ")
+                && matches!(
+                    kind_from_text(kind),
+                    Some(Kind::ModelsPrepare | Kind::RuntimesPrepare)
+                ) =>
+        {
+            record.target
+        }
+        _ => read_json(json)?,
+    };
     match (kind_from_text(kind), &target) {
         (
             Some(Kind::ModelsPrepare | Kind::ModelsVerify),
@@ -326,6 +345,10 @@ pub(super) fn stored_target(
         _ => Err(CoreError::InvalidStore),
     }
 }
+
+#[cfg(test)]
+#[path = "preparation/license_store_compatibility_regressions.rs"]
+mod license_store_compatibility_regressions;
 
 fn snapshot(
     db: &Connection,
@@ -415,6 +438,7 @@ fn accept(
         ref target,
         consent,
         ref managed_guard,
+        license,
     } = request;
     let tx = transaction(db)?;
     if let Some(replay) = replay(&tx, context, key, kind, target, consent)? {
@@ -469,7 +493,25 @@ fn accept(
     }
     let id = OperationId::parse(random_id("op_")?).map_err(|_| CoreError::StoreUnavailable)?;
     let instance = read_identity(&tx)?.instance_id;
-    let target_wire = encode(&target.wire(), 4096)?;
+    // Keep the consent with the retained operation. Old targets and the
+    // public receipt remain unchanged. Only explicit acceptance creates proof.
+    let target_wire = match license {
+        Some((notice, true)) => encode(
+            &serde_json::json!({
+                "target": target.wire(), "accepted_license": notice
+            }),
+            4096,
+        )?,
+        Some((notice, false)) => {
+            if !sql(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM core_operations c JOIN preparation_operations p USING(operation_id)
+                 WHERE c.client_id=?1 AND json_extract(c.target_json,'$.accepted_license')=?2)",
+                rusqlite::params![context.client_id.as_str(), notice], |row| row.get::<_,bool>(0)
+            ))? {return Ok(PreparationAcceptance::LicenseRequired);}
+            encode(&target.wire(), 4096)?
+        }
+        None => encode(&target.wire(), 4096)?,
+    };
     sql(tx.execute(
         "INSERT INTO core_operations(operation_id,client_id,idempotency_key,kind,instance_id,fingerprint,state,phase,
             created_at_ms,updated_at_ms,target_json)
@@ -910,6 +952,7 @@ impl Store {
                     kind,
                     target,
                     consent,
+                    license: None,
                     managed_guard: None,
                 },
                 reply,
@@ -917,10 +960,22 @@ impl Store {
         })?;
         match result {
             PreparationAcceptance::Receipt(receipt) => Ok(receipt),
-            PreparationAcceptance::AlreadyPrepared => Err(CoreError::Conflict),
+            PreparationAcceptance::LicenseRequired | PreparationAcceptance::AlreadyPrepared => {
+                Err(CoreError::Conflict)
+            }
         }
     }
 
+    pub(crate) fn accept_catalog_operation(
+        &self,
+        admission: PreparationAdmission,
+    ) -> Result<PreparationAcceptance, CoreError> {
+        self.request(|reply| {
+            Command::Preparation(PreparationCommand::AcceptOperation(admission, reply))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn accept_managed_preparation_operation(
         &self,
         ctx: AuthContext,
@@ -938,6 +993,7 @@ impl Store {
                     kind,
                     target,
                     consent,
+                    license: None,
                     managed_guard: Some(guard),
                 },
                 reply,

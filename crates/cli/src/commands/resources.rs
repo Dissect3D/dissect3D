@@ -320,6 +320,7 @@ fn unload_error(error: ClientError) -> CommandError {
         | C::ArtifactUnavailable
         | C::OperationCursorExpired
         | C::EvaluationConsentRequired
+        | C::LicenseAcceptanceRequired
         | C::AcquisitionPrerequisiteMissing
         | C::AlreadyPrepared
         | C::IntegrityCheckFailed => {

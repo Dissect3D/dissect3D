@@ -526,6 +526,7 @@ fn storage_delete_error(error: ClientError) -> CommandError {
         | C::ActiveExecutionProtected
         | C::OperationCursorExpired
         | C::EvaluationConsentRequired
+        | C::LicenseAcceptanceRequired
         | C::AcquisitionPrerequisiteMissing
         | C::AlreadyPrepared
         | C::IntegrityCheckFailed => failure(

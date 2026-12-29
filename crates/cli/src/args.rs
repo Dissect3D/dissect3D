@@ -150,6 +150,9 @@ pub(crate) struct PreparationRunArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ModelPreparationArgs {
+    /// Accept the selected integration's current license terms and confirm permitted use.
+    #[arg(long)]
+    pub(crate) accept_license: bool,
     /// The model to prepare.
     pub(crate) selector: String,
     /// Select the runtime profile.
@@ -180,6 +183,9 @@ pub(crate) struct ModelVerificationArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct RuntimePreparationArgs {
+    /// Accept the selected integration's current license terms and confirm permitted use.
+    #[arg(long)]
+    pub(crate) accept_license: bool,
     /// The runtime profile to prepare.
     pub(crate) selector: String,
     #[command(flatten)]

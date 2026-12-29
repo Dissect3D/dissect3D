@@ -38,19 +38,53 @@ fn confirm_network(allowed: bool) -> Result<(), CommandError> {
         return Ok(());
     }
     write_stderr_line("Allow network acquisition for preparation? [y/N]");
+    read_confirmation("Network preparation was not authorized")
+}
+
+fn read_confirmation(declined: &'static str) -> Result<(), CommandError> {
     let mut answer = String::new();
     std::io::stdin()
         .lock()
         .take(16)
         .read_line(&mut answer)
-        .map_err(|_| usage_error("Could not read network preparation consent"))?;
+        .map_err(|_| usage_error("Could not read preparation consent"))?;
     let response = answer.trim();
     if answer.len() < 16
         && (response.eq_ignore_ascii_case("y") || response.eq_ignore_ascii_case("yes"))
     {
         Ok(())
     } else {
-        Err(usage_error("Network preparation was not authorized"))
+        Err(usage_error(declined))
+    }
+}
+
+pub(super) async fn confirm_license(
+    signals: Option<&mut ObservationSignals>,
+) -> Result<(), CommandError> {
+    write_stderr_line("Accept these terms and confirm your use is permitted? [y/N]");
+    let read = || read_confirmation("License terms were not accepted");
+    if let Some(signals) = signals {
+        read_license_until_interrupted(read, signals.interrupted()).await
+    } else {
+        read()
+    }
+}
+
+async fn read_license_until_interrupted(
+    read: impl FnOnce() -> Result<(), CommandError> + Send + 'static,
+    interrupt: impl Future<Output = ()>,
+) -> Result<(), CommandError> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    // Stdin can remain blocked after a signal. Runtime shutdown must not join its reader.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = reply.send(read());
+        })
+        .map_err(|_| usage_error("Could not read preparation consent"))?;
+    tokio::select! {
+        biased;
+        () = interrupt => Err(failure("interrupted", "Interrupted before accepting license terms", 18)),
+        answer = answer => answer.map_err(|_| usage_error("Could not read preparation consent"))?,
     }
 }
 
@@ -105,6 +139,8 @@ pub(in crate::commands) async fn prepare_for_run(
         PreparationOperationKind::ModelsPrepare,
         target.clone(),
         definition.evaluation_consent,
+        super::LicenseChoice::Decline,
+        None,
         None,
     )
     .await?;
@@ -199,3 +235,7 @@ pub(in crate::commands) fn preparation_failure(mut error: CommandError) -> Comma
 #[cfg(test)]
 #[path = "handoff_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "license_prompt_regressions.rs"]
+mod license_prompt_regressions;

@@ -329,6 +329,12 @@ pub fn run() -> i32 {
                             variant: args.variant,
                         },
                         run: args.run,
+                        license: commands::preparation::LicenseChoice::new(
+                            args.accept_license,
+                            !cli.non_interactive
+                                && !json_output
+                                && !args.credentials.acquisition_credentials_stdin,
+                        ),
                         credentials: Some(args.credentials),
                     },
                     &config,
@@ -354,6 +360,7 @@ pub fn run() -> i32 {
                         },
                         run: args.run,
                         credentials: None,
+                        license: commands::preparation::LicenseChoice::Decline,
                     },
                     &config,
                     &config_path,
@@ -375,6 +382,12 @@ pub fn run() -> i32 {
                             selector: args.selector,
                         },
                         run: args.run,
+                        license: commands::preparation::LicenseChoice::new(
+                            args.accept_license,
+                            !cli.non_interactive
+                                && !json_output
+                                && !args.credentials.acquisition_credentials_stdin,
+                        ),
                         credentials: Some(args.credentials),
                     },
                     &config,
@@ -398,6 +411,7 @@ pub fn run() -> i32 {
                         },
                         run: args.run,
                         credentials: None,
+                        license: commands::preparation::LicenseChoice::Decline,
                     },
                     &config,
                     &config_path,

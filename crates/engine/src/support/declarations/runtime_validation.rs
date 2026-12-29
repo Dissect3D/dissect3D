@@ -165,6 +165,7 @@ pub(super) fn validate_runtime_rights(
     dependency_ids: &BTreeSet<String>,
 ) -> Result<(), CatalogError> {
     let rights = array(value, 1024).ok_or(CatalogError::InvalidPackage)?;
+    validate_license_notice_count(rights)?;
     let mut ids = BTreeSet::new();
     for right in rights {
         require_keys(

@@ -463,6 +463,7 @@ pub(super) fn error(problem: SubmissionError) -> Response {
         // Qualification and compatibility tiers on an unprepared production selection.
         | ErrorCode::AcquisitionPrerequisiteMissing
         | ErrorCode::EvaluationConsentRequired
+        | ErrorCode::LicenseAcceptanceRequired
         | ErrorCode::IncompatibleContract
         | ErrorCode::JobCursorExpired => (StatusCode::CONFLICT, false),
         ErrorCode::InvalidInput

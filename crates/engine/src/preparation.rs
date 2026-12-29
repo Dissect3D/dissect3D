@@ -91,6 +91,7 @@ pub(crate) enum SubmitError {
     Busy,
     Unavailable,
     AlreadyPrepared,
+    LicenseRequired,
     RealizerUnavailable,
     IncompatibleRealization,
 }
@@ -295,6 +296,16 @@ impl PreparationService {
         }
         let store = self.store.clone();
         let consent = request.options.evaluation_consent;
+        let notice = if needs_acquisition {
+            profile::license(&self.catalog, &resolved.target)?
+        } else {
+            None
+        };
+        let accepted = request.options.license_acceptance.as_deref();
+        if accepted.is_some() && accepted != notice {
+            return Err(SubmitError::InvalidRequest);
+        }
+        let license = notice.map(|text| (text.to_owned(), accepted.is_some()));
         if needs_acquisition {
             let local = self
                 .coordinator
@@ -383,19 +394,18 @@ impl PreparationService {
                     work.live_host = Some(verification_host);
                 }
                 let permit = coordinator.reserve()?;
-                let receipt = match store.accept_managed_preparation_operation(
-                    context,
-                    key,
-                    kind,
-                    resolved.target,
-                    consent,
-                    work.guard()?,
-                )? {
-                    PreparationAcceptance::Receipt(receipt) => receipt,
-                    PreparationAcceptance::AlreadyPrepared => {
-                        return Err(SubmitError::AlreadyPrepared);
-                    }
-                };
+                let receipt = admit(
+                    &store,
+                    crate::store::preparation::PreparationAdmission {
+                        context,
+                        key,
+                        kind,
+                        target: resolved.target,
+                        consent,
+                        license,
+                        managed_guard: Some(work.guard()?),
+                    },
+                )?;
                 if !receipt.replayed {
                     executor.spawn(coordinator.run(
                         receipt.operation_id.clone(),
@@ -406,7 +416,18 @@ impl PreparationService {
                 }
                 return Ok(receipt);
             }
-            Ok(store.accept_preparation_operation(context, key, kind, resolved.target, consent)?)
+            admit(
+                &store,
+                crate::store::preparation::PreparationAdmission {
+                    context,
+                    key,
+                    kind,
+                    target: resolved.target,
+                    consent,
+                    license,
+                    managed_guard: None,
+                },
+            )
         })
         .await
         .map_err(|_| SubmitError::Unavailable)?
@@ -552,6 +573,17 @@ impl PreparationService {
     }
 }
 
+fn admit(
+    store: &Store,
+    admission: crate::store::preparation::PreparationAdmission,
+) -> Result<PreparationOperationReceipt, SubmitError> {
+    match store.accept_catalog_operation(admission)? {
+        PreparationAcceptance::Receipt(receipt) => Ok(receipt),
+        PreparationAcceptance::AlreadyPrepared => Err(SubmitError::AlreadyPrepared),
+        PreparationAcceptance::LicenseRequired => Err(SubmitError::LicenseRequired),
+    }
+}
+
 impl SubmitError {
     pub(crate) fn code(self) -> ErrorCode {
         match self {
@@ -567,6 +599,7 @@ impl SubmitError {
             Self::Unauthorized => ErrorCode::Unauthorized,
             Self::LimitReached | Self::Busy => ErrorCode::Busy,
             Self::Unavailable => ErrorCode::PersistenceUnavailable,
+            Self::LicenseRequired => ErrorCode::LicenseAcceptanceRequired,
             Self::AlreadyPrepared => ErrorCode::AlreadyPrepared,
             Self::RealizerUnavailable => ErrorCode::OperationUnavailable,
             Self::IncompatibleRealization => ErrorCode::IncompatibleProfile,

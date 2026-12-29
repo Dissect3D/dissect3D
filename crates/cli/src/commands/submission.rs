@@ -504,6 +504,7 @@ fn rejected_error(
         ErrorCode::RetryPrerequisiteUnavailable => "retry_prerequisite_unavailable",
         ErrorCode::ArtifactUnavailable => "artifact_unavailable",
         ErrorCode::OperationCursorExpired => "operation_cursor_expired",
+        ErrorCode::LicenseAcceptanceRequired => "license_acceptance_required",
         ErrorCode::EvaluationConsentRequired => "evaluation_consent_required",
         ErrorCode::AcquisitionPrerequisiteMissing => "acquisition_prerequisite_missing",
         ErrorCode::AlreadyPrepared => "already_prepared",

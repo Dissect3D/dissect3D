@@ -103,6 +103,13 @@ wire_struct! {
             skip_serializing_if = "Option::is_none"
         )]
         pub evaluation_consent: Option<bool>,
+        /// Send the exact versioned notice only after the user accepts it.
+        #[serde(
+            default,
+            deserialize_with = "optional_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub license_acceptance: Option<String>,
     }
 }
 
@@ -314,3 +321,16 @@ fn optional_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[cfg(test)]
 #[path = "preparation_tests.rs"]
 mod tests;
+
+/// One shared, versioned license notice per integration. A runtime may also
+/// be prepared directly, so publish the same notice on both declarations.
+pub fn license_notice(declaration: &crate::DeclarationValue) -> Option<&str> {
+    declaration
+        .get("rights")?
+        .as_array()?
+        .iter()
+        .filter_map(|right| right.get("access_prerequisites")?.as_array())
+        .flatten()
+        .filter_map(|item| item.as_str())
+        .find(|item| item.starts_with("Accept license: "))
+}

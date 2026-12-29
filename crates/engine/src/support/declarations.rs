@@ -46,6 +46,22 @@ use section_validation::*;
 use support_validation::*;
 use values::*;
 
+fn validate_license_notice_count(rights: &[Value]) -> Result<(), CatalogError> {
+    let count = rights
+        .iter()
+        .filter_map(|right| right["access_prerequisites"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|text| text.starts_with("Accept license: "))
+        .take(2)
+        .count();
+    if count > 1 {
+        Err(CatalogError::InvalidPackage)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn check_fixture_realization(document: &[u8]) -> Result<(), CatalogError> {
     let value = decode_json(document).map_err(|_| CatalogError::InvalidPackage)?;

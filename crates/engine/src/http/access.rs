@@ -744,6 +744,9 @@ fn error_message(code: ErrorCode) -> &'static str {
         ErrorCode::RetryPrerequisiteUnavailable => "A retry prerequisite is unavailable",
         ErrorCode::ArtifactUnavailable => "Published artifact is unavailable",
         ErrorCode::OperationCursorExpired => "Operation cursor expired",
+        ErrorCode::LicenseAcceptanceRequired => {
+            "Review and accept the applicable license before preparation"
+        }
         ErrorCode::EvaluationConsentRequired => "Evaluation consent is required",
         ErrorCode::AcquisitionPrerequisiteMissing => "An acquisition prerequisite is missing",
         ErrorCode::AlreadyPrepared => {

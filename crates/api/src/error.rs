@@ -56,6 +56,7 @@ pub enum ErrorCode {
     ActiveExecutionProtected,
     OperationCursorExpired,
     EvaluationConsentRequired,
+    LicenseAcceptanceRequired,
     AcquisitionPrerequisiteMissing,
     AlreadyPrepared,
     IntegrityCheckFailed,

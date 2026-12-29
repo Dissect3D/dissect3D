@@ -1,11 +1,8 @@
-//! Model and runtime `prepare` and `verify` commands, `operations list|show|watch`,
-//! `auth authorize --preparation-access`, and unavailable lifecycle commands.
+//! Prepare and verify models and runtimes, authorize preparation and watch operations.
 //!
-//! The CLI only asks the engine. Accepted operations are engine-owned: leaving
-//! observation (detach, timeout, a closed terminal) never stops them, and no
-//! command offers to stop a preparation. Acquisition credentials are read from
-//! an owner-private file or one line of standard input, are never accepted as
-//! argument values, and appear in no output.
+//! The engine continues accepted operations when the CLI detaches, times out
+//! or closes. The CLI reads acquisition credentials from an owner-private file
+//! or one line of standard input and keeps them out of arguments and output.
 
 use super::discovery::connected;
 use super::observe::ObserveTimeout;
@@ -18,16 +15,15 @@ use crate::connection::preparation::{
     PREPARATION_SCOPE, QUALIFICATION_SCOPE, ScopeAuthorizationFailure,
 };
 use dissect3d_api::{
-    Client, ClientError, ErrorCode, ModelLookup, OperationId, OperationListQuery, OperationState,
-    PreparationOperationKind, PreparationOperationReceipt, PreparationOperationRequest,
-    PreparationOperationSnapshot, PreparationOptions, PreparationTarget, RedactedString,
-    RuntimeLookup,
+    API_VERSION, Client, ClientError, ErrorCode, ModelLookup, OperationId, OperationListQuery,
+    OperationState, PreparationOperationKind, PreparationOperationReceipt,
+    PreparationOperationRequest, PreparationOperationSnapshot, PreparationOptions,
+    PreparationTarget, RedactedString, RuntimeLookup,
 };
 use dissect3d_platform::secret_file::{
     SecretBytes, SecretFileError, read_owner_private_secret, read_secret_line_from_stdin,
 };
 
-use dissect3d_api::API_VERSION;
 pub(super) mod handoff;
 pub(super) mod observe;
 
@@ -39,9 +35,10 @@ pub(crate) struct PreparationRequest {
     pub(crate) target: PreparationTarget,
     pub(crate) run: PreparationRunArgs,
     pub(crate) credentials: Option<AcquisitionCredentialArgs>,
+    pub(crate) license: LicenseChoice,
 }
 
-/// Return the unavailable-command error for `models|runtimes update|repair|remove`.
+/// Model and runtime updates and repairs are unavailable.
 pub(crate) fn deferred_lifecycle() -> CommandError {
     failure(
         "operation_unavailable",
@@ -173,11 +170,30 @@ fn single_provider(providers: Vec<String>) -> Result<String, CommandError> {
     }
 }
 
-async fn resolve_provider(
+pub(crate) enum LicenseChoice {
+    Accept,
+    Prompt,
+    Decline,
+}
+
+impl LicenseChoice {
+    pub(crate) fn new(accept: bool, interactive: bool) -> Self {
+        use std::io::IsTerminal;
+        if accept {
+            Self::Accept
+        } else if interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            Self::Prompt
+        } else {
+            Self::Decline
+        }
+    }
+}
+
+async fn declaration(
     client: &Client,
     target: &PreparationTarget,
-) -> Result<String, CommandError> {
-    let declaration = match target {
+) -> Result<dissect3d_api::DeclarationValue, CommandError> {
+    Ok(match target {
         PreparationTarget::Model { selector, .. } => {
             client
                 .model(ModelLookup {
@@ -199,7 +215,14 @@ async fn resolve_provider(
                 .item
                 .declaration
         }
-    };
+    })
+}
+
+async fn resolve_provider(
+    client: &Client,
+    target: &PreparationTarget,
+) -> Result<String, CommandError> {
+    let declaration = declaration(client, target).await?;
     let value = serde_json::to_value(&declaration).map_err(|_| invalid_error())?;
     single_provider(declared_token_providers(&value))
 }
@@ -238,7 +261,9 @@ pub(crate) fn run_preparation(
             request.kind,
             request.target,
             request.run.allow_evaluation,
+            request.license,
             secret,
+            signals.as_mut(),
         )
         .await?;
         let operation_id = receipt.operation_id;
@@ -273,24 +298,48 @@ async fn create_operation(
     kind: PreparationOperationKind,
     target: PreparationTarget,
     allow_evaluation: bool,
+    license: LicenseChoice,
     secret: Option<RedactedString>,
+    signals: Option<&mut ObservationSignals>,
 ) -> Result<PreparationOperationReceipt, CommandError> {
     preflight(client, kind).await?;
     let provider = match &secret {
         Some(_) => Some(resolve_provider(client, &target).await?),
         None => None,
     };
-    let body = PreparationOperationRequest {
+    let mut body = PreparationOperationRequest {
         api_version: API_VERSION.into(),
         kind,
         target,
         options: PreparationOptions {
             evaluation_consent: allow_evaluation.then_some(true),
+            license_acceptance: None,
         },
         required_features: Vec::new(),
     };
+    let key = new_key()?;
+    let auth = provider.as_deref().zip(secret.as_ref());
+    match client
+        .create_preparation_operation(&body, key.clone(), auth)
+        .await
+    {
+        Err(ClientError::Rejected(ErrorCode::LicenseAcceptanceRequired))
+            if !matches!(license, LicenseChoice::Decline) => {}
+        result => return result.map_err(preparation_error),
+    }
+
+    // Retry the same operation with the exact notice. Only the terminal copy
+    // is filtered, so control characters cannot change how the prompt appears.
+    let declared = declaration(client, &body.target).await?;
+    let notice = dissect3d_api::license_notice(&declared).ok_or_else(invalid_error)?;
+    if matches!(license, LicenseChoice::Prompt) {
+        let display: String = notice.chars().filter(|c| !c.is_control()).collect();
+        crate::output::write_stderr_line(&display);
+        handoff::confirm_license(signals).await?;
+    }
+    body.options.license_acceptance = Some(notice.to_owned());
     client
-        .create_preparation_operation(&body, new_key()?, provider.as_deref().zip(secret.as_ref()))
+        .create_preparation_operation(&body, key, auth)
         .await
         .map_err(preparation_error)
 }
@@ -557,6 +606,11 @@ pub(crate) fn preparation_error(error: ClientError) -> CommandError {
             "access_denied",
             "The engine refused the request's host or origin",
             4,
+        ),
+        C::LicenseAcceptanceRequired => failure(
+            "license_acceptance_required",
+            "Review terms with models show or runtimes show, then use models prepare or runtimes prepare with --accept-license if your use is permitted",
+            6,
         ),
         C::EvaluationConsentRequired => failure(
             "evaluation_consent_required",

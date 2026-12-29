@@ -15,6 +15,34 @@ pub(super) struct ResolvedProfile {
     pub(super) incompatible_declaration: bool,
 }
 
+pub(super) fn license<'a>(
+    catalog: &'a Catalog,
+    target: &ResolvedPreparationTarget,
+) -> Result<Option<&'a str>, SubmitError> {
+    use dissect3d_api::license_notice;
+    let (model, runtime_id) = match target {
+        ResolvedPreparationTarget::Runtime { runtime_id } => (None, runtime_id),
+        ResolvedPreparationTarget::Model {
+            model_id,
+            runtime_id,
+            ..
+        } => (
+            Some(catalog.model(model_id).ok_or(SubmitError::NotFound)?),
+            runtime_id,
+        ),
+    };
+    let runtime = catalog.runtime(runtime_id).ok_or(SubmitError::NotFound)?;
+    let terms = license_notice(&runtime.declaration);
+    if let Some(model) = model {
+        let model_terms = license_notice(&model.declaration);
+        if terms.is_some() && terms != model_terms {
+            return Err(SubmitError::IncompatibleContract);
+        }
+        return Ok(model_terms);
+    }
+    Ok(terms)
+}
+
 pub(super) fn resolve(
     catalog: &Catalog,
     target: &PreparationTarget,
