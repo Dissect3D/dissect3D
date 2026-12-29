@@ -40,15 +40,25 @@ fn write_valid_catalog(deploy_dir: &Path) {
 
 fn write_packaged_files(deploy_dir: &Path) {
     let required_binaries: &[&str] = if cfg!(windows) {
-        &["dissect3d.exe", "dissect3d-engine.exe"]
+        &[
+            "dissect3d.exe",
+            "dissect3d-engine.exe",
+            "dissect3d-maintenance.exe",
+        ]
     } else {
-        &["dissect3d", "dissect3d-engine", "dissect3d-worker-guardian"]
+        &[
+            "dissect3d",
+            "dissect3d-engine",
+            "dissect3d-maintenance",
+            "dissect3d-worker-guardian",
+        ]
     };
     for binary in required_binaries {
         fs::write(deploy_dir.join(binary), b"stub-binary").expect("write stub binary");
     }
     let notices = deploy_dir.join("notices");
     fs::create_dir_all(&notices).expect("create notices dir");
+    fs::write(notices.join("NOTICE"), b"NOTICE").expect("write NOTICE");
     fs::write(notices.join("LICENSE"), b"MIT License\n").expect("write LICENSE");
     fs::write(
         notices.join("THIRD_PARTY_NOTICES"),

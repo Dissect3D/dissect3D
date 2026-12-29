@@ -6,6 +6,7 @@ mod coordinator;
 pub(crate) mod gate;
 mod host;
 mod hybrid_realizer;
+pub(crate) use hybrid_realizer::removal_members;
 #[cfg(windows)]
 mod installed_readers;
 mod profile;

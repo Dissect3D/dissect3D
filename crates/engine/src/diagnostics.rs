@@ -194,7 +194,11 @@ pub(crate) fn record_startup_failure(root: &OwnedRoot, error: crate::StartupErro
         crate::StartupError::Store => (StartupPhase::Store, StartupCode::Persistence),
         crate::StartupError::Bootstrap => (StartupPhase::Bootstrap, StartupCode::Bootstrap),
         crate::StartupError::Https => (StartupPhase::Https, StartupCode::Https),
-        crate::StartupError::Discovery => (StartupPhase::Discovery, StartupCode::Discovery),
+        crate::StartupError::Discovery
+        | crate::StartupError::DeploymentMaintenance
+        | crate::StartupError::DeploymentUnavailable => {
+            (StartupPhase::Discovery, StartupCode::Discovery)
+        }
         #[cfg(feature = "test-support")]
         crate::StartupError::Fixture(_) => (StartupPhase::Discovery, StartupCode::Discovery),
         crate::StartupError::Runtime

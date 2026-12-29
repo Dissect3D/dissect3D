@@ -219,7 +219,10 @@ async fn quarantine_entry(
     .map_err(crate::CoreError::Platform)
 }
 
-fn remove_claimed_files(root: &OwnedRoot, claim: &InputCleanupClaim) -> Result<(), PlatformError> {
+pub(crate) fn remove_claimed_files(
+    root: &OwnedRoot,
+    claim: &InputCleanupClaim,
+) -> Result<(), PlatformError> {
     let input_id = claim.input_id.as_str();
     let paths = match &claim.kind {
         InputCleanupKind::Reservation { .. } => {

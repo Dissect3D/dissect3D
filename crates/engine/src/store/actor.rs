@@ -182,6 +182,7 @@ pub(super) enum Command {
     ),
     Operations(operations::OperationCommand),
     Preparation(preparation::PreparationCommand),
+    Uninstall(bool, bool, SyncSender<Result<(), CoreError>>),
     Close,
     #[cfg(all(test, feature = "test-support"))]
     PauseExecutionQueue(SyncSender<()>, Receiver<()>),
@@ -295,8 +296,11 @@ pub(super) fn actor(
             return;
         }
     };
+    // An offline purge does not depend on a readable retention policy.
+    // Preview still reports errors from the policy it explicitly requests.
     let input_retention = match retention::load(&root) {
         Ok(policy) => policy,
+        Err(_) if config.maintenance_only => InputRetention::Keep,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
@@ -386,6 +390,14 @@ pub(super) fn actor(
                     Err(CoreError::Busy)
                 } else {
                     reauthorization::authorize_resource_management(&mut connection, request)
+                };
+                let _ = reply.send(result);
+            }
+            Command::Uninstall(full, apply, reply) => {
+                let result = if config.maintenance_only {
+                    uninstall::run(&root, &mut connection, full, apply)
+                } else {
+                    Err(CoreError::Busy)
                 };
                 let _ = reply.send(result);
             }
@@ -629,7 +641,10 @@ pub(super) fn actor(
                 let _ = response.send(inputs::confirm_input_cleanup(&mut connection, claim));
             }
             Command::PreviewInputRetention(requested, response) => {
-                let _ = response.send(retention::preview(&connection, input_retention, requested));
+                let _ = response.send(
+                    retention::load(&root)
+                        .and_then(|current| retention::preview(&connection, current, requested)),
+                );
             }
             Command::InputFileKnown(input_id, response) => {
                 let _ = response.send(inputs::input_file_known(&connection, &input_id));

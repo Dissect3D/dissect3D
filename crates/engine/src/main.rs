@@ -1,7 +1,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use dissect3d_engine::EngineDeployment;
+
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--uninstall-data")
+    {
+        return dissect3d_engine::uninstall_data(false);
+    }
     // Handle probe and offline identity/deployment flags before creating a Tokio runtime.
     let mut args = std::env::args_os().skip(1);
     if let Some(flag) = args.next()
@@ -14,8 +22,21 @@ fn main() -> ExitCode {
             println!("dissect3d-engine {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        if flag == "--verify-deployment" {
-            return match dissect3d_engine::verify_deployment() {
+        if flag == "--help" {
+            println!(
+                "Usage: dissect3d-engine [--version | --verify-deployment | --verify-packaged-deployment | --data-root ABSOLUTE_PATH]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        let verification = if flag == "--verify-deployment" {
+            Some(dissect3d_engine::verify_deployment())
+        } else if flag == "--verify-packaged-deployment" {
+            Some(dissect3d_engine::verify_current_packaged_deployment())
+        } else {
+            None
+        };
+        if let Some(verification) = verification {
+            return match verification {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("deployment verification failed: {}", error.safe_code());
@@ -24,22 +45,23 @@ fn main() -> ExitCode {
             };
         }
     }
-    serve()
+    let deployment = match EngineDeployment::acquire() {
+        Ok(deployment) => deployment,
+        Err(error) => {
+            eprintln!("engine startup or service failure: {}", error.safe_code());
+            return ExitCode::FAILURE;
+        }
+    };
+    serve(&deployment)
 }
 
 #[tokio::main]
-async fn serve() -> ExitCode {
+async fn serve(deployment: &EngineDeployment) -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(flag) = args.next() else {
         eprintln!("engine requires --data-root ABSOLUTE_PATH");
         return ExitCode::from(2);
     };
-    if flag == "--help" {
-        println!(
-            "Usage: dissect3d-engine [--version | --verify-deployment | --data-root ABSOLUTE_PATH]"
-        );
-        return ExitCode::SUCCESS;
-    }
     if flag != "--data-root" {
         eprintln!("engine accepts only --data-root ABSOLUTE_PATH");
         return ExitCode::from(2);
@@ -63,7 +85,7 @@ async fn serve() -> ExitCode {
         return ExitCode::from(2);
     }
     let data_root = PathBuf::from(path);
-    if let Err(error) = dissect3d_engine::run_engine_with_native_probe(&data_root).await {
+    if let Err(error) = dissect3d_engine::run_engine_with_guard(&data_root, deployment).await {
         eprintln!("engine startup or service failure: {}", error.safe_code());
         // Return through the runtime so any remaining owned native cleanup
         // can finish even after the engine reported a failed shutdown.

@@ -55,7 +55,9 @@ mod worker_protocol;
 
 pub use bootstrap::{BootstrapServeError, serve_bootstrap_once};
 pub use credentials::{AuthContext, VerifiedEnrollment};
-pub use deployment::{DeploymentVerifyError, verify_deployment};
+pub use deployment::{
+    DeploymentVerifyError, verify_current_packaged_deployment, verify_deployment,
+};
 #[cfg(feature = "test-support")]
 pub use execution::boundary_probe::observe_execution_boundary;
 #[cfg(feature = "test-support")]
@@ -81,6 +83,9 @@ pub use startup::run_discovery_test_engine;
 pub use startup::run_selection_test_engine;
 #[cfg(feature = "test-support")]
 pub use startup::run_submission_test_engine;
+pub use startup::{
+    EngineDeployment, StartupError, run_engine, run_engine_with_guard, run_engine_with_native_probe,
+};
 #[cfg(feature = "test-support")]
 pub use startup::{
     ExecutionResourceConfig, TestAdapterHostConfig, run_execution_test_engine,
@@ -89,8 +94,8 @@ pub use startup::{
     run_execution_test_engine_with_polling_conflict_fixture,
     run_execution_test_engine_with_polling_fixture,
 };
-pub use startup::{StartupError, run_engine, run_engine_with_native_probe};
 pub use store::preparation::remove_installation;
+pub use store::uninstall::uninstall_data;
 pub use store::{CoreError, InputRetention, InputRetentionPreview, Store, StoreIdentity};
 #[cfg(feature = "test-support")]
 pub use store::{observe_migration, probe::observe_store};

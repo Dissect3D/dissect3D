@@ -47,13 +47,20 @@ pub(crate) fn load_deployment_catalog(
     limits: DiscoveryLimits,
 ) -> Result<Catalog, CatalogError> {
     let deployment = DeploymentDir::open(deploy_dir).map_err(|_| CatalogError::InvalidPackage)?;
+    Ok(read_deployment_catalog(&deployment, limits)?.unwrap_or_else(Catalog::empty))
+}
+
+pub(crate) fn read_deployment_catalog(
+    deployment: &DeploymentDir,
+    limits: DiscoveryLimits,
+) -> Result<Option<Catalog>, CatalogError> {
     let pin_path =
         RelativePath::parse(CATALOG_PIN_FILE).map_err(|_| CatalogError::InvalidPackage)?;
     let Some(pin_bytes) = deployment
         .read_optional_file(&pin_path, CATALOG_PIN_BYTES_MAX)
         .map_err(|_| CatalogError::InvalidPackage)?
     else {
-        return Ok(Catalog::empty());
+        return Ok(None);
     };
     let pin: CatalogPin = decode_json(&pin_bytes).map_err(|_| CatalogError::InvalidPackage)?;
     if pin.schema_version != "1.0"
@@ -66,7 +73,7 @@ pub(crate) fn load_deployment_catalog(
         RelativePath::parse(pin.catalog_dir).map_err(|_| CatalogError::InvalidPackage)?;
     let mut remaining_bytes = limits.catalog_bytes_max;
     let index_length = reserve_bytes(&mut remaining_bytes, pin.index.byte_length)?;
-    let index_bytes = read_exact(&deployment, &catalog_path, "index.json", index_length)?;
+    let index_bytes = read_exact(deployment, &catalog_path, "index.json", index_length)?;
     if digest(&index_bytes) != pin.index.sha256.as_str() {
         return Err(CatalogError::InvalidPackage);
     }
@@ -90,7 +97,7 @@ pub(crate) fn load_deployment_catalog(
         .zip(lengths)
         .map(|(entry, length)| {
             read_exact(
-                &deployment,
+                deployment,
                 &catalog_path,
                 &format!("blobs/sha256/{}", entry.sha256.as_str()),
                 length,
@@ -110,7 +117,7 @@ pub(crate) fn load_deployment_catalog(
     {
         return Err(CatalogError::InvalidPackage);
     }
-    Ok(catalog)
+    Ok(Some(catalog))
 }
 
 fn reserve_bytes(remaining: &mut usize, declared: u64) -> Result<usize, CatalogError> {

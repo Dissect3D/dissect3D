@@ -159,6 +159,7 @@ mod migrations;
 mod preflight;
 mod retention;
 pub use retention::{InputRetention, InputRetentionPreview};
+mod managed_inventory;
 pub(crate) mod preparation;
 #[cfg(test)]
 mod preparation_v3_tests;
@@ -168,6 +169,7 @@ mod schema;
 mod shutdown;
 pub(crate) mod storage_delete;
 mod stored_policy;
+pub(crate) mod uninstall;
 
 use actor::*;
 use credentials::*;

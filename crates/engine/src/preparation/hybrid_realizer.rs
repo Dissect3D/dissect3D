@@ -32,6 +32,30 @@ const INTEGRITY: ErrorCode = ErrorCode::IntegrityCheckFailed;
 
 pub(super) struct HybridRealizer;
 
+/// Read only a Store-anchored copy. The installed manifest can disappear
+/// during an interrupted sweep, while its verified blob remains until last.
+pub(crate) fn removal_members(
+    bytes: &[u8],
+    manifest: &RealizationDescriptor,
+) -> Option<Vec<String>> {
+    let inventory: Inventory = decode_json(bytes).ok()?;
+    if inventory.version != 1
+        || inventory.components != component_binding(manifest)
+        || inventory.files.len() > MAX_ENTRIES
+    {
+        return None;
+    }
+    let mut paths = vec![INVENTORY_FILE.to_owned()];
+    for member in inventory.files {
+        if !member.path.starts_with("runtime/") {
+            return None;
+        }
+        validate_manifest_relative_path(&member.path).ok()?;
+        paths.push(member.path);
+    }
+    Some(paths)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {

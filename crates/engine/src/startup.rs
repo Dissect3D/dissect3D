@@ -11,8 +11,8 @@ use dissect3d_api::{
     BootstrapAddress, DiscoveryRecord, MAX_DISCOVERY_BYTES, ProcessReference, decode_json,
 };
 use dissect3d_platform::{
-    AuthorityLease, BootstrapEndpoint, BootstrapListener, DeploymentDir, OwnedRoot, PlatformError,
-    RelativePath, RootPurpose, current_process_identity,
+    AuthorityLease, BootstrapEndpoint, BootstrapListener, DeploymentDir, InstallationLock,
+    OwnedRoot, PlatformError, RelativePath, RootPurpose, current_process_identity,
 };
 #[cfg(feature = "test-support")]
 use std::ffi::OsString;
@@ -32,6 +32,8 @@ pub enum StartupError {
     Bootstrap,
     Https,
     Discovery,
+    DeploymentMaintenance,
+    DeploymentUnavailable,
     Runtime,
     ResourcePolicy,
     OfflineSet,
@@ -50,6 +52,8 @@ impl StartupError {
             Self::Bootstrap => "bootstrap_unavailable",
             Self::Https => "https_unavailable",
             Self::Discovery => "discovery_unavailable",
+            Self::DeploymentMaintenance => "deployment_maintenance_active",
+            Self::DeploymentUnavailable => "deployment_unavailable",
             Self::Runtime => "runtime_unavailable",
             Self::ResourcePolicy => "invalid_resource_policy",
             Self::OfflineSet => "invalid_offline_set",
@@ -72,6 +76,23 @@ impl From<HttpError> for StartupError {
     }
 }
 
+/// Guard for the running engine image and its deployment. The binary keeps
+/// this alive until after the runtime and native cleanup have finished.
+pub struct EngineDeployment(InstallationLock);
+
+impl EngineDeployment {
+    /// Acquire the startup guard before opening a data root or starting a runtime.
+    pub fn acquire() -> Result<Self, StartupError> {
+        let lock = InstallationLock::shared_for_current_exe().map_err(|error| match error {
+            PlatformError::Busy => StartupError::DeploymentMaintenance,
+            _ => StartupError::DeploymentUnavailable,
+        })?;
+        crate::deployment::validate_install_receipt(&lock)
+            .map_err(|_| StartupError::DeploymentUnavailable)?;
+        Ok(Self(lock))
+    }
+}
+
 /// Run one engine instance until its owner asks the process to exit.
 ///
 /// No device probe runs: an in-process caller (such as a `libtest` harness)
@@ -85,14 +106,29 @@ pub async fn run_engine(data_root: &Path) -> Result<(), StartupError> {
 /// executable must handle [`crate::INTERNAL_DEVICE_PROBE_FLAG`] by calling
 /// [`crate::run_internal_device_probe`] before anything else.
 pub async fn run_engine_with_native_probe(data_root: &Path) -> Result<(), StartupError> {
+    let deployment = EngineDeployment::acquire()?;
+    run_engine_with_guard(data_root, &deployment).await
+}
+
+/// Run the native engine using the deployment guard held by the process entry point.
+pub async fn run_engine_with_guard(
+    data_root: &Path,
+    deployment: &EngineDeployment,
+) -> Result<(), StartupError> {
     let headroom = match std::env::var(dissect3d_platform::VRAM_HEADROOM_ENV) {
         Ok(value) => value.parse().map_err(|_| StartupError::ResourcePolicy)?,
         Err(std::env::VarError::NotPresent) => 0,
         Err(std::env::VarError::NotUnicode(_)) => return Err(StartupError::ResourcePolicy),
     };
     let offline_set = std::env::var_os(dissect3d_platform::OFFLINE_SET_ENV).map(PathBuf::from);
-    run_engine_with_deployment_and_set(data_root, None, native_probe_monitor(headroom), offline_set)
-        .await
+    run_engine_with_deployment_and_set(
+        data_root,
+        None,
+        deployment,
+        native_probe_monitor(headroom),
+        offline_set,
+    )
+    .await
 }
 
 fn native_probe_monitor(vram_headroom_bytes: u64) -> Arc<ResourceMonitor> {
@@ -498,22 +534,32 @@ async fn run_engine_with_deployment(
     deploy_dir: Option<&Path>,
     resources: Arc<ResourceMonitor>,
 ) -> Result<(), StartupError> {
-    run_engine_with_deployment_and_set(data_root, deploy_dir, resources, None).await
+    let deployment = EngineDeployment::acquire()?;
+    run_engine_with_deployment_and_set(data_root, deploy_dir, &deployment, resources, None).await
 }
 
 async fn run_engine_with_deployment_and_set(
     data_root: &Path,
     deploy_dir: Option<&Path>,
+    deployment: &EngineDeployment,
     resources: Arc<ResourceMonitor>,
     offline_set: Option<PathBuf>,
 ) -> Result<(), StartupError> {
     let catalog = async {
         let deploy_dir = deploy_dir.map(Path::to_path_buf);
+        let managed = deployment.0.install_root().map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || {
             let limits = DiscoveryLimits::default();
-            match deploy_dir {
-                Some(dir) => intake::load_deployment_catalog(&dir, limits),
-                None => intake::load_startup_catalog(limits),
+            match (deploy_dir, managed) {
+                (Some(dir), _) => intake::load_deployment_catalog(&dir, limits),
+                (None, Some(root)) => {
+                    use crate::support::CatalogError;
+                    let directory = DeploymentDir::open(&root.join("bin"))
+                        .map_err(|_| CatalogError::InvalidPackage)?;
+                    intake::read_deployment_catalog(&directory, limits)?
+                        .ok_or(CatalogError::InvalidPackage)
+                }
+                (None, None) => intake::load_startup_catalog(limits),
             }
         })
         .await
