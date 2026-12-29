@@ -12,28 +12,29 @@ and native measurements.
 | PyTorch `2.5.1+cu124` and torchvision `0.20.1+cu124` | The locked Windows CUDA wheels are incompatible. A macOS arm64 build, an explicit MPS device and an assessed precision are required. |
 | Each transitive wheel | The inventory below classifies its exact pinned artifact. Native imports, image pixels, geometry conversion, and the replacement dependency closure need profile-specific checks. |
 | VC++ runtime DLLs | Windows-only native binaries. |
-| PyG `torch_cluster 1.6.3+pt25cu124` | The representative Windows probe inventory includes this wheel. The initial decode-only closure leaves this encoder dependency behind the M7 lazy import. The macOS decode path still needs an absence-control check. |
+| PyG `torch_cluster 1.6.3+pt25cu124` | The Windows probe included this wheel. Only the sparse encoder imports it. Verify that the decoder also runs without it on macOS. |
 | Object transformer, VAE, DINOv2 and scheduler assets | The pinned JSON and Safetensors bytes are device-independent inputs. Their local loader and numerical behavior require native evidence. |
 | Attention and latent generation | Compatible with modifications. The maintained non-flash decoder retains `TripoSGAttnProcessor2_0`; it calls PyTorch SDPA on the full query, key, and value tensors. The excluded flash processor can select top-k keys and values. The pipeline casts input and transformer output using the loaded DINOv2 dtype, and creates initial latents with the selected device generator. A pinned MPS run must verify the actual operator/dtype coverage, including local and global attention. |
 | Mesh decoding and extraction | Incompatible as pinned for MPS. `expand_edge_region_fast` still allocates its dense workspace on CUDA. This resolves to the granted visible ordinal in the Windows worker. An MPS variant must carry the allocated tensor's device through this operation and verify scatter/index, pooling, interpolation, and memory behavior. The original explicit CPU integer index conversion and float32 CPU marching cubes are covered by the declared mesh-extraction operation. |
 | PNG conditioning and mesh extraction | The exact OpenCV alpha assessment and captured conditioned pixels are qualification inputs. The CPU operations for indexing and marching cubes remain declared. |
 
-The current support declaration selects Windows CUDA. A later MPS evaluation
-requires separately accepted catalog identities, platform preflight and
-ownership of any compatibility change.
+The current catalog selects CUDA on Windows. Testing MPS requires a separate
+macOS runtime and model declaration, plus a check that the host supports them.
 
-The compatibility classifications above come from code inspection at the
-T-01 adapter tree `317fe44a72597c2c324ecf26f104d96bc467dab7` on
-2026-12-17. The entry point checks the logical `cuda:0` grant and loads
+This assessment is based on the adapter source at
+`317fe44a72597c2c324ecf26f104d96bc467dab7`, inspected on 2026-12-17.
+The entry point checks the logical `cuda:0` grant and loads
 FP16 weights. An MPS variant needs an eligible MPS grant, a declared
 dtype, an MPS-compatible generator or a separately declared and verified
 generation path, and an alternative to the remaining CUDA allocation.
 The flow scheduler prepares sigmas as float32 and the pipeline has an MPS
 cast-back branch. This supports assessment of that path without proving
-native inference. The decoder's M7 path keeps `torch_cluster.fps` inside
-the sparse encoder, which image-conditioned generation does not call.
+native inference. The [decoder implementation](partcrafter_object/PROVENANCE.md)
+keeps `torch_cluster.fps` inside the sparse encoder, which image-conditioned
+generation does not call.
 The native Windows CPU probe verified the packaged decoder import and
 tiny decode with `torch_cluster` absent.
+
 [Adapter device and precision](partcrafter_adapter.py) ·
 [Object pipeline](partcrafter_object/pipelines/pipeline_partcrafter.py) ·
 [Attention processors](partcrafter_object/models/attention_processor.py) ·

@@ -254,7 +254,39 @@ endpoint. Check `run/diagnostics.json` for `discovery_unavailable`. Correct
 the deployment and restart the engine to load a new selection. Listing a
 declaration does not establish hardware support or preparation readiness.
 
+## Installed deployment checks
+
+The [offline verifier](../crates/engine/src/deployment.rs) accepts an absent
+pin for source builds with `--verify-deployment`. Installers use
+`--verify-packaged-deployment` to require the catalog pin and its complete
+declaration set, the platform binaries including `dissect3d-maintenance`,
+and nonempty `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES` files under
+`notices/`. These checks do not authenticate the publisher.
+
+The [deployment guard](../crates/platform/src/installation_lock.rs) coordinates
+all data roots using the same managed installation. The engine checks the
+running image and the version in the installation receipt before serving.
+If maintenance is pending, retry the same verified package or uninstaller.
+Keep the lock file and pending marker intact. See the
+[installer lifecycle](../packaging/README.md#installer-lifecycle).
+
+The [offline data phase](../crates/engine/src/store/uninstall.rs) uses the
+installed engine for reclamation and a separate [maintenance executable](../crates/engine/src/bin/dissect3d-maintenance.rs)
+for full removal. Both require exclusive deployment and root access.
+The [handoff](../crates/platform/src/uninstall.rs) binds the selected mode,
+version, payload inventory digest and physical root identity. Retry with the
+same installer inputs after interruption. Credentials revoked by reclamation
+cannot regain access through an old profile. A newly enrolled owner can
+[authorize access to retained results](#owner-access-and-recovery).
+
 ## Recorded verification and launch checks
+
+After a failed or interrupted preparation, the engine
+[cleans up private staging](../crates/engine/src/preparation/recovery.rs)
+before reporting readiness. Large installations can take longer than the
+CLI startup deadline. If `engine start` returns `engine_start_unconfirmed`,
+wait and retry `engine start` with the same profile. It can confirm an
+already running engine. Leave the data root and its locks in place.
 
 Discovery reports the last recorded integrity check and current host scope.
 Use `models verify` or `runtimes verify` to recheck installed files. An
@@ -320,5 +352,26 @@ changes, lockfile, toolchain, target, feature graph, and binary SHA-256 digests.
 For verification results, also record the host, tested input profile, command,
 and outcome. Fixture-host and controlled-catalog results apply to the tested
 configuration. Record source revision, version, digest, and line-ending rule
-for copied inputs. Keep accepted bytes and pins until the owning review approves
-a new revision.
+for copied inputs. Preserve pinned bytes until a reviewed change updates the
+corresponding revision and pins.
+
+## License acceptance
+
+For `prep-1.0`, the [declaration reader](../crates/api/src/preparation.rs)
+recognizes a single versioned `Accept license: ` entry under
+`rights[].access_prerequisites`. Include the integration name, revision,
+restrictions and a reference to full terms. Use identical text on a restricted
+runtime and each model that selects it. Change the revision when terms change.
+Unmarked declarations retain their prior behavior. Pair marked catalogs with
+a consent-aware engine because older engines treat prerequisites as prose.
+
+A new prepare request needing consent returns HTTP 409
+`license_acceptance_required` before acquisition. After explicit review, send
+the exact notice as `options.license_acceptance` using the same idempotency
+key. Stale or unsolicited acceptance is invalid. Exact operation replay never
+grants consent for a new operation. The [Store](../crates/engine/src/store/preparation.rs)
+records the notice and target in the accepting client's retained operation.
+The public target, SQL schema and existing records are unchanged. Older
+engines cannot read the extended internal target after acceptance. Do not
+downgrade an affected Store. A new client or loss of its acceptance record
+requires consent again. Verification and execution are unchanged.

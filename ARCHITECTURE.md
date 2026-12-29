@@ -64,6 +64,12 @@ The CLI and engine `main.rs` files set up the process and call their library ent
 
 ## Engine modules
 
+The engine crate also builds the offline [dissect3d-maintenance](crates/engine/src/bin/dissect3d-maintenance.rs)
+executable so full removal can run if the inference executable is damaged.
+It shares the [Store cleanup](crates/engine/src/store/uninstall.rs) and
+[native deployment guard](crates/platform/src/uninstall.rs) with the engine.
+It starts no service or worker. See [installer lifecycle](packaging/README.md#installer-lifecycle).
+
 Paths are relative to `crates/engine/src/`. A module `foo` is typically
 `foo.rs` with children in `foo/`. The core service modules compile on Unix
 and Windows.

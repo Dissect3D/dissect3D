@@ -1,10 +1,18 @@
 # Dissect3D
 
-Dissect3D is a local service and command-line client for 3D processing. It
-prepares configured models and runtimes, runs jobs in supervised workers, and
-makes validated results available to local clients. The engine exposes an
-authenticated loopback HTTPS API, stores job metadata in SQLite, and keeps
-captured inputs and result files on disk.
+Dissect3D runs 3D processing jobs on your computer. Use the command line or
+a local application to prepare a model, submit an input, track progress and
+download the resulting meshes. For example, the PartCrafter integration can
+generate separate mesh parts from an image.
+
+The engine runs each job in a supervised worker and checks the results before
+making them available over its authenticated local HTTPS API. It stores job
+metadata in SQLite and keeps captured inputs and result files on disk.
+
+A source build starts with an empty model catalog. You can start the engine
+and enroll a client. To run a model, first
+[configure a catalog](docs/compatibility.md#local-catalog-selection) and
+prepare the model and its runtime.
 
 [Build from source](docs/getting-started.md) · [Documentation](docs/index.md) ·
 [Architecture](ARCHITECTURE.md) · [Compatibility](docs/compatibility.md)
@@ -18,11 +26,8 @@ captured inputs and result files on disk.
   controlled GLB copy task. Its position-only profile demonstrates
   verified recapture for a second job.
 - Start, inspect and stop the engine, and enroll and revoke CLI access.
-- Discover declared models, runtimes and tasks, and explicitly prepare and
-  verify declared profiles. A source build ships without a catalog pin.
-  Discovery then returns no models and dispatch stays inactive. A deployment
-  can [select a local catalog](docs/compatibility.md#local-catalog-selection)
-  at startup.
+- List the models, runtimes and tasks in the catalog. Prepare the files for
+  a selected profile and verify that they are ready to use.
 - Submit bounded jobs to a catalog that provides eligible support, recover
   submissions by replaying the exact request, and list or show the current
   client's jobs. A new empty CLI profile can request queued-submission grants
@@ -58,8 +63,13 @@ remain incomplete.
 
 A separately pinned PartCrafter FP16 deployment passed local evaluation on
 Windows 10 Pro 22H2 x86-64 with an NVIDIA RTX 3050 and driver 621.14.
-Tested-profile promotion, release qualification and native Apple Silicon MPS
-qualification remain open.
+This evaluation covers only that configuration. Release testing and native
+Apple Silicon MPS testing are still pending.
+
+The [installer and release checks](packaging/README.md) are under development.
+Use the source-build instructions below until a signed release lists your target.
+The installer scripts in this checkout are templates and do not contain the
+approved release identities.
 
 For an incompatible data root, follow the
 [development store recovery procedure](ARCHITECTURE.md#earlier-development-stores).
@@ -84,6 +94,8 @@ Unset the variable and restart to restore online acquisition.
 Select an absolute private data directory with `dissect3d config set
 connection.data_root PATH` before starting the engine. Changing this setting
 selects another store. It does not move data or stop an existing engine.
+On Windows, choose a short private path for PartCrafter. In deeply nested
+stores, Python can fail to load a DLL even after runtime installation succeeds.
 Keep the CLI and engine binaries together or configure `connection.engine_binary`.
 
 Stop the selected engine before previewing or applying maintenance.
@@ -168,22 +180,35 @@ unverified cases in your change.
 
 ## License
 
-Dissect3D's code and documentation use the [MIT license](LICENSE).
-Third-party code, model weights and runtime components retain their own
-licenses and access terms.
+Dissect3D uses [Apache-2.0](LICENSE). Third-party code, models and runtimes
+retain their own terms. See [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.md).
 
-Before preparing a model, review the publisher, revision, rights and limitations
-in `dissect3d --json models show` and `dissect3d --json runtimes show` for
-your selection. Users are responsible for complying with the terms governing
-acquisition, use and onward sharing. Distributors must review the materials
-they supply, including source archives and offline packages.
+### Additional model terms
 
-The [PartCrafter integration](adapters/partcrafter/partcrafter_object/NOTICE)
-is under review for worldwide distribution. Its evaluation wheel supplies
-the adapter entry point. The new Windows profile obtains the
-[transformer](https://github.com/wgsxm/PartCrafter/blob/3d773bf02fad51c7ab31a5615573fec93b287b30/src/models/transformers/partcrafter_transformer.py)
-as executable Python code from the publisher during runtime preparation.
-Review its embedded territorial restrictions before proceeding. The
-[weights](adapters/partcrafter/packaging/assets-lock.json) remain separate.
-See [managed Python modules](docs/compatibility.md#managed-python-modules)
-for engine compatibility and offline setup.
+Review `dissect3d models show <model>` and `dissect3d runtimes show <runtime>`
+before preparation. The Windows [PartCrafter integration](adapters/partcrafter/partcrafter_object/NOTICE)
+uses a transformer supplied by the upstream publisher. The engine acquires
+it separately from the [weights](adapters/partcrafter/packaging/assets-lock.json)
+during preparation.
+For PartCrafter, Dissect3D provisionally applies the
+[Tencent agreement and acceptable use policy](https://github.com/wgsxm/PartCrafter/blob/3d773bf02fad51c7ab31a5615573fec93b287b30/src/models/transformers/partcrafter_transformer.py#L9-L91).
+Do not use this integration in the European Union or use, reproduce, modify,
+distribute or display covered results there. Consider who can access meshes
+you publish online. For offline review see the [full terms](adapters/partcrafter/packaging/terms/LICENSE-Tencent-Hunyuan.txt)
+or the installed `notices/THIRD_PARTY_NOTICES` in packages listing PartCrafter.
+Commercial conditions and restrictions on improving
+other large language models also apply. These conditions concern this
+integration. Project-owned Core remains Apache-2.0.
+
+In an interactive terminal, `models prepare` and `runtimes prepare` ask you
+to accept the current terms, including for offline imports. The engine remembers
+your acceptance for that client until the notice changes. Declining stops
+preparation.
+
+For automation, review the terms and confirm your use is permitted before
+passing `--accept-license` to either prepare command. If `run --prepare`
+reports that acceptance is required, run the appropriate prepare command
+first, then retry the job. Network and evaluation permissions are separate.
+See [license acceptance](docs/compatibility.md#license-acceptance) for version
+compatibility and [managed Python modules](docs/compatibility.md#managed-python-modules)
+for offline setup.

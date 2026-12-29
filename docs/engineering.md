@@ -26,7 +26,7 @@ verification commands needed for repository development.
 5. **Preserve protected tests.** During implementation keep every
    [listed file](../scripts/protected-inputs.json) at its recorded path and
    content. Add regression coverage in new files. Changes to accepted tests
-   or pins require the owning review. Prefer isolated roots, real boundaries,
+   or pins require review by their owner. Prefer isolated roots, real boundaries,
    and bounded event waits or virtual time. Missing required fixture setup
    must fail, and platform exclusions must be visible.
 6. **Make failures typed and safe.** Map domain errors at the boundary and
@@ -36,8 +36,8 @@ verification commands needed for repository development.
    enforce checked results, scoped lint exceptions, and the Store's ownership
    of SQLite connection construction.
 7. **Report what was verified.** Record the revision, exact command, host,
-   feature graph, and outcomes including skips and blocked gates. For connected
-   evidence, identify the binaries and fixtures by digest and record cleanup.
+   feature graph and outcomes, including skipped or blocked checks. For tests
+   that connect to an engine, record binary and fixture digests and cleanup results.
    Tie compatibility and support claims to the surface and profile exercised.
 
 The [developer commands](../README.md#getting-started-today) use the pinned
@@ -54,7 +54,7 @@ python -B -m unittest discover -s dissect3d_conformance/tests
 
 ## Implementation and review checklist
 
-Use this checklist in every implementation task and its verification report.
+Use this checklist when implementing and reporting a change.
 
 - Use the same domain names in code, documentation, and tests.
 - Preserve wire strings, database keys, and public identifiers. Changes to
@@ -64,8 +64,8 @@ Use this checklist in every implementation task and its verification report.
 - Use comments to explain why a constraint exists. Replace comments that
   repeat code or only cite a private task ID, and keep useful rationale and
   source attribution.
-- Include concrete before-and-after examples in the verification report, or
-  explain why the existing wording already meets the checklist.
+- Show a concrete before-and-after example in the verification report, or
+  explain how the existing wording already meets this checklist.
 
 ## Focused test commands
 
@@ -110,7 +110,7 @@ and network-dependent scans never break offline development:
 
 | Layer | Standard / Tool | Scope and cadence |
 | --- | --- | --- |
-| **TDD unit & contract tests** | `cargo test --locked`, `unittest` | Every change (Red → Green → Refactor). Add defect regressions in new `*_regressions.rs` files without rewriting protected suites. |
+| **Unit and contract tests** | `cargo test --locked`, `unittest` | For each change, start with a failing test, make it pass and then refactor. Add defect regressions in new `*_regressions.rs` files without rewriting protected suites. |
 | **Store migration & rollback tests** | `crates/engine/tests/` | Distinguish pre-`0.1.0` monotonic fresh-init cutovers (e.g., `v4 → v5`: fresh `v5` initialization + read-only zero-write refusal of dev `v4`, earlier, foreign, corrupt, and future stores; no pre-`0.1.0` migration chain) from post-`0.1.0` supported upgrades (`v5 → v6+`: separate populated forward-migration and simulated mid-migration crash/rollback witness). |
 | **Wire & manifest golden tests** | `crates/api/tests/` | Golden JSON fixtures for `/v1/info`, `ApiError`, and Result Manifest `1.0` proving additive compatibility and fail-closed `required_features` handling. Treat golden diffs with code-review rigor. |
 | **Boundary property & fuzz testing** | `proptest` (deterministic PR), `cargo-fuzz` (nightly/async CI) | Target untrusted parsers and boundaries: strict `decode_json`, `domain/media.rs` (OBJ/GLB/PNG), `worker_protocol` framing, and `AttemptRoot` path confinement. |
