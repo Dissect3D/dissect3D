@@ -1,5 +1,11 @@
 # Dissect3D
 
+<!-- PH3-BRANCH -->
+> **Temporary PH-3 worktree.** Start with the [branch handoff](PH3-HANDOFF.md).
+> This checkout is for macOS planning, local controls and CPU fixture work for
+> FEAT-17a. Resume first-release work in the original FEAT-11a checkout.
+<!-- /PH3-BRANCH -->
+
 Dissect3D runs 3D processing jobs on your computer. Use the command line or
 a local application to prepare a model, submit an input, track progress and
 download the resulting meshes. For example, the PartCrafter integration can
